@@ -30,6 +30,7 @@ from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from statistics import median
 from typing import Any
@@ -76,17 +77,36 @@ def _round(value: float, digits: int = 4) -> float:
     return round(float(value), digits)
 
 
-def _decimal_text(value: Decimal) -> str:
-    """A non-negative exact amount as a plain decimal string (no exponent, no sign), e.g. ``0.000007013695409686748``."""
-    text = format(value, "f")
-    if "." in text:
-        text = text.rstrip("0").rstrip(".")
-    return text or "0"
+def _decimal_text(value: Fraction) -> str:
+    """A non-negative exact amount as a plain decimal string (no exponent, no sign), e.g. ``0.000007013695409686748``.
+
+    Exact for every terminating decimal (denominator 2^a * 5^b, which every sum of ``_exact`` values is); no decimal
+    context and therefore no precision limit is involved (Codex #376, 27.11.: ``Decimal`` addition at the default 28
+    significant digits turned 1 + 1e-28 into 1). Any other fraction is a programming error and raises."""
+    value = Fraction(value)
+    if value < 0:
+        raise ValueError(f"negative amount {value}")
+    denominator, twos, fives = value.denominator, 0, 0
+    while denominator % 2 == 0:
+        denominator //= 2
+        twos += 1
+    while denominator % 5 == 0:
+        denominator //= 5
+        fives += 1
+    if denominator != 1:
+        raise ValueError(f"not a terminating decimal: {value}")
+    places = max(twos, fives)
+    scaled = value.numerator * 10**places // value.denominator
+    whole, part = divmod(scaled, 10**places) if places else (scaled, 0)
+    if not places or part == 0:
+        return str(whole)
+    return f"{whole}.{str(part).zfill(places).rstrip('0')}"
 
 
-def _exact(value: float) -> Decimal:
-    """A trade quantity as the decimal it was written as (shortest repr of the float), so sums carry no binary noise."""
-    return Decimal(repr(float(value)))
+def _exact(value: float) -> Fraction:
+    """A trade quantity as the decimal it was written as (shortest repr of the float), as an exact fraction, so sums
+    carry neither binary noise nor a decimal-context rounding (``Decimal`` addition rounds to 28 digits)."""
+    return Fraction(Decimal(repr(float(value))))
 
 
 class LiveOrderflowTracker:
@@ -156,11 +176,11 @@ class LiveOrderflowTracker:
     def _window(trades: Sequence[tuple[float, float, float, int]]) -> dict[str, Any]:
         """One window of trades. ``volume``, ``delta``, ``unknown_volume`` and ``buy_share`` are policy values and are
         not rounded (Codex P2 #376, 27.11.: rounding to 4 places turned 0.00056 known + 0.00004 unknown into "100 %
-        known"). The quantities are summed exactly as the decimals they were written as (``_exact``); rounding is only
+        known"). The quantities are summed exactly (as fractions) as the decimals they were written as (``_exact``); rounding is only
         for display (``describe`` and the per-minute display list)."""
-        buy = sum((_exact(q) for _, _, q, side in trades if side == BUY), Decimal(0))
-        sell = sum((_exact(q) for _, _, q, side in trades if side == SELL), Decimal(0))
-        unknown = sum((_exact(q) for _, _, q, side in trades if side == UNKNOWN), Decimal(0))
+        buy = sum((_exact(q) for _, _, q, side in trades if side == BUY), Fraction(0))
+        sell = sum((_exact(q) for _, _, q, side in trades if side == SELL), Fraction(0))
+        unknown = sum((_exact(q) for _, _, q, side in trades if side == UNKNOWN), Fraction(0))
         known = buy + sell
         volume = known + unknown
         prices = [p for _, p, _, _ in trades]
