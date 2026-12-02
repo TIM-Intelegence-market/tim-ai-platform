@@ -59,7 +59,8 @@ def _replay(tmp_path, *, late_news=False, restart=False, strip_side=False, bucke
     bucket = {"bucket_seconds": 300} if bucket is None else bucket
     lage1 = tracker.snapshot(NOW1, perp_store=_perp(NOW1, **bucket))
     if strip_side:                                               # the same Lage as an orderflow-lage/1 runtime wrote it
-        lage1 = {**lage1, "windows": {n: {k: v for k, v in w.items() if k != "unknown_volume"} for n, w in lage1["windows"].items()}}
+        drop = {"unknown_volume", "side_evidence"} if strip_side is True else {strip_side}
+        lage1 = {**lage1, "windows": {n: {k: v for k, v in w.items() if k not in drop} for n, w in lage1["windows"].items()}}
     shadow.update(path, [journal], lage1, now=NOW1)
     if restart:                                                  # process restart: history and tracker are gone
         pit.reset()
@@ -110,6 +111,16 @@ def test_a_lage_without_the_side_fields_is_unknown_end_to_end(tmp_path):
     assert record["lage_at_plan_status"] == pit.OK                      # the Lage was known in time ...
     assert record["lage_at_plan"]["side_status"] == "MISSING"           # ... but says nothing about the side
     assert record["gate_at_plan"] == shadow.UNBEKANNT
+
+
+def test_the_side_check_reads_the_exact_evidence_not_the_display_floats(tmp_path):
+    """Codex #384 (issuecomment-7223113852): the side check uses ``side_evidence``, never ``volume``/``unknown_volume``."""
+    good = _replay(tmp_path / "g")[0]
+    no_floats = _replay(tmp_path / "f", strip_side="unknown_volume")[0]       # display float gone, evidence kept
+    no_evidence = _replay(tmp_path / "e", strip_side="side_evidence")[0]      # evidence gone, display float kept
+    assert no_floats["lage_at_plan"]["side_status"] == good["lage_at_plan"]["side_status"] == "OK"
+    assert no_floats["gate_at_plan"] == good["gate_at_plan"]
+    assert no_evidence["lage_at_plan"]["side_status"] == "MISSING" and no_evidence["gate_at_plan"] == shadow.UNBEKANNT
 
 
 @pytest.mark.parametrize("bucket", [{}, {"bucket_seconds": None}, {"bucket_seconds": 0}, {"bucket_seconds": "300"}])
@@ -175,3 +186,31 @@ def test_a_live_exit_needs_a_lage_from_between_the_fill_and_the_decision(tmp_pat
     old = _short_fill_then(tmp_path / "old", lambda t, now: t.snapshot(now - pit.MAX_AGE - timedelta(seconds=1)),
                            lambda c: c + timedelta(minutes=10))
     assert not old.get("of_exit")                                 # after the fill, but too old at the decision
+
+
+def test_swapped_perp_revisions_give_one_joint_json_snapshot():
+    """Codex #384 (issuecomment-7223113852): A+B through JSON, perp revisions in either noting order, plus a revision
+    written after the decision: byte-identical Lage, the B evidence written exactly."""
+    now = T0 + timedelta(minutes=20)
+    t = int(now.timestamp())
+    first = {"symbol": SYMBOL, "bucket_seconds": 60, "updated_at": (now - timedelta(seconds=10)).isoformat(),
+             "days": {"d": [[t - 240, 75000.0, 1.0, 3.0], [t - 120, 75000.0, 0.0, 2.0]]}}
+    second = {**first, "updated_at": (now - timedelta(seconds=5)).isoformat(),
+              "days": {"d": [[t - 240, 75000.0, 1.0, 3.0], [t - 120, 75000.0, 0.0, 6.0]]}}
+    future = {**second, "updated_at": (now + timedelta(seconds=30)).isoformat(), "symbol": "ETHUSDT",
+              "days": {"d": [[t - 240, 75000.0, 1.0, 30.0]]}}
+
+    def run(order):
+        tracker = _tracker_with_buyer_wave()
+        for store in order:
+            tracker._perp(store, now)
+        lage = tracker.snapshot(now, perp_store=future)
+        return json.dumps(lage, sort_keys=True, ensure_ascii=False).encode()
+
+    one, two = run([first, second]), run([second, first])
+    assert one == two
+    lage = json.loads(one)
+    assert lage["perp"]["updated_at"] == second["updated_at"] and lage["perp"]["delta_5m"] == pytest.approx(8.0)
+    for window in lage["windows"].values():                      # B: exact decimal strings, no float, no exponent
+        evidence = window["side_evidence"]
+        assert all(isinstance(evidence[k], str) and "e" not in evidence[k].lower() for k in ("known", "unknown"))
