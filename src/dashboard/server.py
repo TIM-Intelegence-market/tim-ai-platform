@@ -105,6 +105,12 @@ class DashboardServer:
                     return self.respond(200, ResearchAnalyticsEngine.to_json(outer.state.analytics()).encode(), "application/json")
                 if path == "/api/insights":
                     return self.respond(200, ResearchInsightsEngine.to_json(outer.state.insights()).encode(), "application/json")
+                if path == "/api/community":
+                    from src.knowledge.signalgruppe_analysis import build_analysis
+                    from src.knowledge.signalgruppe_feed import SignalgruppeFeedStore
+                    store = SignalgruppeFeedStore()
+                    analysis = build_analysis(store.load())
+                    return self.respond(200, json.dumps(analysis.to_dict(), default=str).encode(), "application/json")
                 if path == "/api/readiness":
                     return self.respond(200, json.dumps(outer.state.readiness(),sort_keys=True).encode(), "application/json")
                 if path.startswith("/exports/analytics."):
@@ -355,6 +361,7 @@ class DashboardServer:
                     "/signals": "Signal Research", "/analytics": "Analytics", "/insights": "Insights",
                     "/health": "Health Center", "/exceptions": "Data Quality Exceptions",
                     "/timeline": "Timeline", "/research": "Research",
+                    "/community": "Community",
                 }
                 if path in pages:
                     try:
