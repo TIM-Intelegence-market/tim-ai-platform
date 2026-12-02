@@ -40,10 +40,11 @@ def _lage(parts, order=None):
 
 
 def _expected(parts) -> bool:
-    known = sum((Decimal(repr(q)) for q, m in parts if m is not None), Decimal(0))
-    unknown = sum((Decimal(repr(q)) for q, m in parts if m is None), Decimal(0))
+    # Oracle in exact rationals (Decimal addition would round at 28 digits, Codex #376 Runde 3)
+    known = sum((Fraction(Decimal(repr(q))) for q, m in parts if m is not None), Fraction(0))
+    unknown = sum((Fraction(Decimal(repr(q))) for q, m in parts if m is None), Fraction(0))
     volume = known + unknown
-    return volume > 0 and Fraction(known) / Fraction(volume) >= Fraction(95, 100)
+    return volume > 0 and known / volume >= Fraction(95, 100)
 
 
 def _judge(lage):
@@ -214,3 +215,45 @@ def test_hypothesis_producer_consumer_agree():
         assert _judge(_lage(parts))[0]["side_ok"] is _expected(parts)
 
     run()
+
+
+# --- Codex #376 Runde 3 (27.11.2026, issuecomment-7223113852): Decimal-Kontext darf nichts verlieren -------------------
+
+@pytest.mark.parametrize("parts", [
+    [(19.0, False), (1.0, None), (1e-28, None)],
+    [(1e-28, None), (1.0, None), (19.0, False)],
+    [(19.0, True), (1e-28, None), (1.0, None)],
+])
+def test_tiny_unknown_beyond_decimal_precision_is_kept_and_below(parts):
+    lage = json.loads(json.dumps(_lage(parts), allow_nan=False))
+    evidence = lage["windows"]["1m"]["side_evidence"]
+    assert evidence["known"] == "19"
+    assert evidence["unknown"] == "1." + "0" * 27 + "1"           # 1 + 1e-28, every digit serialized
+    assert shadow.known_side(lage)["status"] == "BELOW"
+    view, gate, exit_long, exit_short = _judge(lage)
+    assert view["side_ok"] is False and gate == shadow.UNBEKANNT and exit_long is None and exit_short is None
+
+
+@pytest.mark.parametrize("parts", [[(19.0, False), (1.0, None)], [(1.0, None), (19.0, True)],
+                                   [(18.0, False), (1.0, True), (0.5, None), (0.5, None)]])
+def test_exact_equality_at_95_percent_stays_ok(parts):
+    lage = json.loads(json.dumps(_lage(parts), allow_nan=False))
+    assert shadow.known_side(lage)["status"] == "OK"
+
+
+@pytest.mark.parametrize("values", [
+    ["1e-28", "1"], ["1e-300", "1e300"], ["0.1", "0.2"], ["123456789.123456789", "0.000000000000000000000000000001"],
+    ["5e-324", "1.7976931348623157e+308"],
+])
+def test_side_evidence_text_is_the_exact_rational_sum(values):
+    total = sum((ls._exact(float(v)) for v in values), Fraction(0))
+    text = ls._decimal_text(total)
+    assert shadow._DECIMAL.fullmatch(text)
+    assert Fraction(Decimal(text)) == sum((Fraction(Decimal(repr(float(v)))) for v in values), Fraction(0))
+
+
+def test_side_evidence_text_rejects_what_is_not_an_exact_amount():
+    for bad in (Fraction(-1), Fraction(1, 3)):
+        with pytest.raises(ValueError):
+            ls._decimal_text(bad)
+    assert ls._decimal_text(Fraction(0)) == "0" and ls._decimal_text(Fraction(20)) == "20"

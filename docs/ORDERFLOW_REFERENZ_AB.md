@@ -11,10 +11,13 @@ prüfen den Code gegen unabhängige Orakel aus dieser Beschreibung, nicht gegen 
 **Kette.**
 
 1. *Eingabe.* Eine Trade-Menge ist ein Float aus dem Feed. Sie wird als die Dezimalzahl gelesen, als die sie
-   geschrieben wurde: `Decimal(repr(float(q)))` (`live_state._exact`). Seite: `buyer_is_maker` True = Verkauf,
+   geschrieben wurde: `Fraction(Decimal(repr(float(q))))` (`live_state._exact`). Seite: `buyer_is_maker` True = Verkauf,
    False = Kauf, alles andere = unbekannt (kein bool ist keine Seite).
-2. *Aggregation.* `known` und `unknown` je Fenster sind Summen dieser Dezimalzahlen (`Decimal`, exakt bei den
-   vorkommenden Stellenzahlen; Reihenfolge der Trades ändert die Summe nicht).
+2. *Aggregation.* `known` und `unknown` je Fenster sind exakte rationale Summen dieser Dezimalzahlen (`Fraction`,
+   ohne Dezimalkontext und damit ohne Präzisionsgrenze; Reihenfolge der Trades ändert die Summe nicht). Runde 3
+   (Codex #376, 27.11.): `Decimal`-Addition rundete bei 28 Stellen, 19 bekannt + (1 + 1e-28) unbekannt wurde zu
+   `unknown="1"` und damit OK statt BELOW. Die Serialisierung (`_decimal_text`) schreibt jede Stelle aus und lehnt
+   alles ab, was kein abbrechender Dezimalbruch ist.
 3. *Lage/JSON.* Jedes Fenster trägt zusätzlich `side_evidence = {"schema": "side-evidence/1", "known": "<str>",
    "unknown": "<str>"}`: einfache Dezimalstrings (Ziffern, optional ein Punkt mit Ziffern; kein Vorzeichen, kein
    Exponent, keine Leerzeichen). Strings überstehen `json.dumps`/`json.loads` unverändert. Die Felder `volume`,
