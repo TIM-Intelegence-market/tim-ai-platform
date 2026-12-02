@@ -82,7 +82,17 @@ Fenster UNKNOWN: `delta_5m`/`delta_15m`/`volume_15m` = `null`, `window_status` s
 bis `t`), `buckets_other_width`. Die Runde-1-Felder `buckets_unknown`/`buckets_revised_later` hingen von später
 eingelesenen Fassungen ab und entfallen.
 
-**Begrenzung ohne Antwortänderung.** `F` = neuestes `s` − 2 h. Zeilen, die mehr als 1800 s vor dem `s` ihrer Fassung
+**Metadaten des Blocks (Runde 3).** `updated_at`, `store_time_known` und `symbol` stammen aus der neuesten
+Schreibzeit unter den Fassungen mit `s <= t` (`PerpAsOf.store_meta`), nie aus dem gerade übergebenen Store. Ein Store
+mit Schreibzeit nach `t` ändert den Block bei `t` also in keinem Feld (auch nicht den Snapshot-Hash). Nennen Fassungen
+dieser Schreibzeit verschiedene Symbole, ist `symbol` = `null`.
+
+**Unbrauchbare Zeile (Runde 3).** Die Mehrdeutigkeit wegen einer unbrauchbaren Zeile gilt für *jede* bis `t` gesehene
+Fassung, die `b` enthält, nicht nur für die neueste: eine spätere gültige Fassung (ask −1, danach 7) macht den Korb nicht
+wieder eindeutig; das Fenster bleibt UNKNOWN, in jeder Einlesereihenfolge.
+
+**Begrenzung ohne Antwortänderung.** `F` = neueste Entscheidungszeit (`min(s, now)` der Einlesungen) − 2 h; ein Store
+mit Schreibzeit nach `now` verschiebt `F` nicht (sonst würde `now` durch einen Store von +3 h zu HISTORY_GONE). Zeilen, die mehr als 1800 s vor dem `s` ihrer Fassung
 beginnen, werden nicht gehalten (sie liegen bei keinem `t >= s` in einem Fenster). Einträge mit `s <= F` werden auf das
 verdichtet, was jede Antwort bei `t >= F` braucht (neueste Schreibzeit, Menge der Breiten und Werte); Körbe vor
 `F − 1800 s` entfallen. Jeder Schnitt hängt nur von der Menge der Fassungen ab. `t < F`: HISTORY_GONE (Snapshots

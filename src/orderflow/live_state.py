@@ -178,13 +178,22 @@ class PerpAsOf:
         self._buckets: dict[float, dict[tuple[float, int | None, str, tuple[float, float] | None], float]] = {}
         # bucket start -> (widths, values) of every entry folded at the floor
         self._folded: dict[float, tuple[frozenset, frozenset]] = {}
+        self._symbols: dict[tuple[float, Any], float] = {}                          # (u, symbol) -> first seen
         self._newest: float | None = None
 
-    def observe(self, store: Mapping[str, Any], updated: datetime, seen_at: datetime) -> None:
+    def observe(self, store: Mapping[str, Any], updated: datetime, seen_at: datetime,
+                clock: datetime | None = None) -> None:
+        """Note one store revision first held at ``seen_at``. ``clock`` is the decision time it was handed in at (default
+        ``seen_at``); only the clock moves the fold floor, so a store written hours after ``now`` (``seen > now``) can
+        never push ``now`` below the floor and turn its answer into HISTORY_GONE (Codex #377 Runde 3)."""
         u, seen = updated.timestamp(), seen_at.timestamp()
+        moment = seen if clock is None else min(seen, clock.timestamp())
         width, status = bucket_size(store)
         key = (u, width, status)
         self._widths[key] = min(seen, self._widths.get(key, seen))
+        symbol = store.get("symbol")
+        tag = (u, symbol if isinstance(symbol, str) else None)
+        self._symbols[tag] = min(seen, self._symbols.get(tag, seen))
         grouped: dict[float, list[Any]] = {}
         for rows in (store.get("days") or {}).values():
             for row in rows or ():
@@ -198,7 +207,7 @@ class PerpAsOf:
             entries = self._buckets.setdefault(start, {})
             entry = (u, width, status, _bucket_state(rows))
             entries[entry] = min(seen, entries.get(entry, seen))
-        self._newest = seen if self._newest is None else max(self._newest, seen)
+        self._newest = moment if self._newest is None else max(self._newest, moment)
         self._fold(self._newest - PERP_KEEP)
 
     def _fold(self, floor: float) -> None:
@@ -206,6 +215,7 @@ class PerpAsOf:
         if old:
             top = max(u for u, _w, _st in old)
             self._widths = {k: s for k, s in self._widths.items() if s > floor or k[0] == top}
+            self._symbols = {k: s for k, s in self._symbols.items() if s > floor or k[0] == top}
         for start in list(self._buckets):
             if start < floor - PERP_ROW_HORIZON:
                 del self._buckets[start]
@@ -242,6 +252,19 @@ class PerpAsOf:
             return None, BUCKET_TOO_WIDE
         return width, status
 
+    def store_meta(self, t: float) -> dict[str, Any]:
+        """Write time and symbol of the newest revision seen by ``t`` (Codex #377 Runde 3: never from a revision first
+        held after ``t``). ``updated_at`` is the canonical UTC ISO text of that write time, ``None`` if none is seen;
+        ``symbol`` is ``None`` when revisions of that write time name different symbols or none."""
+        floor = self._floor()
+        seen = [k for k, s in self._symbols.items() if s <= t] if floor is None or t >= floor else []
+        if not seen:
+            return {"updated_at": None, "store_time_known": False, "symbol": None}
+        newest = max(u for u, _sym in seen)
+        symbols = {sym for u, sym in seen if u == newest}
+        return {"updated_at": datetime.fromtimestamp(newest, timezone.utc).isoformat(), "store_time_known": True,
+                "symbol": symbols.pop() if len(symbols) == 1 else None}
+
     def at(self, now: datetime) -> dict[str, Any]:
         t = now.timestamp()
         bucket, bucket_status = self.width_at(t)
@@ -261,7 +284,10 @@ class PerpAsOf:
             newest = max(u for u, *_ in known)
             values = {v for u, _w, _st, v in known if u == newest}
             usable = {w for w, _st in widths if w is not None and w <= PERP_MAX_WIDTH}
-            if len(widths) > 1 or len(usable) != 1 or len(values) > 1 or None in values:
+            # An unusable row in any revision seen by t (not only the newest) keeps the bucket ambiguous: a later valid
+            # revision does not make the earlier visible invalid one disappear (Codex #377 Runde 3, documented rule).
+            unusable = None in folded_values or any(e[3] is None for e in known)
+            if len(widths) > 1 or len(usable) != 1 or len(values) > 1 or unusable:
                 counts["ambiguous"] += 1
                 reach = min(max([w for w, _st in widths if w is not None] + [bucket]), PERP_MAX_WIDTH)
                 for name in ("5m", "15m"):
@@ -444,11 +470,15 @@ class LiveOrderflowTracker:
             return None
         updated = as_time(store.get("updated_at"))
         if updated is not None:
-            self._perp_history.observe(store, updated, max(now, updated))
-        meta = {"updated_at": store.get("updated_at"), "store_time_known": updated is not None, "closed_buckets_only": True}
+            self._perp_history.observe(store, updated, max(now, updated), clock=now)
+        # Everything in this block comes from the revisions seen by now (Codex #377 Runde 3): a store handed in that is
+        # written after now changes neither updated_at nor symbol nor the snapshot hash.
+        visible = self._perp_history.store_meta(now.timestamp())
+        meta = {"updated_at": visible["updated_at"], "store_time_known": visible["store_time_known"],
+                "closed_buckets_only": True}
         block = self._perp_history.at(now)
         if "delta_5m" in block:
-            meta["symbol"] = store.get("symbol")
+            meta["symbol"] = visible["symbol"]
         return {**meta, **block}
 
     def snapshot(self, now: datetime, levels: Sequence[Mapping[str, Any]] = (),

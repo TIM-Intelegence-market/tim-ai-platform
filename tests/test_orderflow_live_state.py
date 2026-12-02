@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 from datetime import datetime, timedelta, timezone
 
@@ -739,14 +740,19 @@ def _oracle(revisions, t):
         having = [r for r in visible if any(row[0] == start for row in r[3]) and start >= r[1] - ls.PERP_ROW_HORIZON]
         widths = {_width(r[2]) for r in having}
         newest = max(r[0] for r in having)
+        def usable(row):
+            return all(isinstance(v, float) and math.isfinite(v) and v >= 0 for v in row[2:4])
+
+        # Documented rule: an unusable row in ANY revision seen by t that contains the bucket keeps it ambiguous.
+        broken = any(not usable(row) for r in having for row in r[3] if row[0] == start)
         values = set()
         for r in having:
-            if r[0] == newest:
+            if r[0] == newest and not broken:
                 rows = [row for row in r[3] if row[0] == start]
                 values.add((sum(Fraction(Decimal(repr(float(row[2])))) for row in rows),
                             sum(Fraction(Decimal(repr(float(row[3])))) for row in rows)))
         only = next(iter(widths))[0]
-        if len(widths) != 1 or only is None or only > ls.PERP_MAX_WIDTH or len(values) != 1 or (None, None) in values:
+        if len(widths) != 1 or only is None or only > ls.PERP_MAX_WIDTH or len(values) != 1 or broken:
             reach = min(max([w for w, _s in widths if w is not None] + [current]), ls.PERP_MAX_WIDTH)
             for name, span in (("5m", 300), ("15m", 900)):
                 if t - span - reach <= start < t:
@@ -801,7 +807,7 @@ def _revisions(rng):
                 rows.append([N - 60 * rng.randint(0, 20), 75000.0, float(rng.randint(0, 4)), float(rng.randint(0, 9))])
             else:
                 pick = rng.randrange(len(rows))
-                rows[pick] = rows[pick][:3] + [float(rng.randint(0, 9))]
+                rows[pick] = rows[pick][:3] + [float(rng.choice((-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9)))]  # -1: unusable
         out.append((u, seen, width, [list(r) for r in rows]))
     return out
 
@@ -833,7 +839,7 @@ def test_seeded_sweep_as_of_agrees_with_the_oracle_in_every_noting_order():
 def test_hypothesis_as_of_is_order_free_and_agrees_with_the_oracle():
     hypothesis = pytest.importorskip("hypothesis")
     st = hypothesis.strategies
-    row = st.tuples(st.integers(0, 20), st.integers(0, 5), st.integers(0, 9))
+    row = st.tuples(st.integers(0, 20), st.integers(0, 5), st.integers(-1, 9))      # ask -1: an unusable row
     revision = st.tuples(st.sampled_from((0, 5, 15, 61, 300, 900, 3600)), st.sampled_from((0, 0, 10, 600)),
                          st.sampled_from((300, 60, 900, 1800, ABSENT_WIDTH)), st.lists(row, max_size=5))
 
@@ -1012,3 +1018,30 @@ def test_ab_integration_one_snapshot_exact_side_and_order_free_perp_through_json
     assert (view["side_ok"], view["side_status"]) == (False, "BELOW")
     assert shadow.gate("LONG", view) == shadow.UNBEKANNT and shadow.should_exit("SHORT", view) is None
     assert (first["perp"]["bucket_seconds"], first["perp"]["delta_5m"], first["perp"]["delta_15m"]) == (300, 0.0, 1.0)
+
+
+# Codex #377 Runde 3 (issuecomment-7223113852), Fall 1: a store written after the decision changes nothing in its block.
+def test_codex_runde3_future_store_does_not_change_the_perp_block_or_its_metadata():
+    early = [list(CLOSED_300), list(OPEN_300)]
+    tracker = ls.LiveOrderflowTracker(SYMBOL, 5.0)
+    first = tracker._perp(_store(early, 300, NOON), NOON)
+    for later in (NOON + timedelta(seconds=30), NOON + timedelta(hours=3, seconds=30)):   # also beyond PERP_KEEP
+        future = {**_store(early + [[N - 60, 75000.0, 0.0, 9.0]], 60, later), "symbol": "ETHUSDT"}
+        again = tracker._perp(future, NOON)
+        assert again == first                                           # the whole dict, updated_at and symbol included
+    assert tracker._perp(future, later)["updated_at"] == later.isoformat()   # once its time has come, it counts
+    assert again["updated_at"] == NOON.isoformat() and again["store_time_known"] is True
+    assert ls.LiveOrderflowTracker(SYMBOL, 5.0)._perp(future, NOON)["updated_at"] is None   # nothing seen by noon
+
+
+# Fall 2: a visible 60 s bucket with ask -1, then a valid revision with ask 7: the bucket stays ambiguous.
+def test_codex_runde3_visible_invalid_row_keeps_the_bucket_ambiguous_after_a_valid_revision():
+    tracker = ls.LiveOrderflowTracker(SYMBOL, 5.0)
+    tracker._perp(_store([[N - 120, 75000.0, 0.0, -1.0]], 60, NOON), NOON)
+    out = tracker._perp(_store([[N - 120, 75000.0, 0.0, 7.0]], 60, NOON + timedelta(seconds=5)), NOON + timedelta(seconds=5))
+    assert out["window_status"] == {"5m": "UNKNOWN", "15m": "UNKNOWN"} and out["delta_5m"] is None
+    # in both noting orders
+    swapped = ls.LiveOrderflowTracker(SYMBOL, 5.0)
+    _note(swapped, (N + 5, N + 5, 60, [[N - 120, 75000.0, 0.0, 7.0]]), now=N + 5)
+    _note(swapped, (N, N, 60, [[N - 120, 75000.0, 0.0, -1.0]]), now=N + 5)
+    assert _query(swapped, N + 5) == (60, None, None)
