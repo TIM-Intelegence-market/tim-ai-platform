@@ -194,3 +194,52 @@ def test_settle_appends_result_and_report(tmp_path: Path):
     assert out["results"] and out["results"][0]["outcome"] == "Ziel 2"
     rep = engine.report(read_log(log))
     assert rep["setups"] == 1 and rep["trades"] == 1 and rep["open"] == 0 and rep["sum_r"] > 0
+
+
+def test_time_stop_ignores_the_high_before_the_fill():
+    c = bars((60200, 60500, 60000, 60010), *[(60010, 60050, 59990, 60000)] * (engine.TIME_STOP_BARS - 1))
+    assert engine.play(decision(), c)["outcome"] == "Zeitstopp"
+
+
+def test_gap_or_missing_first_candle_is_data_missing():
+    c = bars((60100, 60120, 59990, 60050), (60050, 60100, 60000, 60050))
+    assert engine.play(decision(), c[1:])["outcome"] == "Daten fehlen"
+    gap = [c[0], {**c[1], "time": c[1]["time"] + 900}]
+    assert engine.play(decision(), gap)["outcome"] == "Daten fehlen"
+
+
+def test_target1_and_target2_in_one_candle_takes_only_target1():
+    c = bars((60100, 60120, 59990, 60050), (60050, 61300, 60040, 61200), (61200, 61300, 61150, 61250))
+    out = engine.play(decision(), c)
+    assert out["outcome"] == "Ziel 2" and out["exits"][0] == [0.5, 60600.0]
+    one = bars((60100, 60120, 59990, 60050), (60050, 61300, 60040, 61200))
+    assert engine.play(decision(), one) is None                     # rest still running after target 1
+
+
+def test_no_target2_takes_all_at_target1_and_hold_limit():
+    c = bars((60100, 60120, 59990, 60050), (60050, 60650, 60040, 60600))
+    out = engine.play(decision(t2=None), c)
+    assert out["outcome"] == "Ziel 1" and out["exits"] == [[1.0, 60600.0]]
+    slow = bars((60100, 60120, 59990, 60050), *[(60200, 60250, 60150, 60200)] * engine.HOLD_BARS)
+    out = engine.play(decision(), slow)
+    assert out["outcome"] == "Zeit" and out["bars"] == engine.HOLD_BARS
+
+
+def test_short_grab_above_a_zone():
+    c = []
+    for i in range(N - 1):
+        mid = 61000.0 if i < N - 17 else 61000.0 + (i - (N - 17)) * 12
+        c.append(candle(i, mid, mid + 50, mid - 50, mid))
+    c.append(candle(N - 1, 61150, 61650, 61100, 61400, 300.0))      # wick above the 61.5k zone, close back below
+    m = model(c, big_sell=0.0, delta=90.0)                           # buyers pushed and got nowhere
+    found = engine.find(m, [], now_after(c))
+    assert found["hit"]["direction"] == "SHORT" and found["hit"]["evidence"]["gegen_delta"]
+    assert found["plan"]["stop"] > 61650 and found["plan"]["target1"] < 61400
+    assert found["problem"].startswith("Note C")                    # two reasons against a rising day: not taken
+
+
+def test_bubble_with_bad_time_is_ignored():
+    c = flat() + [grab_candle()]
+    m = model(c)
+    m["bubbles"]["items"].append({"time": "kaputt", "quantity": 500.0, "side": -1})
+    assert engine._big(m, c[-1], -1) == 120.0

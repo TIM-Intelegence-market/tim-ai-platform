@@ -145,9 +145,15 @@ def broken(zone: Mapping[str, Any], candles: Sequence[Mapping[str, Any]]) -> str
 
 def _big(model: Mapping[str, Any], candle: Mapping[str, Any], side: int) -> float:
     start = float(candle["time"])
-    return round(sum(float(b.get("quantity") or 0) for b in (model.get("bubbles") or {}).get("items") or []
-                     if float(b.get("quantity") or 0) >= BIG_BTC and start <= float(b.get("time") or 0) < start + BAR_S
-                     and _side(b.get("side")) == side), 1)
+    total = 0.0
+    for b in (model.get("bubbles") or {}).get("items") or []:
+        try:   # chart bubbles carry epoch seconds (checked on the live model 05.12.2026); anything else is left out
+            t, qty = float(b.get("time")), float(b.get("quantity") or 0)
+        except (TypeError, ValueError):
+            continue
+        if qty >= BIG_BTC and start <= t < start + BAR_S and _side(b.get("side")) == side:
+            total += qty
+    return round(total, 1)
 
 
 def _delta(model: Mapping[str, Any], candle: Mapping[str, Any]) -> float | None:
@@ -307,6 +313,9 @@ def play(decision: Mapping[str, Any], candles: Sequence[Mapping[str, Any]],
     sign = 1 if long else -1
     first = float(decision["candle"]) + BAR_S
     after = [c for c in candles if float(c["time"]) >= first]
+    if after and (float(after[0]["time"]) != first
+                  or any(float(b["time"]) - float(a["time"]) != BAR_S for a, b in pairwise(after))):
+        return {"outcome": "Daten fehlen", "r": None}   # first candle out of the window or a gap: never guessed
     window = after[:FILL_BARS]
     fill_at = fill = None
     for i, c in enumerate(window):
@@ -334,18 +343,20 @@ def play(decision: Mapping[str, Any], candles: Sequence[Mapping[str, Any]],
             exits.append((left, min(stop, base) if long else max(stop, base), t + BAR_S))
             left, outcome = 0.0, ("Stop nach Ziel 1" if exits[:-1] else "Stop")
             break
+        took_t1 = False
         if j > 0 and left == 1.0 and ((high >= t1) if long else (low <= t1)):
             if t2 is None:
                 exits.append((1.0, t1, t + BAR_S))
                 left, outcome = 0.0, "Ziel 1"
                 break
             exits.append((0.5, t1, t + BAR_S))
-            left = 0.5
-        if j > 0 and left < 1.0 and t2 is not None and ((high >= t2) if long else (low <= t2)):
+            left, took_t1 = 0.5, True
+        if j > 0 and not took_t1 and left < 1.0 and t2 is not None and ((high >= t2) if long else (low <= t2)):
             exits.append((left, t2, t + BAR_S))
             left, outcome = 0.0, "Ziel 2"
             break
-        best = max(best, ((high - fill) if long else (fill - low)) / risk)
+        far = float(c["close"]) if j == 0 else (high if long else low)   # fill candle: its extreme may lie before the fill
+        best = max(best, (far - fill) * sign / risk)
         if left == 1.0 and j == TIME_STOP_BARS - 1 and best < TIME_STOP_R:
             exits.append((1.0, float(c["close"]), t + BAR_S))
             left, outcome = 0.0, "Zeitstopp"
@@ -393,7 +404,7 @@ def run(model: Mapping[str, Any], log_path: Path, now: float | None = None) -> d
     summary: dict[str, Any] = {"rule": RULE, "results": [], "setup": None}
     for r in settle(records, model, log_path, now):
         summary["results"].append({k: r.get(k) for k in ("decision_id", "action", "outcome", "r", "usdt")})
-    if len(candles) >= DAY_BARS + 2:
+    if len(candles) >= DAY_BARS + 2 and now - (float(candles[-1]["time"]) + BAR_S) <= STALE_S:
         today = _day(now)
         if not any(r.get("kind") == "card" and r.get("day") == today for r in records):
             card = day_card(model, candles)
