@@ -346,3 +346,21 @@ def test_chart_note_names_gamma_state():
     assert note and note.startswith("Gamma-Zustand: ") and "Schätzung" in note
     assert any(n == note for n in gamma_data.chart_drawings(snap, AS_OF)[1])
     assert gamma_data.level_record(snap, "BTCUSDT")["price_vs_flip"] == snap["all_expiries"]["price_vs_flip"]
+
+
+def test_chart_model_carries_the_gamma_snapshot_time() -> None:
+    """P18: the chart model names the as_of of the gamma snapshot behind its lines (P14 rows 16-18)."""
+    snap = _snapshot(as_of=CHART_NOW - timedelta(minutes=3))
+    model = build_live_chart("BTCUSDT", "30m", None, cache=KlineCache(fake_fetch()), now=CHART_NOW, gamma={"BTCUSDT": snap})
+    assert model["gamma_as_of"] == snap["as_of"] == (CHART_NOW - timedelta(minutes=3)).isoformat()
+    assert english_chart_model(model)["gamma_as_of"] == snap["as_of"]  # the public view keeps it
+    # Stale: no lines, but the time stays visible, so the age can still be checked.
+    old = build_live_chart("BTCUSDT", "30m", None, cache=KlineCache(fake_fetch()), now=CHART_NOW,
+                           gamma={"BTCUSDT": _snapshot(as_of=CHART_NOW - timedelta(hours=1))})
+    assert not any(d["group"] == "gamma" for d in old["drawings"])
+    assert old["gamma_as_of"] == (CHART_NOW - timedelta(hours=1)).isoformat()
+    # No snapshot (or none for this symbol): honest None, nothing invented.
+    for gamma in (None, {}, {"BTCUSDT": None}):
+        assert build_live_chart("BTCUSDT", "30m", None, cache=KlineCache(fake_fetch()), now=CHART_NOW, gamma=gamma)["gamma_as_of"] is None
+    eth = build_live_chart("ETHUSDT", "30m", None, cache=KlineCache(fake_fetch()), now=CHART_NOW, gamma={"BTCUSDT": snap})
+    assert eth["gamma_as_of"] is None
