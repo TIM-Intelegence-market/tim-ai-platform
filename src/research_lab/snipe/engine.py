@@ -46,6 +46,14 @@ TIME_STOP_BARS, TIME_STOP_R = 5, 0.5   # after 5 candles less than 0.5 R in our 
 COST_PCT = 0.10           # fees, spread, slippage for the whole position, in % of the entry (Bitunix maker in, taker out)
 ACCOUNT_USDT, RISK_PCT, MAX_LEVERAGE = 1000.0, 1.0, 10.0
 GIVE_UP_S = (FILL_BARS + HOLD_BARS + 8) * BAR_S
+# Gegenprüfung (Uzi 05.12.2026 "go review"): written next to every setup and skip, never changes what SNIPE-1 does.
+# Fixed before its first result; judged with the SNIPE-1 verdict after 30 setups (plan analysen/review-umsetzen-2026-12-05/).
+CHECK_REJECT_AT = 2       # this many counter points (or one data problem) = "würde ablehnen"
+GAMMA_STALE_S = 30 * 60   # the gamma snapshot is fetched every 5 min; older than this counts as stale
+HURDLE_STRENGTH = zones.STRONG / 2   # a weaker zone between entry and target 1 with at least this strength is in the way
+CHECK_MIN_REJECTED, CHECK_MIN_GAP_R = 8, 0.30    # counter check helps: >= 8 trades in "würde ablehnen" and in "ok", >= 0.30 R worse
+GAMMA_MIN_PER_GROUP, GAMMA_MIN_GAP_R = 10, 0.15  # option zones help: >= 10 trades per group, >= 0.15 R better
+NO_TRADE = ("nicht gefüllt", "weggelaufen", "Daten fehlen")
 RULES = (f"15m perp, card zone >= {MIN_REASONS} reasons, top {CARD_MAX}", f"wick >= {PIERCE_PCT} % beyond the zone, close back",
          f"volume >= {VOL_MULT} x median of last {DAY_BARS}", f"big order >= {BIG_BTC} BTC or counter delta in the grab candle",
          f"zone worn out after {MAX_REJECTIONS} rejections", "zone broken for the day after a close beyond and no return",
@@ -299,7 +307,74 @@ def find(model: Mapping[str, Any], records: Sequence[Mapping[str, Any]], now: fl
 
 
 def _zone_record(zone: Mapping[str, Any]) -> dict[str, Any]:
-    return {k: zone[k] for k in ("low", "high", "strength", "sources", "reasons", "rejections")}
+    return {**{k: zone[k] for k in ("low", "high", "strength", "sources", "reasons", "rejections")},
+            "groups": sorted(zone.get("groups") or [])}
+
+
+def _age_s(stamp: Any, now: float) -> float | None:
+    """Seconds since an ISO time or epoch seconds; None when unknown."""
+    if stamp is None:
+        return None
+    try:
+        if isinstance(stamp, (int, float)):
+            when = float(stamp) / (1000 if float(stamp) > 1e11 else 1)     # epoch milliseconds or seconds
+        else:
+            parsed = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+            when = (parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)).timestamp()   # no zone given: UTC
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return now - when
+
+
+def counter_check(model: Mapping[str, Any], candles: Sequence[Mapping[str, Any]], zone: Mapping[str, Any],
+                  hit: Mapping[str, Any], plan: Mapping[str, Any] | None, zone_list: Sequence[Mapping[str, Any]],
+                  bias: str, now: float) -> dict[str, Any]:
+    """Gegenprüfung: what speaks against this setup, only from what is known when the grab candle closed.
+
+    Data problems: grab candle without footprint delta, a gap in the last day of candles, an option zone while the gamma
+    snapshot is missing or old. Counter points: the orderflow proof has only one of its two signs, a weaker zone stands
+    between entry and target 1, the trade goes against the day bias. "ABLEHNEN" with one data problem or
+    ``CHECK_REJECT_AT`` counter points. Only a record field: SNIPE-1 decides exactly as before.
+    """
+    data: list[str] = []
+    against: list[str] = []
+    long = hit["direction"] == "LONG"
+    ev = hit.get("evidence") or {}
+    if ev.get("delta_btc") is None:
+        data.append("Orderflow-Daten der Grab-Kerze fehlen")
+    tail = list(candles[-(DAY_BARS + 1):])
+    if any(float(b["time"]) - float(a["time"]) != BAR_S for a, b in pairwise(tail)):
+        data.append("Kerzenlücke im letzten Tag")
+    if "Optionen" in (zone.get("reasons") or []):
+        age = _age_s(model.get("gamma_as_of"), now)
+        if age is None:
+            data.append("Optionen-Zone ohne Gamma-Zeitstempel")
+        elif age > GAMMA_STALE_S:
+            data.append(f"Gamma-Stand {age / 60:.0f} min alt")
+    big = float(ev.get("grosse_gegen_orders_btc") or 0) >= BIG_BTC
+    if big != bool(ev.get("gegen_delta")):
+        against.append("Orderflow-Beweis nur halb (" + ("nur große Orders" if big else "nur Gegen-Delta") + ")")
+    if bias not in ("NEUTRAL", hit["direction"]):
+        against.append("gegen die Tagesrichtung")
+    t1 = None if not plan else plan.get("target1")
+    entry = None if not plan else plan.get("entry")
+    if t1 is not None and entry is not None:
+        lo, hi = (float(entry), float(t1)) if long else (float(t1), float(entry))
+        in_way = [z for z in zone_list if not (z["low"] <= zone["high"] and z["high"] >= zone["low"])
+                  and lo < float(z["low"]) and float(z["high"]) < hi and float(z["strength"]) >= HURDLE_STRENGTH]
+        if in_way:
+            against.append("Hindernis vor Ziel 1 (" + ", ".join(in_way[0]["sources"][:2]) + ")")
+    verdict = "ABLEHNEN" if data or len(against) >= CHECK_REJECT_AT else "OK"
+    return {"version": "gegen/1", "daten": data, "gegen": against, "anzahl": len(data) + len(against), "urteil": verdict}
+
+
+def check_sentence(check: Mapping[str, Any]) -> str:
+    if check.get("urteil") == "FEHLER":
+        return "Gegenprüfung: Fehler, nicht bewertet."
+    points = list(check["daten"]) + list(check["gegen"])
+    if not points:
+        return "Gegenprüfung: nichts dagegen."
+    return f"Gegenprüfung {'würde ablehnen' if check['urteil'] == 'ABLEHNEN' else 'ok'}: {'; '.join(points)}."
 
 
 def play(decision: Mapping[str, Any], candles: Sequence[Mapping[str, Any]],
@@ -416,20 +491,97 @@ def run(model: Mapping[str, Any], log_path: Path, now: float | None = None) -> d
     else:
         last = candles[-1]
         zone, grab_hit, plan, problem = hit["zone"], hit["hit"], hit["plan"], hit["problem"]
+        try:   # the check must never stop or change a SNIPE-1 record
+            check = counter_check(model, candles, zone, grab_hit, plan, all_zones(model, candles), hit["bias"], now)
+        except Exception as exc:  # noqa: BLE001
+            check = {"version": "gegen/1", "daten": [], "gegen": [], "anzahl": 0, "urteil": "FEHLER", "fehler": repr(exc)[:200]}
         base = {"schema": SCHEMA, "rule": RULE, "candle": last["time"], "candle_epoch": float(last["time"]) + BAR_S,
                 "price": float(last["close"]), "bias": hit["bias"], "zone": _zone_record(zone), "direction": grab_hit["direction"],
                 "extreme": grab_hit["extreme"], "evidence": grab_hit["evidence"], "plan": plan, "rules": list(RULES),
-                "written_at": _iso(now)}
+                "gegenpruefung": check, "written_at": _iso(now)}
         if problem:
             record = append_log(log_path, {**base, "kind": "skip", "id": f"skip-{int(last['time'])}", "problem": problem}, records)
-            summary["skip"] = {k: record[k] for k in ("direction", "problem", "price")}
+            summary["skip"] = {k: record[k] for k in ("direction", "problem", "price", "gegenpruefung")}
         else:
             record = append_log(log_path, {**base, "kind": "decision", "id": f"snipe-{int(last['time'])}", "action": grab_hit["direction"],
-                                           "reason": sentence(grab_hit["direction"], zone, grab_hit, plan)}, records)
-            summary["setup"] = {k: record[k] for k in ("id", "action", "price", "plan", "reason")}
+                                           "reason": sentence(grab_hit["direction"], zone, grab_hit, plan) + " " + check_sentence(check)},
+                                    records)
+            summary["setup"] = {k: record[k] for k in ("id", "action", "price", "plan", "reason", "gegenpruefung")}
     if records:
         summary["head"] = {"count": len(records), "hash": records[-1]["hash"]}
     return summary
+
+
+def option_kind(decision: Mapping[str, Any]) -> str:
+    """Which option evidence the setup zone had. The gamma estimate (Deribit) and an observed order book wall stay apart:
+    "gamma_ob" = gamma level confirmed by a standing wall, "gamma" alone = estimate only."""
+    zone = decision.get("zone") or {}
+    groups = zone.get("groups")
+    if groups is None:   # records written before the counter check (05.12.2026) kept only the merged reasons
+        return "Optionen, Art unbekannt" if "Optionen" in (zone.get("reasons") or []) else "ohne Optionen"
+    if "gamma_ob" in groups:
+        return "Gamma mit Orderbuch-Mauer"
+    return "nur Gamma-Schätzung" if "gamma" in groups else "ohne Optionen"
+
+
+def _stats(rs: Sequence[float], setups: int) -> dict[str, Any]:
+    return {"setups": setups, "trades": len(rs), "sum_r": round(sum(rs), 3), "mean_r": round(sum(rs) / len(rs), 3) if rs else None}
+
+
+def _split(decisions: Sequence[Mapping[str, Any]], results: Mapping[str, Mapping[str, Any]], key: Any) -> dict[str, dict[str, Any]]:
+    groups: dict[str, list[Mapping[str, Any]]] = {}
+    for d in decisions:
+        groups.setdefault(key(d), []).append(d)
+    return {name: _stats([float(results[d["id"]]["r"]) for d in ds if d["id"] in results
+                          and results[d["id"]]["outcome"] not in NO_TRADE], len(ds)) for name, ds in sorted(groups.items())}
+
+
+def _check_state(d: Mapping[str, Any]) -> str:
+    check = d.get("gegenpruefung")
+    if not isinstance(check, Mapping) or check.get("urteil") not in ("OK", "ABLEHNEN"):
+        return "ohne Prüfung"
+    return "würde ablehnen" if check["urteil"] == "ABLEHNEN" else "ok"
+
+
+def side_verdicts(setups: int, by_check: Mapping[str, Mapping[str, Any]], by_option: Mapping[str, Mapping[str, Any]]) -> dict[str, str]:
+    """The two extra verdicts, with the limits fixed in the plan; nothing before the SNIPE-1 verdict at 30 setups."""
+    if setups < 30:
+        return {"gegenpruefung": "noch kein Urteil (vor 30 Setups)", "optionen": "noch kein Urteil (vor 30 Setups)"}
+    out = {}
+    rej, ok = by_check.get("würde ablehnen") or {}, by_check.get("ok") or {}
+    if (rej.get("trades") or 0) < CHECK_MIN_REJECTED or (ok.get("trades") or 0) < CHECK_MIN_REJECTED:
+        out["gegenpruefung"] = "zu wenig Daten"
+    elif round(ok["mean_r"] - rej["mean_r"], 3) >= CHECK_MIN_GAP_R:
+        out["gegenpruefung"] = "hilft: Vorschlag SNIPE-2 mit Gegenprüfung als Regel, neue Zählung"
+    else:
+        out["gegenpruefung"] = "hilft nicht: bleibt nur Anzeige"
+    plain = by_option.get("ohne Optionen") or {}
+    opt = [v for k, v in by_option.items() if k.startswith(("Gamma", "nur Gamma"))]
+    rs_n = sum(v["trades"] for v in opt)
+    if (plain.get("trades") or 0) < GAMMA_MIN_PER_GROUP or rs_n < GAMMA_MIN_PER_GROUP:
+        out["optionen"] = "zu wenig Daten"
+    else:
+        mean_opt = sum(v["sum_r"] for v in opt) / rs_n
+        out["optionen"] = ("Optionen-Zonen helfen" if round(mean_opt - plain["mean_r"], 3) >= GAMMA_MIN_GAP_R
+                           else "kein Vorteil: Optionen künftig kein eigener Grund, nur Anzeige")
+    return out
+
+
+def level_option_split(watch: Mapping[str, Any] | None) -> dict[str, dict[str, Any]]:
+    """Level shadow (``data/journal/tim_level_watch.json``) split by option evidence, same visit rule for every zone:
+    a zone with a "Gamma-Zone" label (gamma level + order book wall), one with only "Opt ..." labels (gamma estimate),
+    one without either. "abgelehnt" = the price went back the way it came."""
+    out: dict[str, dict[str, Any]] = {}
+    for visit in (watch or {}).get("visits") or []:
+        labels = [str(x) for x in visit.get("labels") or []]
+        kind = ("Gamma mit Orderbuch-Mauer" if any(x.startswith("Gamma-Zone") for x in labels)
+                else "nur Gamma-Schätzung" if any(x.startswith("Opt ") for x in labels) else "ohne Optionen")
+        row = out.setdefault(kind, {"besuche": 0, "abgelehnt": 0})
+        row["besuche"] += 1
+        row["abgelehnt"] += visit.get("outcome") == "abgelehnt"
+    for row in out.values():
+        row["quote"] = round(row["abgelehnt"] / row["besuche"], 3) if row["besuche"] else None
+    return dict(sorted(out.items()))
 
 
 def report(records: Sequence[Mapping[str, Any]], since: float | None = None) -> dict[str, Any]:
@@ -437,10 +589,11 @@ def report(records: Sequence[Mapping[str, Any]], since: float | None = None) -> 
     decisions = [r for r in records if r.get("kind") == "decision" and (since is None or float(r["candle_epoch"]) >= since)]
     skips = [r for r in records if r.get("kind") == "skip" and (since is None or float(r["candle_epoch"]) >= since)]
     results = {r["decision_id"]: r for r in records if r.get("kind") == "result"}
-    done = [results[d["id"]] for d in decisions if d["id"] in results
-            and results[d["id"]]["outcome"] not in ("nicht gefüllt", "weggelaufen", "Daten fehlen")]
+    done = [results[d["id"]] for d in decisions if d["id"] in results and results[d["id"]]["outcome"] not in NO_TRADE]
     rs = [float(r["r"]) for r in done]
     by_note = {n: sum(1 for d in decisions if d["plan"].get("note") == n) for n in ("A", "B")}
+    by_check = _split(decisions, results, _check_state)
+    by_option = _split(decisions, results, option_kind)
     reasons_skip: dict[str, int] = {}
     for s in skips:
         key = str(s.get("problem")).split(" ")[0] if str(s.get("problem")).startswith("Stop") else str(s.get("problem"))
@@ -451,8 +604,12 @@ def report(records: Sequence[Mapping[str, Any]], since: float | None = None) -> 
             "sum_r": round(sum(rs), 3), "mean_r": round(sum(rs) / len(rs), 3) if rs else None, "wins": sum(1 for r in rs if r > 0),
             "sum_usdt": round(sum(float(r.get("usdt") or 0) for r in done), 2), "skips": reasons_skip,
             "verdict_at": 30,
+            "gegenpruefung": by_check, "optionen": by_option,
+            "zusatz_urteile": side_verdicts(len(decisions), by_check, by_option) if since is None
+            else {"gegenpruefung": "nur im Gesamtbericht (ohne --days)", "optionen": "nur im Gesamtbericht (ohne --days)"},
             "last": [{"zeit": _local(float(d["candle_epoch"])), "aktion": d["action"], "note": d["plan"].get("note"),
                       "einstieg": d["plan"]["entry"], "stop": d["plan"]["stop"], "ziel1": d["plan"].get("target1"),
                       "ziel2": d["plan"].get("target2"), "grund": d.get("reason"),
+                      "gegenpruefung": _check_state(d), "optionen": option_kind(d),
                       "ergebnis": results.get(d["id"], {}).get("outcome"), "r": results.get(d["id"], {}).get("r")}
                      for d in decisions[-10:]]}
