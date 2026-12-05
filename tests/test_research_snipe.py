@@ -243,3 +243,77 @@ def test_bubble_with_bad_time_is_ignored():
     m = model(c)
     m["bubbles"]["items"].append({"time": "kaputt", "quantity": 500.0, "side": -1})
     assert engine._big(m, c[-1], -1) == 120.0
+
+
+# Gegenprüfung (05.12.2026 "go review"): a record field only, SNIPE-1 decides exactly as before.
+
+def test_counter_check_is_written_and_does_not_change_the_decision(tmp_path: Path):
+    c = flat() + [grab_candle()]
+    m = model(c)                                                    # no gamma_as_of: option zone without a time stamp
+    out = engine.run(m, tmp_path / "s.jsonl", now=now_after(c))
+    check = out["setup"]["gegenpruefung"]
+    assert out["setup"]["action"] == "LONG"                         # same setup as without the check
+    assert "gegen die Tagesrichtung" in check["gegen"]
+    assert check["daten"] == ["Optionen-Zone ohne Gamma-Zeitstempel"] and check["urteil"] == "ABLEHNEN"
+    assert "Gegenprüfung würde ablehnen" in out["setup"]["reason"]
+    rec = read_log(tmp_path / "s.jsonl")[-1]
+    assert rec["zone"]["groups"] == ["day", "gamma", "gamma_ob", "week"]
+
+
+def test_counter_check_fresh_gamma_and_both_proofs_is_ok():
+    c = flat() + [grab_candle()]
+    m = {**model(c), "gamma_as_of": engine._iso(now_after(c) - 300)}
+    found = engine.find(m, [], now_after(c))
+    check = engine.counter_check(m, c, found["zone"], found["hit"], found["plan"], engine.all_zones(m, c), "NEUTRAL", now_after(c))
+    assert check == {"version": "gegen/1", "daten": [], "gegen": [], "anzahl": 0, "urteil": "OK"}
+    assert engine.check_sentence(check) == "Gegenprüfung: nichts dagegen."
+
+
+def test_counter_check_points():
+    c = flat() + [grab_candle()]
+    m = {**model(c, big_sell=10.0), "gamma_as_of": engine._iso(now_after(c) - 3600)}   # only counter delta, gamma 60 min old
+    found = engine.find(m, [], now_after(c))
+    hurdle = {"low": 60700.0, "high": 60720.0, "strength": engine.HURDLE_STRENGTH, "sources": ["4h Hoch"], "reasons": ["Struktur"]}
+    zl = engine.all_zones(m, c) + [hurdle]
+    check = engine.counter_check(m, c, found["zone"], found["hit"], found["plan"], zl, "LONG", now_after(c))
+    assert check["daten"] == ["Gamma-Stand 60 min alt"]
+    assert check["gegen"] == ["Orderflow-Beweis nur halb (nur Gegen-Delta)", "Hindernis vor Ziel 1 (4h Hoch)"]
+    no_fp = {**m, "footprint": {"bars": []}}
+    gap = c[:50] + c[51:]
+    hit = {**found["hit"], "evidence": {**found["hit"]["evidence"], "delta_btc": None}}
+    check = engine.counter_check(no_fp, gap, found["zone"], hit, None, [], "LONG", now_after(c))
+    assert check["daten"][:2] == ["Orderflow-Daten der Grab-Kerze fehlen", "Kerzenlücke im letzten Tag"]
+
+
+def _dec(i: int, groups, urteil) -> dict:
+    d = {"kind": "decision", "id": f"d{i}", "action": "LONG", "candle_epoch": T0 + i, "plan": {"note": "B", "entry": 1, "stop": 0},
+         "zone": {"reasons": [], "groups": groups} if groups is not None else {"reasons": ["Optionen", "Woche"]}}
+    if urteil:
+        d["gegenpruefung"] = {"urteil": urteil}
+    return d
+
+
+def test_report_splits_and_side_verdicts():
+    recs, i = [], 0
+    for groups, urteil, r, n in ((["gamma_ob", "week"], "OK", 0.5, 10), (["gamma", "day"], "ABLEHNEN", -0.5, 8),
+                                 (["day", "week"], "OK", 0.0, 12), (None, None, 0.1, 1)):
+        for _ in range(n):
+            recs += [_dec(i, groups, urteil), {"kind": "result", "decision_id": f"d{i}", "outcome": "Ziel 1", "r": r}]
+            i += 1
+    rep = engine.report(recs)
+    assert rep["optionen"]["Gamma mit Orderbuch-Mauer"]["mean_r"] == 0.5
+    assert rep["optionen"]["Optionen, Art unbekannt"]["setups"] == 1
+    assert rep["gegenpruefung"]["würde ablehnen"]["trades"] == 8 and rep["gegenpruefung"]["ohne Prüfung"]["setups"] == 1
+    assert rep["zusatz_urteile"]["gegenpruefung"].startswith("hilft:")
+    assert rep["zusatz_urteile"]["optionen"].startswith("kein Vorteil")    # (5 - 4) / 18 = 0.056 vs 0.0: gap < 0.15
+    early = engine.report(recs[:20])
+    assert early["zusatz_urteile"]["optionen"].startswith("noch kein Urteil")
+
+
+def test_level_option_split_same_rule():
+    watch = {"visits": [{"labels": ["Gamma-Zone Put Wall", "1D VAL"], "outcome": "abgelehnt"},
+                        {"labels": ["Opt Call Wall"], "outcome": "akzeptiert"},
+                        {"labels": ["1W POC"], "outcome": "abgelehnt"}, {"labels": ["VWAP"], "outcome": "akzeptiert"}]}
+    split = engine.level_option_split(watch)
+    assert split["Gamma mit Orderbuch-Mauer"] == {"besuche": 1, "abgelehnt": 1, "quote": 1.0}
+    assert split["ohne Optionen"]["quote"] == 0.5 and engine.level_option_split(None) == {}
