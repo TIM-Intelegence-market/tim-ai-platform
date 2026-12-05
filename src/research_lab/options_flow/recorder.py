@@ -28,11 +28,13 @@ import os
 import shutil
 import time
 from collections.abc import Callable, Mapping
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from src.research_lab import logline
 from src.research_lab.bitunix.recorder import DayWriter, StorageError
 
 DERIBIT_PUBLIC = "https://www.deribit.com/api/v2/public"
@@ -177,6 +179,11 @@ def poll_slow(currency: str, writer: DayWriter, fetch: Fetch, now_ms: int, recv:
     counts["dvol"] += 1
 
 
+def _log_now() -> datetime:
+    """Wall-clock time for log lines only (tests replace it); never the recorder clock."""
+    return datetime.now(timezone.utc)
+
+
 def free_bytes(root: Path) -> int:
     return shutil.disk_usage(root).free
 
@@ -231,7 +238,7 @@ def record(root: Path, currency: str = "BTC", *, stop_after: float | None = None
                 counts["errors"] += 1
                 counts["consecutive_errors"] += 1
                 last_error = f"{type(exc).__name__}: {exc}"[:300]
-                print(f"options-flow recorder: {last_error}", flush=True)
+                logline.emit(f"options-flow recorder: {last_error}", _log_now())
             writer.flush()
             heartbeat("running")
             sleep(min(TRADES_POLL_S * (1 + min(counts["consecutive_errors"], 6)), 120.0))
