@@ -25,6 +25,7 @@ import os
 import time
 import urllib.request
 from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 
 from src.research_lab.bitunix.recorder import (
@@ -33,6 +34,7 @@ from src.research_lab.bitunix.recorder import (
     StorageError,
     free_bytes,
 )
+from src.research_lab import logline
 from src.research_lab.depth.sync import DepthSync
 
 SYMBOL = "BTCUSDT"
@@ -42,6 +44,11 @@ SNAPSHOT_URL = "https://fapi.binance.com/fapi/v1/depth?symbol=BTCUSDT&limit=1000
 SNAPSHOT_MIN_SECONDS = 30.0
 ROTATE_SECONDS = 23.5 * 3600
 HEARTBEAT_SECONDS = 10.0
+
+
+def _log_now() -> datetime:
+    """Wall-clock time for log lines only (tests replace it); never the recorder clock."""
+    return datetime.now(timezone.utc)
 MIN_FREE_BYTES = 2 * 1024**3
 
 
@@ -121,7 +128,7 @@ class Recorder:
             int(snap["lastUpdateId"])
         except Exception as exc:  # noqa: BLE001 - network or malformed answer: retry after the minimum interval
             self.counts["snapshot_errors"] += 1
-            print(f"depth recorder: snapshot failed: {type(exc).__name__}: {exc}", flush=True)
+            logline.emit(f"depth recorder: snapshot failed: {type(exc).__name__}: {exc}", _log_now())
             return
         recv_ms = self.now_ms()
         self.write({"kind": "snapshot", "recv_ms": recv_ms, "msg": snap})
@@ -168,7 +175,7 @@ async def _stream(rec: Recorder, stream: str, url: str, connect: Callable, until
             raise
         except Exception as exc:  # noqa: BLE001 - network side; storage errors re-raised above
             rec.counts["reconnects"] += 1
-            print(f"depth recorder: {stream} reconnect after {type(exc).__name__}: {exc}", flush=True)
+            logline.emit(f"depth recorder: {stream} reconnect after {type(exc).__name__}: {exc}", _log_now())
         if until():
             break
         await sleep(backoff)
