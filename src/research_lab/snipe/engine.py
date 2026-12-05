@@ -51,7 +51,7 @@ GIVE_UP_S = (FILL_BARS + HOLD_BARS + 8) * BAR_S
 CHECK_REJECT_AT = 2       # this many counter points (or one data problem) = "würde ablehnen"
 GAMMA_STALE_S = 30 * 60   # the gamma snapshot is fetched every 5 min; older than this counts as stale
 HURDLE_STRENGTH = zones.STRONG / 2   # a weaker zone between entry and target 1 with at least this strength is in the way
-CHECK_MIN_REJECTED, CHECK_MIN_GAP_R = 8, 0.30    # counter check helps: >= 8 rejected setups traded, >= 0.30 R worse
+CHECK_MIN_REJECTED, CHECK_MIN_GAP_R = 8, 0.30    # counter check helps: >= 8 trades in "würde ablehnen" and in "ok", >= 0.30 R worse
 GAMMA_MIN_PER_GROUP, GAMMA_MIN_GAP_R = 10, 0.15  # option zones help: >= 10 trades per group, >= 0.15 R better
 NO_TRADE = ("nicht gefüllt", "weggelaufen", "Daten fehlen")
 RULES = (f"15m perp, card zone >= {MIN_REASONS} reasons, top {CARD_MAX}", f"wick >= {PIERCE_PCT} % beyond the zone, close back",
@@ -316,8 +316,12 @@ def _age_s(stamp: Any, now: float) -> float | None:
     if stamp is None:
         return None
     try:
-        when = float(stamp) if isinstance(stamp, (int, float)) else datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp()
-    except (TypeError, ValueError):
+        if isinstance(stamp, (int, float)):
+            when = float(stamp) / (1000 if float(stamp) > 1e11 else 1)     # epoch milliseconds or seconds
+        else:
+            parsed = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+            when = (parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)).timestamp()   # no zone given: UTC
+    except (TypeError, ValueError, OverflowError):
         return None
     return now - when
 
@@ -365,6 +369,8 @@ def counter_check(model: Mapping[str, Any], candles: Sequence[Mapping[str, Any]]
 
 
 def check_sentence(check: Mapping[str, Any]) -> str:
+    if check.get("urteil") == "FEHLER":
+        return "Gegenprüfung: Fehler, nicht bewertet."
     points = list(check["daten"]) + list(check["gegen"])
     if not points:
         return "Gegenprüfung: nichts dagegen."
@@ -485,7 +491,10 @@ def run(model: Mapping[str, Any], log_path: Path, now: float | None = None) -> d
     else:
         last = candles[-1]
         zone, grab_hit, plan, problem = hit["zone"], hit["hit"], hit["plan"], hit["problem"]
-        check = counter_check(model, candles, zone, grab_hit, plan, all_zones(model, candles), hit["bias"], now)
+        try:   # the check must never stop or change a SNIPE-1 record
+            check = counter_check(model, candles, zone, grab_hit, plan, all_zones(model, candles), hit["bias"], now)
+        except Exception as exc:  # noqa: BLE001
+            check = {"version": "gegen/1", "daten": [], "gegen": [], "anzahl": 0, "urteil": "FEHLER", "fehler": repr(exc)[:200]}
         base = {"schema": SCHEMA, "rule": RULE, "candle": last["time"], "candle_epoch": float(last["time"]) + BAR_S,
                 "price": float(last["close"]), "bias": hit["bias"], "zone": _zone_record(zone), "direction": grab_hit["direction"],
                 "extreme": grab_hit["extreme"], "evidence": grab_hit["evidence"], "plan": plan, "rules": list(RULES),
@@ -529,7 +538,9 @@ def _split(decisions: Sequence[Mapping[str, Any]], results: Mapping[str, Mapping
 
 def _check_state(d: Mapping[str, Any]) -> str:
     check = d.get("gegenpruefung")
-    return "ohne Prüfung" if not isinstance(check, Mapping) else ("würde ablehnen" if check.get("urteil") == "ABLEHNEN" else "ok")
+    if not isinstance(check, Mapping) or check.get("urteil") not in ("OK", "ABLEHNEN"):
+        return "ohne Prüfung"
+    return "würde ablehnen" if check["urteil"] == "ABLEHNEN" else "ok"
 
 
 def side_verdicts(setups: int, by_check: Mapping[str, Mapping[str, Any]], by_option: Mapping[str, Mapping[str, Any]]) -> dict[str, str]:
@@ -538,9 +549,9 @@ def side_verdicts(setups: int, by_check: Mapping[str, Mapping[str, Any]], by_opt
         return {"gegenpruefung": "noch kein Urteil (vor 30 Setups)", "optionen": "noch kein Urteil (vor 30 Setups)"}
     out = {}
     rej, ok = by_check.get("würde ablehnen") or {}, by_check.get("ok") or {}
-    if (rej.get("trades") or 0) < CHECK_MIN_REJECTED or ok.get("mean_r") is None:
+    if (rej.get("trades") or 0) < CHECK_MIN_REJECTED or (ok.get("trades") or 0) < CHECK_MIN_REJECTED:
         out["gegenpruefung"] = "zu wenig Daten"
-    elif ok["mean_r"] - rej["mean_r"] >= CHECK_MIN_GAP_R:
+    elif round(ok["mean_r"] - rej["mean_r"], 3) >= CHECK_MIN_GAP_R:
         out["gegenpruefung"] = "hilft: Vorschlag SNIPE-2 mit Gegenprüfung als Regel, neue Zählung"
     else:
         out["gegenpruefung"] = "hilft nicht: bleibt nur Anzeige"
@@ -551,7 +562,7 @@ def side_verdicts(setups: int, by_check: Mapping[str, Mapping[str, Any]], by_opt
         out["optionen"] = "zu wenig Daten"
     else:
         mean_opt = sum(v["sum_r"] for v in opt) / rs_n
-        out["optionen"] = ("Optionen-Zonen helfen" if mean_opt - plain["mean_r"] >= GAMMA_MIN_GAP_R
+        out["optionen"] = ("Optionen-Zonen helfen" if round(mean_opt - plain["mean_r"], 3) >= GAMMA_MIN_GAP_R
                            else "kein Vorteil: Optionen künftig kein eigener Grund, nur Anzeige")
     return out
 
@@ -594,7 +605,8 @@ def report(records: Sequence[Mapping[str, Any]], since: float | None = None) -> 
             "sum_usdt": round(sum(float(r.get("usdt") or 0) for r in done), 2), "skips": reasons_skip,
             "verdict_at": 30,
             "gegenpruefung": by_check, "optionen": by_option,
-            "zusatz_urteile": side_verdicts(len(decisions), by_check, by_option),
+            "zusatz_urteile": side_verdicts(len(decisions), by_check, by_option) if since is None
+            else {"gegenpruefung": "nur im Gesamtbericht (ohne --days)", "optionen": "nur im Gesamtbericht (ohne --days)"},
             "last": [{"zeit": _local(float(d["candle_epoch"])), "aktion": d["action"], "note": d["plan"].get("note"),
                       "einstieg": d["plan"]["entry"], "stop": d["plan"]["stop"], "ziel1": d["plan"].get("target1"),
                       "ziel2": d["plan"].get("target2"), "grund": d.get("reason"),

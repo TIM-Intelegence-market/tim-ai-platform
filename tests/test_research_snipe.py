@@ -317,3 +317,58 @@ def test_level_option_split_same_rule():
     split = engine.level_option_split(watch)
     assert split["Gamma mit Orderbuch-Mauer"] == {"besuche": 1, "abgelehnt": 1, "quote": 1.0}
     assert split["ohne Optionen"]["quote"] == 0.5 and engine.level_option_split(None) == {}
+
+
+def test_counter_check_error_leaves_snipe1_records_unchanged(tmp_path: Path, monkeypatch):
+    c = flat() + [grab_candle()]
+    engine.run(model(c), tmp_path / "a.jsonl", now=now_after(c))
+    def boom(*a, **k):
+        raise RuntimeError("x")
+    monkeypatch.setattr(engine, "counter_check", boom)
+    out = engine.run(model(c), tmp_path / "b.jsonl", now=now_after(c))
+    assert out["setup"]["gegenpruefung"]["urteil"] == "FEHLER"
+    a, b = read_log(tmp_path / "a.jsonl")[-1], read_log(tmp_path / "b.jsonl")[-1]
+    same = ("kind", "id", "action", "candle", "price", "bias", "zone", "direction", "extreme", "evidence", "plan", "rules")
+    assert {k: a[k] for k in same} == {k: b[k] for k in same}       # the check changes no decision field or plan number
+    assert a["reason"].split(" Gegenprüfung")[0] == b["reason"].split(" Gegenprüfung")[0]
+
+
+def test_counter_check_on_skip_without_plan(tmp_path: Path):
+    c = flat() + [grab_candle(volume=110.0)]
+    out = engine.run(model(c), tmp_path / "s.jsonl", now=now_after(c))
+    assert out["skip"]["problem"] == "Grab ohne Orderflow-Beweis" and out["skip"]["gegenpruefung"]["version"] == "gegen/1"
+
+
+def test_counter_check_hurdle_with_plan_long_and_short():
+    c = flat() + [grab_candle()]
+    m = {**model(c), "gamma_as_of": engine._iso(now_after(c))}
+    found = engine.find(m, [], now_after(c))
+    plan = found["plan"]
+    hurdle = {"low": plan["entry"] + 300, "high": plan["entry"] + 320, "strength": engine.HURDLE_STRENGTH, "sources": ["4h Hoch"]}
+    zl = engine.all_zones(m, c)
+    long_check = engine.counter_check(m, c, found["zone"], found["hit"], plan, zl + [hurdle], "LONG", now_after(c))
+    assert long_check["gegen"] == ["Hindernis vor Ziel 1 (4h Hoch)"] and long_check["urteil"] == "OK"
+    short_plan = {"entry": 60000.0, "target1": 59000.0}
+    below = {"low": 59500.0, "high": 59520.0, "strength": engine.HURDLE_STRENGTH, "sources": ["4h Tief"]}
+    hit = {**found["hit"], "direction": "SHORT"}
+    short = engine.counter_check(m, c, found["zone"], hit, short_plan, [below, hurdle], "SHORT", now_after(c))
+    assert short["gegen"] == ["Hindernis vor Ziel 1 (4h Tief)"]
+
+
+def test_gamma_time_stamp_forms():
+    now = 1_800_000_000.0
+    assert engine._age_s("2027-01-15T08:00:00Z", now) == engine._age_s("2027-01-15T08:00:00+00:00", now)
+    assert engine._age_s("2027-01-15T08:00:00", now) == engine._age_s("2027-01-15T08:00:00+00:00", now)   # naive = UTC
+    assert engine._age_s((now - 60) * 1000, now) == 60.0 and engine._age_s("kaputt", now) is None
+
+
+def test_side_verdict_limits():
+    def row(trades, mean):
+        return {"setups": trades, "trades": trades, "sum_r": mean * trades, "mean_r": mean}
+    v = engine.side_verdicts(30, {"würde ablehnen": row(7, -0.5), "ok": row(20, 0.2)}, {})
+    assert v["gegenpruefung"] == "zu wenig Daten"
+    v = engine.side_verdicts(30, {"würde ablehnen": row(8, -0.1), "ok": row(20, 0.2)}, {})
+    assert v["gegenpruefung"].startswith("hilft:")                  # exactly 0.30 counts
+    v = engine.side_verdicts(30, {}, {"ohne Optionen": row(10, 0.0), "nur Gamma-Schätzung": row(10, 0.15)})
+    assert v["optionen"] == "Optionen-Zonen helfen"                 # exactly 0.15 counts
+    assert engine.report([], since=0)["zusatz_urteile"]["optionen"].startswith("nur im Gesamtbericht")
