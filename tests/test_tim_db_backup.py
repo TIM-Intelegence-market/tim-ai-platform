@@ -489,3 +489,17 @@ def test_main_files_needs_no_database_secret(tmp_path: Path, monkeypatch) -> Non
     code = backup.main(["files", "--dir", str(tmp_path / "b"), "--target", str(tmp_path / "gone"), "--no-diskutil"])
     report = __import__("json").loads((tmp_path / "backup_files.json").read_text())
     assert code == 0 and report["status"] == "PASS" and report["files"]["perp_flow"] == 2
+
+
+def test_pg_dump_timeout_is_reported_as_timeout(monkeypatch) -> None:
+    """05.12.2026: the nightly dump hit the 1 h limit and was reported as "could not run"."""
+    import subprocess
+
+    def slow(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=kwargs["timeout"])
+
+    monkeypatch.setattr(backup.subprocess, "run", slow)
+    parts = {"host": "127.0.0.1", "port": "5432", "user": "u", "password": "", "database": "d"}
+    with pytest.raises(backup.BackupError, match="timed out after 14400 s"):
+        backup.run_pg(["/x/pg_dump"], parts, timeout=backup.PG_DUMP_TIMEOUT_SECONDS)
+    assert backup.PG_DUMP_TIMEOUT_SECONDS >= 3 * 3600
