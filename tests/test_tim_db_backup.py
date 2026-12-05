@@ -502,4 +502,18 @@ def test_pg_dump_timeout_is_reported_as_timeout(monkeypatch) -> None:
     parts = {"host": "127.0.0.1", "port": "5432", "user": "u", "password": "", "database": "d"}
     with pytest.raises(backup.BackupError, match="timed out after 14400 s"):
         backup.run_pg(["/x/pg_dump"], parts, timeout=backup.PG_DUMP_TIMEOUT_SECONDS)
-    assert backup.PG_DUMP_TIMEOUT_SECONDS >= 3 * 3600
+
+
+def test_backup_passes_long_timeout_and_cleans_up_after_timeout(tmp_path: Path, monkeypatch) -> None:
+    seen: list[float] = []
+
+    def timed_out(command, parts, *, timeout):
+        seen.append(timeout)
+        Path(command[command.index("--file") + 1]).write_bytes(b"partial")
+        raise backup.BackupError(f"pg_dump timed out after {timeout:.0f} s")
+
+    monkeypatch.setattr(backup, "run_pg", timed_out)
+    with pytest.raises(backup.BackupError, match="timed out"):
+        backup.backup(tmp_path / "backups", 14, PARTS)
+    assert seen == [backup.PG_DUMP_TIMEOUT_SECONDS]
+    assert list((tmp_path / "backups").iterdir()) == []
