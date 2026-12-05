@@ -141,7 +141,8 @@ async def run(
     except Exception as error:
         report["gap_verification_error"] = type(error).__name__
     if verified_gaps_only:
-        report["status"] = "PASS" if "gap_verification_error" not in report else "ATTENTION_REQUIRED"
+        report["status"] = ("ATTENTION_REQUIRED" if "gap_verification_error" in report
+                            else "NOT_RUN" if report["verified_current_gaps"].get("examined") == 0 else "PASS")
         report["maintenance_scope"] = "VERIFIED_GAP_MARKERS_ONLY"
         write_report(report)
         return (0 if report["status"] == "PASS" else 2), report
@@ -152,7 +153,8 @@ async def run(
     report["external_log_recovery"] = rotate_external_logs(max_bytes)
     failed = report["cooperative_log_rotation"].get("returncode") not in {0, 2}
     failed = failed or report["external_log_recovery"]["status"] in {"SAFE_STOP_FAILED", "RECOVERY_REQUIRES_ATTENTION"}
-    report["status"] = "ATTENTION_REQUIRED" if failed else "PASS"
+    report["status"] = ("ATTENTION_REQUIRED" if failed
+                        else "NOT_RUN" if report.get("verified_current_gaps", {}).get("examined") == 0 else "PASS")
     write_report(report)
     return (2 if failed else 0), report
 
