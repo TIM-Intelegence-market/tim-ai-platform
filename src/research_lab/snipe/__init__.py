@@ -1,7 +1,7 @@
 """SNIPE-1: Uzis Trading-Stil als Papier-Engine (Uzi 05.12.2026 "go engine", "bauen").
 
 Uzi 05.12.2026: "Orderflow-Snipe-Entry mit Safety-SL angepasst auf Daily-Basis und guten TPs". Abgeglichen mit dem
-Broncx-Bootcamp und der MEGA-Bibliothek (Projektdatei ``analysen/uzi-stil-bootcamp-2026-12-05/``):
+Orderflow-Bootcamp und der Kursbibliothek (Projektdatei ``analysen/uzi-stil-bootcamp-2026-12-05/``):
 
 1. Tageskarte (``engine.day_card``): 3 bis 5 große Zonen des Tages, jede mit mindestens zwei unabhängigen Gründen
    (Optionen, Vortag, Woche, nackter POC, Sitzung, Orderflow ...), dazu die Tagesrichtung.
