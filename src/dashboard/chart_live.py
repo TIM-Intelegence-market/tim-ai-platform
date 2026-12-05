@@ -1266,6 +1266,7 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
                              "timeframes": list(VIEW_TIMEFRAMES), "generated_at": now.isoformat(), "read_only": True,
                              "provenance": PROVENANCE, "candles": [], "drawings": [], "groups": GROUP_NAMES,
                              "default_groups": list(DEFAULT_GROUPS), "notes": [], "plans": [], "liquidation": None, "fib": None,
+                             "gamma_as_of": None,  # time of the gamma snapshot behind the "gamma" lines; None = no snapshot
                              "markets": {"names": MARKETS, "active": DEFAULT_MARKET, "available": []}, "cvd": None, "oi": None,
                              "funding": None, "premium": None, "dominance": None, "macro": [], "macro_ahead": [], "liquidations": None,
                              "interval_seconds": INTERVAL_SECONDS.get(timeframe)}
@@ -1370,6 +1371,7 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
         from src.dashboard.gamma_data import chart_drawings as gamma_drawings
 
         gamma_items, gamma_notes = gamma_drawings(gamma[symbol], now)
+        model["gamma_as_of"] = gamma[symbol].get("as_of")  # when TIM fetched the Deribit book summary (P14/P18)
         drawings += gamma_items
         model["notes"].extend(gamma_notes)
     if gamma_zones and gamma_zones.get(symbol):
