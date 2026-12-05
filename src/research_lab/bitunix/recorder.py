@@ -34,12 +34,19 @@ from collections.abc import Callable, Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 
+from src.research_lab import logline
+
 PUBLIC_WS = "wss://fapi.bitunix.com/public/"
 CHANNELS = ("trade", "depth_book1")
 # Bitunix public depth channels (docs 11.11.2026: 1, 5 or 15 levels, full snapshot per message). Uzi 17.11.2026
 # "go Orderbuch": deeper book on request (``--channels trade,depth_book1,depth_book15``); the default stays as it was.
 ALLOWED_CHANNELS = ("trade", "depth_book1", "depth_book5", "depth_book15")
 PING_SECONDS = 20.0
+
+
+def _log_now() -> datetime:
+    """Wall-clock time for log lines only (tests replace it); never the recorder clock."""
+    return datetime.now(timezone.utc)
 MIN_FREE_BYTES = 2 * 1024**3
 _SYMBOL_RE = re.compile(r"^[A-Z0-9]{2,20}$")
 
@@ -262,7 +269,7 @@ async def record(
                 raise
             except Exception as exc:  # noqa: BLE001 - network side (ConnectionClosed, handshake, OSError); storage re-raised above
                 counts["reconnects"] += 1
-                print(f"bitunix recorder: reconnect after {type(exc).__name__}: {exc}", flush=True)
+                logline.emit(f"bitunix recorder: reconnect after {type(exc).__name__}: {exc}", _log_now())
             if stop_after is not None and clock() - started >= stop_after:
                 break
             await asyncio.sleep(backoff)
