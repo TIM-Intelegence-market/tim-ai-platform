@@ -119,12 +119,19 @@ def pg_env(parts: dict[str, str]) -> dict[str, str]:
 def run_pg(command: list[str], parts: dict[str, str], *, timeout: float) -> subprocess.CompletedProcess[str]:
     try:
         result = subprocess.run(command, env=pg_env(parts), capture_output=True, text=True, timeout=timeout, check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except subprocess.TimeoutExpired as exc:
+        raise BackupError(f"{Path(command[0]).name} timed out after {timeout:.0f} s") from exc
+    except OSError as exc:
         raise BackupError(f"{Path(command[0]).name} could not run") from exc
     if result.returncode != 0:
         # stderr of the PostgreSQL tools never contains PGPASSWORD; keep only the tail.
         raise BackupError(f"{Path(command[0]).name} failed: {result.stderr.strip()[-300:]}")
     return result
+
+
+# 04.12.2026 the dump took 33 min; on 05.12.2026 it hit the old 1 h limit under heavy load
+# (ingestion_outbox 61 GB). A nightly oneshot can wait longer; a killed dump leaves no backup.
+PG_DUMP_TIMEOUT_SECONDS = 4 * 3600
 
 
 def dumps(directory: Path) -> list[Path]:
@@ -220,7 +227,7 @@ def backup(
     descriptor, temporary = tempfile.mkstemp(prefix=".tim_dump.", dir=directory)
     os.close(descriptor)
     try:
-        run_pg([pg_dump, "--format=custom", "--no-owner", "--file", temporary, parts["database"]], parts, timeout=3600)
+        run_pg([pg_dump, "--format=custom", "--no-owner", "--file", temporary, parts["database"]], parts, timeout=PG_DUMP_TIMEOUT_SECONDS)
         os.chmod(temporary, 0o640)
         checksum = sha256_file(Path(temporary))
         os.replace(temporary, target)
