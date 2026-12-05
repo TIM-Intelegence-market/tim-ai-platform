@@ -256,16 +256,18 @@ def shell(title: str, active: str, body: str, extra_css: str = "", disclaimer: s
 
     A page with ``extra_css`` must be served with a CSP that hashes the longer style (``journal_csp``)."""
     nav = "".join(f"<a href='{href}'" + (" aria-current='page'" if href == active else "") + f">{label}</a>" for href, label in NAV)
+    # Design 05.12.2026: slim top bar with the pages as tabs (as in the Control Center), the disclaimer as one
+    # quiet line under it, so the content (above all the chart) starts high up, also on a phone.
     return (
         "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
         "<meta name='color-scheme' content='dark'><meta name='robots' content='noindex,nofollow'>"
         f"{PWA_HEAD_TAGS}"
-        f"<title>{_safe(title)} · TIM</title><style>{CSS}{EXTRA_CSS}{extra_css}</style></head><body>"
+        f"<title>{_safe(title)} · TIM</title><style>{CSS}{EXTRA_CSS}{extra_css}</style></head><body class='pub'>"
         "<a class='skip-link' href='#main-content'>Skip to content</a>"
         "<header class='topbar'><div class='topbar__inner'><a class='brand' href='/chart' aria-label='TIM home'>TIM"
-        "<small>TRADING INTELLIGENCE MACHINE · PUBLIC READ-ONLY VIEW</small></a>"
-        f"<nav class='nav' aria-label='Main navigation'><div class='nav__group'>{nav}</div></nav></div></header>"
-        f"<main id='main-content' class='shell' tabindex='-1'><section class='cc-section'><p class='cc-note'><b>{_safe(disclaimer)}</b></p></section>{body}</main>"
+        "<small>TRADING INTELLIGENCE MACHINE</small></a>"
+        f"<nav class='nav' aria-label='Main navigation'>{nav}</nav><span class='pub-badge'>Read-only</span></div></header>"
+        f"<main id='main-content' class='shell' tabindex='-1'><p class='pub-disclaimer'>{_safe(disclaimer)}</p>{body}</main>"
         f"<footer class='footer'>TIM · public read-only view · research, not financial advice · <a href='{REPO}' rel='noopener noreferrer'>source code</a></footer>"
         "</body></html>"
     )
@@ -309,13 +311,15 @@ def chart_page(symbol: str | None, timeframe: str | None, summary: str = "") -> 
             f"<p id='tc-live-status{suffix}' class='cc-note tc-live__status'>Chart loading… (needs JavaScript)</p></div>"
         )
 
-    body = _hero("TIM chart", "BTC, ETH, SOL, XMR and gold on every timeframe: zoom, pan, crosshair. "
-                 "Levels are drawn as labelled segments from the moment they formed.")
-    body += summary
+    # Design 05.12.2026: the chart comes first (it sat 2000 px down on a laptop and further on a phone);
+    # TIM's reading follows as a card, the move explanations and the long help text are folded.
+    body = ("<div class='pub-title'><h1>TIM chart</h1><p>BTC, ETH, SOL, XMR, gold, Nasdaq and USDT.D on every timeframe. "
+            "Zoom, pan, crosshair; every level is drawn from the moment it formed.</p></div>")
     body += (
         f"<section class='cc-section tc-live' id='tc-live' data-lang='en' data-symbol='{_safe(symbol)}' data-tf='{_safe(view)}'>"
         "<div class='tc-split' id='tc-split'>" + pane("", view) + pane("-2", second) + "</div>"
-        + chart_legend("en") +
+        + chart_legend("en")
+        + "<details class='pub-fold pub-help'><summary>How to read and use this chart</summary>"
         "<p class='cc-note'>Mouse wheel = zoom, drag = pan, drag the price axis = change height, double-click the axis = reset. Phone: two fingers = zoom, one finger = move, drag the price axis = change height, double-tap the axis = reset. "
         "<b>BOS / MSS</b> count only on a close (a wick through the level is a sweep): BOS = break of the last swing in trend direction, "
         "MSS = close beyond the <b>Strong Low</b> (uptrend) or <b>Strong High</b> (downtrend), the low/high the last push came from. "
@@ -331,10 +335,17 @@ def chart_page(symbol: str | None, timeframe: str | None, summary: str = "") -> 
         "dotted orange, Δ and volume (V) below the candle. <b>Volume bubbles</b> (timeframes up to 4h) = large market orders from TIM's trades "
         "(all aggTrades of one taker order, same millisecond and side, from 100,000 USD): green = aggressive buyer, red = aggressive seller, "
         "circle area = order size against the largest in view, the largest carry their size in BTC; only the largest in view are shown, zooming in adds smaller ones. <b>Fibonacci</b> as in TradingView on the last big swing (wick to wick; a swing counts after a move of 3 average candle ranges against it, "
-        "and while price only pulls back the fib stays on the impulse): 1 = start, 0 = end, zones 0.236 to 1 plus 0.886/0.941 and 1.618. Times in Central European time. Display only, no orders. "
-        "Chart: <a href='https://www.tradingview.com/' rel='noopener noreferrer'>TradingView Lightweight Charts</a> (Apache 2.0).</p>"
+        "and while price only pulls back the fib stays on the impulse): 1 = start, 0 = end, zones 0.236 to 1 plus 0.886/0.941 and 1.618. Times in Central European time. Display only, no orders.</p>"
+        "</details>"
+        "<p class='tc-attrib'>Chart: <a href='https://www.tradingview.com/' rel='noopener noreferrer'>TradingView Lightweight Charts</a> (Apache 2.0).</p>"
         f"<script src='{LIB_PATH}'></script><script src='{APP_SRC}'></script></section>"
     )
+    if summary:
+        lead, cut, moves = summary.partition("<section class='cc-section tc-moves'")
+        body += lead
+        if cut:
+            body += ("<details class='pub-fold pub-moves'><summary>Why did the price move? Recent large moves explained</summary>"
+                     + cut + moves + "</details>")
     return shell("Chart", "/chart", body)
 
 
