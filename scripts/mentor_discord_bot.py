@@ -12,7 +12,7 @@ Subcommands:
 
 'once' and 'run' also download chart images of new posts; 'run' then reads them.
 
-Setup guide: docs/knowledge/MENTOR_DISCORD_FEED.md
+Setup guide: private repo tim-ai-platform-private, folder community/
 """
 
 from __future__ import annotations
