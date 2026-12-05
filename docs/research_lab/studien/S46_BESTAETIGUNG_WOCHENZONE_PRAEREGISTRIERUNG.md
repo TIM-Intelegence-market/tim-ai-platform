@@ -18,3 +18,9 @@ Hürde, dann Pflicht Live-Papier (≥ 30 Trades, Netto-R > 0). Besteht sie nicht
 Echtgeld gesperrt.
 
 Lauf: `python -m src.research_lab.studies.s46 check2024 --daten … --funding … --out s46_2024.json`
+
+## Ergebnis (05.12.2026, Code 400d384, nach dem Einfrieren angehängt)
+**Nicht bestanden.** 2024: n 49, brutto +0,05 R, netto −0,01 R, doppelte Kosten −0,07 R, Bootstrap-Untergrenze −0,29,
+Ziel erreicht 18 %. Der Trainingsvorteil (+0,32 R) war Auswahlglück unter 80 Versuchen. 2024 ist für die
+Wochenzonen-Durchbruch-Familie verbraucht; 2025 bleibt ungeöffnet.
+Stand der Suche: S44 + S45 + S46 = 81 gezählte Versuche, kein belegtes Muster.
