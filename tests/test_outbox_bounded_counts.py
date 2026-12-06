@@ -19,6 +19,7 @@ from src.data_ingestion.control import (
     ACTIVE_OUTBOX_STATUSES,
     COUNTED_OUTBOX_STATUSES,
     DEFERRED_COUNT_CAP,
+    LEAN_READABILITY_PROBES,
     IngestionControl,
 )
 from src.operational import watchdog
@@ -122,10 +123,8 @@ def test_lean_status_runs_only_the_processing_count() -> None:
     report = asyncio.run(IngestionControl(store, "BTCUSDT").status(lean=True))
     assert store.metrics_calls == 0
     probes = [query for query, _ in connection.calls[:-1]]
-    assert probes == [
-        "SELECT 1 FROM ingestion_metrics LIMIT 1",
-        "SELECT 1 FROM ingestion_gap_incidents LIMIT 1",
-    ]
+    assert probes == list(LEAN_READABILITY_PROBES)
+    assert all(query.endswith("LIMIT 1") for query in probes)
     assert all("count(" not in query for query in probes)
     query, args = connection.calls[-1]
     assert "WHERE status='PROCESSING'" in query and args == ()
@@ -172,10 +171,10 @@ class BrokenTableConnection(FakeConnection):
         super().__init__()
         self.broken = broken
 
-    async def fetchval(self, query: str, *args):
+    async def fetchrow(self, query: str, *args):
         if self.broken in query:
             raise RuntimeError(f"relation {self.broken} is not readable")
-        return await super().fetchval(query, *args)
+        return await super().fetchrow(query, *args)
 
 
 @pytest.mark.parametrize("table", ["ingestion_metrics", "ingestion_gap_incidents"])
@@ -249,3 +248,27 @@ def test_script_lean_status_exits_3_when_a_gate_table_is_unreadable(monkeypatch)
     monkeypatch.setattr(module, "DurableIngestionStore", lambda db: CountingStore(db.connection))
     code, report = asyncio.run(module.run("status", "BTCUSDT", 30.0, True))
     assert code == 3 and report["status"] == "ERROR"
+
+
+def test_lean_probes_project_every_column_metrics_snapshot_reads() -> None:
+    """Codex re-review PR #433: SELECT 1 would miss a dropped column or a column-level grant."""
+    import re
+
+    from src.data_ingestion.durable import DurableIngestionStore
+
+    source = inspect.getsource(DurableIngestionStore.metrics_snapshot)
+    metrics_probe, gap_probe = LEAN_READABILITY_PROBES
+    assert "SELECT metric_name,numeric_value,updated_at FROM ingestion_metrics" in source
+    for column in ("metric_name", "numeric_value", "updated_at"):
+        assert column in metrics_probe
+    gap_query = source[source.index("gaps = await") : source.index("cursor = await")]
+    for column in set(re.findall(r"\b(status|missing_to_id|missing_from_id|symbol)\b", gap_query)):
+        assert column in gap_probe
+    assert {"status", "missing_to_id", "missing_from_id", "symbol"} <= set(re.findall(r"\w+", gap_probe))
+
+
+@pytest.mark.parametrize("column", ["numeric_value", "missing_to_id"])
+def test_lean_status_fails_when_a_needed_column_is_missing(column: str) -> None:
+    connection = BrokenTableConnection(column)
+    with pytest.raises(RuntimeError, match=column):
+        asyncio.run(IngestionControl(CountingStore(connection), "BTCUSDT").status(lean=True))
