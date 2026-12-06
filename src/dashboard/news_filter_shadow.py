@@ -28,6 +28,7 @@ import json
 import re
 import statistics
 import threading
+import time
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -50,6 +51,7 @@ MARKET_FACTOR = 3.0
 MARKET_MIN_BASE = 24  # mindestens so viele vollständige Vergleichsfenster, sonst "unbekannt"
 MARKET_STALE = timedelta(minutes=5)  # jüngste Kerze älter als ein Schritt plus das: Markt "unbekannt"
 HEARTBEAT = timedelta(hours=1)
+LOCK_WAIT = timedelta(seconds=5)  # länger belegte Sperre: Minute auslassen
 KEEP_IDS = timedelta(days=2)  # Ids im Speicher; das Log liefert nur Meldungen des letzten Tages
 KEYWORDS = ("hack", "hacked", "exploit", "drained", "stolen", "breach", "bankrupt", "insolven", "halt", "suspend",
             "freeze", "frozen", "outage", "delist", "lawsuit", "charged", "sec sues", "ban", "emergency", "collapse",
@@ -242,15 +244,27 @@ _UPDATE_LOCK = threading.Lock()
 @contextmanager
 def _exclusive(path: Path):
     """Ein Schreiber zur Zeit: Thread-Sperre im Prozess plus Dateisperre (``<datei>.lock``) zwischen Prozessen."""
-    with _UPDATE_LOCK:
+    if not _UPDATE_LOCK.acquire(timeout=LOCK_WAIT.total_seconds()):
+        raise TimeoutError("news filter shadow busy")
+    try:
         lock = Path(path).with_name(Path(path).name + ".lock")
         lock.parent.mkdir(parents=True, exist_ok=True)
         with lock.open("a") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
+            deadline = time.monotonic() + LOCK_WAIT.total_seconds()
+            while True:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("news filter shadow locked") from None
+                    time.sleep(0.05)
             try:
                 yield
             finally:
                 fcntl.flock(handle, fcntl.LOCK_UN)
+    finally:
+        _UPDATE_LOCK.release()
 
 
 def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], now: datetime | None = None,
@@ -258,10 +272,14 @@ def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], now: d
     """Einmal pro Minute: neue Meldungen mit ``seen_at`` notieren, Zustand bei Änderung oder stündlich anhängen.
 
     Lesen, Abgleichen und Anhängen laufen unter einer Sperre, damit zwei gleichzeitige Aufrufe keine Meldung doppelt
-    schreiben (Codex P26, dritte Runde).
+    schreiben (Codex P26, dritte Runde). Ist die Sperre nach ``LOCK_WAIT`` noch belegt, fällt diese Minute aus
+    (``None``), damit die Minutenschleife der Laufzeit nie hängt.
     """
-    with _exclusive(path):
-        return _update(path, series, now, headline_log, calendar)
+    try:
+        with _exclusive(path):
+            return _update(path, series, now, headline_log, calendar)
+    except TimeoutError:
+        return None
 
 
 def _update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], now: datetime | None,

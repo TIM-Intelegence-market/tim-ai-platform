@@ -186,3 +186,16 @@ def test_parallel_updates_write_each_headline_once(tmp_path) -> None:
         list(pool.map(lambda _: nf.update(out, {}, now=T0, headline_log=log, calendar=[]), range(16)))
     assert len([r for r in nf.load(out) if r.get("id") == "same"]) == 1
     assert len([r for r in nf.load(out) if r["kind"] == "state"]) == 1
+
+
+def test_held_lock_skips_the_minute_instead_of_hanging(tmp_path, monkeypatch) -> None:
+    import fcntl
+
+    log, out = tmp_path / "headlines.jsonl", tmp_path / "shadow.jsonl"
+    write_log(log, [])
+    monkeypatch.setattr(nf, "LOCK_WAIT", timedelta(seconds=0.2))
+    with (tmp_path / "shadow.jsonl.lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)  # fremder Halter (eigene Dateibeschreibung)
+        assert nf.update(out, candles(700, T0), now=T0, headline_log=log, calendar=[]) is None
+    assert not out.exists()
+    assert nf.update(out, candles(700, T0), now=T0, headline_log=log, calendar=[]) is not None
