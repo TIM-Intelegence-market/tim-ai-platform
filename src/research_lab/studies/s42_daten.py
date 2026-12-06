@@ -19,11 +19,14 @@ import gzip
 import hashlib
 import json
 import math
+import os
+import subprocess
 from concurrent.futures import ProcessPoolExecutor
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Iterable
 
+from src.research_lab.fusion.historisch import MAX_PLAUSIBLE_MS, MIN_PLAUSIBLE_MS
 from src.research_lab.protocol import HOLDOUT_START_MS
 from src.research_lab.studies.s40_daten import (AGG_BASE, FIRST_DAY, LAST_DAY, Fetcher, HoldoutRefused, _day_ms, _retry,
                                                 check_day, http_fetch, iter_aggtrades)
@@ -74,6 +77,65 @@ def footprint_day(trades: Iterable[tuple[int, float, float, int]], d: date) -> d
             "m1": [m1[k] for k in sorted(m1)], "b30": rows30}
 
 
+RUST_ENV = "TIM_FPDAY"
+RUST_DEFAULT = Path(__file__).resolve().parents[3] / "tools" / "rust" / "aggreduce" / "target" / "release" / "fpday"
+
+
+def rust_binary() -> Path | None:
+    """The compiled Rust footprint reducer (tools/rust/aggreduce, binary ``fpday``), or None when not built.
+
+    ``TIM_FPDAY`` points at another build; an empty value switches the Rust path off.
+    """
+    override = os.environ.get(RUST_ENV)
+    if override is not None:
+        return Path(override) if override and Path(override).is_file() else None
+    return RUST_DEFAULT if RUST_DEFAULT.is_file() else None
+
+
+def footprint_archive(archive: bytes, d: date) -> tuple[dict[str, Any], str]:
+    """``footprint_day(iter_aggtrades(archive), d)``, by the Rust reducer when it is built.
+
+    Rust repeats the same float operations in the same order, so sums are the identical
+    doubles; rounding and JSON stay in Python. Whatever Rust refuses (exit code 2) is
+    computed by the Python code, which returns or raises as before. The second value
+    says who computed it: "rust" or "python".
+    """
+    binary = rust_binary()
+    if binary is not None:
+        start = _day_ms(d)
+        done = subprocess.run([str(binary), str(start), str(HOLDOUT_START_MS), str(MIN_PLAUSIBLE_MS), str(MAX_PLAUSIBLE_MS)],
+                              input=archive, capture_output=True, check=False)
+        if done.returncode == 0:
+            return _from_rust(done.stdout.decode("utf-8"), d), "rust"
+        if done.returncode != 2:
+            raise RuntimeError(f"Rust footprint reducer failed with exit code {done.returncode}: "
+                               f"{done.stderr.decode('utf-8', 'replace')[:200]}")
+    return footprint_day(iter_aggtrades(archive), d), "python"
+
+
+def _from_rust(text: str, d: date) -> dict[str, Any]:
+    head: list[str] | None = None
+    m1: list[list[Any]] = []
+    b30: dict[int, list[Any]] = {}
+    for line in text.splitlines():
+        kind, _, rest = line.partition(",")
+        f = rest.split(",")
+        if kind == "N":
+            head = f
+        elif kind == "M":
+            m1.append([int(f[0])] + [float(x) for x in f[1:7]])
+        elif kind == "B":
+            b30[int(f[0])] = [int(f[0])] + [float(x) for x in f[1:7]] + [{}]
+        elif kind == "C":
+            b30[int(f[0])][7][str(int(f[1]))] = [round(float(f[2]), 6), round(float(f[3]), 6)]
+        else:
+            raise RuntimeError(f"unexpected Rust footprint line {line[:40]!r}")
+    if head is None:
+        raise RuntimeError("Rust footprint output incomplete")
+    return {"version": VERSION, "day": d.isoformat(), "symbol": SYMBOL, "w": float(head[2]), "trades": int(head[0]),
+            "outside_day": int(head[1]), "m1": m1, "b30": [b30[k] for k in sorted(b30)]}
+
+
 def load_day(root: Path, d: date, fetch: Fetcher = http_fetch) -> dict[str, Any]:
     check_day(d)
     out = root / "fp" / SYMBOL / f"{d.isoformat()}.json.gz"
@@ -95,12 +157,12 @@ def load_day(root: Path, d: date, fetch: Fetcher = http_fetch) -> dict[str, Any]
         st = {"day": d.isoformat(), "ok": False, "error": "checksum mismatch"}
         status.with_suffix(".failed.json").write_text(json.dumps(st) + "\n")
         return st
-    fp = footprint_day(iter_aggtrades(archive), d)
+    fp, reducer = footprint_archive(archive, d)
     data = json.dumps(fp, separators=(",", ":")).encode()
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(gzip.compress(data, mtime=0))
     st = {"day": d.isoformat(), "ok": True, "archive_sha256": sha, "fp_sha256": hashlib.sha256(data).hexdigest(),
-          "trades": fp["trades"], "minutes": len(fp["m1"]), "bars30": len(fp["b30"])}
+          "trades": fp["trades"], "minutes": len(fp["m1"]), "bars30": len(fp["b30"]), "reducer": reducer}
     status.write_text(json.dumps(st, sort_keys=True) + "\n")
     status.with_suffix(".failed.json").unlink(missing_ok=True)
     return st
