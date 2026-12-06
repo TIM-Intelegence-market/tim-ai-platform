@@ -133,7 +133,7 @@ def test_confirm_only_gamma_levels_near_a_wall_and_merges_levels_on_one_wall() -
 def _view(now: datetime, **over) -> dict:
     walls_view = {"last_event_ms": int(now.timestamp() * 1000) - 5_000, "caught_up": True, "synced": True,
                   "mid": 99_500.0, "walls": [WALL], **over}
-    return gamma_zones.build({"levels": LEVELS}, walls_view, now)
+    return gamma_zones.build({"levels": LEVELS, "as_of": now.isoformat()}, walls_view, now)
 
 
 def test_build_hides_zones_when_the_book_is_old_or_still_read_in() -> None:
@@ -190,7 +190,7 @@ def test_refresh_and_update_write_only_state_and_their_own_file(tmp_path: Path) 
     now = datetime.fromtimestamp((T0 + 39 * 60_000) / 1000, timezone.utc)
     with gzip.open(folder / "2027-01-15.100.jsonl.gz", "xb") as fh:
         fh.write(("\n".join(json.dumps(r) for r in [_snapshot_row(T0)] + _rows(T0, 40, "9")) + "\n").encode())
-    state = SimpleNamespace(lock=RLock(), gamma={"BTCUSDT": {"levels": [{"key": "put_wall", "name": "Put Wall", "price": 99_100.0, "note": ""}]}}, gamma_zones={})
+    state = SimpleNamespace(lock=RLock(), gamma={"BTCUSDT": {"as_of": now.isoformat(), "levels": [{"key": "put_wall", "name": "Put Wall", "price": 99_100.0, "note": ""}]}}, gamma_zones={})
     gamma_zones._TAILS.clear()
     view = gamma_zones.refresh(state, "BTCUSDT", root=tmp_path / "book", now=now)
     assert view["status"] == "OK" and state.gamma_zones["BTCUSDT"]["zones"][0]["name"] == "Put Wall"
@@ -246,6 +246,65 @@ def test_zone_uses_every_standing_wall_not_only_the_five_largest() -> None:
     (zone,) = view["zones"]
     assert zone["wall_low"] == 99_000.0 and "Put Wall" in zone["name"]
     assert _view(now, walls=shown)["zones"] == []               # an old reader without walls_all keeps the old answer
+
+
+def test_old_gamma_snapshot_with_fresh_walls_marked_stale_no_gamma_ob_zone() -> None:
+    """P21-2-01: an old gamma snapshot (older than STALE_AFTER) with fresh walls must be marked
+    STALE/NO_GAMMA and must not draw a confirmed gamma-ob zone.
+
+    The gamma snapshot age (Deribit fetch time) is separate from the order book walls age.
+    Even if walls are fresh, an old gamma snapshot means the gamma levels are not current,
+    so no confirmed zones should be drawn.
+    """
+    from datetime import timedelta
+
+    now = datetime(2027, 1, 15, 12, tzinfo=timezone.utc)
+    fresh_walls_view = {"last_event_ms": int(now.timestamp() * 1000) - 5_000, "caught_up": True, "synced": True,
+                        "mid": 99_500.0, "walls": [WALL]}
+    # Gamma snapshot is old: 25 minutes, beyond gamma_data.STALE_AFTER (20 minutes, the plain gamma layer's rule).
+    # (The red baseline used exactly 20 minutes; at the boundary the gamma layer itself still shows the snapshot.)
+    old_gamma_as_of = now - timedelta(minutes=25)
+    gamma_with_old_as_of = {"levels": LEVELS, "as_of": old_gamma_as_of.isoformat()}
+
+    view = gamma_zones.build(gamma_with_old_as_of, fresh_walls_view, now)
+
+    # Expectation: status should indicate stale/no-gamma, and no zones should be confirmed
+    # The current implementation does NOT check gamma age, only walls age.
+    # This test captures the red baseline - it will fail until the implementation checks gamma age.
+    assert view["status"] in ("STALE", "NO_GAMMA"), f"Expected STALE or NO_GAMMA, got {view['status']}"
+    assert view["zones"] == [], f"Expected no zones with old gamma, got {view['zones']}"
+
+    # Chart drawings must not produce gamma_ob drawings for an old gamma snapshot
+    drawings, _ = gamma_zones.chart_drawings(view, None, now)
+    assert drawings == [], f"Expected no gamma_ob drawings with old gamma, got {drawings}"
+
+
+def test_gamma_age_uses_the_gamma_layer_rule_and_fails_closed_without_time() -> None:
+    """P21-2-01: zones follow gamma_data.STALE_AFTER exactly; a snapshot without a readable as_of draws nothing."""
+    from src.dashboard import gamma_data
+
+    now = datetime(2027, 1, 15, 12, tzinfo=timezone.utc)
+    walls_view = {"last_event_ms": int(now.timestamp() * 1000) - 5_000, "caught_up": True, "synced": True,
+                  "mid": 99_500.0, "walls": [WALL]}
+    at_limit = gamma_zones.build({"levels": LEVELS, "as_of": (now - gamma_data.STALE_AFTER).isoformat()}, walls_view, now)
+    assert at_limit["status"] == "OK" and at_limit["zones"]          # the plain gamma layer still shows this snapshot
+    assert gamma_data.with_age({"as_of": at_limit["gamma_as_of"]}, now)["stale"] is False
+    for broken in ({"levels": LEVELS}, {"levels": LEVELS, "as_of": None}, {"levels": LEVELS, "as_of": "gestern"}):
+        view = gamma_zones.build(broken, walls_view, now)
+        assert view["status"] == "STALE" and view["zones"] == []
+        assert gamma_zones.chart_drawings(view, None, now)[0] == []
+
+
+def test_gamma_expires_between_build_and_draw() -> None:
+    from src.dashboard import gamma_data
+
+    now = datetime(2027, 1, 15, 12, tzinfo=timezone.utc)
+    walls_view = {"last_event_ms": int(now.timestamp() * 1000), "caught_up": True, "synced": True,
+                  "mid": 99_500.0, "walls": [WALL]}
+    gamma = {"levels": LEVELS, "as_of": (now - gamma_data.STALE_AFTER + timedelta(seconds=1)).isoformat()}
+    view = gamma_zones.build(gamma, walls_view, now)
+    assert view["zones"]
+    assert gamma_zones.chart_drawings(view, None, now + timedelta(seconds=2)) == ([], [])
 
 
 def test_public_page_gets_the_zones_in_english() -> None:
