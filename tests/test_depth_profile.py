@@ -1,0 +1,95 @@
+"""Orderbuch live am Chart-Rand (src/dashboard/depth_profile.py, Uzi 06.12.2026): Zeilen, Mauern, Cache, Fehler."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from src.dashboard import depth_profile as dp
+
+
+def book(bids, asks):
+    return {"lastUpdateId": 1, "bids": [[str(p), str(q)] for p, q in bids], "asks": [[str(p), str(q)] for p, q in asks]}
+
+
+def test_row_step_is_a_nice_number():
+    assert dp.row_step(90_000) == 10.0
+    assert dp.row_step(3_100) == 0.5
+    assert dp.row_step(140) == 0.02
+    assert dp.row_step(0) == 1.0 and dp.row_step(float("nan")) == 1.0
+
+
+def test_profile_rows_sides_and_walls():
+    view = dp.profile(book([(90_005.5, 1.0), (90_001.0, 2.0), (89_990.0, 7.0), (89_950.0, 0.5)],
+                           [(90_006.0, 0.5), (90_009.9, 1.5), (90_030.0, 9.0)]), "BTCUSDT", "perp")
+    assert view["step"] == 10.0 and view["market"] == "perp"
+    # Bids floored, asks ceiled: the best bid row (90000) and the best ask row (90010) never meet.
+    assert view["bids"][0] == [90_000.0, 3.0]
+    assert view["asks"][0] == [90_010.0, 2.0]
+    assert [r[0] for r in view["bids"]] == sorted((r[0] for r in view["bids"]), reverse=True)
+    assert [r[0] for r in view["asks"]] == sorted(r[0] for r in view["asks"])
+    assert view["max_qty"] == 9.0
+    assert {"side": "ask", "price": 90_030.0, "qty": 9.0, "usd": 810_270.0} in view["walls"]
+    assert {(w["side"], w["price"]) for w in view["walls"]} >= {("bid", 89_990.0), ("ask", 90_030.0)}
+    assert 90_000 < view["mid"] < 90_010
+
+
+def test_profile_ignores_bad_rows_and_reports_an_empty_book():
+    view = dp.profile({"bids": [["x", "1"], ["100", "-1"]], "asks": []}, "BTCUSDT", "spot")
+    assert view["bids"] == [] and view["max_qty"] is None and view["note"]
+
+
+def test_cache_reuses_the_book_and_pauses_after_a_failure(monkeypatch):
+    calls = []
+
+    def fetch(symbol, market):
+        calls.append((symbol, market))
+        return book([(100.0, 1.0)], [(100.2, 2.0)])
+
+    cache = dp.DepthCache(fetch)
+    first = cache.get("BTCUSDT", "perp")
+    again = cache.get("BTCUSDT", "perp")
+    assert first["asks"] and again == first and calls == [("BTCUSDT", "perp")]
+    # Unknown symbols fall back to BTC, XMR has only the perp.
+    cache.get("DOGEUSDT", "spot")
+    cache.get("XMRUSDT", "spot")
+    assert calls[1:] == [("BTCUSDT", "spot"), ("XMRUSDT", "perp")]
+
+    def broken(symbol, market):
+        calls.append("broken")
+        raise OSError("down")
+
+    failing = dp.DepthCache(broken)
+    out = failing.get("ETHUSDT", "spot")
+    assert out["bids"] == [] and "nicht erreichbar" in out["note"]
+    failing.get("ETHUSDT", "spot")
+    assert calls.count("broken") == 1  # second ask inside the pause: no new request
+
+
+def test_fetch_rejects_unknown_symbols():
+    with pytest.raises(ValueError):
+        dp.fetch_depth("NDX", "spot")
+
+
+def test_public_server_allows_the_depth_api_without_plans():
+    from src.dashboard import public_server
+
+    assert public_server.QUERY_KEYS["/api/chart/depth"] == ("symbol", "market")
+    assert "/api/chart/depth" not in public_server.PLAN_PATHS
+    assert public_server.clean_query("/api/chart/depth", {"symbol": ["BTCUSDT"], "market": ["perp"], "x": ["1"]}) == {"symbol": "BTCUSDT", "market": "perp"}
+
+
+def test_render_api_returns_the_depth_view(monkeypatch):
+    from src.dashboard import public_server
+
+    monkeypatch.setattr(dp, "CACHE", dp.DepthCache(lambda s, m: book([(100.0, 1.0)], [(100.2, 2.0)])))
+    payload = json.loads(public_server.PublicDashboardServer.render_api(object(), "/api/chart/depth", {"symbol": "SOLUSDT", "market": "spot"}))
+    assert payload["symbol"] == "SOLUSDT" and payload["asks"] and payload["bids"]
+
+
+def test_chart_script_draws_tape_and_depth_layers():
+    script = (Path(__file__).resolve().parents[1] / "src/dashboard/assets/tim_chart.js").read_text(encoding="utf-8")
+    assert "fetch(`/api/chart/depth?symbol=" in script
+    assert "tape.visible = groups.has('tape');" in script and "depth.visible = depthOn;" in script
+    assert "id: 'tim:tape', name: L.tape, symbol: 'BTCUSDT', tf: '1m', market: 'perp', clean: true, groups: ['bubbles', 'tape', 'depth', 'plans_short']" in script

@@ -1,0 +1,150 @@
+"""Live order book depth beside the price scale (Uzi 06.12.2026, after an orderflow reel: "genau so ein Chart").
+
+The reel shows the resting limit orders as a histogram at the right edge of the chart: red bars above the price
+(sell orders), green bars below (buy orders), the bar length is the size waiting at that price. TIM reads the
+public Binance order book (REST ``depth``, 1000 levels per side, no key), puts it into price rows and hands it to the
+chart (group "depth", ``/api/chart/depth``). The browser asks every few seconds while the layer is on.
+
+Display only, no signal: a resting order can be pulled at any moment (spoofing), and 1000 levels cover only a
+narrow band around the price (on BTC perp roughly ±0.3 % to ±1 %).
+"""
+from __future__ import annotations
+
+import json
+import math
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
+from typing import Any
+from urllib.parse import urlencode
+from urllib.request import urlopen
+
+SPOT_DEPTH = "https://api.binance.com/api/v3/depth?"
+PERP_DEPTH = "https://fapi.binance.com/fapi/v1/depth?"
+SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XMRUSDT", "PAXGUSDT")
+PERP_ONLY = frozenset({"XMRUSDT"})
+LIMIT = 1000           # levels per side (spot weight 50, perp weight 20 per request)
+TTL = 4.0              # seconds a book is reused: a page that polls every 5 s costs one request
+FAIL_PAUSE = 30.0      # no request for this long after a failure
+ROW_SHARE = 0.0001     # row height about 0.01 % of price, rounded up to 1, 2 or 5 x 10^n (BTC near 90k: 10 USDT)
+MAX_ROWS = 400         # rows per side handed to the chart
+WALLS = 3              # biggest rows per side named as walls
+MAX_BYTES = 2_000_000
+PROVENANCE = "BINANCE_PUBLIC_DEPTH_DISPLAY"
+
+Fetch = Callable[[str, str], Mapping[str, Any]]
+
+
+def row_step(price: float, share: float = ROW_SHARE) -> float:
+    """Row height: ``share`` of the price rounded up to a nice number (1, 2 or 5 times a power of ten)."""
+    if not math.isfinite(price) or price <= 0:
+        return 1.0
+    raw = price * share
+    power = 10 ** math.floor(math.log10(raw))
+    for nice in (1, 2, 5, 10):
+        if nice * power >= raw - 1e-12:
+            return float(nice * power)
+    return float(10 * power)
+
+
+def fetch_depth(symbol: str, market: str) -> Mapping[str, Any]:
+    """Public Binance order book (spot or USD-M perpetual). Network errors go to the caller."""
+    if symbol not in SYMBOLS:
+        raise ValueError("Unsupported symbol")
+    perp = market == "perp" or symbol in PERP_ONLY
+    query = urlencode({"symbol": symbol, "limit": LIMIT})
+    with urlopen((PERP_DEPTH if perp else SPOT_DEPTH) + query, timeout=8) as response:  # noqa: S310 - fixed https hosts
+        raw = response.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        raise ValueError("answer too large")
+    book = json.loads(raw)
+    if not isinstance(book, dict) or not isinstance(book.get("bids"), list) or not isinstance(book.get("asks"), list):
+        raise ValueError("Invalid depth response")
+    return book
+
+
+def _levels(rows: Sequence[Sequence[Any]]) -> list[tuple[float, float]]:
+    out = []
+    for row in rows:
+        try:
+            price, qty = float(row[0]), float(row[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if math.isfinite(price) and math.isfinite(qty) and price > 0 and qty > 0:
+            out.append((price, qty))
+    return out
+
+
+def profile(book: Mapping[str, Any], symbol: str, market: str, now: datetime | None = None) -> dict[str, Any]:
+    """Book -> rows for the chart. Bids are floored to their row, asks ceiled, so no row holds both sides.
+
+    ``bids``/``asks``: ``[row price, quantity]`` nearest the price first; ``walls``: the ``WALLS`` biggest rows per
+    side; ``max_qty``: the biggest row of both sides (the chart scales the bars to it).
+    """
+    now = now or datetime.now(timezone.utc)
+    bids, asks = _levels(book.get("bids") or []), _levels(book.get("asks") or [])
+    out: dict[str, Any] = {"symbol": symbol, "market": "perp" if market == "perp" or symbol in PERP_ONLY else "spot",
+                           "as_of": now.isoformat(), "provenance": PROVENANCE, "step": None, "mid": None,
+                           "bids": [], "asks": [], "walls": [], "max_qty": None, "note": None}
+    if not bids or not asks:
+        out["note"] = "Orderbuch leer oder nicht lesbar."
+        return out
+    best_bid, best_ask = max(p for p, _ in bids), min(p for p, _ in asks)
+    mid = (best_bid + best_ask) / 2
+    step = row_step(mid)
+    rows: dict[str, dict[float, float]] = {"bids": {}, "asks": {}}
+    for price, qty in bids:
+        key = round(math.floor(price / step + 1e-9) * step, 8)
+        rows["bids"][key] = rows["bids"].get(key, 0.0) + qty
+    for price, qty in asks:
+        key = round(math.ceil(price / step - 1e-9) * step, 8)
+        rows["asks"][key] = rows["asks"].get(key, 0.0) + qty
+    out["bids"] = [[p, round(q, 6)] for p, q in sorted(rows["bids"].items(), reverse=True)[:MAX_ROWS]]
+    out["asks"] = [[p, round(q, 6)] for p, q in sorted(rows["asks"].items())[:MAX_ROWS]]
+    out["step"], out["mid"] = step, round(mid, 8)
+    out["max_qty"] = max(q for _, q in out["bids"] + out["asks"])
+    for side, name in (("bids", "bid"), ("asks", "ask")):
+        for price, qty in sorted(out[side], key=lambda r: -r[1])[:WALLS]:
+            out["walls"].append({"side": name, "price": price, "qty": qty, "usd": round(price * qty, 2)})
+    return out
+
+
+class DepthCache:
+    """One book per (symbol, market) for ``TTL`` seconds; after a failure the exchange gets ``FAIL_PAUSE`` seconds."""
+
+    def __init__(self, fetch: Fetch | None = None) -> None:
+        self.fetch = fetch or fetch_depth
+        self.lock = threading.Lock()
+        self.books: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
+        self.failed_at: float | None = None
+
+    def get(self, symbol: str | None, market: str | None) -> dict[str, Any]:
+        symbol = symbol if symbol in SYMBOLS else "BTCUSDT"
+        market = "perp" if market == "perp" or symbol in PERP_ONLY else "spot"
+        key = (symbol, market)
+        with self.lock:
+            cached = self.books.get(key)
+        if cached and time.monotonic() - cached[0] < TTL:
+            return dict(cached[1])
+        error = None
+        if self.failed_at is not None and time.monotonic() - self.failed_at < FAIL_PAUSE:
+            error = "Börse nicht erreichbar, neuer Versuch in Kürze."
+        else:
+            try:
+                view = profile(self.fetch(symbol, market), symbol, market)
+            except Exception as exc:  # noqa: BLE001 - network trouble must not break the page
+                self.failed_at = time.monotonic()
+                error = f"Orderbuch nicht erreichbar ({type(exc).__name__})."
+            else:
+                self.failed_at = None
+                with self.lock:
+                    self.books[key] = (time.monotonic(), view)
+                return dict(view)
+        if cached:
+            return {**cached[1], "note": f"{error} Zeige Stand von vor {int(time.monotonic() - cached[0])} s."}
+        return {"symbol": symbol, "market": market, "as_of": None, "provenance": PROVENANCE, "step": None, "mid": None,
+                "bids": [], "asks": [], "walls": [], "max_qty": None, "note": error}
+
+
+CACHE = DepthCache()
