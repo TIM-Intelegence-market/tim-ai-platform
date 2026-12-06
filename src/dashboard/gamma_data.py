@@ -142,6 +142,8 @@ def since_from_log(snapshot: Mapping[str, Any], symbol: str, path: Path) -> dict
     for line in lines:
         try:
             record = json.loads(line)
+            if not isinstance(record, dict):  # P21-2-04: a valid JSON non-object line is skipped like a broken one
+                continue
             if record.get("symbol") == symbol and datetime.fromisoformat(str(record["as_of"])) < datetime.fromisoformat(str(snapshot["as_of"])):
                 records.append(record)
         except (ValueError, KeyError, TypeError):
@@ -181,7 +183,9 @@ def append_level_log(snapshot: Mapping[str, Any], symbol: str, path: Path) -> bo
             handle.seek(0, 2)
             handle.seek(max(0, handle.tell() - 4096))
             tail = handle.read().decode("utf-8", "replace").strip().splitlines()
-        if tail and json.loads(tail[-1]).get("as_of") == record["as_of"] and json.loads(tail[-1]).get("symbol") == symbol:
+        last = json.loads(tail[-1]) if tail else None
+        # P21-2-04: a last line that is valid JSON but no object (null, array, number) is ignored, not fatal.
+        if isinstance(last, dict) and last.get("as_of") == record["as_of"] and last.get("symbol") == symbol:
             return False
     except (OSError, ValueError):
         pass

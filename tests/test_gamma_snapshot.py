@@ -364,3 +364,19 @@ def test_chart_model_carries_the_gamma_snapshot_time() -> None:
         assert build_live_chart("BTCUSDT", "30m", None, cache=KlineCache(fake_fetch()), now=CHART_NOW, gamma=gamma)["gamma_as_of"] is None
     eth = build_live_chart("ETHUSDT", "30m", None, cache=KlineCache(fake_fetch()), now=CHART_NOW, gamma={"BTCUSDT": snap})
     assert eth["gamma_as_of"] is None
+
+
+# P21-2-04: a valid JSON line that is not an object (null, array, number, string) at the end of the level log
+# is ignored: the append still writes, and the restart read skips such lines.
+@pytest.mark.parametrize("last", ["null", "[1, 2]", "42", '"text"'])
+def test_level_log_ignores_a_json_non_object_at_the_end(tmp_path, last) -> None:
+    path = tmp_path / "gamma_levels.jsonl"
+    snap = _snapshot()
+    path.write_text(last + "\n", encoding="utf-8")
+    assert gamma_data.append_level_log(snap, "BTCUSDT", path) is True
+    assert gamma_data.append_level_log(snap, "BTCUSDT", path) is False  # same as_of: written once
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == last and json.loads(lines[1])["as_of"] == snap["as_of"] and len(lines) == 2
+    path.write_text(last + "\n" + lines[1] + "\n" + last + "\n", encoding="utf-8")
+    later = _snapshot(AS_OF + timedelta(minutes=5))
+    assert isinstance(gamma_data.since_from_log(later, "BTCUSDT", path), dict)
