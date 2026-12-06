@@ -15,6 +15,7 @@ COUNTED_OUTBOX_STATUSES = (*ACTIVE_OUTBOX_STATUSES, "DEFERRED")
 # more than 40 s under load, so every safe restart timed out and the dashboard agent rolled back.
 # Above this cap the status reports the cap and sets deferred_count_capped.
 DEFERRED_COUNT_CAP = 10_000
+LEAN_READABILITY_TABLES = ("ingestion_metrics", "ingestion_gap_incidents")
 # The restart gate (scripts/timctl) calls status up to four times per restart and needs only the
 # cursor and the in-flight count. On 06.12.2026 the Mac was overloaded and the restart still ran
 # into the 40 s limit although DEFERRED was capped: the queue-depth and per-status counts walk the
@@ -36,7 +37,12 @@ class IngestionControl:
         async with self.store.database.acquire() as connection:
             statuses: list[Any] = []
             deferred = 0
-            if not lean:
+            if lean:
+                # The full report reads these tables through metrics_snapshot. Keep that
+                # readability proof without counting: a broken table must still fail the gate.
+                for table in LEAN_READABILITY_TABLES:
+                    await connection.fetchval(f"SELECT 1 FROM {table} LIMIT 1")
+            else:
                 statuses = await connection.fetch(
                     """SELECT status,count(*) AS count FROM ingestion_outbox
                        WHERE status=ANY($1::text[]) GROUP BY status ORDER BY status""",

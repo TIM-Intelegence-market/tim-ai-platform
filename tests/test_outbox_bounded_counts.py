@@ -8,7 +8,12 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import importlib.util
 from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from src.data_ingestion.control import (
     ACTIVE_OUTBOX_STATUSES,
@@ -116,8 +121,13 @@ def test_lean_status_runs_only_the_processing_count() -> None:
     store = CountingStore(connection)
     report = asyncio.run(IngestionControl(store, "BTCUSDT").status(lean=True))
     assert store.metrics_calls == 0
-    assert len(connection.calls) == 1
-    query, args = connection.calls[0]
+    probes = [query for query, _ in connection.calls[:-1]]
+    assert probes == [
+        "SELECT 1 FROM ingestion_metrics LIMIT 1",
+        "SELECT 1 FROM ingestion_gap_incidents LIMIT 1",
+    ]
+    assert all("count(" not in query for query in probes)
+    query, args = connection.calls[-1]
     assert "WHERE status='PROCESSING'" in query and args == ()
     assert report["counts_skipped"] is True
     assert report["outbox_by_status"] is None and report["metrics"] is None
@@ -155,3 +165,87 @@ def test_lean_checkpoint_reports_unsafe_when_leases_do_not_drain() -> None:
     assert report["processing"] == 3
     assert report["checkpoint_safe"] is False
     assert "did not drain" in report["checkpoint_reason"]
+
+
+class BrokenTableConnection(FakeConnection):
+    def __init__(self, broken: str) -> None:
+        super().__init__()
+        self.broken = broken
+
+    async def fetchval(self, query: str, *args):
+        if self.broken in query:
+            raise RuntimeError(f"relation {self.broken} is not readable")
+        return await super().fetchval(query, *args)
+
+
+@pytest.mark.parametrize("table", ["ingestion_metrics", "ingestion_gap_incidents"])
+def test_lean_status_still_fails_when_a_metrics_or_gap_table_is_unreadable(table: str) -> None:
+    """Codex review PR #433: the lean gate must keep the readability proof of the full report."""
+    connection = BrokenTableConnection(table)
+    with pytest.raises(RuntimeError, match=table):
+        asyncio.run(IngestionControl(CountingStore(connection), "BTCUSDT").status(lean=True))
+
+
+class SlowConnection(FakeConnection):
+    async def fetchrow(self, query: str, *args):
+        await asyncio.sleep(5)
+        return await super().fetchrow(query, *args)
+
+
+def test_lean_status_does_not_swallow_a_slow_query() -> None:
+    async def bounded() -> None:
+        await asyncio.wait_for(IngestionControl(CountingStore(SlowConnection()), "BTCUSDT").status(lean=True), 0.05)
+
+    with pytest.raises(asyncio.TimeoutError):
+        asyncio.run(bounded())
+
+
+def _control_script():
+    path = Path(__file__).resolve().parents[1] / "scripts/tim_ingestion_control.py"
+    spec = importlib.util.spec_from_file_location("tim_ingestion_control_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.settings = SimpleNamespace(database_url="postgresql://test.invalid/none", symbol="BTCUSDT")
+    return module
+
+
+class ScriptDatabase(FakeDatabase):
+    def __init__(self, connection: FakeConnection, *, lost: bool = False) -> None:
+        super().__init__(connection)
+        self.lost = lost
+        self.closed = False
+
+    async def connect(self) -> None:
+        if self.lost:
+            raise ConnectionError("database is gone")
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def test_script_lean_status_exits_3_when_the_database_is_lost(monkeypatch) -> None:
+    module = _control_script()
+    database = ScriptDatabase(FakeConnection(), lost=True)
+    monkeypatch.setattr(module, "Database", lambda *args, **kwargs: database)
+    code, report = asyncio.run(module.run("status", "BTCUSDT", 30.0, True))
+    assert code == 3 and report["status"] == "ERROR" and report["error_type"] == "ConnectionError"
+    assert report["mode"] == "OBSERVE" and report["trading_actions"] == 0
+    assert database.closed is True
+
+
+def test_script_lean_status_exits_2_without_a_valid_cursor(monkeypatch) -> None:
+    module = _control_script()
+    database = ScriptDatabase(FakeConnection())
+    monkeypatch.setattr(module, "Database", lambda *args, **kwargs: database)
+    monkeypatch.setattr(module, "DurableIngestionStore", lambda db: CountingStore(db.connection))
+    code, report = asyncio.run(module.run("status", "BTCUSDT", 30.0, True))
+    assert code == 2 and report["cursor_valid"] is False and report["counts_skipped"] is True
+
+
+def test_script_lean_status_exits_3_when_a_gate_table_is_unreadable(monkeypatch) -> None:
+    module = _control_script()
+    database = ScriptDatabase(BrokenTableConnection("ingestion_gap_incidents"))
+    monkeypatch.setattr(module, "Database", lambda *args, **kwargs: database)
+    monkeypatch.setattr(module, "DurableIngestionStore", lambda db: CountingStore(db.connection))
+    code, report = asyncio.run(module.run("status", "BTCUSDT", 30.0, True))
+    assert code == 3 and report["status"] == "ERROR"
