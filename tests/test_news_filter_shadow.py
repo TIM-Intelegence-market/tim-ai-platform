@@ -199,3 +199,17 @@ def test_held_lock_skips_the_minute_instead_of_hanging(tmp_path, monkeypatch) ->
         assert nf.update(out, candles(700, T0), now=T0, headline_log=log, calendar=[]) is None
     assert not out.exists()
     assert nf.update(out, candles(700, T0), now=T0, headline_log=log, calendar=[]) is not None
+
+
+def test_inner_timeout_is_not_swallowed(tmp_path, monkeypatch) -> None:
+    import pytest
+
+    log = tmp_path / "headlines.jsonl"
+    write_log(log, [])
+
+    def boom(*_args):
+        raise TimeoutError("socket")
+
+    monkeypatch.setattr(nf, "market_stage", boom)
+    with pytest.raises(TimeoutError):
+        nf.update(tmp_path / "s.jsonl", candles(700, T0), now=T0, headline_log=log, calendar=[])

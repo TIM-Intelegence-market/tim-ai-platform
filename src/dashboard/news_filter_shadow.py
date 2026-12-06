@@ -241,11 +241,15 @@ def _remember(path: Path, seen: Mapping[str, dict[str, Any]], last: dict[str, An
 _UPDATE_LOCK = threading.Lock()
 
 
+class _Busy(Exception):
+    """Sperre nach ``LOCK_WAIT`` noch belegt (nur dieser Fall lässt die Minute aus)."""
+
+
 @contextmanager
 def _exclusive(path: Path):
     """Ein Schreiber zur Zeit: Thread-Sperre im Prozess plus Dateisperre (``<datei>.lock``) zwischen Prozessen."""
     if not _UPDATE_LOCK.acquire(timeout=LOCK_WAIT.total_seconds()):
-        raise TimeoutError("news filter shadow busy")
+        raise _Busy("news filter shadow busy")
     try:
         lock = Path(path).with_name(Path(path).name + ".lock")
         lock.parent.mkdir(parents=True, exist_ok=True)
@@ -257,7 +261,7 @@ def _exclusive(path: Path):
                     break
                 except BlockingIOError:
                     if time.monotonic() >= deadline:
-                        raise TimeoutError("news filter shadow locked") from None
+                        raise _Busy("news filter shadow locked") from None
                     time.sleep(0.05)
             try:
                 yield
@@ -278,7 +282,7 @@ def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], now: d
     try:
         with _exclusive(path):
             return _update(path, series, now, headline_log, calendar)
-    except TimeoutError:
+    except _Busy:
         return None
 
 
