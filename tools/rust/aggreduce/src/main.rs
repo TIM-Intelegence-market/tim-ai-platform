@@ -75,7 +75,7 @@ fn quantity_to_sats(s: &str) -> Option<Result<i64, &'static str>> {
         frac.push('0');
     }
     let fv: i64 = frac.parse().ok()?;
-    let sats = ipv * 100_000_000 + fv;
+    let sats = ipv.checked_mul(100_000_000)?.checked_add(fv)?;
     if neg && sats != 0 {
         return Some(Err("negative quantity"));
     }
@@ -185,11 +185,12 @@ fn main() {
             _ => fail("unknown is_buyer_maker flag"),
         };
         trade_count[m] += 1;
+        // Python ints never overflow: on i64 overflow hand the day to the reference (exit 2)
         if maker {
-            sell_sats[m] += sats;
+            sell_sats[m] = sell_sats[m].checked_add(sats).unwrap_or_else(|| fail("sum beyond i64; use the reference"));
         } else {
             buy_count[m] += 1;
-            buy_sats[m] += sats;
+            buy_sats[m] = buy_sats[m].checked_add(sats).unwrap_or_else(|| fail("sum beyond i64; use the reference"));
         }
         if sats > largest[m] {
             largest[m] = sats;

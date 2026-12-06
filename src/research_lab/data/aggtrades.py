@@ -235,13 +235,19 @@ def rust_binary() -> Path | None:
 
 
 def reduce_day_rust(archive: bytes, day: date) -> tuple[list[MinuteAggregate], list[MinutePrices | None], int]:
+    """Same result as ``reduce_day``; see ``reduce_day_rust_traced``."""
+    return reduce_day_rust_traced(archive, day)[0]
+
+
+def reduce_day_rust_traced(archive: bytes, day: date) -> tuple[tuple[list[MinuteAggregate], list[MinutePrices | None], int], str]:
     """Same result as ``reduce_day`` from the Rust reducer, without numpy or pandas.
 
     Exact integer and decimal arithmetic (no float rounding), price strings are
     passed through unchanged. Whatever the Rust side refuses or does not
     understand exactly (exit code 2) is handed to the Python reference, which
     then returns the result or raises its own error, so callers see the same
-    behavior either way.
+    behavior either way. The second value names who computed it: "rust" or
+    "reference" (after such a hand-over).
     """
     binary = rust_binary()
     if binary is None:
@@ -249,7 +255,7 @@ def reduce_day_rust(archive: bytes, day: date) -> tuple[list[MinuteAggregate], l
     start = day_start_ms(day)
     done = subprocess.run([str(binary), str(start)], input=archive, capture_output=True, check=False)
     if done.returncode == 2:
-        return reduce_day(archive, day)
+        return reduce_day(archive, day), "reference"
     if done.returncode != 0:
         raise RuntimeError(f"Rust reducer failed with exit code {done.returncode}: {done.stderr.decode('utf-8', 'replace')[:200]}")
     rows = -1
@@ -269,7 +275,7 @@ def reduce_day_rust(archive: bytes, day: date) -> tuple[list[MinuteAggregate], l
             raise RuntimeError(f"unexpected Rust reducer line {line[:40]!r}")
     if rows < 0 or len(aggregates) != MINUTES_PER_DAY:
         raise RuntimeError("Rust reducer output incomplete")
-    return aggregates, prices, rows
+    return (aggregates, prices, rows), "rust"
 
 
 def _sha256(path: Path) -> str:
@@ -329,12 +335,11 @@ class AggTradeDayStore:
         use_fast = (rust_binary() is not None or fast_available()) if fast is None else fast
         use_rust = use_fast and rust_binary() is not None
         if use_rust:
-            reducer, reduction = reduce_day_rust, "rust"
+            (aggregates, prices, rows), reduction = reduce_day_rust_traced(payload, day)
         elif use_fast:
-            reducer, reduction = reduce_day_fast, "fast"
+            (aggregates, prices, rows), reduction = reduce_day_fast(payload, day), "fast"
         else:
-            reducer, reduction = reduce_day, "reference"
-        aggregates, prices, rows = reducer(payload, day)
+            (aggregates, prices, rows), reduction = reduce_day(payload, day), "reference"
         if verify:
             reference = reduce_day(payload, day) if use_fast else reduce_day_fast(payload, day)
             if reference != (aggregates, prices, rows):

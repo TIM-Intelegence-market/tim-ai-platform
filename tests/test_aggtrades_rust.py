@@ -7,7 +7,7 @@ from __future__ import annotations
 import pytest
 
 from src.research_lab.data import aggtrades
-from src.research_lab.data.aggtrades import AggTradeDayStore, reduce_day, reduce_day_rust, rust_binary
+from src.research_lab.data.aggtrades import AggTradeDayStore, reduce_day, reduce_day_rust, reduce_day_rust_traced, rust_binary
 from tests.test_research_lab_s2 import DAY, FakeArchive, csv_text, synthetic_day, zipped
 
 pytestmark = pytest.mark.skipif(rust_binary() is None, reason="Rust reducer not built")
@@ -47,6 +47,9 @@ def test_rust_edge_cases_match_reference() -> None:
     [_row(2, "7000", "1", 1), _row(1, "7000", "1", 2)],  # ids out of order in one minute
     [_row(1, "7000", "1", 86_400)],  # next day
     [_row(1, "7e3", "1e-1", 1)],  # exponent notation: Rust hands it to the reference
+    [_row(i, "7000", "9999999999", 1, "False") for i in range(1, 21)],  # buy sum beyond i64 (Codex P24)
+    [_row(i, "7000", "9999999999", 1, "True") for i in range(1, 21)],  # sell sum beyond i64
+    [_row(1, "7000", "99999999999", 1)],  # quantity alone beyond what Rust handles exactly
 ])
 def test_rust_raises_or_returns_like_reference(rows: list[list[str]]) -> None:
     payload = _day(rows)
@@ -70,3 +73,15 @@ def test_store_prefers_rust_and_verify_compares_with_reference(tmp_path) -> None
 def test_empty_override_switches_rust_off(monkeypatch) -> None:
     monkeypatch.setenv(aggtrades.RUST_ENV, "")
     assert rust_binary() is None
+
+
+def test_hand_over_is_reported_as_reference(tmp_path) -> None:
+    rows = [_row(i, "7000", "9999999999", 1, "False") for i in range(1, 21)]
+    (result, who) = reduce_day_rust_traced(_day(rows), DAY.date())
+    assert who == "reference" and result == reduce_day(_day(rows), DAY.date())
+    fake = FakeArchive()
+    fake.add(DAY.date(), rows)
+    entry = AggTradeDayStore(tmp_path, fake).fetch(DAY.date())
+    assert entry["reduction"] == "reference"
+    (_, who) = reduce_day_rust_traced(_day([_row(1, "7000", "1", 1)]), DAY.date())
+    assert who == "rust"
