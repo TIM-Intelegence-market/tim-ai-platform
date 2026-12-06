@@ -121,7 +121,7 @@ def test_lean_status_runs_only_the_processing_count() -> None:
     assert "WHERE status='PROCESSING'" in query and args == ()
     assert report["counts_skipped"] is True
     assert report["outbox_by_status"] is None and report["metrics"] is None
-    assert report["processing"] == 0 and report["deferred_count_capped"] is False
+    assert report["processing"] == 0 and report["deferred_count_capped"] is None
     assert report["mode"] == "OBSERVE" and report["trading_actions"] == 0
 
 
@@ -141,3 +141,17 @@ def test_lean_checkpoint_stays_lean() -> None:
     assert store.metrics_calls == 0
     assert all("GROUP BY" not in query and "DEFERRED" not in query for query, _ in connection.calls)
     assert report["counts_skipped"] is True and report["checkpoint_safe"] is False
+
+
+class BusyConnection(FakeConnection):
+    async def fetchrow(self, query: str, *args):
+        self.calls.append((query, args))
+        return {"count": 3, "first_lease_expiry": None}
+
+
+def test_lean_checkpoint_reports_unsafe_when_leases_do_not_drain() -> None:
+    connection = BusyConnection()
+    report = asyncio.run(IngestionControl(CountingStore(connection), "BTCUSDT").checkpoint(0.0, lean=True))
+    assert report["processing"] == 3
+    assert report["checkpoint_safe"] is False
+    assert "did not drain" in report["checkpoint_reason"]

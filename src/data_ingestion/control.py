@@ -90,7 +90,7 @@ class IngestionControl:
             "cursor_valid": cursor_valid,
             "cursor": cursor_payload,
             "outbox_by_status": None if lean else outbox_by_status,
-            "deferred_count_capped": deferred_capped,
+            "deferred_count_capped": None if lean else deferred_capped,
             "counts_skipped": lean,
             "processing": int(processing["count"] or 0),
             "first_lease_expiry": (
