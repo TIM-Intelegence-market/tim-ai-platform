@@ -23,11 +23,13 @@ Papier-Trades) den letzten Zustand davor. Liest Journale und Logs, schreibt nur 
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import re
 import statistics
 import threading
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -234,9 +236,36 @@ def _remember(path: Path, seen: Mapping[str, dict[str, Any]], last: dict[str, An
 # --- Lauf ----------------------------------------------------------------------------------------------------------
 
 
+_UPDATE_LOCK = threading.Lock()
+
+
+@contextmanager
+def _exclusive(path: Path):
+    """Ein Schreiber zur Zeit: Thread-Sperre im Prozess plus Dateisperre (``<datei>.lock``) zwischen Prozessen."""
+    with _UPDATE_LOCK:
+        lock = Path(path).with_name(Path(path).name + ".lock")
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        with lock.open("a") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+
 def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], now: datetime | None = None,
            headline_log: Path | None = None, calendar: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any] | None:
-    """Einmal pro Minute: neue Meldungen mit ``seen_at`` notieren, Zustand bei Änderung oder stündlich anhängen."""
+    """Einmal pro Minute: neue Meldungen mit ``seen_at`` notieren, Zustand bei Änderung oder stündlich anhängen.
+
+    Lesen, Abgleichen und Anhängen laufen unter einer Sperre, damit zwei gleichzeitige Aufrufe keine Meldung doppelt
+    schreiben (Codex P26, dritte Runde).
+    """
+    with _exclusive(path):
+        return _update(path, series, now, headline_log, calendar)
+
+
+def _update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], now: datetime | None,
+            headline_log: Path | None, calendar: Sequence[Mapping[str, Any]] | None) -> dict[str, Any] | None:
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     seen, last, before = _memory(path)
     new = []

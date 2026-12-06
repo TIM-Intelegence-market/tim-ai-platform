@@ -173,3 +173,16 @@ def test_file_is_not_reread_while_unchanged(tmp_path, monkeypatch) -> None:
     out.write_text(out.read_text() + "\n")  # fremde Änderung: neu lesen
     nf.update(out, candles(700, T0), now=T0 + timedelta(minutes=6), headline_log=log, calendar=[])
     assert calls == [out]
+
+
+def test_parallel_updates_write_each_headline_once(tmp_path) -> None:
+    """Codex P26 dritte Runde: gleichzeitige Aufrufe schreiben dieselbe Meldung nicht doppelt (Sperre)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    log, out = tmp_path / "headlines.jsonl", tmp_path / "shadow.jsonl"
+    write_log(log, [headline("synthetic hack", T0 - timedelta(minutes=2), hid="same")])
+    nf._MEMORY.clear()
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(lambda _: nf.update(out, {}, now=T0, headline_log=log, calendar=[]), range(16)))
+    assert len([r for r in nf.load(out) if r.get("id") == "same"]) == 1
+    assert len([r for r in nf.load(out) if r["kind"] == "state"]) == 1
