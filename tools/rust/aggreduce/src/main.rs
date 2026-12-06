@@ -149,6 +149,9 @@ fn main() {
         if line.is_empty() {
             continue; // csv yields [] for a blank line
         }
+        if !line.is_ascii() {
+            fail("non-ASCII line; Python's str.isdigit/strip rules differ, use the reference");
+        }
         if line.contains('"') || line.contains('\r') {
             fail("quoted or unusual CSV; use the reference");
         }

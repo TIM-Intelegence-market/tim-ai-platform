@@ -56,6 +56,7 @@ def test_rust_edge_cases_match_reference() -> None:
     [_row(i, "7000", "9999999999", 1, "False") for i in range(1, 21)],  # buy sum beyond i64 (Codex P24)
     [_row(i, "7000", "9999999999", 1, "True") for i in range(1, 21)],  # sell sum beyond i64
     [_row(1, "7000", "99999999999", 1)],  # quantity alone beyond what Rust handles exactly
+    [["\u0661"] + _row(1, "7000", "1", 1)[1:]],  # Unicode digit id (Codex P25, same rule as fpday)
 ])
 def test_rust_raises_or_returns_like_reference(rows: list[list[str]]) -> None:
     payload = _day(rows)

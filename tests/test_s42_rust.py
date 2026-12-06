@@ -83,6 +83,8 @@ def test_rust_edge_cases_match_python() -> None:
     [_row(1, "50000", "1", "12x")],  # broken time
     [_row(1, "nan", "1", _day_ms(DAY) + 1)],  # not a plain number
     ["1,50000,1"],  # short row
+    [_row(1, "50000", "1", _day_ms(DAY) + 1).replace("1,", "\u0661,", 1)],  # Unicode digit id (Codex P25)
+    [_row(1, "50000", "1", "12x").replace("1,", "\u0661,", 1)],  # Unicode id with broken time
 ])
 def test_rust_hands_over_and_python_decides(lines: list[str]) -> None:
     archive = _zip(lines)
