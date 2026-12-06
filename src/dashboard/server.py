@@ -155,6 +155,11 @@ class DashboardServer:
                     return self.respond(200, pwa_assets()[path][0], pwa_assets()[path][1])
                 if path in CHART_SCRIPTS:
                     return self.respond(200, CHART_SCRIPTS[path], "text/javascript; charset=utf-8")
+                if path == "/api/chart/depth":  # live order book beside the price scale (depth_profile.py)
+                    from src.dashboard.depth_profile import CACHE as DEPTH_CACHE
+
+                    view = DEPTH_CACHE.get(query.get("symbol", [None])[0], query.get("market", [None])[0])
+                    return self.respond(200, json.dumps(view, default=str).encode(), "application/json")
                 if path == "/api/chart/live":
                     from src.dashboard.chart_live import build_live_chart
                     from src.dashboard.market_context import chart_context

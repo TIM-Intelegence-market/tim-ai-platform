@@ -84,6 +84,12 @@ LAYOUTS: tuple[tuple[str, str, str, str, str, str, str], ...] = (
      "Bitcoin 30 Min: TIMs Erklärung als Kästen direkt im Chart, dazu Kauf und Verkauf je Kerze und Options-Linien. "
      "Die Kästen sieht nur, wer angemeldet ist.",
      "Understanding how TIM reads the chart.", "TIMs Lesart des Charts verstehen."),
+    ("tim:tape", "Tape & order book", "Tape & Orderbuch",
+     "Bitcoin 1 min, perp: plain candles, big market orders as bubbles, zones where several big orders hit one price "
+     "(count | buy share) and the live order book at the right edge (red sell orders above, green buy orders below).",
+     "Bitcoin 1 Min, Perp: schlichte Kerzen, große Market Orders als Blasen, Zonen, an denen mehrere große Orders denselben "
+     "Preis trafen (Anzahl | Käuferanteil), und das Orderbuch live am rechten Rand (rot Verkauf oben, grün Kauf unten).",
+     "Watching where big orders hit and where orders wait, minute by minute.", "Sehen, wo große Orders einschlagen und wo Aufträge warten, Minute für Minute."),
     ("tim:standard", "TIM standard", "TIM Standard",
      "Every standard layer at once.", "Alle Standard-Ebenen auf einmal.",
      "A large screen; too full on a phone.", "Großer Bildschirm; am Handy zu voll."),

@@ -105,6 +105,20 @@ LAYERS: dict[str, list[Mark]] = {
         (("dot", "rgba(38,200,140,0.55)", BUY, False), "Käufer-Bubble grün, Stärke als Farbverlauf: je größer gegenüber dem Schnitt, desto kräftiger", "Buy bubble green, strength as a gradient: the larger against the average, the stronger"),
         (("dot", "rgba(239,83,80,0.55)", SELL, False), "Verkäufer-Bubble rot; nur Medium (ab 3× Schnitt) und Large (ab 4,5×), Small aus", "Sell bubble red; only medium (3× average and up) and large (4.5×), small is off"),
     ],
+    "tape": [
+        (("box", "rgba(38,200,140,0.22)", BUY), "Großorder-Zone grün: mehrere große Market Orders am selben Preis, Käufer überwiegen (ab 60 %); Balken vom ersten bis zum letzten Treffer",
+         "Big order zone green: several large market orders at one price, buyers ahead (60 % and up); bar from the first to the last hit"),
+        (("box", "rgba(239,83,80,0.22)", SELL), "rot: Verkäufer überwiegen; gelb-braun: gemischt (beide Seiten)", "Red: sellers ahead; amber: mixed (both sides)"),
+        (("text", "#e8edf5", "5× | 62%"), "Zahl = Anzahl großer Orders | Käuferanteil am Volumen. Nur Anzeige, kein Signal", "Number = count of large orders | buy share of their volume. Display only, no signal"),
+    ],
+    "depth": [
+        (("box", "rgba(239,83,80,0.55)", "none"), "rote Balken über dem Preis: wartende Verkaufsaufträge (Limit-Orders) je Preisstufe, Binance live",
+         "Red bars above the price: resting sell orders (limit orders) per price step, Binance live"),
+        (("box", "rgba(38,200,140,0.55)", "none"), "grüne Balken darunter: wartende Kaufaufträge. Länge = Menge gegenüber der größten Stufe; die größte je Seite mit Zahl",
+         "Green bars below: resting buy orders. Length = size against the largest step; the largest per side with its number"),
+        (("text", "#e8edf5", "5 s"), "Neu alle 5 Sekunden, nur nahe am Preis (1000 Stufen je Seite). Aufträge können jederzeit zurückgezogen werden; kein Signal",
+         "Refreshed every 5 seconds, only near the price (1000 levels per side). Orders can be pulled at any time; no signal"),
+    ],
     "vp_range": [
         (("box", "rgba(76,141,255,0.42)", "none"), "Volume Profile der letzten 240 Kerzen rechts neben der letzten Kerze (130 Zeilen, Breite 40, Abstand 13), Value Area 70 % kräftiger", "Volume profile of the last 240 candles right of the last candle (130 rows, width 40, offset 13), value area 70 % stronger"),
         (("box", "rgba(245,197,66,0.75)", "none"), "POC gelb; HVN-Spitzen hell, LVN-Täler als gepunktete Linie", "POC yellow; HVN peaks bright, LVN troughs as a dotted line"),

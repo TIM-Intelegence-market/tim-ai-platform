@@ -971,6 +971,170 @@
   };
   candles.attachPrimitive(bubbles);
 
+  // Big order zones and the live order book (Uzi 06.12.2026, after an orderflow reel: "genau so ein Chart").
+  // Tape: large market orders that hit the same price row more than twice, as one bar from the first to the last hit,
+  // label "count× | buy share". Depth: the resting limit orders of the public Binance book beside the price scale,
+  // red sell orders above the price, green buy orders below, bar length = size against the largest row; refreshed
+  // every 5 s while the layer is on (/api/chart/depth, src/dashboard/depth_profile.py). Display only, no signal.
+  const TAPE = { rowShare: 0.0002, minHits: 3, max: 6, minWidth: 72, height: 12 };
+  const niceStep = raw => {
+    const power = Math.pow(10, Math.floor(Math.log10(raw)));
+    for (const nice of [1, 2, 5, 10]) if (nice * power >= raw) return nice * power;
+    return 10 * power;
+  };
+  const shortQty = q => q >= 1000 ? (q / 1000).toFixed(1) + 'K' : q >= 100 ? q.toFixed(0) : q >= 10 ? q.toFixed(1) : q.toFixed(2);
+  function tapeZones() {
+    const data = model && model.bubbles;
+    if (!data || !data.items || !data.items.length) return [];
+    const row = niceStep(Math.max(1e-9, data.items[data.items.length - 1].price * TAPE.rowShare));
+    const byRow = new Map();
+    for (const item of data.items) {
+      const key = Math.round(item.price / row);
+      const zone = byRow.get(key) || { hits: 0, qty: 0, buy: 0, sell: 0, sum: 0, first: item, last: item };
+      zone.hits += 1; zone.qty += item.quantity; zone.sum += item.price * item.quantity; if (item.side > 0) zone.buy += item.quantity; else if (item.side < 0) zone.sell += item.quantity;
+      if (item.time < zone.first.time) zone.first = item;
+      if (item.time > zone.last.time) zone.last = item;
+      byRow.set(key, zone);
+    }
+    return [...byRow.values()].filter(z => z.hits >= TAPE.minHits).sort((a, b) => b.qty - a.qty).slice(0, TAPE.max).map(z => ({ ...z, price: z.qty ? z.sum / z.qty : z.first.price }));
+  }
+  const tape = {
+    chart: null, series: null, requestUpdate: null, visible: false,
+    attached(param) { this.chart = param.chart; this.series = param.series; this.requestUpdate = param.requestUpdate; },
+    detached() { this.chart = null; this.series = null; },
+    updateAllViews() {},
+    autoscaleInfo() { return null; },
+    paneViews() { return [this.view]; },
+    view: {
+      zOrder() { return 'bottom'; },
+      renderer() {
+        return {
+          draw(target) {
+            if (!tape.visible || !tape.chart || !model || model.candles.length < 2) return;
+            const zones = tapeZones();
+            if (!zones.length) return;
+            target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
+              const scale = tape.chart.timeScale();
+              const range = scale.getVisibleLogicalRange();
+              if (!range) return;
+              const barWidth = mediaSize.width / Math.max(1, range.to - range.from);
+              const n = model.candles.length;
+              const seconds = Math.max(1, model.candles[n - 1].time - model.candles[n - 2].time);
+              const xOf = item => {
+                const center = scale.timeToCoordinate(local(item.bar));
+                return center === null ? null : center + ((item.time - item.bar) / seconds - 0.5) * barWidth;
+              };
+              ctx.font = '600 10px ui-sans-serif, system-ui, sans-serif';
+              ctx.textBaseline = 'middle';
+              for (const z of zones) {
+                // A thin bar at the volume-weighted price of the zone's orders, as on the reel.
+                const y = tape.series.priceToCoordinate(z.price);
+                let x2 = xOf(z.last), x1 = xOf(z.first);
+                if (y === null || x2 === null) continue;
+                x2 += barWidth / 2;
+                if (x1 === null || x2 - x1 < TAPE.minWidth) x1 = x2 - TAPE.minWidth;
+                const h = TAPE.height, top = y - h / 2;
+                const share = z.buy + z.sell ? z.buy / (z.buy + z.sell) : 0.5;  // orders without a side count for neither
+                const rgb = share >= 0.6 ? '38,200,140' : share <= 0.4 ? '239,83,80' : '201,140,58';
+                ctx.fillStyle = `rgba(${rgb},0.28)`;
+                ctx.fillRect(x1, top, x2 - x1, h);
+                ctx.strokeStyle = `rgba(${rgb},0.55)`;
+                ctx.lineWidth = 1;
+                ctx.strokeRect(x1 + 0.5, top + 0.5, x2 - x1 - 1, h - 1);
+                const label = `${z.hits}× | ${Math.round(share * 100)}%`;
+                ctx.textAlign = 'right';
+                ctx.fillStyle = '#e8edf5';
+                ctx.fillText(label, x2 - 4, y);
+              }
+              ctx.textAlign = 'left';
+            });
+          },
+        };
+      },
+    },
+  };
+  candles.attachPrimitive(tape);
+
+  const DEPTH = { everyMs: 5000, maxShare: 0.22, maxPx: 200, symbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XMRUSDT', 'PAXGUSDT'] };
+  const depth = {
+    chart: null, series: null, requestUpdate: null, visible: false, book: null, timer: null, ticket: 0, busy: null, abort: null,
+    attached(param) { this.chart = param.chart; this.series = param.series; this.requestUpdate = param.requestUpdate; },
+    detached() { this.chart = null; this.series = null; },
+    updateAllViews() {},
+    autoscaleInfo() { return null; },
+    paneViews() { return [this.view]; },
+    async poll() {
+      clearTimeout(depth.timer);
+      if (!depth.visible || !running || !DEPTH.symbols.includes(symbol)) { depth.stop(); if (depth.requestUpdate) depth.requestUpdate(); return; }
+      const key = symbol + '|' + market;
+      if (depth.busy === key) return;  // the same book is already on its way; its answer schedules the next poll
+      if (depth.abort) depth.abort.abort();
+      const ticket = ++depth.ticket;
+      const abort = new AbortController();
+      depth.busy = key; depth.abort = abort;
+      try {
+        const response = await fetch(`/api/chart/depth?symbol=${encodeURIComponent(symbol)}&market=${encodeURIComponent(market)}`, { cache: 'no-store', signal: abort.signal });
+        if (response.ok) {
+          const book = await response.json();
+          if (ticket === depth.ticket && book && book.symbol === symbol) depth.book = book;
+        }
+      } catch (error) { /* aborted or offline: keep the last book; the next poll tries again */ }
+      if (ticket !== depth.ticket) return;  // a newer poll took over
+      depth.busy = null; depth.abort = null;
+      if (depth.requestUpdate) depth.requestUpdate();
+      if (ticket === depth.ticket && depth.visible && running) depth.timer = setTimeout(depth.poll, DEPTH.everyMs);
+    },
+    stop() {
+      clearTimeout(depth.timer);
+      depth.ticket += 1;  // an answer still on its way is ignored
+      if (depth.abort) depth.abort.abort();
+      depth.busy = null; depth.abort = null; depth.book = null;
+    },
+    view: {
+      zOrder() { return 'top'; },
+      renderer() {
+        return {
+          draw(target) {
+            const book = depth.book;
+            if (!depth.visible || !depth.series || !book || !book.max_qty || !book.step || book.symbol !== symbol) return;
+            target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
+              const maxW = Math.min(DEPTH.maxPx, mediaSize.width * DEPTH.maxShare);
+              const right = mediaSize.width;
+              const walls = new Set((book.walls || []).map(w => w.side + ':' + w.price));
+              ctx.font = '600 10px ui-sans-serif, system-ui, sans-serif';
+              ctx.textBaseline = 'middle';
+              ctx.textAlign = 'right';
+              const labels = [];  // y of the wall numbers already written: one that would touch another is left out
+              const side = (rows, ask) => {
+                for (const [price, qty] of rows) {
+                  // An ask row holds the orders between price - step and price, a bid row between price and price + step.
+                  const ya = depth.series.priceToCoordinate(ask ? price : price + book.step);
+                  const yb = depth.series.priceToCoordinate(ask ? price - book.step : price);
+                  if (ya === null || yb === null) continue;
+                  const top = Math.min(ya, yb), h = Math.max(1, Math.abs(yb - ya) - 0.5);
+                  if (top > mediaSize.height || top + h < 0) continue;
+                  const w = Math.max(1, maxW * qty / book.max_qty);
+                  const wall = walls.has((ask ? 'ask:' : 'bid:') + price);
+                  ctx.fillStyle = ask ? `rgba(239,83,80,${wall ? 0.9 : 0.55})` : `rgba(38,200,140,${wall ? 0.9 : 0.55})`;
+                  ctx.fillRect(right - w, top, w, h);
+                  if (wall && !labels.some(y => Math.abs(y - (top + h / 2)) < 12)) {
+                    labels.push(top + h / 2);
+                    ctx.fillStyle = '#e8edf5';
+                    ctx.fillText(shortQty(qty), right - w - 4, top + h / 2);
+                  }
+                }
+              };
+              side(book.asks || [], true);
+              side(book.bids || [], false);
+              ctx.textAlign = 'left';
+            });
+          },
+        };
+      },
+    },
+  };
+  candles.attachPrimitive(depth);
+
   // ExoCharts workspace from the PDF (Resources_PDF, 15.11.2026): the settings the trader shows, one place.
   // Source and limits: docs/dashboard/EXO_LAYOUT_ABGLEICH.md (what TIM can show with its own Binance/Bybit data).
   // vwap: weekly VWAP with shaded ±1σ/±2σ. bubbles: Leviathan thresholds, multiples of the average order.
@@ -1674,17 +1838,17 @@
         fpDelta: 'Footprint: delta bars', fpCells: 'Footprint: bid × ask', fpProfile: 'Footprint: profile', other: 'Other', footprint: 'Footprint', tpo: 'TPO', vp: 'Volume profile',
         standard: 'TIM standard (all default layers)', read: 'Read (few layers, start)', pro: 'Orderflow Pro (BTC 15m perp)', orderflow: 'Orderflow', profile: 'Profiles (VP, TPO)', levels: 'Levels',
         vwap: 'VWAP', structure: 'Structure', positioning: 'Positioning', macro: 'Macro', trades: "TIM's trades",
-        exo: 'Exo workspace: VWAP, bubbles, OI, CVD', exoVp: 'Exo profile: VP range, VPOC', exoTpo: 'Exo TPO: sessions and profiles', usdtd: 'USDT.D (dominance)', gammaZones: 'Gamma zones (BTC 30m): zones, reaction, no signal', ai: 'TIM AI overlay (BTC 30m): reading in boxes, no signal' }
+        exo: 'Exo workspace: VWAP, bubbles, OI, CVD', exoVp: 'Exo profile: VP range, VPOC', exoTpo: 'Exo TPO: sessions and profiles', usdtd: 'USDT.D (dominance)', gammaZones: 'Gamma zones (BTC 30m): zones, reaction, no signal', ai: 'TIM AI overlay (BTC 30m): reading in boxes, no signal', tape: 'Tape & order book (BTC 1m perp): big orders, live book' }
     : { label: 'Layout', tim: 'TIM-Layouts (immer mit Level und Struktur)', own: 'Eigene Layouts', changed: 'geändert, nicht gespeichert', save: 'Speichern unter…', rename: 'Umbenennen', remove: 'Löschen',
         ask: 'Name des Layouts:', taken: 'Dieser Name gehört zu einem TIM-Layout.', confirm: name => `Layout "${name}" löschen?`,
         fpDelta: 'Footprint: Delta-Balken', fpCells: 'Footprint: Bid × Ask', fpProfile: 'Footprint: Profil', other: 'Sonstiges', footprint: 'Footprint', tpo: 'TPO', vp: 'Volume Profile',
         standard: 'TIM Standard (alle Standard-Ebenen)', read: 'Lesen (wenige Ebenen, Start)', pro: 'Orderflow Pro (BTC 15m Perp)', orderflow: 'Orderflow', profile: 'Profile (VP, TPO)', levels: 'Level',
         vwap: 'VWAP', structure: 'Struktur', positioning: 'Positionierung', macro: 'Makro', trades: 'TIMs Trades',
-        exo: 'Exo-Workspace: VWAP, Bubbles, OI, CVD', exoVp: 'Exo-Profil: VP-Range, VPOC', exoTpo: 'Exo-TPO: Sessions und Profile', usdtd: 'USDT.D (Dominanz)', gammaZones: 'Gamma-Zonen (BTC 30m): Zonen, Reaktion, kein Signal', ai: 'TIM-KI-Deutung (BTC 30m): Erklärung in Kästen, kein Signal' };
+        exo: 'Exo-Workspace: VWAP, Bubbles, OI, CVD', exoVp: 'Exo-Profil: VP-Range, VPOC', exoTpo: 'Exo-TPO: Sessions und Profile', usdtd: 'USDT.D (Dominanz)', gammaZones: 'Gamma-Zonen (BTC 30m): Zonen, Reaktion, kein Signal', ai: 'TIM-KI-Deutung (BTC 30m): Erklärung in Kästen, kein Signal', tape: 'Tape & Orderbuch (BTC 1m Perp): Großorders, Orderbuch live' };
   // Every layer belongs to exactly one category (Uzi 09.11.2026: each layout a category); a category is a
   // layout of its own, and the ticks under "edit layout" are sorted the same way.
   const CATEGORIES = [
-    { name: L.orderflow, groups: ['fp', 'bubbles', 'bubbles_exo', 'absorb', 'vpoc', 'delta', 'cvd'] },
+    { name: L.orderflow, groups: ['fp', 'bubbles', 'bubbles_exo', 'absorb', 'tape', 'depth', 'vpoc', 'delta', 'cvd'] },
     { name: L.profile, groups: ['vp', 'vp_range', 'tpo', 'tpo_month', 'naked', 'running'] },
     { name: L.levels, groups: ['day', 'week', 'month', 'quarter', 'year', 'session', 'ib'] },
     { name: L.vwap, groups: ['vwap', 'vwap_bands'] },
@@ -1725,6 +1889,10 @@
     // TIM AI overlay (Uzi 23.11.2026, after his annotated BTC 30m footprint): TIM's reading as boxes with lines on the
     // footprint, plus the levels it talks about. Only a logged-in visitor gets the reading; it explains, it never signals.
     { id: 'tim:ai', name: L.ai, symbol: 'BTCUSDT', tf: '30m', fp: 'delta', clean: true, groups: [EN ? 'reading' : 'reading_de', 'fp', 'gamma', 'delta'] },
+    // Tape and order book (Uzi 06.12.2026, an orderflow reel: "genau so ein Chart"): plain candles, big order bubbles,
+    // big order zones with count and buy share, the live order book at the right edge and TIM's short plans (entry,
+    // stop, target, logged-in only). BTC perp 1m, the shortest view Binance offers. Display, no signal.
+    { id: 'tim:tape', name: L.tape, symbol: 'BTCUSDT', tf: '1m', market: 'perp', clean: true, groups: ['bubbles', 'tape', 'depth', 'plans_short'] },
     { id: 'tim:standard', name: L.standard, groups: null },
   ];
   function ownLayouts() {
@@ -1977,6 +2145,7 @@
     const count = model.candles.length;
     let to = count + 8;
     if (shownGroups().has('vp_range')) to = count + EXO.vp.offset + EXO.vp.width + 3;  // room for the profile right of the last candle
+    if (shownGroups().has('depth')) to = Math.max(to, count + Math.round(width * 0.25));  // room for the order book at the right edge
     const ev = shownGroups().has('macro') && (model.macro_ahead || [])[0];
     const step = model.interval_seconds, last = count ? model.candles[count - 1] : null;
     if (ev && step && last) {
@@ -2001,7 +2170,13 @@
     vpr.visible = rangeOn;
     if (openRange) chart.timeScale().setVisibleLogicalRange(viewRange(168));
     vpoc.visible = groups.has('vpoc');
-    for (const layer of [bubbles, vwapFill, zoneFill, vpr, vpoc]) if (layer.requestUpdate) layer.requestUpdate();
+    tape.visible = groups.has('tape');
+    const depthOn = groups.has('depth');
+    const openDepth = depthOn && !depth.visible && model && model.candles.length;  // newly switched on: room for the book right of the candles
+    depth.visible = depthOn;
+    if (openDepth) chart.timeScale().setVisibleLogicalRange(viewRange(168));
+    if (depthOn) depth.poll(); else depth.stop();
+    for (const layer of [bubbles, vwapFill, zoneFill, vpr, vpoc, tape, depth]) if (layer.requestUpdate) layer.requestUpdate();
   }
   function applyVisibility(groups) {
     planMarkers(groups);
@@ -2239,7 +2414,7 @@
   load();
   return {
     shown: () => running,
-    pause() { running = false; request += 1; clearTimeout(timer); },
+    pause() { running = false; request += 1; clearTimeout(timer); depth.stop(); },
     resume() { running = true; load(); },
   };
   }

@@ -42,6 +42,8 @@ GROUPS_EN = {
     "vp": "Volume Profile (day, real trades)", "fp": "Footprint (bid × ask)",
     "bubbles": "Volume bubbles (large market orders; perp: Binance + Bybit)",
     "bubbles_exo": "Market order bubbles, Exo style (medium ×3, large ×4.5)",
+    "tape": "Big order zones (several large market orders at one price: count | buy share)",
+    "depth": "Live order book at the right edge (limit orders: red sell, green buy)",
     "vp_range": "Volume profile range (240 candles, 130 rows, VA 70 %, nodes)",
     "vpoc": "VPOC per candle (delta side, 50 % threshold, trapped)",
     "plans_short": "TIM plans SHORT 15m", "plans_mid": "TIM plans MID 1h", "plans_long": "TIM plans LONG 1D",
