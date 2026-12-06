@@ -91,6 +91,9 @@ def profile(book: Mapping[str, Any], symbol: str, market: str, now: datetime | N
         out["note"] = "Orderbuch leer oder nicht lesbar."
         return out
     best_bid, best_ask = max(p for p, _ in bids), min(p for p, _ in asks)
+    if best_bid >= best_ask:  # crossed or locked book: a broken answer, nothing is drawn
+        out["note"] = "Orderbuch ungültig (bestes Kaufgebot nicht unter bestem Verkaufsangebot)."
+        return out
     mid = (best_bid + best_ask) / 2
     step = row_step(mid)
     rows: dict[str, dict[float, float]] = {"bids": {}, "asks": {}}
@@ -116,6 +119,7 @@ class DepthCache:
     def __init__(self, fetch: Fetch | None = None) -> None:
         self.fetch = fetch or fetch_depth
         self.lock = threading.Lock()
+        self.fetch_lock = threading.Lock()  # one exchange request at a time (single flight, shared failure pause)
         self.books: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
         self.failed_at: float | None = None
 
@@ -128,19 +132,25 @@ class DepthCache:
         if cached and time.monotonic() - cached[0] < TTL:
             return dict(cached[1])
         error = None
-        if self.failed_at is not None and time.monotonic() - self.failed_at < FAIL_PAUSE:
-            error = "Börse nicht erreichbar, neuer Versuch in Kürze."
-        else:
-            try:
-                view = profile(self.fetch(symbol, market), symbol, market)
-            except Exception as exc:  # noqa: BLE001 - network trouble must not break the page
-                self.failed_at = time.monotonic()
-                error = f"Orderbuch nicht erreichbar ({type(exc).__name__})."
+        with self.fetch_lock:
+            # Another visitor may have fetched while this one waited: use that book.
+            with self.lock:
+                cached = self.books.get(key)
+            if cached and time.monotonic() - cached[0] < TTL:
+                return dict(cached[1])
+            if self.failed_at is not None and time.monotonic() - self.failed_at < FAIL_PAUSE:
+                error = "Börse nicht erreichbar, neuer Versuch in Kürze."
             else:
-                self.failed_at = None
-                with self.lock:
-                    self.books[key] = (time.monotonic(), view)
-                return dict(view)
+                try:
+                    view = profile(self.fetch(symbol, market), symbol, market)
+                except Exception as exc:  # noqa: BLE001 - network trouble must not break the page
+                    self.failed_at = time.monotonic()
+                    error = f"Orderbuch nicht erreichbar ({type(exc).__name__})."
+                else:
+                    self.failed_at = None
+                    with self.lock:
+                        self.books[key] = (time.monotonic(), view)
+                    return dict(view)
         if cached:
             return {**cached[1], "note": f"{error} Zeige Stand von vor {int(time.monotonic() - cached[0])} s."}
         return {"symbol": symbol, "market": market, "as_of": None, "provenance": PROVENANCE, "step": None, "mid": None,

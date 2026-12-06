@@ -93,3 +93,55 @@ def test_chart_script_draws_tape_and_depth_layers():
     assert "fetch(`/api/chart/depth?symbol=" in script
     assert "tape.visible = groups.has('tape');" in script and "depth.visible = depthOn;" in script
     assert "id: 'tim:tape', name: L.tape, symbol: 'BTCUSDT', tf: '1m', market: 'perp', clean: true, groups: ['bubbles', 'tape', 'depth', 'plans_short']" in script
+
+
+def test_crossed_or_locked_book_is_not_drawn():
+    for bid, ask in ((101.0, 100.0), (100.0, 100.0)):
+        view = dp.profile(book([(bid, 1.0)], [(ask, 1.0)]), "BTCUSDT", "perp")
+        assert view["bids"] == [] and view["asks"] == [] and view["max_qty"] is None and "ungültig" in view["note"]
+
+
+def test_parallel_misses_fetch_once():
+    """Codex P27: twelve visitors at once on an empty cache must cost one exchange request, not twelve."""
+    import threading
+    import time as clock
+
+    calls = []
+
+    def slow(symbol, market):
+        calls.append(symbol)
+        clock.sleep(0.05)
+        return book([(100.0, 1.0)], [(100.2, 2.0)])
+
+    cache = dp.DepthCache(slow)
+    start = threading.Barrier(12)
+    results = []
+
+    def visit():
+        start.wait()
+        results.append(cache.get("BTCUSDT", "perp"))
+
+    threads = [threading.Thread(target=visit) for _ in range(12)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(calls) == 1 and len(results) == 12 and all(r["asks"] for r in results)
+
+
+def test_parallel_misses_after_a_failure_wait_for_the_pause():
+    import threading
+
+    calls = []
+
+    def broken(symbol, market):
+        calls.append(symbol)
+        raise OSError("down")
+
+    cache = dp.DepthCache(broken)
+    threads = [threading.Thread(target=cache.get, args=("BTCUSDT", "spot")) for _ in range(10)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(calls) == 1

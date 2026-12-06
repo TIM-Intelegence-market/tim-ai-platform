@@ -990,8 +990,8 @@
     const byRow = new Map();
     for (const item of data.items) {
       const key = Math.round(item.price / row);
-      const zone = byRow.get(key) || { hits: 0, qty: 0, buy: 0, sum: 0, first: item, last: item };
-      zone.hits += 1; zone.qty += item.quantity; zone.sum += item.price * item.quantity; if (item.side > 0) zone.buy += item.quantity;
+      const zone = byRow.get(key) || { hits: 0, qty: 0, buy: 0, sell: 0, sum: 0, first: item, last: item };
+      zone.hits += 1; zone.qty += item.quantity; zone.sum += item.price * item.quantity; if (item.side > 0) zone.buy += item.quantity; else if (item.side < 0) zone.sell += item.quantity;
       if (item.time < zone.first.time) zone.first = item;
       if (item.time > zone.last.time) zone.last = item;
       byRow.set(key, zone);
@@ -1034,7 +1034,7 @@
                 x2 += barWidth / 2;
                 if (x1 === null || x2 - x1 < TAPE.minWidth) x1 = x2 - TAPE.minWidth;
                 const h = TAPE.height, top = y - h / 2;
-                const share = z.qty ? z.buy / z.qty : 0.5;
+                const share = z.buy + z.sell ? z.buy / (z.buy + z.sell) : 0.5;  // orders without a side count for neither
                 const rgb = share >= 0.6 ? '38,200,140' : share <= 0.4 ? '239,83,80' : '201,140,58';
                 ctx.fillStyle = `rgba(${rgb},0.28)`;
                 ctx.fillRect(x1, top, x2 - x1, h);
@@ -1057,7 +1057,7 @@
 
   const DEPTH = { everyMs: 5000, maxShare: 0.22, maxPx: 200, symbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XMRUSDT', 'PAXGUSDT'] };
   const depth = {
-    chart: null, series: null, requestUpdate: null, visible: false, book: null, timer: null, ticket: 0,
+    chart: null, series: null, requestUpdate: null, visible: false, book: null, timer: null, ticket: 0, busy: null, abort: null,
     attached(param) { this.chart = param.chart; this.series = param.series; this.requestUpdate = param.requestUpdate; },
     detached() { this.chart = null; this.series = null; },
     updateAllViews() {},
@@ -1065,17 +1065,30 @@
     paneViews() { return [this.view]; },
     async poll() {
       clearTimeout(depth.timer);
-      if (!depth.visible || !running || !DEPTH.symbols.includes(symbol)) { depth.book = null; if (depth.requestUpdate) depth.requestUpdate(); return; }
+      if (!depth.visible || !running || !DEPTH.symbols.includes(symbol)) { depth.stop(); if (depth.requestUpdate) depth.requestUpdate(); return; }
+      const key = symbol + '|' + market;
+      if (depth.busy === key) return;  // the same book is already on its way; its answer schedules the next poll
+      if (depth.abort) depth.abort.abort();
       const ticket = ++depth.ticket;
+      const abort = new AbortController();
+      depth.busy = key; depth.abort = abort;
       try {
-        const response = await fetch(`/api/chart/depth?symbol=${encodeURIComponent(symbol)}&market=${encodeURIComponent(market)}`, { cache: 'no-store' });
+        const response = await fetch(`/api/chart/depth?symbol=${encodeURIComponent(symbol)}&market=${encodeURIComponent(market)}`, { cache: 'no-store', signal: abort.signal });
         if (response.ok) {
           const book = await response.json();
           if (ticket === depth.ticket && book && book.symbol === symbol) depth.book = book;
         }
-      } catch (error) { /* keep the last book; the next poll tries again */ }
+      } catch (error) { /* aborted or offline: keep the last book; the next poll tries again */ }
+      if (ticket !== depth.ticket) return;  // a newer poll took over
+      depth.busy = null; depth.abort = null;
       if (depth.requestUpdate) depth.requestUpdate();
       if (ticket === depth.ticket && depth.visible && running) depth.timer = setTimeout(depth.poll, DEPTH.everyMs);
+    },
+    stop() {
+      clearTimeout(depth.timer);
+      depth.ticket += 1;  // an answer still on its way is ignored
+      if (depth.abort) depth.abort.abort();
+      depth.busy = null; depth.abort = null; depth.book = null;
     },
     view: {
       zOrder() { return 'top'; },
@@ -2162,7 +2175,7 @@
     const openDepth = depthOn && !depth.visible && model && model.candles.length;  // newly switched on: room for the book right of the candles
     depth.visible = depthOn;
     if (openDepth) chart.timeScale().setVisibleLogicalRange(viewRange(168));
-    if (depthOn) depth.poll(); else { clearTimeout(depth.timer); depth.book = null; }
+    if (depthOn) depth.poll(); else depth.stop();
     for (const layer of [bubbles, vwapFill, zoneFill, vpr, vpoc, tape, depth]) if (layer.requestUpdate) layer.requestUpdate();
   }
   function applyVisibility(groups) {
@@ -2401,7 +2414,7 @@
   load();
   return {
     shown: () => running,
-    pause() { running = false; request += 1; clearTimeout(timer); },
+    pause() { running = false; request += 1; clearTimeout(timer); depth.stop(); },
     resume() { running = true; load(); },
   };
   }
