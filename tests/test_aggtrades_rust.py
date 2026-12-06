@@ -7,7 +7,13 @@ from __future__ import annotations
 import pytest
 
 from src.research_lab.data import aggtrades
-from src.research_lab.data.aggtrades import AggTradeDayStore, reduce_day, reduce_day_rust, reduce_day_rust_traced, rust_binary
+from src.research_lab.data.aggtrades import (
+    AggTradeDayStore,
+    reduce_day,
+    reduce_day_rust,
+    reduce_day_rust_traced,
+    rust_binary,
+)
 from tests.test_research_lab_s2 import DAY, FakeArchive, csv_text, synthetic_day, zipped
 
 pytestmark = pytest.mark.skipif(rust_binary() is None, reason="Rust reducer not built")
