@@ -16,7 +16,7 @@ from src.options_gamma import (
     compute_gex_profile,
     load_chain_snapshot,
 )
-from src.options_gamma.gex import _total_gex
+from src.options_gamma.gex import _total_gex, gex_at
 
 FIXTURE = Path(__file__).parent / "fixtures" / "options_gamma" / "btc_chain_sample.json"
 NOW = datetime(2026, 10, 21, 12, tzinfo=timezone.utc)
@@ -123,6 +123,73 @@ def test_rejects_naive_datetimes_and_bad_types():
     with pytest.raises(ValueError):
         load_chain_snapshot({"symbol": "X", "spot": 1, "as_of": NOW.isoformat(), "chain": [
             {"strike": 1, "expiry": NOW.isoformat(), "type": "future", "open_interest": 1, "implied_vol": 0.5}]})
+
+
+NON_FINITE = (math.nan, math.inf, -math.inf)
+QUOTE_FIELDS = {"strike": 100.0, "open_interest": 10.0, "implied_vol": 0.5, "multiplier": 1.0}
+
+
+@pytest.mark.parametrize("field", sorted(QUOTE_FIELDS))
+@pytest.mark.parametrize("bad", NON_FINITE)
+def test_option_quote_rejects_non_finite_numbers(field, bad):
+    """P21-1-06: NaN passes every `<= 0` check; NaN and +/-inf must be rejected like any invalid number."""
+    values = {**QUOTE_FIELDS, field: bad}
+    with pytest.raises(ValueError):
+        OptionQuote(values["strike"], NOW + timedelta(days=7), True, values["open_interest"], values["implied_vol"],
+                    values["multiplier"])
+
+
+@pytest.mark.parametrize("field", ["strike", "open_interest", "implied_vol", "multiplier"])
+@pytest.mark.parametrize("bad", ["nan", "inf", "-inf"])
+def test_chain_snapshot_rejects_non_finite_numbers(field, bad):
+    row = {"strike": 100, "expiry": (NOW + timedelta(days=7)).isoformat(), "type": "call", "open_interest": 10,
+           "implied_vol": 0.5}
+    data = {"symbol": "X", "spot": 100, "as_of": NOW.isoformat(), "chain": [row]}
+    if field == "multiplier":
+        data["multiplier"] = bad
+    else:
+        row[field] = bad
+    with pytest.raises(ValueError):
+        load_chain_snapshot(data)
+
+
+# P21-B6 critique: spot and rate are inputs of the same calculation; NaN/inf there gave net_gex = nan silently.
+_ONE_QUOTE = [OptionQuote(100.0, NOW + timedelta(days=7), True, 10.0, 0.5, 1.0)]
+
+
+@pytest.mark.parametrize("bad", NON_FINITE)
+def test_gex_profile_rejects_non_finite_spot_and_rate(bad):
+    with pytest.raises(ValueError):
+        compute_gex_profile("X", bad, NOW, _ONE_QUOTE)
+    with pytest.raises(ValueError):
+        compute_gex_profile("X", 100.0, NOW, _ONE_QUOTE, rate=bad)
+    with pytest.raises(ValueError):
+        gex_at(_ONE_QUOTE, bad, NOW)
+    with pytest.raises(ValueError):
+        gex_at(_ONE_QUOTE, 100.0, NOW, rate=bad)
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", "-inf"])
+def test_chain_snapshot_rejects_non_finite_spot(bad):
+    row = {"strike": 100, "expiry": (NOW + timedelta(days=7)).isoformat(), "type": "call", "open_interest": 10,
+           "implied_vol": 0.5}
+    with pytest.raises(ValueError):
+        load_chain_snapshot({"symbol": "X", "spot": bad, "as_of": NOW.isoformat(), "chain": [row]})
+
+
+def test_gex_profile_numbers_are_finite_for_valid_inputs():
+    profile = compute_gex_profile("X", 100.0, NOW, _ONE_QUOTE, rate=0.03)
+    assert math.isfinite(profile.net_gex) and math.isfinite(gex_at(_ONE_QUOTE, 100.0, NOW, rate=0.03))
+
+
+def test_option_quote_keeps_valid_limits():
+    """Zero open interest and tiny positive values stay allowed; zero or negative strike/vol/multiplier do not."""
+    expiry = NOW + timedelta(days=7)
+    assert OptionQuote(1e-9, expiry, False, 0.0, 1e-9, 1e-9).open_interest == 0.0
+    assert OptionQuote(1e12, expiry, True, 1e12, 10.0, 100.0).strike == 1e12
+    for strike, oi, vol, mult in ((0, 1, 0.5, 1), (100, -1, 0.5, 1), (100, 1, 0, 1), (100, 1, 0.5, 0)):
+        with pytest.raises(ValueError):
+            OptionQuote(strike, expiry, True, oi, vol, mult)
 
 
 def test_package_has_no_network_or_execution_imports():

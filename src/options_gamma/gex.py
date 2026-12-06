@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Sequence
@@ -35,6 +36,9 @@ class OptionQuote:
     def __post_init__(self) -> None:
         if self.expiry.tzinfo is None:
             raise ValueError("expiry must be timezone-aware")
+        # NaN passes every comparison below; NaN and +/-inf must never reach gamma, GEX or flip (P21-1-06).
+        if not all(math.isfinite(value) for value in (self.strike, self.open_interest, self.implied_vol, self.multiplier)):
+            raise ValueError("strike, open_interest, implied_vol and multiplier must be finite")
         if self.open_interest < 0:
             raise ValueError("open interest must not be negative")
         if self.strike <= 0 or self.implied_vol <= 0 or self.multiplier <= 0:
@@ -96,8 +100,18 @@ def _total_gex(live: Sequence[tuple[OptionQuote, float]], spot: float, rate: flo
     return sum(_quote_gex(q, spot, years, rate) for q, years in live)
 
 
+def _check_spot_rate(spot: float, rate: float) -> None:
+    """P21-1-06 (critique): NaN passes ``spot <= 0`` and rate was never checked; both feed every GEX number."""
+    if not math.isfinite(spot) or spot <= 0:
+        raise ValueError("spot must be a finite positive number")
+    if not math.isfinite(rate):
+        raise ValueError("rate must be a finite number")
+
+
 def gex_at(chain: Sequence[OptionQuote], price: float, as_of: datetime, rate: float = 0.0) -> float:
     """Total estimated GEX if the underlying traded at ``price``; expired quotes are left out."""
+    if not (math.isfinite(price) and math.isfinite(rate)):  # sign of price unchanged (grids may reach 0)
+        raise ValueError("price and rate must be finite numbers")
     live = [(q, _years(as_of, q.expiry)) for q in chain]
     return _total_gex([(q, years) for q, years in live if years > 0], price, rate)
 
@@ -129,8 +143,7 @@ def compute_gex_profile(
 ) -> GexProfile:
     if as_of.tzinfo is None:
         raise ValueError("as_of must be timezone-aware")
-    if spot <= 0:
-        raise ValueError("spot must be positive")
+    _check_spot_rate(spot, rate)
     live: list[tuple[OptionQuote, float]] = []
     skipped = 0
     for quote in chain:
@@ -179,4 +192,7 @@ def load_chain_snapshot(data: dict[str, Any]) -> tuple[str, float, datetime, lis
                 multiplier=multiplier,
             )
         )
-    return str(data["symbol"]), float(data["spot"]), datetime.fromisoformat(data["as_of"]), chain
+    spot = float(data["spot"])
+    if not math.isfinite(spot):
+        raise ValueError("spot must be a finite number")
+    return str(data["symbol"]), spot, datetime.fromisoformat(data["as_of"]), chain
