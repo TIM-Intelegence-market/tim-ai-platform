@@ -54,13 +54,13 @@ def fetch_depth(symbol: str, market: str) -> Mapping[str, Any]:
         raise ValueError("Unsupported symbol")
     perp = market == "perp" or symbol in PERP_ONLY
     query = urlencode({"symbol": symbol, "limit": LIMIT})
-    with urlopen((PERP_DEPTH if perp else SPOT_DEPTH) + query, timeout=8) as response:  # noqa: S310 - fixed https hosts
+    with urlopen((PERP_DEPTH if perp else SPOT_DEPTH) + query, timeout=8) as response:
         raw = response.read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
         raise ValueError("answer too large")
     book = json.loads(raw)
     if not isinstance(book, dict) or not isinstance(book.get("bids"), list) or not isinstance(book.get("asks"), list):
-        raise ValueError("Invalid depth response")
+        raise TypeError("Invalid depth response")
     return book
 
 
