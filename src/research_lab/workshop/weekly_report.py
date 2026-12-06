@@ -218,8 +218,11 @@ def render(report: Mapping[str, Any]) -> str:
         lines.append("")
         lines.append(f"Ergebnis je Regel-Baustein: nicht gelaufen ({regeln['fehler']}).")
     elif regeln:
-        from src.research_lab import regel_ergebnis
-        block = regel_ergebnis.render(regeln)
+        try:
+            from src.research_lab import regel_ergebnis
+            block = regel_ergebnis.render(regeln)
+        except Exception as exc:  # der Bericht darf an diesem Block nie scheitern
+            block = [f"Ergebnis je Regel-Baustein: nicht gelaufen ({type(exc).__name__})."]
         if block:
             lines.append("")
             lines.extend(block)

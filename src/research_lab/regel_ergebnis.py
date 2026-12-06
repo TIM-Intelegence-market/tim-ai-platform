@@ -27,7 +27,7 @@ MERKMALE: tuple[tuple[str, str, str], ...] = (
 
 
 def _zahl(wert: Any) -> bool:
-    return isinstance(wert, (int, float)) and not isinstance(wert, bool) and not math.isnan(wert)
+    return isinstance(wert, (int, float)) and not isinstance(wert, bool) and math.isfinite(wert)
 
 
 def _gruppe(werte: Sequence[float]) -> dict[str, Any]:
@@ -43,6 +43,7 @@ def tabelle(plaene: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     merkmale: dict[str, list[dict[str, Any]]] = {}
     ohne: dict[str, int] = {}
     kandidaten: list[tuple[float, str, str, dict[str, Any]]] = []
+    gezeigt = 0  # alle einzeln gezeigten Gruppen: so viele Vergleiche sieht der Leser
     for schluessel, _wort, feld in MERKMALE:
         gruppen: dict[str, list[float]] = {}
         fehlt = 0
@@ -60,6 +61,7 @@ def tabelle(plaene: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         merkmale[schluessel] = zeilen
         ohne[schluessel] = fehlt
         echte = [z for z in zeilen if not z.get("sammel")]
+        gezeigt += len(echte)
         if len(echte) >= 2:  # ein Vergleich braucht mindestens zwei Gruppen
             for z in echte:
                 if z["plaene"] >= HINWEIS_MIN_PLAENE:
@@ -69,7 +71,7 @@ def tabelle(plaene: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         mittel, schluessel, wert, zeile = min(kandidaten, key=lambda k: (k[0], k[1], k[2]))
         if mittel < 0:
             hinweis = {"merkmal": schluessel, "wert": wert, "plaene": zeile["plaene"], "mittel_r": mittel,
-                       "gruppen_verglichen": len(kandidaten)}
+                       "gruppen_verglichen": gezeigt}
     return {"plaene": len(geschlossen), "ohne_angabe": ohne, "merkmale": merkmale, "hinweis": hinweis,
             "min_plaene": MIN_PLAENE}
 
@@ -82,7 +84,8 @@ def render(ergebnis: Mapping[str, Any]) -> list[str]:
     if not ergebnis.get("plaene"):
         return []
     worte = {schluessel: wort for schluessel, wort, _feld in MERKMALE}
-    out = [f"Ergebnis je Regel-Baustein ({ergebnis['plaene']} Pläne, Gruppen überschneiden sich, nicht addieren):"]
+    out = [f"Ergebnis je Regel-Baustein ({ergebnis['plaene']} Pläne, Gruppen überschneiden sich, nicht addieren; "
+           "mehrere Journale handeln dieselben Momente, die Pläne sind also nicht unabhängig):"]
     for schluessel, zeilen in ergebnis["merkmale"].items():
         if not zeilen:
             continue
