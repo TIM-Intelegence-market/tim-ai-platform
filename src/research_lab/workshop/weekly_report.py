@@ -115,6 +115,15 @@ def _gedaechtnis(trades: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
         return {"fehler": f"{type(exc).__name__}: {exc}"[:120]}
 
 
+def _regeln(trades: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """R1: Ergebnis je Regel-Baustein. Nur zählen; ein Fehler hier darf den Wochenbericht nie stoppen."""
+    try:
+        from src.research_lab import regel_ergebnis
+        return regel_ergebnis.tabelle(trades)
+    except Exception as exc:  # sichtbar machen statt still verschwinden
+        return {"fehler": f"{type(exc).__name__}: {exc}"[:120]}
+
+
 def build(journals: Mapping[str, Mapping[str, Any]], learning: Mapping[str, Any], events: Sequence[Mapping[str, Any]],
           now: datetime, exit_shadow: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """The week in numbers. ``learning`` is the report of ``self_improve.step`` from the same round."""
@@ -147,7 +156,8 @@ def build(journals: Mapping[str, Mapping[str, Any]], learning: Mapping[str, Any]
             "trades": len(trades), "week_trades": sum(r["week_closed"] for r in rows),
             "week_net_r": round(sum(r["week_net_r"] for r in rows), 3), "filters": filters,
             "proposal": proposal(events), "changes_tim": False,
-            "exit_shadow": (exit_shadow or {}).get("summary"), "gedaechtnis": _gedaechtnis(trades)}
+            "exit_shadow": (exit_shadow or {}).get("summary"), "gedaechtnis": _gedaechtnis(trades),
+            "regeln": _regeln(trades)}
 
 
 def render(report: Mapping[str, Any]) -> str:
@@ -203,6 +213,16 @@ def render(report: Mapping[str, Any]) -> str:
             if block:
                 lines.append("")
                 lines.extend(block)
+    regeln = report.get("regeln")
+    if regeln and regeln.get("fehler"):
+        lines.append("")
+        lines.append(f"Ergebnis je Regel-Baustein: nicht gelaufen ({regeln['fehler']}).")
+    elif regeln:
+        from src.research_lab import regel_ergebnis
+        block = regel_ergebnis.render(regeln)
+        if block:
+            lines.append("")
+            lines.extend(block)
     lines.append("")
     lines.append("Nur Papier. TIM ändert nichts ohne dein Ja; Holdout 2025 bleibt gesperrt.")
     return "\n".join(lines) + "\n"
