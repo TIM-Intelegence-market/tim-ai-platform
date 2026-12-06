@@ -951,6 +951,15 @@ class TIMApplication:
             except Exception as error:  # noqa: BLE001 - an explanation must not stop the runtime
                 log.warning("move context update failed: %s", type(error).__name__)
             try:
+                # News-Filter im Schatten (Uzi 06.12.2026): notiert nur, ob der Filter bremsen würde, bremst nichts.
+                from src.dashboard.news_filter_shadow import DEFAULT_PATH as news_shadow_path, update as update_news_shadow
+
+                await asyncio.to_thread(update_news_shadow, news_shadow_path, series)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # noqa: BLE001 - a shadow must not stop the runtime
+                log.warning("news filter shadow update failed: %s", type(error).__name__)
+            try:
                 # Muster-Schatten (Uzi 14.11.2026): QM, OB and SFP tracked on paper, reads only.
                 from src.dashboard.pattern_shadow import DEFAULT_PATH as pattern_path, update as update_patterns
 
