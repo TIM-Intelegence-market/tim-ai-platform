@@ -521,7 +521,7 @@ class RuntimeControl:
         if command not in {"status", "bootstrap", "checkpoint"} or not self.ingestion_control.is_file():
             raise RuntimeControlError("durable ingestion control is unavailable")
         result = run(
-            [self.runtime_python, str(self.ingestion_control), command, "--timeout", str(timeout)],
+            [self.runtime_python, str(self.ingestion_control), command, "--timeout", str(timeout), "--lean"],
             timeout=timeout + 10,
             env=self.runtime_env,
         )
