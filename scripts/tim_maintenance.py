@@ -64,27 +64,90 @@ async def release_expired_leases() -> int:
         await database.close()
 
 
-async def close_verified_recent_gaps(*, maximum: int = 25, maximum_trade_ids: int = 10_000) -> dict[str, int]:
+async def close_verified_recent_gaps(*, maximum: int = 25, maximum_trade_ids: int = 10_000) -> dict[str, Any]:
     """Close only small current incidents whose raw range is already complete.
 
     This is a cheap verification pass, not a historical backfill.  It lets a
     previously persisted reconnect range become live-ready immediately while
     leaving old or large evidence gaps for governed offline work.
+
+    The extra row beyond ``maximum`` is fetched only to distinguish "all
+    eligible gaps handled" from "at least one more gap exists".  A successful
+    empty result is ``NO_OPEN_GAPS``, not an unexamined ``NOT_RUN``.
     """
     database = Database(settings.database_url, min_size=1, max_size=2)
     try:
         await database.connect()
         store = DurableIngestionStore(database)
+        # open_gaps itself caps at 1000; ask for one more than this run may handle.
         eligible = await store.open_gaps(
-            settings.symbol.upper(), limit=maximum, maximum_trade_ids=maximum_trade_ids,
+            settings.symbol.upper(), limit=min(maximum + 1, 1_000), maximum_trade_ids=maximum_trade_ids,
         )
+        candidates = eligible[:maximum]
         closed = 0
-        for gap in eligible:
+        for gap in candidates:
             if await store.resolve_gap(str(gap["gap_id"])):
                 closed += 1
-        return {"examined": len(eligible), "closed": closed, "maximum_trade_ids": maximum_trade_ids}
+        # Check without the size/ID filter after resolving candidates. A single
+        # remaining open gap is enough to prevent a false overall PASS.
+        remaining = await store.open_gaps(settings.symbol.upper(), limit=1)
+        if remaining:
+            verification_state = "INCOMPLETE"
+        elif not eligible:
+            verification_state = "NO_OPEN_GAPS"
+        elif len(eligible) > maximum:
+            verification_state = "INCOMPLETE"
+        elif len(eligible) >= 1_000 and maximum >= 1_000:
+            verification_state = "INCOMPLETE"
+        else:
+            verification_state = "VERIFIED"
+        return {
+            "examined": len(candidates),
+            "closed": closed,
+            "open_gap_count": len(eligible),
+            "maximum_gaps": maximum,
+            "maximum_trade_ids": maximum_trade_ids,
+            "verification_state": verification_state,
+        }
     finally:
         await database.close()
+
+
+def _verified_gap_status(gaps: Any) -> str:
+    """Status from one verification result; malformed or contradictory data is never PASS."""
+    if not isinstance(gaps, dict):
+        return "ATTENTION_REQUIRED"
+    state = gaps.get("verification_state")
+    examined, closed, open_gap_count = gaps.get("examined"), gaps.get("closed"), gaps.get("open_gap_count")
+    maximum_trade_ids = gaps.get("maximum_trade_ids")
+    integers = (examined, closed, open_gap_count, maximum_trade_ids)
+    if any(type(value) is not int for value in integers):
+        return "ATTENTION_REQUIRED"
+    if (
+        examined < 0
+        or closed < 0
+        or open_gap_count < 0
+        or closed > examined
+        or open_gap_count < examined
+        or maximum_trade_ids < 1
+    ):
+        return "ATTENTION_REQUIRED"
+    if state == "NOT_RUN":
+        return "NOT_RUN" if examined == closed == open_gap_count == 0 else "ATTENTION_REQUIRED"
+    if state == "NO_OPEN_GAPS":
+        return "PASS" if examined == closed == open_gap_count == 0 else "ATTENTION_REQUIRED"
+    if state == "VERIFIED":
+        return "PASS" if examined > 0 and closed == examined == open_gap_count else "ATTENTION_REQUIRED"
+    if state == "INCOMPLETE":
+        return "ATTENTION_REQUIRED"
+    return "ATTENTION_REQUIRED"
+
+
+def maintenance_status(report: dict[str, Any], *, log_failure: bool = False) -> str:
+    """Single decision point: only a complete, contradiction-free verification is PASS."""
+    if log_failure or "lease_recovery_error" in report or "gap_verification_error" in report:
+        return "ATTENTION_REQUIRED"
+    return _verified_gap_status(report.get("verified_current_gaps"))
 
 
 def write_report(report: dict[str, Any]) -> None:
@@ -141,8 +204,7 @@ async def run(
     except Exception as error:
         report["gap_verification_error"] = type(error).__name__
     if verified_gaps_only:
-        report["status"] = ("ATTENTION_REQUIRED" if "gap_verification_error" in report
-                            else "NOT_RUN" if report["verified_current_gaps"].get("examined") == 0 else "PASS")
+        report["status"] = maintenance_status(report)
         report["maintenance_scope"] = "VERIFIED_GAP_MARKERS_ONLY"
         write_report(report)
         return (0 if report["status"] == "PASS" else 2), report
@@ -151,12 +213,11 @@ async def run(
         [str(ROOT / ".venv/bin/python"), str(ROOT / "scripts/tim_log_maintenance.py"), "--max-bytes", str(max_bytes)], timeout=60
     )
     report["external_log_recovery"] = rotate_external_logs(max_bytes)
-    failed = report["cooperative_log_rotation"].get("returncode") not in {0, 2}
-    failed = failed or report["external_log_recovery"]["status"] in {"SAFE_STOP_FAILED", "RECOVERY_REQUIRES_ATTENTION"}
-    report["status"] = ("ATTENTION_REQUIRED" if failed
-                        else "NOT_RUN" if report.get("verified_current_gaps", {}).get("examined") == 0 else "PASS")
+    log_failure = report["cooperative_log_rotation"].get("returncode") not in {0, 2}
+    log_failure = log_failure or report["external_log_recovery"]["status"] in {"SAFE_STOP_FAILED", "RECOVERY_REQUIRES_ATTENTION"}
+    report["status"] = maintenance_status(report, log_failure=log_failure)
     write_report(report)
-    return (2 if failed else 0), report
+    return (0 if report["status"] == "PASS" else 2), report
 
 
 def main() -> int:
