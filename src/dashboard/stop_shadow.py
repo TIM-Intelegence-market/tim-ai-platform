@@ -31,6 +31,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -46,6 +47,8 @@ BAND = 0.9875  # two-sided; Bonferroni for 2 variants x 2 looks at 5 %
 DRAWS = 10_000
 SEED = 20261207
 MIN_DAYS = 10  # fewer UTC days of fills in the sample: no verdict from a bootstrap over days
+MAX_TRADES = 160  # journal trades followed at most: the state file and the work per run stay bounded
+_RUNNING = threading.Lock()  # one run at a time: a slow run is skipped by the next one, never doubled
 NEEDED = ("id", "direction", "entry", "stop", "targets", "filled_at")
 COPIED = ("direction", "entry", "fill_price", "targets", "instrument", "timeframe", "symbol", "invalidation_level",
           "invalidation_side", "max_hold_hours", "stop_rule", "created_at", "filled_at")
@@ -201,15 +204,50 @@ def summary(state: Mapping[str, Any]) -> dict[str, Any]:
             "data_gaps": sum(1 for lines in groups if any(line.get("data_gap") for line in lines.values())),
             "data_gaps_by_line": {name: sum(1 for lines in groups if lines[name].get("data_gap")) for name in FACTORS},
             "excluded": len(state.get("excluded") or []), "skipped": len(state.get("skipped") or []),
-            "ended": str(LOOKS[-1]) in (state.get("verdicts") or {}),
+            "ended": str(LOOKS[-1]) in (state.get("verdicts") or {}) or len(groups) >= MAX_TRADES,
             # Replay check: BASIS against the journal's own booking of the same trades.
             "basis_minus_journal_r": round(sum(float(line["net_r"]) - float(journal[line["base_id"]]["net_r"]) for line in checked), 3),
             "basis_checked": len(checked), "verdicts": state.get("verdicts") or {}}
 
 
+def _mark_gaps(state: dict[str, Any], cursors: Mapping[str, str], minutes: Sequence[Mapping[str, Any]]) -> None:
+    """Every minute a line was followed on in this run must be there: from its cursor before the run up to
+    its close (or the end of the data). ``plan_journal.evaluate`` only looks at the first minute and allows
+    one missing there; a hole anywhere marks the line, and the trade leaves the sample."""
+    step = timedelta(minutes=1)
+    for line in state["entries"]:
+        if line["id"] not in cursors or line.get("data_gap"):
+            continue
+        start = _time(cursors[line["id"]])
+        end = _time(line["closed_at"]) if line.get("status") == "CLOSED" else None
+        expected = start
+        for candle in minutes:
+            if candle["open_time"] < start or (end is not None and candle["open_time"] >= end):
+                continue
+            if candle["open_time"] != expected:
+                line["data_gap"] = f"1m-Kerzen fehlen zwischen {_iso(expected)} und {_iso(candle['open_time'])}"
+                break
+            expected += step
+        else:
+            if end is not None and expected < end:
+                line["data_gap"] = f"1m-Kerzen fehlen zwischen {_iso(expected)} und {_iso(end)}"
+
+
 def update(path: Path, journal_path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]],
            now: datetime | None = None) -> dict[str, Any]:
-    """One step: start the three lines of newly filled journal trades, follow every open line, save the view."""
+    """One step: start the three lines of newly filled journal trades, follow every open line, save the view.
+
+    Skipped (``{"busy": True}``, nothing read or written) while an earlier run is still going."""
+    if not _RUNNING.acquire(blocking=False):
+        return {"busy": True}
+    try:
+        return _update(path, journal_path, series, now)
+    finally:
+        _RUNNING.release()
+
+
+def _update(path: Path, journal_path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]],
+            now: datetime | None = None) -> dict[str, Any]:
     from src.dashboard.chart_model import analytical_series, clean_candles
     from src.dashboard.plan_journal import HORIZONS, evaluate, judge_trades, load_view
 
@@ -224,8 +262,9 @@ def update(path: Path, journal_path: Path, series: Mapping[str, Sequence[Mapping
     minutes = clean_candles(series.get("1m") or [], "1m")
     closes = clean_candles(series.get(timeframe) or [], timeframe)
     started = _time(state["started_at"])
-    ended = str(LOOKS[-1]) in state["verdicts"]  # after the follow-up the trial is over: no new trades
     known = {line["base_id"] for line in state["entries"]}
+    # After the follow-up the trial is over: no new trades. The same at MAX_TRADES, whatever the verdicts.
+    ended = str(LOOKS[-1]) in state["verdicts"] or len(known) >= MAX_TRADES
     for entry in journal.get("entries") or []:
         key = str(entry.get("id"))
         view = {"status": entry.get("status"), "exit_reason": entry.get("exit_reason"), "net_r": entry.get("net_r")}
@@ -234,7 +273,7 @@ def update(path: Path, journal_path: Path, series: Mapping[str, Sequence[Mapping
             if entry.get("excluded") and key not in state["excluded"]:
                 state["excluded"].append(key)
             continue
-        if ended or not entry.get("filled_at") or str(entry.get("timeframe") or timeframe) != timeframe:
+        if ended or len(known) >= MAX_TRADES or not entry.get("filled_at") or str(entry.get("timeframe") or timeframe) != timeframe:
             continue
         if key in state["excluded"] or key in state.setdefault("skipped", []):
             continue
@@ -251,6 +290,8 @@ def update(path: Path, journal_path: Path, series: Mapping[str, Sequence[Mapping
         else:
             state["entries"].extend(_start(entry, name, minutes) for name in FACTORS)
             state["journal"][key] = view
+            known.add(key)
+    cursors = {line["id"]: line["evaluated_through"] for line in state["entries"] if line.get("status") == "FILLED"}
     # Close by close: follow the minutes up to a 15m close, then judge at that close (safety net, break-even,
     # swing trail; no chart model). After an outage every missed close is judged in order, none is skipped.
     last = _time(state.get("last_close") or state["started_at"])
@@ -261,6 +302,7 @@ def update(path: Path, journal_path: Path, series: Mapping[str, Sequence[Mapping
         judge_trades(state, {}, closes[:index + 1])
         state["last_close"] = _iso(close["close_time"])
     evaluate(state, minutes, closes, now)
+    _mark_gaps(state, cursors, minutes)
     for trades in LOOKS:  # written once, never recomputed
         if str(trades) not in state["verdicts"]:
             result = verdict(state, trades)

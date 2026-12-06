@@ -224,3 +224,53 @@ def test_short_trade_mirrors_the_long_one(tmp_path) -> None:
     end = candles[-1]["close_time"]
     got = lines(shadow.update(out, journal, series_until(candles, end), now=end))
     assert got["STOP_ENG"]["exit_reason"] == "STOP" and got["BASIS"]["exit_reason"] == "TP3" and got["STOP_WEIT"]["exit_reason"] == "TP3"
+
+
+def test_a_missing_minute_in_the_middle_is_a_data_gap_only_while_the_line_lives(tmp_path) -> None:
+    candles = minutes_through(DIP_THEN_UP, per_leg=15)
+    journal, out = tmp_path / "short.json", tmp_path / "shadow.json"
+    write_journal(journal)
+    shadow.update(out, journal, series_until(candles, T0), now=T0)
+    write_journal(journal, entry())
+    end = candles[-1]["close_time"]
+    series = series_until(candles, end)
+    del series["1m"][40]  # after the tight stop was hit (minute 29), while the other two lines are open
+    state = shadow.update(out, journal, series, now=end)
+    got = lines(state)
+    assert "data_gap" not in got["STOP_ENG"] and got["BASIS"].get("data_gap") and got["STOP_WEIT"].get("data_gap")
+    assert state["summary"]["complete"] == 0 and state["summary"]["data_gaps"] == 1
+    assert state["summary"]["data_gaps_by_line"] == {"BASIS": 1, "STOP_ENG": 0, "STOP_WEIT": 1}
+
+
+def test_a_gap_between_two_runs_is_seen_too(tmp_path) -> None:
+    candles = minutes_through(DIP_THEN_UP, per_leg=15)
+    journal, out = tmp_path / "short.json", tmp_path / "shadow.json"
+    write_journal(journal)
+    shadow.update(out, journal, series_until(candles, T0), now=T0)
+    write_journal(journal, entry())
+    middle = candles[59]["close_time"]
+    shadow.update(out, journal, series_until(candles, middle), now=middle)
+    end = candles[-1]["close_time"]
+    series = series_until(candles, end)
+    series["1m"] = [c for index, c in enumerate(series["1m"]) if not 60 <= index < 62]  # two minutes lost in an outage
+    got = lines(shadow.update(out, journal, series, now=end))
+    assert got["BASIS"].get("data_gap") and got["STOP_WEIT"].get("data_gap") and "data_gap" not in got["STOP_ENG"]
+
+
+def test_no_new_trades_beyond_the_cap_and_no_overlapping_runs(tmp_path, monkeypatch) -> None:
+    candles = minutes_through(DIP_THEN_UP, per_leg=15)
+    journal, out = tmp_path / "short.json", tmp_path / "shadow.json"
+    write_journal(journal)
+    shadow.update(out, journal, series_until(candles, T0), now=T0)
+    monkeypatch.setattr(shadow, "MAX_TRADES", 2)
+    write_journal(journal, entry(id="a"), entry(id="b"), entry(id="c"))
+    end = candles[-1]["close_time"]
+    state = shadow.update(out, journal, series_until(candles, end), now=end)
+    assert {line["base_id"] for line in state["entries"]} == {"a", "b"} and state["summary"]["ended"]
+    before = out.read_text()
+    assert shadow._RUNNING.acquire(blocking=False)
+    try:
+        assert shadow.update(out, journal, series_until(candles, end), now=end) == {"busy": True}
+    finally:
+        shadow._RUNNING.release()
+    assert out.read_text() == before

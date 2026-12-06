@@ -876,9 +876,14 @@ class TIMApplication:
                 # Shadow of the SHORT (15m) journal: tighter and wider stop (Uzi 07.12.2026, R3), reads the journal only.
                 from src.dashboard.stop_shadow import DEFAULT_PATH as stop_shadow_path, update as update_stop_shadow
 
-                await asyncio.to_thread(update_stop_shadow, stop_shadow_path, self.dashboard_state.plan_journal_short_path, series)
+                # Time budget: the loop never waits longer. A run that is still going finishes in its thread and
+                # the next call is skipped meanwhile (stop_shadow.update returns busy), so runs never overlap.
+                await asyncio.wait_for(asyncio.to_thread(update_stop_shadow, stop_shadow_path,
+                                                         self.dashboard_state.plan_journal_short_path, series), timeout=20)
             except asyncio.CancelledError:
                 raise
+            except asyncio.TimeoutError:
+                log.warning("stop shadow update over its 20 s budget; the loop goes on")
             except Exception as error:  # noqa: BLE001 - a shadow must not stop the runtime
                 log.warning("stop shadow update failed: %s", type(error).__name__)
             try:
