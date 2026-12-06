@@ -352,3 +352,30 @@ def test_required_windows_per_signal_model():
     assert shadow.known_side(extra, "level")["status"] == "MISSING"
     with pytest.raises(KeyError):
         shadow.known_side(lage, "unbekanntes-modell")
+
+
+# P21-2-02: a level traded on one side only is the strongest imbalance, not "none".
+def _level_row(bid_qty: float, ask_qty: float, unknown_qty: float = 0.0) -> dict:
+    trades = []
+    if bid_qty:
+        trades.append((0.0, 100.0, bid_qty, ls.SELL))     # seller aggressive -> bid column
+    if ask_qty:
+        trades.append((1.0, 100.0, ask_qty, ls.BUY))      # buyer aggressive -> ask column
+    if unknown_qty:
+        trades.append((2.0, 100.0, unknown_qty, ls.UNKNOWN))
+    return ls._levels(trades, [{"name": "L", "price": 100.0}], 100.0, 0.5)[0]
+
+
+@pytest.mark.parametrize(("bid", "ask", "unknown", "expected"), [
+    (0.0, 2.0, 0.0, "Käufer"),     # only buyers hit the level
+    (2.0, 0.0, 0.0, "Verkäufer"),  # only sellers hit the level
+    (1.0, 3.0, 0.0, "Käufer"),     # both sides, ratio at the threshold
+    (3.0, 1.0, 0.0, "Verkäufer"),
+    (1.0, 2.0, 0.0, None),         # both sides, below the threshold
+    (0.0, 0.0, 0.0, None),         # nothing traded
+    (0.0, 0.0, 5.0, None),         # unknown side only: no side can be named
+])
+def test_one_sided_level_is_an_imbalance(bid, ask, unknown, expected):
+    row = _level_row(bid, ask, unknown)
+    assert (row["bid"], row["ask"]) == (bid, ask)
+    assert row["imbalance"] == expected
