@@ -516,4 +516,68 @@ def test_backup_passes_long_timeout_and_cleans_up_after_timeout(tmp_path: Path, 
     with pytest.raises(backup.BackupError, match="timed out"):
         backup.backup(tmp_path / "backups", 14, PARTS)
     assert seen == [backup.PG_DUMP_TIMEOUT_SECONDS]
+
+
+RECORDER_ROOTS = {"depth": "TIM-research/depth", "bitunix": "TIM-research/bitunix",
+                  "options_flow": "TIM-research/options-flow",
+                  "options_raw": "Library/Application Support/TIM/research-lab/options/raw"}
+
+
+def _recorder_roots(tmp_path: Path, monkeypatch) -> dict[str, Path]:
+    """Synthetic sources as ``own_data_sources`` builds them: a temporary home, one raw file per recorder root."""
+    home = tmp_path / "home"
+    monkeypatch.delenv("TIM_OPTIONS_DATA_DIR", raising=False)
+    monkeypatch.setenv("TIM_S12_DATA_DIR", str(tmp_path / "liq"))
+    every = backup.own_data_sources(root=tmp_path / "repo", home=home)
+    assert all(tmp_path in path.parents for path in every.values())   # nothing outside the temporary tree
+    sources = {name: every[name] for name in RECORDER_ROOTS}           # only the synthetic roots are archived
+    for name in RECORDER_ROOTS:
+        sources[name].mkdir(parents=True)
+        (sources[name] / f"{name}-2026-12-01.jsonl.gz").write_bytes(name.encode() * 10)
+    (sources["depth"] / "status.json.tmp").write_text("half")  # temporaries stay out, as for the other sources
+    return sources
+
+
+def test_own_data_sources_names_the_four_recorder_raw_roots(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("TIM_OPTIONS_DATA_DIR", raising=False)
+    monkeypatch.setenv("TIM_S12_DATA_DIR", str(tmp_path / "liq"))  # paths only; nothing is read here
+    home = tmp_path / "home"
+    sources = backup.own_data_sources(root=tmp_path, home=home)
+    assert {name: sources[name] for name in RECORDER_ROOTS} == {name: home / rel for name, rel in RECORDER_ROOTS.items()}
+    # the older sources keep their archive names; the new names do not collide with them
+    assert sources["perp_flow"] == tmp_path / "data/perp_flow" and sources["options"] == tmp_path / "data/options"
+    assert len(set(sources.values())) == len(sources)
+    monkeypatch.setenv("TIM_OPTIONS_DATA_DIR", str(tmp_path / "elsewhere"))
+    assert backup.own_data_sources(root=tmp_path, home=home)["options_raw"] == tmp_path / "elsewhere"
+
+
+def test_options_raw_root_follows_the_options_recorder_default(tmp_path: Path, monkeypatch) -> None:
+    from src.options_gamma import recorder
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("TIM_OPTIONS_DATA_DIR", raising=False)
+    assert backup.options_raw_root() == recorder.default_dir()
+    monkeypatch.setenv("TIM_OPTIONS_DATA_DIR", str(tmp_path / "custom"))
+    assert backup.options_raw_root() == recorder.default_dir() == tmp_path / "custom"
+
+
+def test_files_backup_archives_all_four_recorder_roots(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+
+    sources = _recorder_roots(tmp_path, monkeypatch)
+    result = backup.files_backup(tmp_path / "backups", sources)
+    assert result["status"] == "PASS"
+    assert set(result["sources"]) == set(RECORDER_ROOTS)
+    listing = subprocess.run(["tar", "-tzf", result["archive"]], check=True, capture_output=True, text=True).stdout.split()
+    assert sorted(listing) == sorted(f"{name}/{name}-2026-12-01.jsonl.gz" for name in RECORDER_ROOTS)
+    assert result["files"] == {name: 1 for name in RECORDER_ROOTS}
+    assert result["source_bytes"] == {name: len(name) * 10 for name in RECORDER_ROOTS}
+
+
+def test_files_backup_refuses_before_writing_when_the_disk_is_short(tmp_path: Path, monkeypatch) -> None:
+    sources = _recorder_roots(tmp_path, monkeypatch)
+    monkeypatch.setattr(backup, "free_bytes", lambda directory: 10)
+    with pytest.raises(backup.BackupError) as caught:
+        backup.files_backup(tmp_path / "backups", sources)
+    assert caught.value.evidence["space_free_bytes"] == 10 and caught.value.evidence["bytes"]["depth"] == 50
     assert list((tmp_path / "backups").iterdir()) == []

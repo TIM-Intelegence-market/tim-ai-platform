@@ -74,3 +74,31 @@ def test_unsafe_remote_dir_rejected(tmp_path, monkeypatch) -> None:
     fake = Fake()
     code = off.main(["files", "--dir", str(tmp_path), "--target", "u@h", "--remote-dir", "x; rm -rf /"], fake)
     assert code == 2 and fake.calls == []
+
+
+def test_files_upload_takes_the_archive_with_the_recorder_roots(tmp_path, monkeypatch) -> None:
+    """P21-1-01: offsite picks the newest ``tim_files_*`` archive, so the recorder raw roots travel with it."""
+    import tarfile
+
+    from scripts import tim_db_backup as backup
+
+    monkeypatch.setattr(off, "REPORT_PATH", tmp_path / "r.json")
+    monkeypatch.delenv("TIM_OPTIONS_DATA_DIR", raising=False)
+    monkeypatch.setenv("TIM_S12_DATA_DIR", str(tmp_path / "no-liquidations"))  # never the real liquidations root
+    roots = ("depth", "bitunix", "options_flow", "options_raw")
+    every = backup.own_data_sources(root=tmp_path / "repo", home=tmp_path / "home")
+    assert all(tmp_path in path.parents for path in every.values())   # nothing outside the temporary tree
+    sources = {name: every[name] for name in roots}                    # only the four synthetic roots are archived
+    for name in roots:
+        sources[name].mkdir(parents=True)
+        (sources[name] / "day.jsonl.gz").write_bytes(b"x")
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    make_backup(backups, "tim_files_20200101T000000Z.tar.gz", b"older")
+    archive = Path(backup.files_backup(backups, sources)["archive"])
+    with tarfile.open(archive) as tar:
+        assert {n.split("/")[0] for n in tar.getnames()} == {"depth", "bitunix", "options_flow", "options_raw"}
+    fake = Fake(hashlib.sha256(archive.read_bytes()).hexdigest())
+    assert off.main(["files", "--dir", str(backups), "--target", "u@h", "--remote-dir", "tim-backup"], fake) == 0
+    uploaded = [c for c in fake.calls if c[0] == "scp"]
+    assert uploaded and str(archive) in uploaded[0] and "20200101" not in " ".join(uploaded[0])
