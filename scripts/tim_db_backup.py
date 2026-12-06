@@ -526,15 +526,44 @@ def mirror(
     }
 
 
-def own_data_sources(root: Path = ROOT) -> dict[str, Path]:
-    """Archive name -> folder of TIM's own collected data. Missing folders are skipped."""
+def options_raw_root(home: Path | None = None) -> Path:
+    """Raw root of ``src.options_gamma.recorder`` (same rule as its ``default_dir``). Not imported from there: that
+    module pulls in the dashboard and its settings, which the files backup must not need."""
+    env = os.environ.get("TIM_OPTIONS_DATA_DIR")
+    return Path(env) if env else (home or Path.home()) / "Library/Application Support/TIM/research-lab/options/raw"
+
+
+def own_data_sources(root: Path = ROOT, home: Path | None = None) -> dict[str, Path]:
+    """Archive name -> folder of TIM's own collected data. Missing folders are skipped.
+
+    The recorder raw roots are the ones their run commands document (``--root ~/TIM-research/...``) and the options
+    recorder's default; a recorder started with another ``--root`` is not covered here (P21-1-01)."""
     from src.research_lab.liquidations.store import data_root
 
+    home = home or Path.home()
     return {
         "perp_flow": root / "data/perp_flow",
         "options": root / "data/options",
         "liquidations": data_root(),
+        "depth": home / "TIM-research/depth",
+        "bitunix": home / "TIM-research/bitunix",
+        "options_flow": home / "TIM-research/options-flow",
+        "options_raw": options_raw_root(home),
     }
+
+
+def tree_size(folder: Path) -> tuple[int, int]:
+    """Files and bytes ``_add_tree`` would take from ``folder`` (same skip rules)."""
+    files = size = 0
+    for path in folder.rglob("*"):
+        if path.name.endswith((".tmp", ".lock")) or path.is_symlink() or not path.is_file():
+            continue
+        try:
+            size += path.stat().st_size
+        except FileNotFoundError:
+            continue
+        files += 1
+    return files, size
 
 
 def files_archives(directory: Path) -> list[Path]:
@@ -579,6 +608,15 @@ def files_backup(
     included = {name: str(path) for name, path in sources.items() if path.is_dir()}
     if not included:
         raise BackupError("no own-data folder found", evidence={"sources": {k: str(v) for k, v in sources.items()}})
+    sizes = {name: tree_size(Path(path)) for name, path in included.items()}
+    raw_bytes = sum(size for _, size in sizes.values())
+    # The raw recorder trees are large and mostly gzip already: never start an archive that could fill the disk
+    # the database dumps and the recorders share; the report says why instead.
+    needed, free = int(raw_bytes * SPACE_FACTOR), free_bytes(directory)
+    if free < needed:
+        raise BackupError("not enough free space for the files archive",
+                          evidence={"space_needed_bytes": needed, "space_free_bytes": free,
+                                    "bytes": {name: size for name, (_, size) in sizes.items()}})
     target = directory / f"tim_files_{stamp(started)}.tar.gz"
     descriptor, temporary = tempfile.mkstemp(prefix=".tim_files.", dir=directory)
     os.close(descriptor)
@@ -623,6 +661,9 @@ def files_backup(
         "sha256": checksum,
         "sources": included,
         "files": counts,
+        "source_bytes": {name: size for name, (_, size) in sizes.items()},
+        "space_needed_bytes": needed,
+        "space_free_before_bytes": free,
         "pruned": pruned,
         "removed_temporaries": stale,
         "mirror": mirrored,
