@@ -95,3 +95,49 @@ def test_watchdog_queue_query_filters_in_where_clause() -> None:
     source = inspect.getsource(watchdog.IndependentWatchdog._database)
     assert "FILTER (WHERE status" not in source
     assert "FROM ingestion_outbox WHERE status IN ('PENDING','PROCESSING','RETRY','QUARANTINED')" in source
+
+
+class CountingStore(FakeStore):
+    def __init__(self, connection: FakeConnection) -> None:
+        super().__init__(connection)
+        self.metrics_calls = 0
+
+    async def metrics_snapshot(self, symbol: str):
+        self.metrics_calls += 1
+        return {}
+
+    async def release_expired_leases(self):
+        return 0
+
+
+def test_lean_status_runs_only_the_processing_count() -> None:
+    """Restart gate on an overloaded Mac (06.12.2026): no count may walk the DEFERRED-heavy index."""
+    connection = FakeConnection(deferred=4_300_000)
+    store = CountingStore(connection)
+    report = asyncio.run(IngestionControl(store, "BTCUSDT").status(lean=True))
+    assert store.metrics_calls == 0
+    assert len(connection.calls) == 1
+    query, args = connection.calls[0]
+    assert "WHERE status='PROCESSING'" in query and args == ()
+    assert report["counts_skipped"] is True
+    assert report["outbox_by_status"] is None and report["metrics"] is None
+    assert report["processing"] == 0 and report["deferred_count_capped"] is False
+    assert report["mode"] == "OBSERVE" and report["trading_actions"] == 0
+
+
+def test_full_status_still_reports_counts_and_marks_them_present() -> None:
+    connection = FakeConnection()
+    store = CountingStore(connection)
+    report = asyncio.run(IngestionControl(store, "BTCUSDT").status())
+    assert store.metrics_calls == 1
+    assert report["counts_skipped"] is False
+    assert report["outbox_by_status"] == {"PENDING": 2}
+
+
+def test_lean_checkpoint_stays_lean() -> None:
+    connection = FakeConnection()
+    store = CountingStore(connection)
+    report = asyncio.run(IngestionControl(store, "BTCUSDT").checkpoint(0.0, lean=True))
+    assert store.metrics_calls == 0
+    assert all("GROUP BY" not in query and "DEFERRED" not in query for query, _ in connection.calls)
+    assert report["counts_skipped"] is True and report["checkpoint_safe"] is False
