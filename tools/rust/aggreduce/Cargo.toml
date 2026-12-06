@@ -1,0 +1,14 @@
+[package]
+name = "aggreduce"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Rust reduction of one Binance aggTrades day to per-minute aggregates (same result as src/research_lab/data/aggtrades.reduce_day)"
+license = "Apache-2.0"
+
+[dependencies]
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
