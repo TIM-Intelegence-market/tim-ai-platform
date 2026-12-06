@@ -128,10 +128,35 @@ def test_stale_candles_are_unknown() -> None:
     assert nf.market_stage(candles(700, T0, spike=True), T0 + timedelta(minutes=19))["status"] == "ok"
 
 
-def test_state_at_rejects_61_minute_gap(tmp_path) -> None:
+def test_state_at_rejects_more_than_an_hour(tmp_path) -> None:
     rows = [{"schema": nf.SCHEMA, "kind": "state", "at": T0.isoformat(), "block": False}]
     assert nf.state_at(rows, T0 + timedelta(minutes=60)) is not None
+    assert nf.state_at(rows, T0 + timedelta(minutes=60, seconds=1)) is None
     assert nf.state_at(rows, T0 + timedelta(minutes=61)) is None
+
+
+def test_foreign_write_between_read_and_remember_is_not_cached(tmp_path, monkeypatch) -> None:
+    """Codex P26 Nachprüfung: schreibt jemand zwischen Lesen und Merken, wird die Datei beim nächsten Lauf neu gelesen."""
+    log, out = tmp_path / "headlines.jsonl", tmp_path / "shadow.jsonl"
+    write_log(log, [])
+    nf.update(out, candles(700, T0), now=T0, headline_log=log, calendar=[])
+    foreign = {"schema": nf.SCHEMA, "kind": "headline", "id": "fremd", "feed": "X", "title": "t",
+               "time": T0.isoformat(), "seen_at": T0.isoformat(), "keywords": []}
+    real_append = nf._append
+
+    def append_with_foreign(path, rows):
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(foreign) + "\n")
+        return real_append(path, rows)
+
+    monkeypatch.setattr(nf, "_append", append_with_foreign)
+    write_log(log, [headline("calm", T0, hid="neu")])
+    nf.update(out, candles(700, T0), now=T0 + timedelta(minutes=1), headline_log=log, calendar=[])
+    monkeypatch.setattr(nf, "_append", real_append)
+    write_log(log, [headline("calm", T0, hid="neu"), {**headline("t", T0, hid="fremd")}])
+    nf.update(out, candles(700, T0), now=T0 + timedelta(minutes=2), headline_log=log, calendar=[])
+    ids = [r["id"] for r in nf.load(out) if r["kind"] == "headline"]
+    assert sorted(ids) == ["fremd", "neu"]
 
 
 def test_file_is_not_reread_while_unchanged(tmp_path, monkeypatch) -> None:

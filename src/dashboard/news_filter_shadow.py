@@ -97,13 +97,15 @@ def load(path: Path = DEFAULT_PATH) -> list[dict[str, Any]]:
     return rows
 
 
-def _append(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
+def _append(path: Path, rows: Sequence[Mapping[str, Any]]) -> int:
+    """Hängt die Zeilen an und gibt die geschriebenen Bytes zurück."""
     if not rows:
-        return
+        return 0
+    data = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows).encode("utf-8")
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
-        for row in rows:
-            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    with path.open("ab") as handle:
+        handle.write(data)
+    return len(data)
 
 
 # --- Stufen --------------------------------------------------------------------------------------------------------
@@ -200,22 +202,29 @@ def _stat(path: Path) -> tuple[int, int] | None:
     return info.st_size, info.st_mtime_ns
 
 
-def _memory(path: Path) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None]:
+def _memory(path: Path) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None, int | None]:
     """Gesehene Meldungen (nur letzte ``HEADLINE_WINDOW`` zählen, Ids für 2 Tage) und letzter Zustand."""
     key = _stat(path)
     with _MEMORY_LOCK:
         cached = _MEMORY.get(Path(path))
         if cached and key is not None and cached[0] == key:
-            return dict(cached[1]), cached[2]
+            return dict(cached[1]), cached[2], key[0]
     rows = load(path)
+    after = _stat(path)
     seen = {r["id"]: r for r in rows if r.get("kind") == "headline" and isinstance(r.get("id"), str)}
     last = next((r for r in reversed(rows) if r.get("kind") == "state"), None)
-    return seen, last
+    if key != after:
+        return seen, last, None  # während des Lesens geändert: nicht merken
+    return seen, last, 0 if key is None else key[0]
 
 
-def _remember(path: Path, seen: Mapping[str, dict[str, Any]], last: dict[str, Any] | None, now: datetime) -> None:
+def _remember(path: Path, seen: Mapping[str, dict[str, Any]], last: dict[str, Any] | None, now: datetime,
+              before: int | None, written: int) -> None:
+    """Merkt den Stand nur, wenn die Datei genau um die eigenen Bytes gewachsen ist (sonst schrieb jemand dazwischen)."""
     key = _stat(path)
-    if key is None:
+    if key is None or before is None or not isinstance(written, int) or key[0] != before + written:
+        with _MEMORY_LOCK:
+            _MEMORY.pop(Path(path), None)  # nächster Lauf liest die Datei neu
         return
     keep = {k: v for k, v in seen.items() if (_when(v.get("seen_at")) or now) >= now - KEEP_IDS}
     with _MEMORY_LOCK:
@@ -229,7 +238,7 @@ def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], now: d
            headline_log: Path | None = None, calendar: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any] | None:
     """Einmal pro Minute: neue Meldungen mit ``seen_at`` notieren, Zustand bei Änderung oder stündlich anhängen."""
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    seen, last = _memory(path)
+    seen, last, before = _memory(path)
     new = []
     for item in outside_world.read_log(headline_log or outside_world.HEADLINE_LOG, days=1, now=now):
         if item["id"] in seen or _when(item["time"]) is None or _when(item["time"]) > now:
@@ -248,23 +257,24 @@ def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], now: d
     changed = last is None or key(last) != key(state)
     stale = last is None or (_when(last.get("at")) or now) + HEARTBEAT <= now
     written = new + ([state] if changed or stale else [])
-    _append(path, written)
-    _remember(path, seen, state if changed or stale else last, now)
+    size = _append(path, written)
+    _remember(path, seen, state if changed or stale else last, now, before, size)
     return state if changed or stale else None
 
 
-def state_at(rows: Sequence[Mapping[str, Any]], moment: datetime, slack: timedelta = timedelta(minutes=1)) -> dict[str, Any] | None:
+def state_at(rows: Sequence[Mapping[str, Any]], moment: datetime) -> dict[str, Any] | None:
     """Der Zustand, den der Schatten zum Zeitpunkt ``moment`` hatte (letzte Zustandszeile davor).
 
     Zustandszeilen gibt es nur bei Änderung oder stündlich, darum gilt eine Zeile bis zur nächsten. ``None``, wenn
-    der letzte Zustand eine Stunde plus ``slack`` (eine Laufrunde) oder älter ist (Lücke: nicht werten).
+    der letzte Zustand älter als eine Stunde ist (Lücke: nicht werten). Eine Füllung kurz nach der vollen Stunde,
+    bevor der stündliche Zustand geschrieben ist, zählt dadurch als ``no_shadow``: lieber auslassen als alt werten.
     """
     best = None
     for row in rows:
         at = _when(row.get("at")) if row.get("kind") == "state" else None
         if at is not None and at <= moment and (best is None or at >= _when(best["at"])):
             best = row
-    if best is None or moment - _when(best["at"]) >= HEARTBEAT + slack:
+    if best is None or moment - _when(best["at"]) > HEARTBEAT:
         return None
     return dict(best)
 
