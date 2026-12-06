@@ -26,6 +26,7 @@ from __future__ import annotations
 import json
 import re
 import statistics
+import threading
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -44,8 +45,10 @@ HEADLINE_DELAY = timedelta(minutes=2)
 MARKET_WINDOW = timedelta(minutes=60)
 MARKET_BASE = timedelta(days=7)
 MARKET_FACTOR = 3.0
-MARKET_MIN_BASE = 24  # mindestens so viele Vergleichsfenster, sonst "unbekannt"
+MARKET_MIN_BASE = 24  # mindestens so viele vollständige Vergleichsfenster, sonst "unbekannt"
+MARKET_STALE = timedelta(minutes=5)  # jüngste Kerze älter als ein Schritt plus das: Markt "unbekannt"
 HEARTBEAT = timedelta(hours=1)
+KEEP_IDS = timedelta(days=2)  # Ids im Speicher; das Log liefert nur Meldungen des letzten Tages
 KEYWORDS = ("hack", "hacked", "exploit", "drained", "stolen", "breach", "bankrupt", "insolven", "halt", "suspend",
             "freeze", "frozen", "outage", "delist", "lawsuit", "charged", "sec sues", "ban", "emergency", "collapse",
             "crash", "plunge", "liquidat", "depeg", "war", "missile", "attack", "default")
@@ -127,9 +130,10 @@ def headline_stage(seen: Mapping[str, Mapping[str, Any]], now: datetime) -> dict
     return {"hit": bool(found), "headlines": found}
 
 
-def _closed_candles(series: Mapping[str, Sequence[Mapping[str, Any]]], now: datetime) -> tuple[str | None, list[dict[str, Any]]]:
+def _closed_candles(series: Mapping[str, Sequence[Mapping[str, Any]]], now: datetime) -> tuple[str | None, dict[datetime, dict[str, float]]]:
+    """Geschlossene Kerzen (15m, sonst 30m) nach Schlusszeit, je Zeit genau eine (Duplikate füllen keine Lücke)."""
     for tf in ("15m", "30m"):
-        rows = []
+        rows: dict[datetime, dict[str, float]] = {}
         for c in series.get(tf) or []:
             close = _when(c.get("close_time"))
             try:
@@ -137,16 +141,17 @@ def _closed_candles(series: Mapping[str, Sequence[Mapping[str, Any]]], now: date
             except (KeyError, TypeError, ValueError):
                 continue
             if close is not None and close <= now:
-                rows.append({"close": close, "high": high, "low": low, "volume": volume})
+                rows[close.replace(second=0, microsecond=0)] = {"high": high, "low": low, "volume": volume}
         if rows:
-            rows.sort(key=lambda r: r["close"])
             return tf, rows
-    return None, []
+    return None, {}
 
 
-def _window(rows: Sequence[Mapping[str, Any]], end: datetime) -> tuple[float, float] | None:
-    inside = [r for r in rows if end - MARKET_WINDOW < r["close"] <= end]
-    if not inside:
+def _window(rows: Mapping[datetime, Mapping[str, float]], end: datetime, step: timedelta) -> tuple[float, float] | None:
+    """Spanne und Volumen eines 60-Minuten-Fensters, nur wenn jede Kerze des Zeitrasters da ist."""
+    count = round(MARKET_WINDOW / step)
+    inside = [rows.get(end - step * i) for i in range(count)]
+    if any(r is None for r in inside):
         return None
     return max(r["high"] for r in inside) - min(r["low"] for r in inside), sum(r["volume"] for r in inside)
 
@@ -156,15 +161,16 @@ def market_stage(series: Mapping[str, Sequence[Mapping[str, Any]]], now: datetim
     if not rows:
         return {"hit": None, "status": "no_candles"}
     step = timedelta(minutes=15 if tf == "15m" else 30)
-    last = rows[-1]["close"]
-    current = _window(rows, last)
-    expected = round(MARKET_WINDOW / step)
-    if current is None or len([r for r in rows if last - MARKET_WINDOW < r["close"] <= last]) < expected:
+    last = max(rows)
+    if now - last > step + MARKET_STALE:
+        return {"hit": None, "status": "stale", "timeframe": tf, "window_end": _iso(last)}
+    current = _window(rows, last, step)
+    if current is None:
         return {"hit": None, "status": "window_incomplete", "timeframe": tf}
     ranges, volumes = [], []
     end = last - MARKET_WINDOW
     while end > last - MARKET_WINDOW - MARKET_BASE:
-        values = _window(rows, end)
+        values = _window(rows, end, step)  # nur vollständige Basisfenster zählen
         if values:
             ranges.append(values[0])
             volumes.append(values[1])
@@ -180,6 +186,42 @@ def market_stage(series: Mapping[str, Sequence[Mapping[str, Any]]], now: datetim
             "volume_ratio": None if volume_ratio is None else round(volume_ratio, 2)}
 
 
+# --- Gedächtnis: die Datei nur neu lesen, wenn jemand anderes sie geändert hat --------------------------------------
+
+_MEMORY: dict[Path, tuple[tuple[int, int], dict[str, dict[str, Any]], dict[str, Any] | None]] = {}
+_MEMORY_LOCK = threading.Lock()
+
+
+def _stat(path: Path) -> tuple[int, int] | None:
+    try:
+        info = Path(path).stat()
+    except OSError:
+        return None
+    return info.st_size, info.st_mtime_ns
+
+
+def _memory(path: Path) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None]:
+    """Gesehene Meldungen (nur letzte ``HEADLINE_WINDOW`` zählen, Ids für 2 Tage) und letzter Zustand."""
+    key = _stat(path)
+    with _MEMORY_LOCK:
+        cached = _MEMORY.get(Path(path))
+        if cached and key is not None and cached[0] == key:
+            return dict(cached[1]), cached[2]
+    rows = load(path)
+    seen = {r["id"]: r for r in rows if r.get("kind") == "headline" and isinstance(r.get("id"), str)}
+    last = next((r for r in reversed(rows) if r.get("kind") == "state"), None)
+    return seen, last
+
+
+def _remember(path: Path, seen: Mapping[str, dict[str, Any]], last: dict[str, Any] | None, now: datetime) -> None:
+    key = _stat(path)
+    if key is None:
+        return
+    keep = {k: v for k, v in seen.items() if (_when(v.get("seen_at")) or now) >= now - KEEP_IDS}
+    with _MEMORY_LOCK:
+        _MEMORY[Path(path)] = (key, keep, last)
+
+
 # --- Lauf ----------------------------------------------------------------------------------------------------------
 
 
@@ -187,8 +229,7 @@ def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], now: d
            headline_log: Path | None = None, calendar: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any] | None:
     """Einmal pro Minute: neue Meldungen mit ``seen_at`` notieren, Zustand bei Änderung oder stündlich anhängen."""
     now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-    rows = load(path)
-    seen = {r["id"]: r for r in rows if r.get("kind") == "headline" and isinstance(r.get("id"), str)}
+    seen, last = _memory(path)
     new = []
     for item in outside_world.read_log(headline_log or outside_world.HEADLINE_LOG, days=1, now=now):
         if item["id"] in seen or _when(item["time"]) is None or _when(item["time"]) > now:
@@ -203,26 +244,27 @@ def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], now: d
     block = bool(s1["hit"] or (s2["hit"] and s3["hit"]))
     state = {"schema": SCHEMA, "kind": "state", "rules": RULES, "at": _iso(now), "block": block,
              "calendar": s1, "headline": s2, "market": s3}
-    last = next((r for r in reversed(rows) if r.get("kind") == "state"), None)
-    key = lambda r: (r["block"], r["calendar"]["hit"], r["headline"]["hit"], r["market"].get("hit"))  # noqa: E731
+    key = lambda r: (r["block"], r["calendar"]["hit"], r["headline"]["hit"], r["market"].get("hit"))
     changed = last is None or key(last) != key(state)
     stale = last is None or (_when(last.get("at")) or now) + HEARTBEAT <= now
-    _append(path, new + ([state] if changed or stale else []))
+    written = new + ([state] if changed or stale else [])
+    _append(path, written)
+    _remember(path, seen, state if changed or stale else last, now)
     return state if changed or stale else None
 
 
-def state_at(rows: Sequence[Mapping[str, Any]], moment: datetime, max_age: timedelta = timedelta(minutes=5)) -> dict[str, Any] | None:
+def state_at(rows: Sequence[Mapping[str, Any]], moment: datetime, slack: timedelta = timedelta(minutes=1)) -> dict[str, Any] | None:
     """Der Zustand, den der Schatten zum Zeitpunkt ``moment`` hatte (letzte Zustandszeile davor).
 
     Zustandszeilen gibt es nur bei Änderung oder stündlich, darum gilt eine Zeile bis zur nächsten. ``None``, wenn
-    der Schatten davor länger als eine Stunde plus ``max_age`` nichts schrieb (Lücke: nicht werten).
+    der letzte Zustand eine Stunde plus ``slack`` (eine Laufrunde) oder älter ist (Lücke: nicht werten).
     """
     best = None
     for row in rows:
         at = _when(row.get("at")) if row.get("kind") == "state" else None
         if at is not None and at <= moment and (best is None or at >= _when(best["at"])):
             best = row
-    if best is None or moment - _when(best["at"]) > HEARTBEAT + max_age:
+    if best is None or moment - _when(best["at"]) >= HEARTBEAT + slack:
         return None
     return dict(best)
 

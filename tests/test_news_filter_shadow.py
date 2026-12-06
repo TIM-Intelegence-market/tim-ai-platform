@@ -52,7 +52,7 @@ def test_headline_visible_only_from_first_sight(tmp_path) -> None:
     write_log(log, [headline("Exchange hack", T0 - timedelta(minutes=110))])
     later = T0 + timedelta(minutes=30)
     state = nf.update(out, candles(700, later, spike=True), now=later, headline_log=log, calendar=[])
-    seen = [r for r in nf.load(out) if r["kind"] == "headline"][0]
+    seen = next(r for r in nf.load(out) if r["kind"] == "headline")
     assert seen["seen_at"] == later.isoformat()
     assert state["headline"]["headlines"][0]["visible_at"] == later.isoformat()
 
@@ -102,3 +102,49 @@ def test_evaluate_counts_blocked_trades(tmp_path) -> None:
     book = nf.evaluate(out, {"30m": journal})["books"]["30m"]
     assert book == {"trades": 1, "no_shadow": 1, "net_r": -1.1, "blocked": 1, "blocked_losers": 1,
                     "blocked_winners": 0, "blocked_r": -1.1}
+
+
+# --- Codex P26 (06.12.2026): Lücken, veraltete Kerzen, Zustandsalter, Datei nicht jede Minute lesen ----------------
+
+
+def test_duplicates_do_not_fill_gaps(tmp_path) -> None:
+    data = candles(700, T0, spike=True)
+    rows = data["15m"]
+    rows[-2] = dict(rows[-1])  # letzte Kerze doppelt, vorletzte fehlt
+    assert nf.market_stage(data, T0)["status"] == "window_incomplete"
+
+
+def test_only_complete_base_windows_count(tmp_path) -> None:
+    data = candles(700, T0, spike=True)
+    last4 = data["15m"][-4:]
+    thin = [c for i, c in enumerate(data["15m"][:-4]) if i % 4 == 0]  # Basis nur zu einem Viertel gefüllt
+    stage = nf.market_stage({"15m": thin + last4}, T0)
+    assert stage["hit"] is None and stage["status"] == "base_short"
+
+
+def test_stale_candles_are_unknown() -> None:
+    stage = nf.market_stage(candles(700, T0, spike=True), T0 + timedelta(days=1))
+    assert stage["hit"] is None and stage["status"] == "stale"
+    assert nf.market_stage(candles(700, T0, spike=True), T0 + timedelta(minutes=19))["status"] == "ok"
+
+
+def test_state_at_rejects_61_minute_gap(tmp_path) -> None:
+    rows = [{"schema": nf.SCHEMA, "kind": "state", "at": T0.isoformat(), "block": False}]
+    assert nf.state_at(rows, T0 + timedelta(minutes=60)) is not None
+    assert nf.state_at(rows, T0 + timedelta(minutes=61)) is None
+
+
+def test_file_is_not_reread_while_unchanged(tmp_path, monkeypatch) -> None:
+    log, out = tmp_path / "headlines.jsonl", tmp_path / "shadow.jsonl"
+    write_log(log, [headline("Exchange hacked", T0 - timedelta(minutes=10))])
+    nf.update(out, candles(700, T0), now=T0, headline_log=log, calendar=[])
+    calls = []
+    real = nf.load
+    monkeypatch.setattr(nf, "load", lambda p=nf.DEFAULT_PATH: calls.append(p) or real(p))
+    for minute in range(1, 5):
+        nf.update(out, candles(700, T0), now=T0 + timedelta(minutes=minute), headline_log=log, calendar=[])
+    assert calls == []
+    assert len([r for r in real(out) if r["kind"] == "headline"]) == 1  # keine doppelte Meldung
+    out.write_text(out.read_text() + "\n")  # fremde Änderung: neu lesen
+    nf.update(out, candles(700, T0), now=T0 + timedelta(minutes=6), headline_log=log, calendar=[])
+    assert calls == [out]
