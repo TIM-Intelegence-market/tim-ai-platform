@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from src.database.connection import Database
+from src.operational.logging import RotationPolicy
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,7 +24,10 @@ class WatchdogThresholds:
     gap_age_seconds: float = 300.0
     disk_warning_percent: float = 80.0
     disk_critical_percent: float = 90.0
-    log_warning_bytes: int = 8 * 1024 * 1024
+    # P33: managed logs rotate at RotationPolicy.max_bytes (10 MiB) in the writer and in tim_log_maintenance (every
+    # 15 min for launchd logs). A warning below that size fired for every healthy log once it passed 8 MiB; it now
+    # means "rotation overdue": past the rotation size plus 2 MiB of headroom for logs rotated between job runs.
+    log_warning_bytes: int = RotationPolicy().max_bytes + 2 * 1024 * 1024
 
 
 # Only failures that a clean TIM restart can plausibly resolve are eligible for
