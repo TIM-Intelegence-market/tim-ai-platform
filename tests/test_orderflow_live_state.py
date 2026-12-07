@@ -379,3 +379,49 @@ def test_one_sided_level_is_an_imbalance(bid, ask, unknown, expected):
     row = _level_row(bid, ask, unknown)
     assert (row["bid"], row["ask"]) == (bid, ask)
     assert row["imbalance"] == expected
+
+
+# P31-K3 (critique of B8): a one-sided level is an imbalance only with real known volume. A single dust trade among
+# normally traded levels, or a dust trade beside a large unknown-side volume, names no side.
+def _rows(trades: list, levels: list[float]) -> dict:
+    rows = ls._levels(trades, [{"name": str(p), "price": p} for p in levels], 100.0, 0.5)
+    return {row["price"]: row for row in rows}
+
+
+def test_dust_trade_on_one_side_is_no_imbalance():
+    trades = [(0.0, 100.0, 0.00001, ls.BUY)]                          # dust at the level
+    trades += [(1.0, p, 5.0, s) for p in (103.0, 104.0, 97.0) for s in (ls.BUY, ls.SELL)]  # normal levels, outside the 2-tick tolerance
+    row = _rows(trades, [100.0])[100.0]
+    assert (row["bid"], row["ask"]) == (0.0, 0.0)                     # rounded display; the side is the question
+    assert row["imbalance"] is None
+
+
+def test_dust_trade_beside_a_large_unknown_volume_is_no_imbalance():
+    row = _rows([(0.0, 100.0, 0.00001, ls.BUY), (1.0, 100.0, 500.0, ls.UNKNOWN)], [100.0])[100.0]
+    assert row["imbalance"] is None
+
+
+@pytest.mark.parametrize(("ask", "unknown", "expected"), [
+    (5.0, 0.0, "Käufer"),     # one-sided with normal volume stays an imbalance
+    (5.0, 4.0, "Käufer"),     # known side still the larger part
+    (5.0, 6.0, None),         # most of the volume has no side
+])
+def test_one_sided_level_needs_known_volume(ask, unknown, expected):
+    trades = [(0.0, 100.0, ask, ls.BUY)] + ([(1.0, 100.0, unknown, ls.UNKNOWN)] if unknown else [])
+    trades += [(2.0, p, 5.0, ls.BUY) for p in (103.0, 97.0)]
+    assert _rows(trades, [100.0])[100.0]["imbalance"] == expected
+
+
+# Critique K3: the dust guard must hold for two-sided trading too (ratio branch), not only for one side.
+@pytest.mark.parametrize("unknown", [0.0, 500.0])
+def test_two_sided_dust_is_no_imbalance(unknown):
+    trades = [(0.0, 100.0, 0.00003, ls.BUY), (0.1, 100.0, 0.00001, ls.SELL)]
+    trades += [(0.2, 100.0, unknown, ls.UNKNOWN)] if unknown else []
+    trades += [(1.0, p, 5.0, s) for p in (103.0, 104.0, 97.0) for s in (ls.BUY, ls.SELL)]
+    assert _rows(trades, [100.0])[100.0]["imbalance"] is None
+
+
+def test_two_sided_ratio_with_normal_volume_still_counts():
+    trades = [(0.0, 100.0, 9.0, ls.BUY), (0.1, 100.0, 3.0, ls.SELL)]
+    trades += [(1.0, p, 5.0, s) for p in (103.0, 104.0, 97.0) for s in (ls.BUY, ls.SELL)]
+    assert _rows(trades, [100.0])[100.0]["imbalance"] == "Käufer"

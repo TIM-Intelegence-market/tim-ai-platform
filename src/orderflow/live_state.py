@@ -52,6 +52,7 @@ THRESHOLDS = {
     "stall_range_share": 0.3,  # 1m range below this share of the 5m range = price stalls
     "imbalance_ratio": 3.0,  # ask/bid (or bid/ask) at a level
     "absorption_volume_factor": 3.0,  # level volume vs. the median level volume in the 15m window
+    "one_sided_min_share": 0.5,  # P31-K3: any imbalance needs known volume >= this share of the median level volume
 }
 
 
@@ -315,12 +316,16 @@ def _levels(trades: Sequence[tuple[float, float, float, int]], levels: Sequence[
         broke = any((p - target) * (price - target) < -tolerance for _, p, _, _ in trades)  # traded on the far side
         # P21-2-02: a level traded on one side only is the strongest imbalance; the ratio is used only when both
         # sides traded (bid = seller aggressive, ask = buyer aggressive).
+        # P31-K3: an imbalance (one-sided or by ratio) counts only with real known volume: more than the unknown-side
+        # volume at the level and at least ``one_sided_min_share`` of the median level volume (dust names no side).
+        known = bid + ask
+        weighty = known > unknown and known >= THRESHOLDS["one_sided_min_share"] * typical
         imbalance = None
         if ask > 0 and bid <= 0:
-            imbalance = "Käufer"
+            imbalance = "Käufer" if weighty else None
         elif bid > 0 and ask <= 0:
-            imbalance = "Verkäufer"
-        elif bid > 0 and ask > 0:
+            imbalance = "Verkäufer" if weighty else None
+        elif bid > 0 and ask > 0 and weighty:
             if ask / bid >= THRESHOLDS["imbalance_ratio"]:
                 imbalance = "Käufer"
             elif bid / ask >= THRESHOLDS["imbalance_ratio"]:
