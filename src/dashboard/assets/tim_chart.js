@@ -1076,8 +1076,8 @@
   // as an outline (it may be pulled again, spoofing). "all" shows every row. The choice stays in this browser.
   const DEPTH = { everyMs: 5000, maxShare: 0.22, maxPx: 200, bigX: 5, standMs: 60000, labels: 8,
     symbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XMRUSDT', 'PAXGUSDT'], store: 'tim-chart-depth-filter-v1' };
-  const DEPTH_T = EN ? { important: 'Order book: important only', all: 'Order book: all', title: 'Important = at least 5× the usual size and standing for a minute', min: 'min', fresh: 'new', deep: 'spot book (deeper)' }
-    : { important: 'Orderbuch: nur wichtige', all: 'Orderbuch: alle', title: 'Wichtig = mindestens 5× so groß wie üblich und seit einer Minute stehend', min: 'Min', fresh: 'neu', deep: 'Spot-Orderbuch (tiefer)' };
+  const DEPTH_T = EN ? { important: 'Order book: important only', all: 'Order book: all', title: 'Important = at least 5× the usual size and standing for a minute', min: 'min', fresh: 'new', sell: 'sell', buy: 'buy', deep: 'spot book (deeper)' }
+    : { important: 'Orderbuch: nur wichtige', all: 'Orderbuch: alle', title: 'Wichtig = mindestens 5× so groß wie üblich und seit einer Minute stehend', min: 'Min', fresh: 'neu', sell: 'Verkauf', buy: 'Kauf', deep: 'Spot-Orderbuch (tiefer)' };
   const depth = {
     chart: null, series: null, requestUpdate: null, visible: false, book: null, timer: null, ticket: 0, busy: null, abort: null,
     seen: new Map(), seenFor: '', button: null,
@@ -1207,11 +1207,11 @@
                 if (strong && !labels.some(y => Math.abs(y - (top + h / 2)) < 12)) {
                   labels.push(top + h / 2);
                   const minutes = Math.floor(r.standing / 60000);
-                  const text = important ? `${shortQty(r.qty)} ${unit} · ${minutes >= 1 ? `${minutes} ${DEPTH_T.min}` : DEPTH_T.fresh}` : shortQty(r.qty);
+                  const text = important ? `${r.ask ? DEPTH_T.sell : DEPTH_T.buy} ${shortQty(r.qty)} ${unit} · ${minutes >= 1 ? `${minutes} ${DEPTH_T.min}` : DEPTH_T.fresh}` : shortQty(r.qty);
                   const tw = ctx.measureText(text).width + 6;
                   ctx.fillStyle = 'rgba(11,15,22,0.8)';
                   ctx.fillRect(right - w - tw - 4, top + h / 2 - 7, tw, 14);
-                  ctx.fillStyle = '#e8edf5';
+                  ctx.fillStyle = r.ask ? '#ff8a87' : '#5ee0a8';  // the side in the colour too (Uzi 07.12.: "ich seh keine roten")
                   ctx.fillText(text, right - w - 7, top + h / 2);
                 }
               }

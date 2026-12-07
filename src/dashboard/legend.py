@@ -116,8 +116,8 @@ LAYERS: dict[str, list[Mark]] = {
     "depth": [
         (("box", "rgba(239,83,80,0.55)", "none"), "rote Balken über dem Preis: wartende Verkaufsaufträge (Limit-Orders) je Preisstufe, Binance live; grüne darunter: wartende Kaufaufträge",
          "Red bars above the price: resting sell orders (limit orders) per price step, Binance live; green below: resting buy orders"),
-        (("text", "#e8edf5", "120 BTC · 14 Min"), "Knopf \"Orderbuch: nur wichtige\" (Standard): nur Aufträge ab dem 5-Fachen der üblichen Stufe; Zahl = Menge und wie lange sie schon steht. \"neu\" und blass = jünger als 1 Minute (kann schnell verschwinden)",
-         "Button \"Order book: important only\" (default): only orders of 5 times the usual step and more; number = size and how long it has stood. \"new\" and pale = younger than 1 minute (can vanish fast)"),
+        (("text", "#e8edf5", "Verkauf 120 BTC · 14 Min"), "Knopf \"Orderbuch: nur wichtige\" (Standard): nur Aufträge ab dem 5-Fachen der üblichen Stufe; Schrift rot = Verkaufsauftrag, grün = Kaufauftrag, dazu Menge und wie lange er schon steht. \"neu\" und blass = jünger als 1 Minute (kann schnell verschwinden)",
+         "Button \"Order book: important only\" (default): only orders of 5 times the usual step and more; red text = sell order, green = buy order, with size and how long it has stood. \"new\" and pale = younger than 1 minute (can vanish fast)"),
         (("text", "#e8edf5", "4h"), "Ab 15 Min. das tiefe Spot-Buch (5000 Stufen je Seite, bei BTC etwa ±4 %): herauszoomen zeigt mehr; 1 bis 5 Min. das schnelle Buch nahe am Preis. Aufträge können jederzeit zurückgezogen werden; kein Signal",
          "From 15 min the deep spot book (5000 levels per side, on BTC about ±4 %): zoom out to see more; 1 to 5 min the fast book near the price. Orders can be pulled at any time; no signal"),
     ],
