@@ -174,23 +174,61 @@ def level_record(snapshot: Mapping[str, Any], symbol: str) -> dict[str, Any]:
     }
 
 
+LEVEL_TAIL_START = 4096        # first tail read for the duplicate check; doubled while the last line is longer
+LEVEL_TAIL_LIMIT = 1 << 20     # never read more than this from the end of the level log
+
+
+def _last_level_record(path: Path) -> tuple[dict[str, Any] | None, bool]:
+    """The last line of the level log that is a JSON object, and whether the file ends with a line end.
+
+    P31-K2: a cut last line (crash during a write) or a line that is not an object is passed over; a last line longer
+    than the first tail read is read whole (the tail grows up to ``LEVEL_TAIL_LIMIT``). An empty file ends cleanly.
+    """
+    with path.open("rb") as handle:
+        handle.seek(0, 2)
+        size = handle.tell()
+        if size == 0:
+            return None, True
+        want = LEVEL_TAIL_START
+        while True:
+            offset = max(0, size - want)
+            handle.seek(offset)
+            data = handle.read()
+            lines = data.split(b"\n")
+            if offset:
+                lines = lines[1:]  # the first piece may be the end of a longer line
+            for raw in reversed(lines):
+                if not raw.strip():
+                    continue
+                try:
+                    value = json.loads(raw.decode("utf-8"))
+                except ValueError:
+                    continue
+                if isinstance(value, dict):
+                    return value, data.endswith(b"\n")
+            if offset == 0 or want >= LEVEL_TAIL_LIMIT:
+                return None, data.endswith(b"\n")
+            want *= 2
+
+
 def append_level_log(snapshot: Mapping[str, Any], symbol: str, path: Path) -> bool:
-    """Append one line per new snapshot; the same ``as_of`` twice is written once. Returns whether it wrote."""
+    """Append one line per new snapshot; the same ``as_of`` twice is written once. Returns whether it wrote.
+
+    A file whose last line has no line end (an interrupted write) first gets one, so the new record stands on its own
+    line instead of being glued to the broken one (P31-K2).
+    """
     record = level_record(snapshot, symbol)
     path.parent.mkdir(parents=True, exist_ok=True)
+    clean_end = True
     try:
-        with path.open("rb") as handle:
-            handle.seek(0, 2)
-            handle.seek(max(0, handle.tell() - 4096))
-            tail = handle.read().decode("utf-8", "replace").strip().splitlines()
-        last = json.loads(tail[-1]) if tail else None
-        # P21-2-04: a last line that is valid JSON but no object (null, array, number) is ignored, not fatal.
-        if isinstance(last, dict) and last.get("as_of") == record["as_of"] and last.get("symbol") == symbol:
+        last, clean_end = _last_level_record(path)
+        # P21-2-04: a last line that is valid JSON but no object (null, array, number) is passed over, not fatal.
+        if last is not None and last.get("as_of") == record["as_of"] and last.get("symbol") == symbol:
             return False
-    except (OSError, ValueError):
+    except OSError:
         pass
     with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, sort_keys=True) + "\n")
+        handle.write(("" if clean_end else "\n") + json.dumps(record, sort_keys=True) + "\n")
     return True
 
 
