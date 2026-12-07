@@ -227,3 +227,28 @@ def test_a_hanging_book_does_not_block_another_book():
     assert time.monotonic() - started < 1 and view["bids"]
     release.set()
     slow.join(5)
+
+
+def test_a_success_does_not_clear_a_newer_failure_pause():
+    """Codex P30: BTC is in flight, ETH fails, BTC then succeeds: the pause from ETH's failure must stay."""
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def fetch(symbol, market, limit=1000):
+        calls.append(symbol)
+        if symbol == "BTCUSDT":
+            entered.set()
+            release.wait(5)
+            return book([(100.0, 1.0)], [(100.2, 2.0)])
+        raise OSError("down")
+
+    cache = dp.DepthCache(fetch)
+    slow = threading.Thread(target=cache.get, args=("BTCUSDT", "perp", "1m"))
+    slow.start()
+    assert entered.wait(2)
+    assert "nicht erreichbar" in cache.get("ETHUSDT", "perp", "1m")["note"]
+    release.set()
+    slow.join(5)
+    assert cache.failed_at is not None
+    paused = cache.get("SOLUSDT", "perp", "1m")
+    assert "SOLUSDT" not in calls and "Kürze" in paused["note"]

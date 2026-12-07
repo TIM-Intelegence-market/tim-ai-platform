@@ -199,6 +199,7 @@ class DepthCache:
             if fresh:
                 return view(fresh)
             if error is None:
+                started = time.monotonic()
                 try:
                     entry = (time.monotonic(), self.fetch(symbol, market, limit), datetime.now(timezone.utc))
                     shown = view(entry)
@@ -208,7 +209,9 @@ class DepthCache:
                     error = f"Orderbuch nicht erreichbar ({type(exc).__name__})."
                 else:
                     with self.lock:
-                        self.failed_at = None
+                        # A failure of another book while this call ran keeps its pause (Codex P30).
+                        if self.failed_at is not None and self.failed_at < started:
+                            self.failed_at = None
                         self.books[key] = entry
                     return shown
         if cached:
