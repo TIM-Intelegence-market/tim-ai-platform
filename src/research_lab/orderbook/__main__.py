@@ -24,6 +24,8 @@ def main(argv: list[str] | None = None) -> int:
     rc.add_argument("--seconds", type=float)
     rc.add_argument("--snapshot-limit", type=int, default=1000)
     rc.add_argument("--snapshot-every", type=float, default=binance.SNAPSHOT_EVERY)
+    rc.add_argument("--lines", type=int, default=len(binance.LINES),
+                    help="independent connections to the same stream (P38), default 2")
     ck = sub.add_parser("check")
     ck.add_argument("--root", type=Path, required=True)
     ck.add_argument("--symbol", default="BTCUSDT")
@@ -41,7 +43,8 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _term)
     try:
         counts = asyncio.run(binance.record(a.root.expanduser(), a.symbols.split(","), stop_after=a.seconds,
-                                            snapshot_limit=a.snapshot_limit, snapshot_every=a.snapshot_every))
+                                            snapshot_limit=a.snapshot_limit, snapshot_every=a.snapshot_every,
+                                            lines=a.lines))
     except StorageError as exc:
         print(json.dumps({"state": "failed", "error": str(exc)}), flush=True)
         return 2
