@@ -1,7 +1,7 @@
 # S47 – Sniper-Einstiege an Range-Rändern (Präregistrierung 1.0)
 
 Uzi 07.12.2026: "go sniper" auf seinen Bauplan "Live-Test Sniper-Entries Range (Orderflow)". Diese Studie ist der
-rückblickende, trade-basierte Teil davon. Eingefroren vor dem ersten Ergebnis. Code: `src/research_lab/studies/s47.py`.
+rückblickende, trade-basierte Teil davon. Eingefroren vor dem ersten Ergebnis, nach Prüfung durch den studien-pruefer (Aufwärmstart 2020-01-01, anteiliges Profilraster, Jahresregel, Maker-Füllung nachgebessert). Code: `src/research_lab/studies/s47.py`.
 
 ## 1. Frage und Rahmen
 
@@ -28,7 +28,7 @@ Kosten besser als dieselben Einstiege ohne Bestätigung (Basis).
 ## 3. Range (fest)
 
 - Ränder = Value Area 70 % aus dem Volumen der letzten 24 h, also der 48 geschlossenen 30-m-Kerzen. Es müssen mindestens
-  44 vorhanden sein. Das Raster ist logarithmisch mit 0,02 % je Stufe. Die Value Area wird alle 30 m neu gerechnet,
+  44 vorhanden sein. Das Raster ist logarithmisch mit 0,02 % je Stufe; jede Footprint-Zelle wird nach Überlappung anteilig verteilt (kein Rasterversatz). Die Value Area wird alle 30 m neu gerechnet,
   dabei zählen nur Kerzen, die vor dem Zeitpunkt geschlossen haben. POC ist die Stufe mit dem meisten Volumen.
 - Mindestbreite: VAH − VAL ≥ 3 × Taker-Rundreise (2 × 0,09 % des Preises) und ≥ 1,5 × ATR(14) der 1-h-Kerzen.
 - Randzone: Rand ± 15 % der Breite.
@@ -46,7 +46,7 @@ ATR(5m) = Mittel der letzten 14 True Ranges.
 |---|---|---|
 | A Sweep + Reclaim | Tief ≥ 0,02 % unter VAL, Verkaufsvolumen-z ≥ 2. Schluss wieder ≥ VAL mit positivem Delta, in derselben oder der nächsten Kerze | Sweep-Extrem − 2 Ticks |
 | B Absorption | Tief in der Randzone, Delta-z ≤ −2, Kerze fällt höchstens 0,1 × ATR(5m) (Eröffnung − Schluss) | Tief − 0,1 × ATR(5m) |
-| C Divergenz + Stack | Neues Tief in der Randzone unter allen Tiefs der letzten Stunde, CVD höher als beim alten Tief. Dann binnen 1 h eine danach beginnende 30-m-Kerze mit ≥ 3 gestapelten Kauf-Imbalances (Kauf(p) ≥ 3 × Verkauf(p−1)); Signal an deren Schluss | tiefster Punkt seit Divergenz − 2 Ticks |
+| C Divergenz + Stack | Neues Tief in der Randzone unter allen Tiefs der letzten Stunde, CVD höher als beim alten Tief. Dann binnen 1 h eine danach beginnende 30-m-Kerze mit ≥ 3 gestapelten Kauf-Imbalances (Kauf(p) ≥ 3 × Verkauf(p−1); ist die Gegenseite 0, zählt die Stufe nur ab mittlerem Zellvolumen der Kerze); Signal an deren Schluss | tiefster Punkt seit Divergenz − 2 Ticks |
 | Basis | erste Berührung der Randzone, die Kerze davor lag ganz darüber | Kerzentief − 2 Ticks |
 
 4.5 **Abweichung vom Plan:** Der Stop liegt mindestens 0,2 % vom Einstieg entfernt. Bei engeren Stops fressen die
@@ -64,7 +64,7 @@ Gemeinsam für alle Setups:
 
 - **Taker (gewertet):** Markt zur Eröffnung der Minute nach dem Signal.
 - **Maker (nur berichtet):** Limit am Rand (A, Basis), am Absorptions-Level + 1 Tick (B) bzw. am Schluss der
-  Stack-Kerze (C). Gefüllt nur bei Durchhandel in der ersten Minute, sonst `maker_verpasst`. Die Füllquote wird berichtet.
+  Stack-Kerze (C). Gefüllt nur bei Durchhandel in der ersten Minute, sonst `maker_verpasst`. Steht die Eröffnung schon am oder jenseits des Limits, ist es keine Maker-Füllung (`maker_sofort_ausfuehrbar`). Die Füllquote wird berichtet.
 - Kosten wie S42 (Bitunix):
   - Einstieg: Taker 0,06 % + 0,03 % Schlupf, Maker 0,02 %.
   - Ausstieg: Ziel 0,02 %, Stop und Einstand 0,11 %, Zeit 0,09 %.
@@ -78,7 +78,7 @@ Gemeinsam für alle Setups:
 - Profit-Faktor ≥ 1,3, Median-MAE < 0,4 R
 - Netto mit doppelten Kosten > 0
 - Vorteil gegen die Basis > 0 mit Permutationstest, Holm über 3 Setups, p < 0,05
-- Mindestens 2 von 3 Jahren positiv, Leave-one-year-out > 0
+- Mindestens 2 Jahre positiv (bei 3 Jahren mit Trades: 2 von 3), Leave-one-year-out > 0
 
 Max. Drawdown wird nur berichtet. Die Plan-Schwelle von 12 R gilt für 150 Vorwärts-Signale, nicht für drei Jahre.
 
@@ -87,6 +87,8 @@ Max. Drawdown wird nur berichtet. Die Plan-Schwelle von 12 R gilt für 150 Vorw�
 - Netto ≥ +0,15 R, Bootstrap > 0
 - Vorteil gegen die Basis > 0
 - Doppelte Kosten > 0
+
+**Zusätzlich berichtet (keine Hürde):** Anteil der 30-m-Kerzen mit Stack (zeigt, ob C überhaupt filtert), Anteil verbreiterter Stops, Maker-Füllquote, Anteil Zeit mit aktiver Range. Der Permutationstest beachtet keine zeitliche Häufung, sein p ist eher zu klein; Holm zählt nur die 3 Setups dieser Studie.
 
 **Ungültig:** Fehlen mehr als 1 % der Minuten, ist der Lauf ungültig.
 
