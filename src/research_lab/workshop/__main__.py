@@ -277,7 +277,9 @@ def main(argv: list[str] | None = None) -> int:
             log, now = self_improve.LearningLog(), datetime.now(timezone.utc)
             learning = self_improve.step(journals, ReflectionLog().records(), log, now, write=False)
             from src.dashboard.exit_shadow import load as load_shadow
-            week = weekly_report.build(journals, learning, log.events(), now, load_shadow(args.journal_dir / "tim_exit_shadow_mid.json"))
+            from src.dashboard.stop_shadow import load_or_none as load_stop_shadow
+            week = weekly_report.build(journals, learning, log.events(), now, load_shadow(args.journal_dir / "tim_exit_shadow_mid.json"),
+                                       load_stop_shadow(args.journal_dir / "tim_stop_shadow_short.json"))
             print(json.dumps(week, ensure_ascii=False, indent=2) if args.json else weekly_report.render(week))
         elif args.command == "entscheiden":
             from src.research_lab.workshop import self_improve, weekly_report
