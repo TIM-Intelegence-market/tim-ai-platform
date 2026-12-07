@@ -215,3 +215,26 @@ def test_learning_doc_exercise_numbers():
     assert breakeven == pytest.approx(2.62, abs=0.01)
     assert 0.5 * straddle_gamma * breakeven**2 == pytest.approx(0.19, abs=0.005)
     assert 0.5 * straddle_gamma * 16 == pytest.approx(0.44, abs=0.005)
+
+
+# P31-K1 (critique of B6): finite but extreme inputs overflowed to net_gex = inf without an error. Every GEX result
+# (per quote, per strike, sums, scan values) must be finite, otherwise the chain is rejected like any invalid input.
+def _quote(oi: float, multiplier: float = 1.0, is_call: bool = True) -> OptionQuote:
+    return OptionQuote(100.0, NOW + timedelta(days=7), is_call, oi, 0.5, multiplier)
+
+
+@pytest.mark.parametrize("chain", [
+    [_quote(1e300, 1e300)],                       # one quote overflows by itself (critique's case)
+    [_quote(2e307), _quote(2e307)],               # each finite, the strike sum overflows
+    [_quote(2e307), _quote(2e307, is_call=False), _quote(2e307)],  # inf - inf would be nan somewhere
+])
+def test_gex_overflow_is_rejected_not_returned_as_inf(chain):
+    with pytest.raises(ValueError, match="finite"):
+        compute_gex_profile("X", 100.0, NOW, chain)
+    with pytest.raises(ValueError, match="finite"):
+        gex_at(chain, 100.0, NOW)
+
+
+def test_large_but_finite_gex_still_works():
+    profile = compute_gex_profile("X", 100.0, NOW, [_quote(1e290)])
+    assert math.isfinite(profile.net_gex) and profile.net_gex > 0

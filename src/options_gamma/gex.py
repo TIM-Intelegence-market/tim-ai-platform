@@ -90,14 +90,22 @@ def _years(as_of: datetime, expiry: datetime) -> float:
     return (expiry - as_of).total_seconds() / SECONDS_PER_YEAR
 
 
+def _finite(value: float, what: str) -> float:
+    """P31-K1 (critique of B6): finite but extreme inputs can overflow to inf (or inf - inf = nan). Such a result is
+    rejected like an invalid input instead of being passed on as a number."""
+    if not math.isfinite(value):
+        raise ValueError(f"{what} is not finite (overflow from extreme open interest or multiplier)")
+    return value
+
+
 def _quote_gex(quote: OptionQuote, spot: float, years: float, rate: float) -> float:
     gamma = bs_gamma(spot, quote.strike, years, quote.implied_vol, rate)
-    value = gamma * quote.open_interest * quote.multiplier * spot * spot * 0.01
+    value = _finite(gamma * quote.open_interest * quote.multiplier * spot * spot * 0.01, "quote GEX")
     return value if quote.is_call else -value
 
 
 def _total_gex(live: Sequence[tuple[OptionQuote, float]], spot: float, rate: float) -> float:
-    return sum(_quote_gex(q, spot, years, rate) for q, years in live)
+    return _finite(sum(_quote_gex(q, spot, years, rate) for q, years in live), "total GEX")
 
 
 def _check_spot_rate(spot: float, rate: float) -> None:
@@ -155,7 +163,8 @@ def compute_gex_profile(
     per_strike: dict[float, list[float]] = {}
     for quote, years in live:
         bucket = per_strike.setdefault(quote.strike, [0.0, 0.0])
-        bucket[0 if quote.is_call else 1] += _quote_gex(quote, spot, years, rate)
+        side = 0 if quote.is_call else 1
+        bucket[side] = _finite(bucket[side] + _quote_gex(quote, spot, years, rate), "strike GEX")
     strikes = tuple(StrikeExposure(k, v[0], v[1]) for k, v in sorted(per_strike.items()))
     calls = [s for s in strikes if s.call_gex > 0]
     puts = [s for s in strikes if s.put_gex < 0]
@@ -166,7 +175,7 @@ def compute_gex_profile(
         spot=spot,
         as_of=as_of,
         strikes=strikes,
-        net_gex=sum(s.net_gex for s in strikes),
+        net_gex=_finite(sum(s.net_gex for s in strikes), "net GEX"),
         call_wall=call_wall,
         put_wall=put_wall,
         gamma_flip=_gamma_flip(live, rate) if live else None,
