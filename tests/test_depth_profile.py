@@ -162,3 +162,31 @@ def test_long_views_read_the_deep_book_with_coarser_rows():
     view = dp.DepthCache(fetch).get("BTCUSDT", "perp", "4h")
     assert calls == [("spot", 5000)] and view["market"] == "spot" and view["step"] == 50.0
     assert view["median_qty"] and view["max_qty"] >= 50
+
+
+def test_views_share_one_raw_book_and_stay_under_the_weight_budget():
+    """Codex P30: 1h and 4h read the same deep book; one request serves both, and all requests stay under the budget."""
+    calls = []
+
+    def fetch(symbol, market, limit=1000):
+        calls.append((symbol, market, limit))
+        return book([(46_000.0 - i * 7, 1.0) for i in range(300)], [(46_001.0 + i * 7, 1.0) for i in range(300)])
+
+    cache = dp.DepthCache(fetch)
+    one, four = cache.get("BTCUSDT", "perp", "1h"), cache.get("BTCUSDT", "perp", "4h")
+    assert calls == [("BTCUSDT", "spot", 5000)] and one["step"] == four["step"] == 50.0
+    assert one["as_of"] == four["as_of"]
+    assert dp.weight("spot", 5000) == 250 and dp.weight("spot", 1000) == 50 and dp.weight("perp", 1000) == 20
+    # Every symbol on 4h and 1m: the deep books cost 250 each, the budget stops the rest within the minute.
+    for symbol in dp.SYMBOLS:
+        for tf in ("4h", "1m"):
+            cache.get(symbol, "perp", tf)
+    spent = sum(dp.weight(m, limit) for _, m, limit in calls)
+    assert spent <= dp.WEIGHT_BUDGET
+    assert len(calls) == 9  # 4 deep spot books + 4 perp books; XMR has only the perp book, read once for both views
+    # A full minute budget: no request, a clear note instead.
+    full = dp.DepthCache(fetch)
+    full.spent.append((dp.time.monotonic(), dp.WEIGHT_BUDGET))
+    before = len(calls)
+    blocked = full.get("ETHUSDT", "perp", "4h")
+    assert len(calls) == before and blocked["bids"] == [] and "Abrufgrenze" in blocked["note"]

@@ -1089,7 +1089,7 @@
     paneViews() { return [this.view]; },
     // Remember since when each big row stands; a row that shrinks below "big" or vanishes starts again.
     track(book) {
-      const id = `${book.symbol}|${book.market}|${book.step}`;
+      const id = `${book.symbol}|${book.market}|${book.step}|${timeframe}`;  // a new view starts the clocks again (Codex P30)
       if (id !== depth.seenFor) { depth.seen = new Map(); depth.seenFor = id; }
       const now = Date.now(), floor = DEPTH.bigX * (book.median_qty || Infinity), keep = new Map();
       for (const [rows, side] of [[book.asks || [], 'a'], [book.bids || [], 'b']]) {
@@ -1143,6 +1143,7 @@
       depth.ticket += 1;  // an answer still on its way is ignored
       if (depth.abort) depth.abort.abort();
       depth.busy = null; depth.abort = null; depth.book = null;
+      depth.seen = new Map(); depth.seenFor = '';  // switched off: standing times start again when it comes back
       if (depth.button) depth.button.hidden = !depth.visible;
     },
     view: {
