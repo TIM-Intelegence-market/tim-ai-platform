@@ -172,7 +172,9 @@ class PublicDashboardServer:
 
                 if path in CHART_SCRIPTS:
                     return self.respond(200, CHART_SCRIPTS[path], "text/javascript; charset=utf-8", head=head)
-                if path not in QUERY_KEYS:
+                from src.dashboard import public_en as pages_en
+
+                if path not in QUERY_KEYS or (path == "/reading" and not pages_en.READING_PAGE_ON):
                     return self.respond(404, b'{"error":"not found"}', "application/json", head=head)
                 if path in public_auth.PROTECTED:
                     denied = outer.login_gate(self.client(), self.headers.get("Authorization"))
