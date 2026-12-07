@@ -30,6 +30,8 @@ from pathlib import Path
 
 from src.research_lab.bitunix.recorder import (
     DayWriter,
+    StallGuard,
+    StalledConnection,
     Status,
     StorageError,
     free_bytes,
@@ -44,6 +46,10 @@ SNAPSHOT_URL = "https://fapi.binance.com/fapi/v1/depth?symbol=BTCUSDT&limit=1000
 SNAPSHOT_MIN_SECONDS = 30.0
 ROTATE_SECONDS = 23.5 * 3600
 HEARTBEAT_SECONDS = 10.0
+# P37 / P21-1-03: seconds without data after which an open connection counts as dead. depth@100ms pushes about every
+# 100 ms (P35-B: ~847 000 updates a day), so 60 s of silence is a dead feed. aggTrade of BTCUSDT perp has no fixed
+# rhythm and can be quiet for many seconds in a calm night; 120 s keeps a quiet market from being cut.
+STALL_SECONDS = {"depth": 60.0, "trades": 120.0}
 
 
 def _log_now() -> datetime:
@@ -81,6 +87,8 @@ class Recorder:
         self.counts = {"depth": 0, "aggTrade": 0, "snapshots": 0, "snapshot_errors": 0, "seq_gaps": 0,
                        "gaps": 0, "reconnects": 0, "seconds": 0, "valid_seconds": 0, "foreign": 0}
         self.last_recv_ms: dict[str, int | None] = {"depth": None, "trades": None}
+        # P37-R2: open stall gap per stream, written with the first data message after the reconnect
+        self.stall_from: dict[str, int | None] = {"depth": None, "trades": None}
         self._sec: int | None = None
         self._last_snapshot_at = -1e18
 
@@ -135,9 +143,25 @@ class Recorder:
         self.counts["snapshots"] += 1
         self.sync.on_snapshot(snap)
 
+    def open_stall_gap(self, stream: str) -> None:
+        if self.stall_from[stream] is None:
+            self.stall_from[stream] = self.last_recv_ms[stream]
+
+    def close_stall_gap(self, stream: str, recv_ms: int) -> None:
+        """Right before the first data message after a stall: the gap ends at that message (P37-R2)."""
+        start = self.stall_from[stream]
+        if start is None:
+            return
+        self.stall_from[stream] = None
+        self.write({"kind": "gap", "stream": stream, "from_ms": start, "to_ms": recv_ms, "recv_ms": recv_ms,
+                    "reason": "stall"})
+        self.counts["gaps"] += 1
+        if stream == "depth":
+            self.sync.invalidate()  # replay.py invalidates on this row too; maybe_snapshot fetches a new snapshot
+
     def mark_gap(self, stream: str) -> None:
         last = self.last_recv_ms[stream]
-        if last is not None:
+        if last is not None and self.stall_from[stream] is None:  # an open stall gap keeps running
             self.write({"kind": "gap", "stream": stream, "from_ms": last, "to_ms": self.now_ms(),
                         "recv_ms": self.now_ms()})
             self.counts["gaps"] += 1
@@ -155,24 +179,36 @@ async def _stream(rec: Recorder, stream: str, url: str, connect: Callable, until
                 rec.mark_gap(stream)
                 rec.write({"kind": "session", "stream": stream, "url": url, "recv_ms": rec.now_ms()})
                 backoff = 1.0
-                while not until() and rec.clock() - opened < ROTATE_SECONDS:
+                guard = StallGuard(STALL_SECONDS[stream], opened)
+                while not until():
+                    now = rec.clock()
+                    if now - opened >= ROTATE_SECONDS:
+                        break
+                    guard.check(now)
                     try:
-                        raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
+                        raw = await asyncio.wait_for(ws.recv(), timeout=max(0.1, min(1.0, guard.remaining(now))))
                     except asyncio.TimeoutError:
                         raw = None
                     if raw is not None:
                         data = unwrap(raw)
                         recv_ms = rec.now_ms()
                         if data is not None:
+                            rec.close_stall_gap(stream, recv_ms)
                             if stream == "depth":
                                 rec.on_depth(data, recv_ms)
                             else:
                                 rec.on_trade(data, recv_ms)
                             rec.last_recv_ms[stream] = recv_ms
+                            guard.data(recv_ms / 1000)
                     if stream == "depth":
                         await rec.maybe_snapshot()
         except StorageError:
             raise
+        except StalledConnection as exc:
+            rec.counts["stalls"] = rec.counts.get("stalls", 0) + 1  # key only after the first stall: unchanged output before
+            rec.counts["reconnects"] += 1
+            rec.open_stall_gap(stream)
+            logline.emit(f"depth recorder: {stream} stall, reconnect: {exc}", _log_now())
         except Exception as exc:  # noqa: BLE001 - network side; storage errors re-raised above
             rec.counts["reconnects"] += 1
             logline.emit(f"depth recorder: {stream} reconnect after {type(exc).__name__}: {exc}", _log_now())
