@@ -28,12 +28,14 @@ from pathlib import Path
 
 from src.research_lab.bitunix.recorder import (
     DayWriter,
+    StallGap,
     StallGuard,
     StalledConnection,
     Status,
     StorageError,
     free_bytes,
     validate_symbols,
+    WriteHook,
 )
 
 WS_BASE = "wss://fstream.binance.com/stream?streams="
@@ -94,7 +96,18 @@ async def record(
     started = clock()
     backoff = 1.0
     last_ok_ms = status.load_last_recv_ms()
-    stalled = False  # the last session ended in a stall: its gap row says so
+    stall_gap = StallGap()  # open from a stall until the first accepted depth message after it
+    resync_at: list[float] = []  # time of a stall gap just written: the reader's book is reset, snapshot again
+
+    def close_stall_gap(recv_ms: int) -> None:
+        row = stall_gap.close(recv_ms)
+        if row is not None:
+            for s in symbols:
+                writer.write(s, dict(row), recv_ms)
+            counts["gaps"] += 1
+            resync_at.append(recv_ms / 1000)
+
+    hooked = WriteHook(writer, close_stall_gap)
 
     def running() -> bool:
         return stop_after is None or clock() - started < stop_after
@@ -132,12 +145,10 @@ async def record(
             try:
                 async with connect(stream_url(symbols), max_size=2**24) as ws:
                     now_ms = int(clock() * 1000)
-                    if last_ok_ms is not None:
-                        gap = {"kind": "gap", "from_ms": last_ok_ms, "to_ms": now_ms} | ({"reason": "stall"} if stalled else {})
+                    if last_ok_ms is not None and stall_gap.from_ms is None:  # an open stall gap keeps running
                         for s in symbols:
-                            writer.write(s, dict(gap), now_ms)
+                            writer.write(s, {"kind": "gap", "from_ms": last_ok_ms, "to_ms": now_ms}, now_ms)
                         counts["gaps"] += 1
-                    stalled = False
                     backoff = 1.0
                     guard = StallGuard(STALL_SECONDS, now_ms / 1000)
                     # first events must be on the wire before the snapshot so the chain can start (Binance docs)
@@ -152,7 +163,7 @@ async def record(
                             raw = None
                         if raw is not None:
                             recv_ms = int(clock() * 1000)
-                            ch = handle(raw, writer, recv_ms)
+                            ch = handle(raw, hooked, recv_ms)
                             if ch:
                                 guard.data(recv_ms / 1000)
                                 counts[ch] += 1
@@ -160,6 +171,8 @@ async def record(
                                     last_ok_ms = recv_ms
                         now = clock()
                         guard.check(now)
+                        if resync_at:  # book.py resets on the gap row: a snapshot must follow it, not wait SNAPSHOT_EVERY
+                            next_snapshot = min(next_snapshot, resync_at.pop() + 1.0)
                         if now >= next_snapshot:
                             ok = await take_snapshots()
                             next_snapshot = clock() + (snapshot_every if ok else 60.0)
@@ -172,7 +185,7 @@ async def record(
             except StalledConnection as exc:
                 counts["stalls"] = counts.get("stalls", 0) + 1  # key only after the first stall: unchanged output before
                 counts["reconnects"] += 1
-                stalled = True
+                stall_gap.open(last_ok_ms)
                 print(f"orderbook recorder: stall, reconnect: {exc}", flush=True)
             except Exception as exc:  # noqa: BLE001 - network side; storage re-raised above
                 counts["reconnects"] += 1

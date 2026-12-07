@@ -87,7 +87,8 @@ class Recorder:
         self.counts = {"depth": 0, "aggTrade": 0, "snapshots": 0, "snapshot_errors": 0, "seq_gaps": 0,
                        "gaps": 0, "reconnects": 0, "seconds": 0, "valid_seconds": 0, "foreign": 0}
         self.last_recv_ms: dict[str, int | None] = {"depth": None, "trades": None}
-        self.stalled: dict[str, bool] = {"depth": False, "trades": False}  # last session of the stream ended in a stall
+        # P37-R2: open stall gap per stream, written with the first data message after the reconnect
+        self.stall_from: dict[str, int | None] = {"depth": None, "trades": None}
         self._sec: int | None = None
         self._last_snapshot_at = -1e18
 
@@ -142,15 +143,28 @@ class Recorder:
         self.counts["snapshots"] += 1
         self.sync.on_snapshot(snap)
 
+    def open_stall_gap(self, stream: str) -> None:
+        if self.stall_from[stream] is None:
+            self.stall_from[stream] = self.last_recv_ms[stream]
+
+    def close_stall_gap(self, stream: str, recv_ms: int) -> None:
+        """Right before the first data message after a stall: the gap ends at that message (P37-R2)."""
+        start = self.stall_from[stream]
+        if start is None:
+            return
+        self.stall_from[stream] = None
+        self.write({"kind": "gap", "stream": stream, "from_ms": start, "to_ms": recv_ms, "recv_ms": recv_ms,
+                    "reason": "stall"})
+        self.counts["gaps"] += 1
+        if stream == "depth":
+            self.sync.invalidate()  # replay.py invalidates on this row too; maybe_snapshot fetches a new snapshot
+
     def mark_gap(self, stream: str) -> None:
         last = self.last_recv_ms[stream]
-        if last is not None:
-            row = {"kind": "gap", "stream": stream, "from_ms": last, "to_ms": self.now_ms(), "recv_ms": self.now_ms()}
-            if self.stalled[stream]:
-                row["reason"] = "stall"
-            self.write(row)
+        if last is not None and self.stall_from[stream] is None:  # an open stall gap keeps running
+            self.write({"kind": "gap", "stream": stream, "from_ms": last, "to_ms": self.now_ms(),
+                        "recv_ms": self.now_ms()})
             self.counts["gaps"] += 1
-        self.stalled[stream] = False
         if stream == "depth":
             self.sync.invalidate()
 
@@ -179,6 +193,7 @@ async def _stream(rec: Recorder, stream: str, url: str, connect: Callable, until
                         data = unwrap(raw)
                         recv_ms = rec.now_ms()
                         if data is not None:
+                            rec.close_stall_gap(stream, recv_ms)
                             if stream == "depth":
                                 rec.on_depth(data, recv_ms)
                             else:
@@ -192,7 +207,7 @@ async def _stream(rec: Recorder, stream: str, url: str, connect: Callable, until
         except StalledConnection as exc:
             rec.counts["stalls"] = rec.counts.get("stalls", 0) + 1  # key only after the first stall: unchanged output before
             rec.counts["reconnects"] += 1
-            rec.stalled[stream] = True
+            rec.open_stall_gap(stream)
             logline.emit(f"depth recorder: {stream} stall, reconnect: {exc}", _log_now())
         except Exception as exc:  # noqa: BLE001 - network side; storage errors re-raised above
             rec.counts["reconnects"] += 1

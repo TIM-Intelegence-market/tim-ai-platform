@@ -209,6 +209,42 @@ class StallGuard:
             raise StalledConnection(f"no data for {silent:.0f} s (limit {self.limit:.0f} s)")
 
 
+class StallGap:
+    """The gap a stall opens (P37-R2). It is written only with the first accepted data message after the reconnect,
+    so ``to_ms`` is the time data really came back. Further stalls or drops before that keep this one gap and its
+    start (the last payload before the first stall): a dead feed over several reconnects is one gap, not several.
+    """
+
+    def __init__(self) -> None:
+        self.from_ms: int | None = None
+
+    def open(self, from_ms: int | None) -> None:
+        if self.from_ms is None:
+            self.from_ms = from_ms
+
+    def close(self, to_ms: int) -> dict | None:
+        """The gap row to write now, or None when no stall gap is open."""
+        if self.from_ms is None:
+            return None
+        row = {"kind": "gap", "from_ms": self.from_ms, "to_ms": to_ms, "reason": "stall"}
+        self.from_ms = None
+        return row
+
+
+class WriteHook:
+    """A writer for ``handle``: calls ``before(recv_ms)`` right before every data row it stores, then stores it."""
+
+    def __init__(self, writer, before: Callable[[int], None]) -> None:
+        self._writer, self._before = writer, before
+
+    def __getattr__(self, name: str):
+        return getattr(self._writer, name)
+
+    def write(self, symbol: str, row: dict, now_ms: int) -> None:
+        self._before(row["recv_ms"])
+        self._writer.write(symbol, row, now_ms)
+
+
 class Status:
     """``<root>/status.json``: heartbeat for a supervisor and the restart-gap anchor."""
 
@@ -256,7 +292,17 @@ async def record(
     started = clock()
     backoff = 1.0
     last_ok_ms = status.load_last_recv_ms()  # restart gap from the previous run
-    stalled = False  # the last session ended in a stall: its gap row says so
+    stall_gap = StallGap()  # open from a stall until the first accepted data message after it
+
+    def close_stall_gap(recv_ms: int) -> None:
+        row = stall_gap.close(recv_ms)
+        if row is not None:
+            counts["gaps"] += 1
+            for s in symbols:
+                writer.write(s, dict(row), recv_ms)
+                counts["gaps_by_symbol"][s] += 1
+
+    hooked = WriteHook(writer, close_stall_gap)
 
     def heartbeat(state: str) -> None:
         free = disk_free(root)
@@ -275,13 +321,11 @@ async def record(
                 async with connect(PUBLIC_WS, ping_interval=None, max_size=2**22) as ws:
                     await ws.send(json.dumps(subscribe_message(symbols, channels)))
                     now_ms = int(clock() * 1000)
-                    if last_ok_ms is not None:
+                    if last_ok_ms is not None and stall_gap.from_ms is None:  # an open stall gap keeps running
                         counts["gaps"] += 1
-                        gap = {"kind": "gap", "from_ms": last_ok_ms, "to_ms": now_ms} | ({"reason": "stall"} if stalled else {})
                         for s in symbols:
-                            writer.write(s, dict(gap), now_ms)
+                            writer.write(s, {"kind": "gap", "from_ms": last_ok_ms, "to_ms": now_ms}, now_ms)
                             counts["gaps_by_symbol"][s] += 1
-                    stalled = False
                     backoff = 1.0
                     next_ping = clock() + PING_SECONDS
                     guard = StallGuard(STALL_SECONDS, now_ms / 1000)
@@ -294,7 +338,7 @@ async def record(
                             raw = None
                         if raw is not None:
                             recv_ms = int(clock() * 1000)
-                            ch = handle(raw, writer, recv_ms, channels)
+                            ch = handle(raw, hooked, recv_ms, channels)
                             if ch:
                                 guard.data(recv_ms / 1000)
                                 counts[ch] += 1
@@ -312,7 +356,7 @@ async def record(
             except StalledConnection as exc:
                 counts["stalls"] = counts.get("stalls", 0) + 1  # key only after the first stall: unchanged output before
                 counts["reconnects"] += 1
-                stalled = True
+                stall_gap.open(last_ok_ms)
                 logline.emit(f"bitunix recorder: stall, reconnect: {exc}", _log_now())
             except Exception as exc:  # noqa: BLE001 - network side (ConnectionClosed, handshake, OSError); storage re-raised above
                 counts["reconnects"] += 1

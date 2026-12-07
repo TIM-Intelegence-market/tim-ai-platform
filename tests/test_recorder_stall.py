@@ -249,7 +249,7 @@ def _spy_wait_for(monkeypatch):
 def test_bitunix_stall_is_seen_within_a_second_not_at_the_next_ping(tmp_path, monkeypatch):
     _spy_wait_for(monkeypatch)
     clock = Clock()
-    counts = _run_bitunix(tmp_path, [HonourWS(clock, first=[_bx_msg(1)]), SlowWS(clock, 1.0, _bx_msg)], clock,
+    counts = _run_bitunix(tmp_path, [HonourWS(clock, first=[_bx_msg(1)]), SlowWS(clock, 0.1, _bx_msg)], clock,
                           bitunix.STALL_SECONDS + 60, monkeypatch)
     gap = _gaps(tmp_path / "BTCUSDT")[0]
     assert counts["stalls"] == 1
@@ -259,8 +259,128 @@ def test_bitunix_stall_is_seen_within_a_second_not_at_the_next_ping(tmp_path, mo
 def test_orderbook_stall_is_seen_within_a_second_not_at_the_next_flush(tmp_path, monkeypatch):
     _spy_wait_for(monkeypatch)
     clock = Clock()
-    counts = _run_orderbook(tmp_path, [HonourWS(clock, first=[_ob_msg(1)]), SlowWS(clock, 1.0, _ob_msg)], clock,
+    counts = _run_orderbook(tmp_path, [HonourWS(clock, first=[_ob_msg(1)]), SlowWS(clock, 0.1, _ob_msg)], clock,
                             binance.STALL_SECONDS + 60, monkeypatch)
     gap = _gaps(tmp_path / "BTCUSDT")[0]
     assert counts["stalls"] == 1
     assert gap["to_ms"] - gap["from_ms"] <= binance.STALL_SECONDS * 1000 + 1000   # without the cap: up to a flush (5 s) late
+
+
+# -- P37-R2 (Codex FAIL, Leitung 20:12): the stall gap ends at the first accepted data message after the reconnect ----
+def _rows(folder):
+    rows = []
+    for f in sorted(folder.glob("*.gz")):
+        rows.extend(bitunix.read_segment(f)[0])
+    return rows
+
+
+class LateWS(SilentWS):
+    """Connects, stays silent for ``after`` seconds (1 s receive timeouts, so the recorder's loop keeps running and
+    takes its connect snapshot), then sends one message a second."""
+
+    def __init__(self, clock: Clock, after: float, make) -> None:
+        super().__init__(clock)
+        self.after, self.make, self.n, self.start = after, make, 0, None
+
+    async def recv(self):
+        await _yield(0)
+        if self.start is None:
+            self.start = self.clock.t
+        self.clock.t += 1.0
+        if self.clock.t - self.start < self.after:
+            raise asyncio.TimeoutError
+        self.n += 1
+        return self.make(self.n)
+
+
+def _gap_then_data(rows, data_kind):
+    """The one stall gap, and the data row right after it (the gap is written just before that first message)."""
+    i = next(i for i, r in enumerate(rows) if r.get("kind") == "gap")
+    after = rows[i + 1]
+    assert after["kind"] == data_kind, f"gap not followed by the first {data_kind} row: {after}"
+    return rows[i], after
+
+
+def test_bitunix_gap_ends_at_first_message_30s_after_connect(tmp_path, monkeypatch):
+    clock = Clock()
+    delayed = LateWS(clock, 30.0, _bx_msg)                          # connects, first data only after 30 s
+    counts = _run_bitunix(tmp_path, [SilentWS(clock, first=[_bx_msg(1)]), delayed], clock,
+                          bitunix.STALL_SECONDS + 60, monkeypatch)
+    gap, first = _gap_then_data(_rows(tmp_path / "BTCUSDT"), "trade")
+    assert counts["stalls"] == 1 and len(_gaps(tmp_path / "BTCUSDT")) == 1
+    assert gap["reason"] == "stall" and gap["from_ms"] == int((T0 + 0.1) * 1000)
+    assert gap["to_ms"] == first["recv_ms"]
+    assert gap["to_ms"] >= gap["from_ms"] + (bitunix.STALL_SECONDS + 30) * 1000
+
+
+def test_bitunix_two_silent_connections_are_one_gap(tmp_path, monkeypatch):
+    clock = Clock()
+    conns = [SilentWS(clock, first=[_bx_msg(1)]), SilentWS(clock), SlowWS(clock, 1.0, _bx_msg)]
+    counts = _run_bitunix(tmp_path, conns, clock, 2 * bitunix.STALL_SECONDS + 30, monkeypatch)
+    gaps = _gaps(tmp_path / "BTCUSDT")
+    assert counts["stalls"] == 2 and counts["gaps"] == 1 and len(gaps) == 1
+    gap, first = _gap_then_data(_rows(tmp_path / "BTCUSDT"), "trade")
+    assert gap["from_ms"] == int((T0 + 0.1) * 1000) and gap["to_ms"] == first["recv_ms"]
+    assert gap["to_ms"] >= gap["from_ms"] + 2 * bitunix.STALL_SECONDS * 1000
+
+
+def test_orderbook_gap_ends_at_first_message_and_a_snapshot_follows(tmp_path, monkeypatch):
+    clock = Clock()
+    counts = _run_orderbook(tmp_path, [SilentWS(clock, first=[_ob_msg(1)]), LateWS(clock, 30.0, _ob_msg)], clock,
+                            binance.STALL_SECONDS + 60, monkeypatch)
+    rows = _rows(tmp_path / "BTCUSDT")
+    gap, first = _gap_then_data(rows, "depth")
+    assert counts["stalls"] == 1 and len(_gaps(tmp_path / "BTCUSDT")) == 1
+    assert gap["reason"] == "stall" and gap["to_ms"] == first["recv_ms"]
+    assert gap["to_ms"] >= gap["from_ms"] + (binance.STALL_SECONDS + 30) * 1000
+    # the gap resets the rebuilt book (book.py): a snapshot must come after it, or the book waits SNAPSHOT_EVERY
+    i = rows.index(gap)
+    assert any(r["kind"] == "snapshot" for r in rows[i + 1:])
+
+
+def test_orderbook_two_silent_connections_are_one_gap(tmp_path, monkeypatch):
+    clock = Clock()
+    conns = [SilentWS(clock, first=[_ob_msg(1)]), SilentWS(clock), SlowWS(clock, 1.0, _ob_msg)]
+    counts = _run_orderbook(tmp_path, conns, clock, 2 * binance.STALL_SECONDS + 30, monkeypatch)
+    gaps = _gaps(tmp_path / "BTCUSDT")
+    assert counts["stalls"] == 2 and counts["gaps"] == 1 and len(gaps) == 1
+    assert gaps[0]["from_ms"] == int((T0 + 0.1) * 1000)
+
+
+def test_orderbook_stall_then_drop_is_still_one_stall_gap(tmp_path, monkeypatch):
+    """A drop before the first message after a stall does not open a second gap: the stall gap keeps running."""
+    clock = Clock()
+
+    class DropsAtOnce(SilentWS):
+        async def recv(self):
+            await _yield(0)
+            raise ConnectionError("closed")
+
+    conns = [SilentWS(clock, first=[_ob_msg(1)]), DropsAtOnce(clock), SlowWS(clock, 1.0, _ob_msg)]
+    _run_orderbook(tmp_path, conns, clock, binance.STALL_SECONDS + 30, monkeypatch)
+    gaps = _gaps(tmp_path / "BTCUSDT")
+    assert len(gaps) == 1 and gaps[0]["reason"] == "stall" and gaps[0]["from_ms"] == int((T0 + 0.1) * 1000)
+
+
+def test_depth_gap_ends_at_first_message_and_a_snapshot_follows(tmp_path):
+    clock = Clock()
+    limit = depth.STALL_SECONDS["depth"]
+    rec = _run_depth_stream(tmp_path, "depth", [SilentWS(clock, first=[_dp_msg(1)]), LateWS(clock, 30.0, _dp_msg)],
+                            clock, limit + 60 + depth.SNAPSHOT_MIN_SECONDS)
+    rows = _rows(tmp_path / "BTCUSDT")
+    gap, first = _gap_then_data(rows, "depth")
+    assert rec.counts["stalls"] == 1 and len(_gaps(tmp_path / "BTCUSDT")) == 1
+    assert gap["reason"] == "stall" and gap["stream"] == "depth" and gap["to_ms"] == first["recv_ms"]
+    assert gap["to_ms"] >= gap["from_ms"] + (limit + 30) * 1000
+    i = rows.index(gap)
+    assert any(r["kind"] == "snapshot" for r in rows[i + 1:])        # replay invalidates on the gap (replay.py)
+
+
+def test_depth_two_silent_connections_are_one_gap(tmp_path):
+    clock = Clock()
+    limit = depth.STALL_SECONDS["trades"]
+    conns = [SilentWS(clock, first=[_tr_msg(1)]), SilentWS(clock), SlowWS(clock, 1.0, _tr_msg)]
+    rec = _run_depth_stream(tmp_path, "trades", conns, clock, 2 * limit + 30)
+    gaps = _gaps(tmp_path / "BTCUSDT")
+    assert rec.counts["stalls"] == 2 and len(gaps) == 1 and gaps[0]["stream"] == "trades"
+    assert gaps[0]["from_ms"] == int((T0 + 0.1) * 1000)
