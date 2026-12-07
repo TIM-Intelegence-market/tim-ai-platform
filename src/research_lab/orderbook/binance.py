@@ -26,13 +26,24 @@ import urllib.request
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
-from src.research_lab.bitunix.recorder import DayWriter, Status, StorageError, free_bytes, validate_symbols
+from src.research_lab.bitunix.recorder import (
+    DayWriter,
+    StallGuard,
+    StalledConnection,
+    Status,
+    StorageError,
+    free_bytes,
+    validate_symbols,
+)
 
 WS_BASE = "wss://fstream.binance.com/stream?streams="
 REST_DEPTH = "https://fapi.binance.com/fapi/v1/depth?symbol={symbol}&limit={limit}"
 SNAPSHOT_LIMITS = (5, 10, 20, 50, 100, 500, 1000)
 SNAPSHOT_EVERY = 600.0   # seconds; weight 20 per 1000-level snapshot, far below the 2400/min limit
 FLUSH_EVERY = 5.0
+# P37 / P21-1-03: depth@100ms pushes about every 100 ms for BTCUSDT (P35-B: ~847 000 updates a day, one every ~0.1 s);
+# 60 s without a single update is a dead feed. Wide enough for a short exchange hiccup, short against a 24 h day.
+STALL_SECONDS = 60.0
 MIN_FREE_BYTES = 5 * 1024**3
 
 
@@ -83,6 +94,7 @@ async def record(
     started = clock()
     backoff = 1.0
     last_ok_ms = status.load_last_recv_ms()
+    stalled = False  # the last session ended in a stall: its gap row says so
 
     def running() -> bool:
         return stop_after is None or clock() - started < stop_after
@@ -121,15 +133,19 @@ async def record(
                 async with connect(stream_url(symbols), max_size=2**24) as ws:
                     now_ms = int(clock() * 1000)
                     if last_ok_ms is not None:
+                        gap = {"kind": "gap", "from_ms": last_ok_ms, "to_ms": now_ms} | ({"reason": "stall"} if stalled else {})
                         for s in symbols:
-                            writer.write(s, {"kind": "gap", "from_ms": last_ok_ms, "to_ms": now_ms}, now_ms)
+                            writer.write(s, dict(gap), now_ms)
                         counts["gaps"] += 1
+                    stalled = False
                     backoff = 1.0
+                    guard = StallGuard(STALL_SECONDS, now_ms / 1000)
                     # first events must be on the wire before the snapshot so the chain can start (Binance docs)
                     next_snapshot = clock() + 1.0
                     next_flush = clock() + FLUSH_EVERY
                     while running():
-                        timeout = max(0.1, min(next_flush, next_snapshot) - clock())
+                        now = clock()
+                        timeout = max(0.1, min(min(next_flush, next_snapshot) - now, guard.remaining(now)))
                         try:
                             raw = await asyncio.wait_for(ws.recv(), timeout=timeout)
                         except asyncio.TimeoutError:
@@ -138,10 +154,13 @@ async def record(
                             recv_ms = int(clock() * 1000)
                             ch = handle(raw, writer, recv_ms)
                             if ch:
+                                guard.data(recv_ms / 1000)
                                 counts[ch] += 1
                                 if ch == "depth":
                                     last_ok_ms = recv_ms
-                        if clock() >= next_snapshot:
+                        now = clock()
+                        guard.check(now)
+                        if now >= next_snapshot:
                             ok = await take_snapshots()
                             next_snapshot = clock() + (snapshot_every if ok else 60.0)
                         if clock() >= next_flush:
@@ -150,6 +169,11 @@ async def record(
                             next_flush = clock() + FLUSH_EVERY
             except StorageError:
                 raise
+            except StalledConnection as exc:
+                counts["stalls"] = counts.get("stalls", 0) + 1  # key only after the first stall: unchanged output before
+                counts["reconnects"] += 1
+                stalled = True
+                print(f"orderbook recorder: stall, reconnect: {exc}", flush=True)
             except Exception as exc:  # noqa: BLE001 - network side; storage re-raised above
                 counts["reconnects"] += 1
                 print(f"orderbook recorder: reconnect after {type(exc).__name__}: {exc}", flush=True)

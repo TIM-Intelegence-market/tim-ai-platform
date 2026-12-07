@@ -42,6 +42,10 @@ CHANNELS = ("trade", "depth_book1")
 # "go Orderbuch": deeper book on request (``--channels trade,depth_book1,depth_book15``); the default stays as it was.
 ALLOWED_CHANNELS = ("trade", "depth_book1", "depth_book5", "depth_book15")
 PING_SECONDS = 20.0
+# P37 / P21-1-03: an open connection without data for this long is a stall. trade and depth_book1 of BTC, ETH and SOL
+# push several messages a second (P35-A: about 263 000 depth_book1 rows a day per symbol, one every ~0.3 s), so two
+# minutes of silence is a dead feed, not a quiet market; long enough not to cut a feed that hiccups for a few seconds.
+STALL_SECONDS = 120.0
 
 
 def _log_now() -> datetime:
@@ -179,6 +183,32 @@ def handle(raw: str | bytes, writer: DayWriter, recv_ms: int, channels: Iterable
     return ch
 
 
+class StalledConnection(ConnectionError):
+    """The connection is open but no data came for longer than the stall limit: close it and reconnect."""
+
+
+class StallGuard:
+    """Data age of one connection (P37). Fed with times the recorder reads anyway, so it never calls the clock itself.
+
+    ``data(t)`` on every data message, ``check(now)`` once per receive round. Control frames (pong, subscribe
+    answers) are not data: a feed that only answers pings is still a dead feed.
+    """
+
+    def __init__(self, limit: float, start: float) -> None:
+        self.limit, self.last = float(limit), start
+
+    def data(self, t: float) -> None:
+        self.last = t
+
+    def remaining(self, now: float) -> float:
+        return self.last + self.limit - now
+
+    def check(self, now: float) -> None:
+        silent = now - self.last
+        if silent > self.limit:
+            raise StalledConnection(f"no data for {silent:.0f} s (limit {self.limit:.0f} s)")
+
+
 class Status:
     """``<root>/status.json``: heartbeat for a supervisor and the restart-gap anchor."""
 
@@ -226,6 +256,7 @@ async def record(
     started = clock()
     backoff = 1.0
     last_ok_ms = status.load_last_recv_ms()  # restart gap from the previous run
+    stalled = False  # the last session ended in a stall: its gap row says so
 
     def heartbeat(state: str) -> None:
         free = disk_free(root)
@@ -246,13 +277,17 @@ async def record(
                     now_ms = int(clock() * 1000)
                     if last_ok_ms is not None:
                         counts["gaps"] += 1
+                        gap = {"kind": "gap", "from_ms": last_ok_ms, "to_ms": now_ms} | ({"reason": "stall"} if stalled else {})
                         for s in symbols:
-                            writer.write(s, {"kind": "gap", "from_ms": last_ok_ms, "to_ms": now_ms}, now_ms)
+                            writer.write(s, dict(gap), now_ms)
                             counts["gaps_by_symbol"][s] += 1
+                    stalled = False
                     backoff = 1.0
                     next_ping = clock() + PING_SECONDS
+                    guard = StallGuard(STALL_SECONDS, now_ms / 1000)
                     while stop_after is None or clock() - started < stop_after:
-                        timeout = max(0.1, next_ping - clock())
+                        now = clock()
+                        timeout = max(0.1, min(next_ping - now, guard.remaining(now)))
                         try:
                             raw = await asyncio.wait_for(ws.recv(), timeout=timeout)
                         except asyncio.TimeoutError:
@@ -261,16 +296,24 @@ async def record(
                             recv_ms = int(clock() * 1000)
                             ch = handle(raw, writer, recv_ms, channels)
                             if ch:
+                                guard.data(recv_ms / 1000)
                                 counts[ch] += 1
                                 if ch != "rejected":
                                     last_ok_ms = recv_ms
-                        if clock() >= next_ping:
+                        now = clock()
+                        guard.check(now)
+                        if now >= next_ping:
                             await ws.send(json.dumps({"op": "ping", "ping": int(clock())}))
                             next_ping = clock() + PING_SECONDS
                             writer.flush()
                             heartbeat("running")
             except StorageError:
                 raise
+            except StalledConnection as exc:
+                counts["stalls"] = counts.get("stalls", 0) + 1  # key only after the first stall: unchanged output before
+                counts["reconnects"] += 1
+                stalled = True
+                logline.emit(f"bitunix recorder: stall, reconnect: {exc}", _log_now())
             except Exception as exc:  # noqa: BLE001 - network side (ConnectionClosed, handshake, OSError); storage re-raised above
                 counts["reconnects"] += 1
                 logline.emit(f"bitunix recorder: reconnect after {type(exc).__name__}: {exc}", _log_now())
