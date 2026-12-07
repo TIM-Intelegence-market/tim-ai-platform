@@ -1,8 +1,11 @@
 """Read-only OpenMarket fetch for CALLPLAN-1: one coin, six requests, closed intervals only.
 
-Requests (BINANCE_FUTURES, ``<COIN>USDT``): 4h candles over 30 days, 1h candles over 120 h (enough to settle a plan), TRADE_AGG buy/sell, open interest,
+Requests (BINANCE_FUTURES, ``<COIN>USDT``): 4h candles over 6 days, 1h candles over 120 h (enough to settle a plan), TRADE_AGG buy/sell, open interest,
 funding and volume profile over 72 h. Every missing piece is written to ``notes`` and the plan goes on without it;
-nothing is filled in. OpenMarket allows about 10 weighted requests per window, so a small pause sits between
+nothing is filled in.
+
+Depth: the current key answers 403 for any window that starts more than about 6 days back (probed 07.12.2026:
+4h x 36 ok, 4h x 42 / 1h x 168 / 1d x 30 forbidden), so plans have to be settled within that time (hold max 72 h). OpenMarket allows about 10 weighted requests per window, so a small pause sits between
 requests and a coin list is worked through one coin at a time.
 """
 from __future__ import annotations
@@ -83,7 +86,7 @@ def market(coin: str, *, client: OpenMarketClient | None = None, now: int | None
     out: dict[str, Any] = {"symbol": symbol, "now": now, "c4h": [], "c1h": [], "flow1h": [], "oi1h": [],
                            "profile": None, "funding": None, "notes": notes}
     try:
-        out["c4h"] = [_row(p) for p in _candles(client, symbol, "FOUR_HOURS", 30 * 86400, now)]
+        out["c4h"] = [_row(p) for p in _candles(client, symbol, "FOUR_HOURS", 36 * 4 * 3600, now)]
     except OpenMarketError as exc:
         if getattr(exc, "provider_code", None) == "INVALID_SYMBOL":
             raise UnknownSymbol(symbol) from None

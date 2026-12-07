@@ -3,8 +3,8 @@
 Market dict (built by ``fetch.market`` from OpenMarket, or by tests)::
 
     {"symbol": "NEARUSDT", "now": <epoch s>,
-     "c4h": [{"t", "o", "h", "l", "c", "v"}, ...],   # closed 4h candles, oldest first (about 30 days)
-     "c1h": [...],                                    # closed 1h candles, oldest first (about 72 h)
+     "c4h": [{"t", "o", "h", "l", "c", "v"}, ...],   # closed 4h candles, oldest first (about 6 days)
+     "c1h": [...],                                    # closed 1h candles, oldest first (about 120 h)
      "flow1h": [{"t", "buy", "sell"}, ...],           # buy/sell volume per closed hour (OpenMarket TRADE_AGG)
      "oi1h": [{"t", "c"}, ...],                       # open interest at each closed hour
      "profile": {"poc", "vah", "val"} | None,         # volume profile of the 1h window
@@ -16,7 +16,7 @@ Fixed numbers (CALLPLAN-1, 07.12.2026, before the first result):
 * Entry: nearest zone on the trade side within 1.5 ATR(4h, 14) of the price; none → entry at market (note C).
 * Stop: behind the nearest swing on the trade side of the entry plus 0.25 ATR, at least 1 ATR, at most 3 ATR away (Uzi: safety stop on a daily scale).
 * Target: nearest opposite zone at least 1.5 R away; none → no plan (``kein_ziel``).
-* Verdict points: 4h trend (close vs EMA 50), orderflow 24 h (buy share of volume beyond ±5 %), open interest with
+* Verdict points: 4h trend (close vs EMA 20), orderflow 24 h (buy share of volume beyond ±5 %), open interest with
   price 24 h, funding crowding (beyond ±0.05 % per interval against the trade), location (chasing beyond the value
   area). Sum ≥ 2 → ``traegt``, 0..1 → ``gemischt``, < 0 → ``traegt_nicht``.
 * Paper: entry valid 24 h, hold at most 72 h, costs 0.1 % of the entry price round trip, stop wins a tie.
@@ -33,7 +33,7 @@ from typing import Any
 from src.research_lab.call_plan import RULE, SCHEMA
 
 ATR_LEN = 14
-EMA_LEN = 50
+EMA_LEN = 20
 ENTRY_ATR = 1.5
 STOP_PAD_ATR = 0.25
 STOP_MIN_ATR = 1.0
@@ -83,7 +83,7 @@ def swings(candles: Sequence[Mapping[str, float]], side: int = SWING_SIDE) -> tu
 
 
 def zones(market: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Named price zones: volume profile POC/VAH/VAL, 4h swings, 7-day high and low."""
+    """Named price zones: volume profile POC/VAH/VAL, 4h swings, high and low of the 4h window (about 6 days)."""
     out: list[dict[str, Any]] = []
     profile = market.get("profile") or {}
     for key, name in (("val", "Wertbereich unten"), ("poc", "meistgehandelter Preis"), ("vah", "Wertbereich oben")):
@@ -93,10 +93,10 @@ def zones(market: Mapping[str, Any]) -> list[dict[str, Any]]:
     highs, lows = swings(c4h)
     out += [{"price": p, "name": "Hoch (4h)"} for p in highs]
     out += [{"price": p, "name": "Tief (4h)"} for p in lows]
-    week = c4h[-42:]
+    week = c4h
     if week:
-        out.append({"price": max(c["h"] for c in week), "name": "Wochenhoch"})
-        out.append({"price": min(c["l"] for c in week), "name": "Wochentief"})
+        out.append({"price": max(c["h"] for c in week), "name": "Hoch der letzten Tage"})
+        out.append({"price": min(c["l"] for c in week), "name": "Tief der letzten Tage"})
     return sorted(out, key=lambda z: z["price"])
 
 
