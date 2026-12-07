@@ -26,6 +26,7 @@ Public market data only, no keys, no orders: mode OBSERVE, trading_actions 0.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import time
@@ -368,7 +369,7 @@ class _LongQueries:
 
 def deferred_candle_rebuilder(
     database: Any, symbol: str, *, max_minutes: int = 500, query_timeout_seconds: float = 300.0,
-    max_rows: int = 50_000,
+    max_rows: int = 50_000, time_budget_seconds: float = 120.0,
 ) -> Callable[[int], Any]:
     """Callable for ``GapFiller``: rebuild closed DEFERRED minutes from a trade ID on.
 
@@ -379,10 +380,18 @@ def deferred_candle_rebuilder(
 
     async def rebuild(min_trade_id: int) -> RebuildProgress:
         async with database.acquire() as connection:
-            report = await rebuild_deferred_candles(
-                _LongQueries(connection, query_timeout_seconds), symbol, apply=True, max_minutes=max_minutes,
-                min_trade_id=min_trade_id, count_deferred=False, max_rows=max_rows,
-            )
+            # 07.12.2026: after several runs a cached generic plan may drop the per-minute index
+            # range and scan millions of DEFERRED rows; plan every query with its real values.
+            await connection.execute("SET plan_cache_mode = force_custom_plan")
+            try:
+                report = await rebuild_deferred_candles(
+                    _LongQueries(connection, query_timeout_seconds), symbol, apply=True, max_minutes=max_minutes,
+                    min_trade_id=min_trade_id, count_deferred=False, max_rows=max_rows,
+                    time_budget_seconds=time_budget_seconds,
+                )
+            finally:
+                with contextlib.suppress(Exception):  # a broken connection is dropped by the pool anyway
+                    await connection.execute("RESET plan_cache_mode")
         return RebuildProgress(int(report.rebuilt_minutes), report.next_min_trade_id, report.gap_blocked_min_trade_id)
 
     return rebuild

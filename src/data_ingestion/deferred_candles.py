@@ -27,12 +27,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from src.data_ingestion.durable import ACTIVE_OUTBOX_STATUSES, FIRST_WORKER
 from src.models.market_data import Candle
+
+_monotonic = time.monotonic  # patched in tests; never patch time.monotonic itself
 
 
 UTC = timezone.utc
@@ -458,9 +461,10 @@ async def _rebuild_minute(connection: Any, plan: MinutePlan, scope: str = SCOPE_
             """SELECT o.outbox_id FROM ingestion_outbox o
                JOIN agg_trades t ON t.symbol=o.symbol AND t.aggregate_trade_id=o.aggregate_trade_id
                WHERE o.symbol=$1 AND o.worker_name=$2 AND o.status='DEFERRED'
+                 AND o.aggregate_trade_id BETWEEN $4 AND $5  -- index range; a late trade outside it fails the raw count below
                  AND t.trade_time >= $3 AND t.trade_time < $3 + interval '1 minute'
                FOR UPDATE OF o""",
-            plan.symbol, FIRST_WORKER, plan.open_time,
+            plan.symbol, FIRST_WORKER, plan.open_time, plan.min_trade_id, plan.max_trade_id,
         )
         expected_deferred = plan.deferred_items if scope == SCOPE_DEFERRED else 0
         if len(locked) != expected_deferred:
@@ -470,8 +474,9 @@ async def _rebuild_minute(connection: Any, plan: MinutePlan, scope: str = SCOPE_
                JOIN agg_trades t ON t.symbol=o.symbol AND t.aggregate_trade_id=o.aggregate_trade_id
                WHERE o.symbol=$1 AND o.worker_name=$2 AND o.status = ANY($4::text[])
                  AND o.status <> 'COMPLETED'  -- a generic plan cannot prove this from $4; keeps the active index
+                 AND o.aggregate_trade_id BETWEEN $5 AND $6
                  AND t.trade_time >= $3 AND t.trade_time < $3 + interval '1 minute'""",
-            plan.symbol, FIRST_WORKER, plan.open_time, list(ACTIVE_OUTBOX_STATUSES),
+            plan.symbol, FIRST_WORKER, plan.open_time, list(ACTIVE_OUTBOX_STATUSES), plan.min_trade_id, plan.max_trade_id,
         )
         if int(active) != 0:
             raise _MinuteConflict("live CANDLE_V1 work appeared in the minute since planning")
@@ -543,8 +548,13 @@ async def rebuild_deferred_candles(
     min_trade_id: int | None = None,
     count_deferred: bool = True,
     max_rows: int | None = None,
+    time_budget_seconds: float | None = None,
 ) -> RebuildReport:
     """Plan (and with ``apply`` execute) the rebuild for one symbol.
+
+    ``time_budget_seconds`` stops starting new minutes once spent; the report
+    still carries ``next_min_trade_id`` so the next call continues there. A
+    query timeout is re-raised as ``TimeoutError`` naming the step.
 
     Dry run is the default: it reports every minute and its verdict and writes
     nothing. With ``apply`` each rebuildable minute runs in its own transaction,
@@ -552,10 +562,13 @@ async def rebuild_deferred_candles(
     simply continues with what is still DEFERRED.
     """
     checked_at = now or datetime.now(UTC)
-    plans = await inventory(
-        connection, symbol, now=checked_at, safety_seconds=safety_seconds, max_minutes=max_minutes,
-        min_trade_id=min_trade_id, max_rows=max_rows,
-    )
+    try:
+        plans = await inventory(
+            connection, symbol, now=checked_at, safety_seconds=safety_seconds, max_minutes=max_minutes,
+            min_trade_id=min_trade_id, max_rows=max_rows,
+        )
+    except TimeoutError as error:
+        raise TimeoutError(f"inventory from trade {min_trade_id}") from error
     report = RebuildReport(
         symbol=symbol,
         mode="OBSERVE",
@@ -566,7 +579,10 @@ async def rebuild_deferred_candles(
         planned_minutes=len(plans),
         deferred_by_worker=await deferred_counts(connection, symbol) if count_deferred else {},
     )
-    await _execute_plans(connection, plans, report, apply=apply, scope=SCOPE_DEFERRED)
+    # The clock starts after the inventory: a slow inventory must not eat the budget
+    # and leave a run that rebuilds nothing (the next run would start at the same place).
+    deadline = None if time_budget_seconds is None else _monotonic() + time_budget_seconds
+    await _execute_plans(connection, plans, report, apply=apply, scope=SCOPE_DEFERRED, deadline=deadline)
     if apply:
         closed_through = closed_before(checked_at, safety_seconds)
         report.next_min_trade_id = next_start(plans, report, closed_through)
@@ -644,8 +660,14 @@ async def rebuild_uncandled_candles(
     return report
 
 
-async def _execute_plans(connection: Any, plans: list[MinutePlan], report: RebuildReport, *, apply: bool, scope: str) -> None:
+async def _execute_plans(
+    connection: Any, plans: list[MinutePlan], report: RebuildReport, *, apply: bool, scope: str,
+    deadline: float | None = None,
+) -> None:
     for plan in plans:
+        attempted = report.rebuilt_minutes + report.conflict_minutes
+        if apply and deadline is not None and attempted > 0 and _monotonic() >= deadline:
+            break  # budget spent (at least one minute tried): the minutes left are not REBUILT, so next_start resumes before them
         if plan.blocker is not None:
             report.blocked_minutes += 1
             report.minutes.append(MinuteResult(
@@ -661,6 +683,8 @@ async def _execute_plans(connection: Any, plans: list[MinutePlan], report: Rebui
             continue
         try:
             result = await _rebuild_minute(connection, plan, scope)
+        except TimeoutError as error:
+            raise TimeoutError(f"minute {plan.open_time.isoformat()} after {report.rebuilt_minutes} rebuilt") from error
         except _MinuteConflict as conflict:
             report.conflict_minutes += 1
             report.minutes.append(MinuteResult(

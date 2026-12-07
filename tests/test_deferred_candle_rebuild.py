@@ -371,6 +371,53 @@ async def test_max_minutes_bounds_one_run_oldest_first(database) -> None:
 
 @database_only
 @pytest.mark.asyncio
+async def test_spent_time_budget_stops_early_and_the_next_run_resumes(database, monkeypatch) -> None:
+    """A run stops starting minutes once its budget is spent and still says where to go on."""
+    await seed(database)
+    calls: list[int] = []
+
+    def clock() -> float:  # the budget starts at 0, every later reading is long past it
+        calls.append(1)
+        return 0.0 if len(calls) == 1 else 999.0
+
+    monkeypatch.setattr(module, "_monotonic", clock)
+    async with database.acquire() as connection:
+        first = await rebuild_deferred_candles(
+            connection, SYMBOL, apply=True, count_deferred=False, time_budget_seconds=60.0,
+        )
+    assert first.planned_minutes == 2 and first.rebuilt_minutes == 1
+    assert first.next_min_trade_id == 103  # minute 1 was not started
+    # Even a budget spent before the first minute still rebuilds one minute, so a run always progresses.
+    monkeypatch.setattr(module, "_monotonic", lambda: 0.0)
+    async with database.acquire() as connection:
+        second = await rebuild_deferred_candles(
+            connection, SYMBOL, apply=True, count_deferred=False, min_trade_id=first.next_min_trade_id,
+            time_budget_seconds=60.0,
+        )
+    assert second.rebuilt_minutes == 1
+    assert all(row["status"] == "COMPLETED" for trade_id, row in (await outbox_rows(database)).items() if trade_id <= 104)
+
+
+@database_only
+@pytest.mark.asyncio
+async def test_a_query_timeout_names_the_step(database, monkeypatch) -> None:
+    await seed(database)
+
+    async def slow(*_args, **_kwargs):
+        raise TimeoutError
+
+    monkeypatch.setattr(module, "_rebuild_minute", slow)
+    async with database.acquire() as connection:
+        with pytest.raises(TimeoutError, match=r"minute .* after 0 rebuilt"):
+            await rebuild_deferred_candles(connection, SYMBOL, apply=True, count_deferred=False)
+    monkeypatch.setattr(module, "inventory", slow)
+    async with database.acquire() as connection:
+        with pytest.raises(TimeoutError, match="inventory from trade 7"):
+            await rebuild_deferred_candles(connection, SYMBOL, apply=True, count_deferred=False, min_trade_id=7)
+
+
+@database_only
+@pytest.mark.asyncio
 async def test_min_trade_id_skips_older_deferred_rows(database) -> None:
     """The gap filler passes its lowest filled ID: older (legacy) DEFERRED minutes stay untouched."""
     await seed(database)
