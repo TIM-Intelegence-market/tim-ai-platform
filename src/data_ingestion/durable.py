@@ -933,12 +933,16 @@ class DurableIngestionStore:
         if strict_order:
             async with self.database.acquire() as connection:
                 row = await connection.fetchrow(
+                    # Same head as the strict claim: DEFERRED rows are outside
+                    # the strict order, so an older DEFERRED row must not hide a
+                    # QUARANTINED head (the worker then idled and reported IDLE).
                     """SELECT outbox_id,worker_name,aggregate_trade_id,status,last_error,
                               attempts,max_attempts,created_at,updated_at
                        FROM ingestion_outbox
-                       WHERE worker_name=$1 AND status<>'COMPLETED'
+                       WHERE worker_name=$1 AND status=ANY($2::text[]) AND status<>'COMPLETED'
                        ORDER BY aggregate_trade_id,created_at,outbox_id LIMIT 1""",
                     worker_name,
+                    list(ACTIVE_OUTBOX_STATUSES),
                 )
             if row is not None and row["status"] == "QUARANTINED":
                 return ClaimResult(
@@ -995,10 +999,11 @@ class DurableIngestionStore:
         async with self.database.acquire() as connection:
             rows = await connection.fetch(
                 """SELECT * FROM ingestion_outbox
-                   WHERE worker_name=$1 AND status<>'COMPLETED'
+                   WHERE worker_name=$1 AND status=ANY($3::text[]) AND status<>'COMPLETED'
                    ORDER BY aggregate_trade_id,created_at,outbox_id LIMIT $2""",
                 worker_name,
                 limit,
+                list(ACTIVE_OUTBOX_STATUSES),
             )
         selected: list[OutboxItem] = []
         for row in rows:

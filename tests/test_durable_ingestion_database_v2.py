@@ -147,6 +147,29 @@ async def test_strict_order_reports_quarantined_head_without_skipping_pending(da
 
 
 @pytest.mark.asyncio
+async def test_quarantined_head_is_reported_even_behind_older_deferred_rows(database) -> None:
+    """DEFERRED rows are outside the strict order. An older DEFERRED row must not
+    hide a QUARANTINED head: the worker would idle forever while reporting IDLE."""
+    store = DurableIngestionStore(database, queue_capacity=20, max_attempts=1)
+    await store.ingest_trade(trade("DURABLEQ", 400))
+    await store.ingest_trade(trade("DURABLEQ", 410, 1))
+    await store.ingest_trade(trade("DURABLEQ", 411, 2))
+    async with database.acquire() as connection:
+        await connection.execute(
+            "UPDATE ingestion_outbox SET status='DEFERRED' WHERE symbol='DURABLEQ' AND aggregate_trade_id=400"
+        )
+    claimed = await store.claim("CANDLE_V1", limit=1, strict_order=True)
+    assert claimed[0].aggregate_trade_id == 410
+    assert await store.fail(claimed[0].outbox_id, RuntimeError("POISON"), retry_delay_seconds=0) == "QUARANTINED"
+
+    result = await store.claim_detailed("CANDLE_V1", limit=1, strict_order=True)
+    assert result.status == "TERMINAL_BLOCKED"
+    assert result.terminal_blocker is not None and result.terminal_blocker.aggregate_trade_id == 410
+    batch = await store.list_quarantined_batch("CANDLE_V1", 10)
+    assert [item.aggregate_trade_id for item in batch] == [410]
+
+
+@pytest.mark.asyncio
 async def test_restart_replay_excludes_pending_and_includes_acknowledged_work(database) -> None:
     store = DurableIngestionStore(database)
     item = trade("DURABLEE", 500)
