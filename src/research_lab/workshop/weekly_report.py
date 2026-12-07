@@ -124,6 +124,15 @@ def _regeln(trades: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
         return {"fehler": f"{type(exc).__name__}: {exc}"[:120]}
 
 
+def _volltreffer(trades: Sequence[Mapping[str, Any]], since: datetime) -> dict[str, Any] | None:
+    """Volltreffer-Akte (07.12.2026): Volltreffer neben Teilziel und Verlierern. Darf den Bericht nie stoppen."""
+    try:
+        from src.research_lab import volltreffer
+        return volltreffer.bericht(trades, seit=since)
+    except Exception as exc:  # sichtbar machen statt still verschwinden
+        return {"fehler": f"{type(exc).__name__}: {exc}"[:120]}
+
+
 STOP_SHADOW_NAMES = {"STOP_ENG": "engerer Stop", "STOP_WEIT": "weiterer Stop"}
 STOP_SHADOW_RESULTS = {"BESSER": "besser", "SCHLECHTER": "schlechter", "NICHT_BELEGT": "kein belegter Unterschied",
                        "ZU_WENIG_TAGE": "zu wenige Tage für ein Urteil"}
@@ -183,7 +192,8 @@ def build(journals: Mapping[str, Mapping[str, Any]], learning: Mapping[str, Any]
             "proposal": proposal(events), "changes_tim": False,
             "exit_shadow": (exit_shadow or {}).get("summary"), "stop_shadow": (stop_shadow or {}).get("summary"),
             "gedaechtnis": _gedaechtnis(trades),
-            "regeln": _regeln(trades)}
+            "regeln": _regeln(trades),
+            "volltreffer": _volltreffer(trades, since)}
 
 
 def render(report: Mapping[str, Any]) -> str:
@@ -253,6 +263,19 @@ def render(report: Mapping[str, Any]) -> str:
             block = regel_ergebnis.render(regeln)
         except Exception as exc:  # der Bericht darf an diesem Block nie scheitern
             block = [f"Ergebnis je Regel-Baustein: nicht gelaufen ({type(exc).__name__})."]
+        if block:
+            lines.append("")
+            lines.extend(block)
+    voll = report.get("volltreffer")
+    if voll and voll.get("fehler"):
+        lines.append("")
+        lines.append(f"Volltreffer-Akte: nicht gelaufen ({voll['fehler']}).")
+    elif voll:
+        try:
+            from src.research_lab import volltreffer
+            block = volltreffer.render(voll)
+        except Exception as exc:  # der Bericht darf an diesem Block nie scheitern
+            block = [f"Volltreffer-Akte: nicht gelaufen ({type(exc).__name__})."]
         if block:
             lines.append("")
             lines.extend(block)
