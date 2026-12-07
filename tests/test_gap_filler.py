@@ -19,7 +19,7 @@ import pytest_asyncio
 
 from src.data_ingestion.catchup import CatchUpCoordinator, CatchUpResult, HttpResponse, PublicBinanceAggTradeClient
 from src.data_ingestion.durable import DurableIngestionError
-from src.data_ingestion.gap_filler import GapFiller
+from src.data_ingestion.gap_filler import GapFiller, RebuildProgress
 from src.data_ingestion.ingress import DurableIngress
 from src.models.market_data import Trade
 
@@ -489,3 +489,62 @@ async def test_rebuild_waits_for_filled_trades_and_starts_at_lowest_filled_id(tm
     assert seen == [200]
     restored = GapFiller(FillerStore([]), ScriptedCoordinator({}), "BTCUSDT", status_path=tmp_path / "status.json")
     assert restored.status.rebuild_from_trade_id == 200
+
+
+@pytest.mark.asyncio
+async def test_rebuild_start_moves_up_once_the_minutes_below_are_done(tmp_path) -> None:
+    """07.12.2026: the start only ever moved down (min of every fill), so every run read all DEFERRED rows since
+    mid-November: 4 to 8 minutes per query, TimeoutError, live candles 12 minutes behind and growing."""
+    seen = []
+    answers = [RebuildProgress(3, next_floor=500), RebuildProgress(0, next_floor=None)]
+
+    async def rebuilder(min_trade_id):
+        seen.append(min_trade_id)
+        return answers.pop(0)
+
+    filler = GapFiller(FillerStore([]), ScriptedCoordinator({}), "BTCUSDT", candle_rebuilder=rebuilder,
+                       status_path=tmp_path / "status.json")
+    filler.status.rebuild_from_trade_id = 100
+    assert (await filler.run_once()).work_left
+    assert filler.status.rebuild_from_trade_id == 500
+    await filler.run_once()
+    assert seen == [100, 500] and filler.status.rebuild_from_trade_id == 500  # None keeps the start
+    restored = GapFiller(FillerStore([]), ScriptedCoordinator({}), "BTCUSDT", status_path=tmp_path / "status.json")
+    assert restored.status.rebuild_from_trade_id == 500  # survives a runtime restart
+
+
+@pytest.mark.asyncio
+async def test_rebuild_start_never_moves_down_by_the_rebuilder_and_a_fill_returns_to_a_gap_blocked_minute(tmp_path) -> None:
+    async def rebuilder(min_trade_id):
+        return RebuildProgress(0, next_floor=50, gap_blocked_from=80)
+
+    filler = GapFiller(FillerStore([]), ScriptedCoordinator({}), "BTCUSDT", candle_rebuilder=rebuilder, status_path=None)
+    filler.status.rebuild_from_trade_id = 100
+    await filler.run_once()
+    assert filler.status.rebuild_from_trade_id == 100  # a lower answer never moves the start back
+    assert filler.status.rebuild_gap_blocked_from == 80
+    filler._note_filled({"missing_from_id": 900, "missing_to_id": 950})
+    assert filler.status.rebuild_from_trade_id == 80 and filler.status.rebuild_gap_blocked_from is None
+
+
+@pytest.mark.asyncio
+async def test_held_aside_minute_is_revisited_without_a_fill_and_moving_past_it_counts_as_progress() -> None:
+    """Review 07.12.: a gap closed by the inline catch-up never reaches _note_filled; the held minute comes back hourly."""
+    now = [0.0]
+    seen = []
+
+    async def rebuilder(min_trade_id):
+        seen.append(min_trade_id)
+        return RebuildProgress(0, next_floor=200, gap_blocked_from=120) if len(seen) == 1 else RebuildProgress(0)
+
+    filler = GapFiller(FillerStore([]), ScriptedCoordinator({}), "BTCUSDT", candle_rebuilder=rebuilder, status_path=None,
+                       clock=lambda: now[0], rebuild_idle_seconds=1800.0, held_revisit_seconds=3600.0)
+    filler.status.rebuild_from_trade_id = 100
+    assert (await filler.run_once()).work_left  # nothing built, but the start moved past the held minute: go on
+    assert filler.status.rebuild_from_trade_id == 200 and filler.status.rebuild_gap_blocked_from == 120
+    now[0] = 1.0
+    await filler.run_once()
+    assert seen == [100, 200]  # no immediate revisit
+    now[0] = 3601.0
+    await filler.run_once()
+    assert seen == [100, 200, 120] and filler.status.rebuild_gap_blocked_from is None

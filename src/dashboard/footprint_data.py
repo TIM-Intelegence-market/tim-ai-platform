@@ -29,6 +29,10 @@ BUCKET_SECONDS = 300  # finest time bucket kept; footprint bars from 5m upwards
 TICK_BY_SYMBOL = {"BTCUSDT": 5.0, "ETHUSDT": 0.5, "SOLUSDT": 0.05}  # finest price level kept
 DAYS_KEPT = 14  # finished days plus the running day: always covers the previous full week (Mon-Sun)
 RECHECK_SECONDS = 3600  # a finished day is aggregated again after this long (late inserts from catch-up or backfill)
+OLD_RECHECK_SECONDS = 12 * 3600  # days older than the day before yesterday: late inserts are rare there (07.12.2026)
+RECENT_DAYS = 2  # finished days that keep the hourly recheck
+TAIL_SECONDS = 600  # the running day is read again only from this far before the last read on (late trades, open bucket)
+FULL_RUNNING_SECONDS = 3600  # ...and in full once an hour, so hours-old trades the gap filler writes arrive the same day
 PROFILE_BINS = 40  # price rows per day profile
 FOOTPRINT_ROWS = 40  # target price rows per footprint bar (finest step sent; the chart merges rows to fit the zoom)
 IMBALANCE_RATIO = 4.0  # diagonal bid/ask ratio that marks an imbalance (same as orderflow_scenario.footprint, F1)
@@ -92,9 +96,19 @@ async def refresh(repository: Any, state: Any, symbol: str, now: datetime | None
         # Day -> epoch of the last read that covered the whole day. A finished day is read again once an hour
         # (one per pass, oldest first), so trades a catch-up or backfill inserts later still reach the profile.
         complete = dict(current.get("complete") or {})
+        # Running day -> epoch its rows were read up to. 07.12.2026: the whole running day was aggregated again every
+        # 2 minutes (by evening most of a day of trades per pass, ending in TimeoutError under load); now only the
+        # last TAIL_SECONDS before that point and what came after are read again.
+        read_to = dict(current.get("read_to") or {})
+        full_at = dict(current.get("full_at") or {})  # running day -> epoch of its last full read
     fetched: dict[str, int] = {}
     wanted = [today - timedelta(days=offset) for offset in range(days, -1, -1)]
-    stale = sorted((k for k, read_at in complete.items() if now.timestamp() - read_at >= RECHECK_SECONDS), key=lambda k: complete[k])
+
+    def recheck_after(key: str) -> float:
+        recent = (today - date.fromisoformat(key)).days <= RECENT_DAYS
+        return RECHECK_SECONDS if recent else OLD_RECHECK_SECONDS
+
+    stale = sorted((k for k, read_at in complete.items() if now.timestamp() - read_at >= recheck_after(k)), key=lambda k: complete[k])
     recheck = stale[:1]
     error: Exception | None = None
     for day in wanted:
@@ -105,22 +119,46 @@ async def refresh(repository: Any, state: Any, symbol: str, now: datetime | None
         end = min(start + timedelta(days=1), now)
         if end <= start:
             continue
+        since = start
+        running = end < start + timedelta(days=1)
+        fresh_full = isinstance(full_at.get(key), (int, float)) and now.timestamp() - full_at[key] < FULL_RUNNING_SECONDS
+        if running and fresh_full and key in kept and key in bubbles and isinstance(read_to.get(key), (int, float)):
+            cut = min(int(read_to[key]), int(end.timestamp())) - TAIL_SECONDS
+            cut -= cut % BUCKET_SECONDS  # whole buckets only: a bucket is replaced, never half merged
+            since = max(start, datetime.fromtimestamp(cut, timezone.utc))
         try:
-            records = await repository.agg_trade_levels(symbol, start, end, tick, BUCKET_SECONDS)
-            large = await repository.agg_trade_bubbles(symbol, start, end, BUBBLE_MIN_USD, BUBBLES_PER_DAY)
+            records = await repository.agg_trade_levels(symbol, since, end, tick, BUCKET_SECONDS)
+            large = await repository.agg_trade_bubbles(symbol, since, end, BUBBLE_MIN_USD, BUBBLES_PER_DAY)
         except Exception as exc:  # noqa: BLE001 - keep the days read so far, report the failure once
             error = exc
             break
-        kept[key] = _rows(records)
-        bubbles[key] = _bubble_rows(large)
+        if since > start:
+            edge = int(since.timestamp())
+            kept[key] = [row for row in kept[key] if row[0] < edge] + _rows(records)
+            older = [row for row in bubbles[key] if row[0] < edge * 1000]
+            merged = older + _bubble_rows(large)
+            # Same choice as the query: the largest orders of the day by notional, then by time.
+            merged = sorted(merged, key=lambda row: (-row[1] * row[2], row[0]))[:BUBBLES_PER_DAY]
+            bubbles[key] = sorted(merged)
+        else:
+            kept[key] = _rows(records)
+            bubbles[key] = _bubble_rows(large)
         fetched[key] = len(records)
-        if end == start + timedelta(days=1):
+        if running:
+            read_to[key] = int(end.timestamp())
+            if since == start:
+                full_at[key] = int(now.timestamp())
+        else:
+            read_to.pop(key, None)
+            full_at.pop(key, None)
             complete[key] = int(now.timestamp())
     keys = sorted(kept)[-(days + 1):]
     store = {"symbol": symbol, "tick": tick, "bucket_seconds": BUCKET_SECONDS, "source": SOURCE,
              "updated_at": (current.get("updated_at") if error else None) or now.isoformat(),
              "days": {k: kept[k] for k in keys}, "bubbles": {k: bubbles[k] for k in keys if k in bubbles},
-             "bubble_min_usd": BUBBLE_MIN_USD, "complete": {k: v for k, v in complete.items() if k in keys}}
+             "bubble_min_usd": BUBBLE_MIN_USD, "complete": {k: v for k, v in complete.items() if k in keys},
+             "read_to": {k: v for k, v in read_to.items() if k in keys},
+             "full_at": {k: v for k, v in full_at.items() if k in keys}}
     with state.lock:
         state.footprint = store
     if error is not None:
