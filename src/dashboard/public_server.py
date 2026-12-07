@@ -31,9 +31,9 @@ from src.dashboard.security import _require_loopback_host
 
 DEFAULT_PORT = 8780
 PLAN_PATHS = frozenset({"/chart", "/api/chart/live"})  # open, but TIM's plans on them need the login
-PAGES = ("/chart", "/guide", "/journal", "/journal/trade", "/live", "/reading")
+PAGES = ("/chart", "/guide", "/journal", "/journal/trade", "/live", "/reading", "/analyses")
 # Query keys a public page or API may pass on; everything else is dropped before rendering.
-QUERY_KEYS = {"/chart": ("symbol", "tf"), "/guide": ("lang",), "/journal": ("rule",), "/journal/trade": ("rule", "id"), "/live": (), "/reading": ("tf", "lang"), "/api/chart/live": ("symbol", "tf", "market"), "/api/chart/depth": ("symbol", "market", "tf"), "/api/plan-journal": ("rule",)}
+QUERY_KEYS = {"/chart": ("symbol", "tf"), "/guide": ("lang",), "/journal": ("rule",), "/journal/trade": ("rule", "id"), "/live": (), "/reading": ("tf", "lang"), "/analyses": ("tf", "lang"), "/api/chart/live": ("symbol", "tf", "market"), "/api/chart/depth": ("symbol", "market", "tf"), "/api/plan-journal": ("rule",)}
 PAGE_TTL = 10.0        # seconds a rendered public page is reused
 API_TTL = 5.0          # seconds a data answer is reused
 RATE_PER_MINUTE = 120  # requests per client and minute
@@ -108,6 +108,10 @@ class PublicDashboardServer:
         self.known_logins = public_auth.KnownLogins()
         self.check_slot = threading.Lock()  # one slow password check at a time
         self.busy = threading.BoundedSemaphore(MAX_BUSY)
+        from src.dashboard.reading_archive import ReadingArchive
+
+        self.archive = ReadingArchive()  # TIM's readings per closed candle (Uzi 07.12.2026), shown on /analyses
+        self.recorder = None
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -188,10 +192,11 @@ class PublicDashboardServer:
                         page = outer.cache.get(key, PAGE_TTL, lambda: outer.render_page(path, query, member))
                         if page is None:
                             return self.respond(404, b'{"error":"not found"}', "application/json", head=head)
-                        from src.dashboard.public_en import journal_csp, reading_csp
+                        from src.dashboard.public_en import archive_csp, journal_csp, reading_csp
 
-                        return self.respond(200, page.encode(), "text/html; charset=utf-8",
-                                            csp=CHART_CSP if path == "/chart" else reading_csp() if path == "/reading" else journal_csp(), head=head, private=member)
+                        csp = CHART_CSP if path == "/chart" else reading_csp() if path == "/reading" else \
+                            archive_csp() if path == "/analyses" else journal_csp()
+                        return self.respond(200, page.encode(), "text/html; charset=utf-8", csp=csp, head=head, private=member)
                     payload = outer.cache.get(key, API_TTL, lambda: outer.render_api(path, query, member))
                     return self.respond(200, payload, "application/json", head=head, private=member)
                 except Exception as exc:  # noqa: BLE001 - a visitor gets a short error, never a trace
@@ -290,6 +295,12 @@ class PublicDashboardServer:
             return public_en.live_page(self.live_status())
         if path == "/reading":
             return self.reading_page(query)
+        if path == "/analyses":
+            from src.dashboard.reading_archive import TIMEFRAMES, load
+
+            lang = query.get("lang") if query.get("lang") in ("en", "de") else "en"
+            entries = {tf: load(self.archive.directory, tf, limit=public_en.ARCHIVE_LIMIT) for tf in TIMEFRAMES}
+            return public_en.archive_page(entries, query.get("tf", TIMEFRAMES[0]), lang)
         if path == "/journal/trade":
             return public_en.trade_page(self.journals(), query.get("rule", ""), query.get("id", ""))
         return public_en.journal_page(self.journals(), query.get("rule", public_en.DEFAULT_JOURNAL))
@@ -368,6 +379,16 @@ class PublicDashboardServer:
     def start(self) -> None:
         self.thread.start()
 
+    def start_archive(self) -> None:
+        """Uzi 07.12.2026: write TIM's reading after every closed 30m/1h/4h/1d/1w candle (BTC), for /analyses."""
+        from src.dashboard.reading_archive import SYMBOL, ReadingRecorder
+
+        if self.recorder is None:
+            self.recorder = ReadingRecorder(lambda tf: self.english_model(SYMBOL, tf, None, False), self.archive)
+            self.recorder.start()
+
     def stop(self) -> None:
+        if self.recorder is not None:
+            self.recorder.stop()
         self.httpd.shutdown()
         self.httpd.server_close()
