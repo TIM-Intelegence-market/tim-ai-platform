@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -181,12 +183,46 @@ def test_views_share_one_raw_book_and_stay_under_the_weight_budget():
     for symbol in dp.SYMBOLS:
         for tf in ("4h", "1m"):
             cache.get(symbol, "perp", tf)
-    spent = sum(dp.weight(m, limit) for _, m, limit in calls)
-    assert spent <= dp.WEIGHT_BUDGET
+    for market in ("spot", "perp"):
+        assert sum(dp.weight(m, limit) for _, m, limit in calls if m == market) <= dp.WEIGHT_BUDGET[market]
     assert len(calls) == 9  # 4 deep spot books + 4 perp books; XMR has only the perp book, read once for both views
     # A full minute budget: no request, a clear note instead.
     full = dp.DepthCache(fetch)
-    full.spent.append((dp.time.monotonic(), dp.WEIGHT_BUDGET))
+    full.spent["spot"].append((dp.time.monotonic(), dp.WEIGHT_BUDGET["spot"]))
     before = len(calls)
     blocked = full.get("ETHUSDT", "perp", "4h")
     assert len(calls) == before and blocked["bids"] == [] and "Abrufgrenze" in blocked["note"]
+
+
+def test_one_visitor_with_two_charts_never_hits_the_limit(monkeypatch):
+    """Codex P30 critic: BTC 4h + ETH 5m, polled every 5 s for two minutes, must never see "Abrufgrenze"."""
+    clock = [1000.0]
+    monkeypatch.setattr(dp.time, "monotonic", lambda: clock[0])
+    cache = dp.DepthCache(lambda symbol, market, limit=1000: book([(100.0, 1.0)], [(100.2, 2.0)]))
+    notes = []
+    for _ in range(24):
+        for symbol, tf in (("BTCUSDT", "4h"), ("ETHUSDT", "5m")):
+            notes.append(cache.get(symbol, "spot", tf)["note"] or "")
+        clock[0] += 5.0
+    assert not [n for n in notes if "Abrufgrenze" in n]
+
+
+def test_a_hanging_book_does_not_block_another_book():
+    """Codex P30 critic: the network call must not hold the lock other books need."""
+    entered, release = threading.Event(), threading.Event()
+
+    def fetch(symbol, market, limit=1000):
+        if symbol == "BTCUSDT":
+            entered.set()
+            release.wait(5)
+        return book([(100.0, 1.0)], [(100.2, 2.0)])
+
+    cache = dp.DepthCache(fetch)
+    slow = threading.Thread(target=cache.get, args=("BTCUSDT", "perp", "1m"))
+    slow.start()
+    assert entered.wait(2)
+    started = time.monotonic()
+    view = cache.get("ETHUSDT", "perp", "1m")
+    assert time.monotonic() - started < 1 and view["bids"]
+    release.set()
+    slow.join(5)

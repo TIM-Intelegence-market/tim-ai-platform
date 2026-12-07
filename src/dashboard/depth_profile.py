@@ -27,10 +27,13 @@ SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XMRUSDT", "PAXGUSDT")
 PERP_ONLY = frozenset({"XMRUSDT"})
 LIMIT = 1000           # levels per side (spot weight 50, perp weight 20 per request)
 DEEP_LIMIT = 5000      # deep book for 1h and above (Uzi 06.12.2026: "auf 4H das Orderbuch rechts"); spot only, weight 250
-TTL = 4.0              # seconds a book is reused: a page that polls every 5 s costs one request
-DEEP_TTL = 20.0        # the deep book is heavier: at most three requests a minute
+TTL = 5.0              # seconds a perp book is reused (weight 20): at most 240 weight a minute per symbol
+SPOT_TTL = 10.0        # near spot book (weight 50): at most 300 a minute per symbol
+DEEP_TTL = 60.0        # deep spot book for 1h and up (weight 250): once a minute per symbol, enough for 1h-1M candles
 FAIL_PAUSE = 30.0      # no request for this long after a failure
-WEIGHT_BUDGET = 1200   # request weight per minute for all depth calls together (Binance allows 6000 spot, 2400 perp per IP)
+# Request weight per minute and market for all depth calls of this process (Binance allows 6000 spot and 2400 perp
+# per IP; the trade recorders use the rest). Codex P30: one visitor with BTC 4h + ETH 5m needs 250 + 300 = 550.
+WEIGHT_BUDGET = {"spot": 2400, "perp": 1200}
 ROW_SHARE = 0.0001     # row height about 0.01 % of price, rounded up to 1, 2 or 5 x 10^n (BTC near 90k: 10 USDT)
 # Coarser rows on longer views, so the bars stay readable: view timeframe -> share of price per row.
 TF_SHARE = {"1m": 0.0001, "3m": 0.0001, "5m": 0.0001, "15m": 0.0002, "30m": 0.0002, "1h": 0.0005, "2h": 0.0005}
@@ -50,7 +53,8 @@ def plan(symbol: str, market: str, timeframe: str | None) -> tuple[str, int, flo
     share = TF_SHARE.get(timeframe or "", LONG_SHARE if timeframe in DEEP_TFS else ROW_SHARE)
     if timeframe in DEEP_TFS and symbol not in PERP_ONLY:
         return "spot", DEEP_LIMIT, share, DEEP_TTL
-    return ("perp" if market == "perp" or symbol in PERP_ONLY else "spot"), LIMIT, share, TTL
+    book = "perp" if market == "perp" or symbol in PERP_ONLY else "spot"
+    return book, LIMIT, share, (TTL if book == "perp" else SPOT_TTL)
 
 
 def row_step(price: float, share: float = ROW_SHARE) -> float:
@@ -142,20 +146,22 @@ def weight(market: str, limit: int) -> int:
 class DepthCache:
     """One raw book per (symbol, market, levels) for ``TTL`` seconds, shared by every view that reads it (the row
     height is applied afterwards); all requests together stay under ``WEIGHT_BUDGET`` per minute, and after a failure
-    the exchange gets ``FAIL_PAUSE`` seconds (Codex P30: 1h and 4h fetched the same deep book twice)."""
+    the exchange gets ``FAIL_PAUSE`` seconds (Codex P30: 1h and 4h fetched the same deep book twice). Only visitors of
+    the same book wait for each other; the network call runs outside the shared lock."""
 
     def __init__(self, fetch: Fetch | None = None) -> None:
         self.fetch = fetch or fetch_depth
         self.lock = threading.Lock()
-        self.fetch_lock = threading.Lock()  # one exchange request at a time (single flight, shared failure pause)
+        self.key_locks: dict[tuple[str, str, int], threading.Lock] = {}  # single flight per book
         self.books: dict[tuple[str, str, int], tuple[float, Mapping[str, Any], datetime]] = {}
-        self.spent: deque[tuple[float, int]] = deque()  # (time, weight) of the requests in the last minute
+        self.spent: dict[str, deque[tuple[float, int]]] = {"spot": deque(), "perp": deque()}  # (time, weight), last minute
         self.failed_at: float | None = None
 
-    def _budget_left(self, now: float) -> int:
-        while self.spent and now - self.spent[0][0] >= 60.0:
-            self.spent.popleft()
-        return WEIGHT_BUDGET - sum(w for _, w in self.spent)
+    def _budget_left(self, market: str, now: float) -> int:
+        spent = self.spent[market]
+        while spent and now - spent[0][0] >= 60.0:
+            spent.popleft()
+        return WEIGHT_BUDGET[market] - sum(w for _, w in spent)
 
     def get(self, symbol: str | None, market: str | None, timeframe: str | None = None) -> dict[str, Any]:
         symbol = symbol if symbol in SYMBOLS else "BTCUSDT"
@@ -170,29 +176,37 @@ class DepthCache:
         if cached and time.monotonic() - cached[0] < ttl:
             return view(cached)
         error = None
-        with self.fetch_lock:
-            # Another visitor may have fetched while this one waited: use that book.
+        with self.lock:
+            key_lock = self.key_locks.setdefault(key, threading.Lock())
+        with key_lock:
+            # Another visitor may have fetched this book while this one waited: use it.
+            cost = weight(market, limit)
             with self.lock:
                 cached = self.books.get(key)
-            now = time.monotonic()
-            if cached and now - cached[0] < ttl:
-                return view(cached)
-            cost = weight(market, limit)
-            if self.failed_at is not None and now - self.failed_at < FAIL_PAUSE:
-                error = "Börse nicht erreichbar, neuer Versuch in Kürze."
-            elif self._budget_left(now) < cost:
-                error = "Abrufgrenze erreicht, neuer Versuch in Kürze."
-            else:
-                self.spent.append((now, cost))
+                now = time.monotonic()
+                if cached and now - cached[0] < ttl:
+                    fresh = cached
+                else:
+                    fresh = None
+                    if self.failed_at is not None and now - self.failed_at < FAIL_PAUSE:
+                        error = "Börse nicht erreichbar, neuer Versuch in Kürze."
+                    elif self._budget_left(market, now) < cost:
+                        error = "Abrufgrenze erreicht, neuer Versuch in Kürze."
+                    else:
+                        self.spent[market].append((now, cost))  # booked before the call, failures count too
+            if fresh:
+                return view(fresh)
+            if error is None:
                 try:
                     entry = (time.monotonic(), self.fetch(symbol, market, limit), datetime.now(timezone.utc))
                     shown = view(entry)
                 except Exception as exc:  # noqa: BLE001 - network trouble must not break the page
-                    self.failed_at = time.monotonic()
+                    with self.lock:
+                        self.failed_at = time.monotonic()
                     error = f"Orderbuch nicht erreichbar ({type(exc).__name__})."
                 else:
-                    self.failed_at = None
                     with self.lock:
+                        self.failed_at = None
                         self.books[key] = entry
                     return shown
         if cached:
