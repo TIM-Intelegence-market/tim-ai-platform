@@ -37,3 +37,8 @@ def test_fehlt_alles_dann_kein_feld_und_plan_unveraendert():
     assert out == [{"entry": None, "stop": 1.0}, {"entry": 100.0, "stop": 99.0}]
     out = ek.mit_kontext([{"entry": 95.0, "stop": 94.0}], SERIES, AT)
     assert out[0]["stop"] == 94.0 and out[0]["einstieg_kontext"]["vortag_lage"] == "im_vortag"
+
+
+def test_fehlt_gestern_dann_keine_tagesfelder():
+    ohne_gestern = {"1d": [k for k in SERIES["1d"] if k["open_time"] != datetime(2026, 12, 6, tzinfo=timezone.utc)]}
+    assert ek.kontext({"entry": 102.0}, ohne_gestern, AT) is None

@@ -45,6 +45,9 @@ def kontext(plan: Mapping[str, Any], series: Mapping[str, Sequence[Mapping[str, 
         return None
     tage = _tage(series, at)
     out: dict[str, Any] = {"version": VERSION}
+    heute = at.replace(hour=0, minute=0, second=0, microsecond=0)
+    if tage and tage[-1]["open_time"] != heute - timedelta(days=1):
+        tage = []  # die Kerze von gestern fehlt noch (kurz nach Mitternacht): lieber kein Feld als ein falscher Vortag
     if tage:
         vortag = tage[-1]
         hoch, tief, schluss = (float(vortag[k]) for k in ("high", "low", "close"))
