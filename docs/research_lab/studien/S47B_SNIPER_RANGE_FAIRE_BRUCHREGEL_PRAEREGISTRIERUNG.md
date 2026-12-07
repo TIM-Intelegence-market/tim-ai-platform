@@ -10,7 +10,7 @@ jenseits der Randzone, mit Delta in Bruchrichtung. So war die Range nur 2,5 % de
 getestet.
 
 **S47b:** Nach einem Bruch bleibt der Range-Modus aus, bis ein 15-m-Schluss wieder innerhalb der aktuellen Value Area
-liegt (VAL ≤ Schluss ≤ VAH). Danach gilt die Range wieder.
+liegt (VAL ≤ Schluss ≤ VAH). Die Range gilt dann schon ab der 5-m-Kerze dieses Schlusses wieder.
 
 Alles andere ist wörtlich S47 1.0: Daten, Range, Setups A, B, C, Basis, Ausführung, Kosten und Hürden.
 
