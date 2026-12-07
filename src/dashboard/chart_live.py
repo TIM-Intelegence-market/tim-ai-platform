@@ -364,7 +364,8 @@ def _short_day(day: date) -> str:
 
 def level_drawings(series: Mapping[str, Sequence[Mapping[str, Any]]], now: datetime,
                    trades: Mapping[str, Any] | None = None,
-                   tpo_series: Mapping[str, Sequence[Mapping[str, Any]]] | None = None) -> list[dict[str, Any]]:
+                   tpo_series: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+                   index_session: bool = False) -> list[dict[str, Any]]:
     """Every reference level with timeframe, name and the moment it formed.
 
     Uses the session map (same rules as /prep and the level plans) and adds
@@ -375,7 +376,7 @@ def level_drawings(series: Mapping[str, Sequence[Mapping[str, Any]]], now: datet
     """
     from src.dashboard.session_map import build_session_map
 
-    prep = build_session_map(series, now)
+    prep = build_session_map(series, now, index_session=index_session)
     base_tf = "30m" if series.get("30m") else "15m"
     base = [c for c in clean_candles(series.get(base_tf) or [], base_tf) if c["close_time"] <= now]
     hours = [c for c in clean_candles(series.get("1h") or [], "1h") if c["close_time"] <= now]
@@ -1362,7 +1363,7 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
         longer, _ = level_cache.get(symbol, "30m", VIEW_LIMIT)
         if len(longer) > len(level_source.get("30m") or []):
             tpo_series = {"30m": longer}
-    drawings = level_drawings(level_source, now, trades, tpo_series)
+    drawings = level_drawings(level_source, now, trades, tpo_series, index_session=symbol in INDEX_SYMBOLS)
     if INTERVAL_SECONDS[timeframe] >= 86400:
         drawings = [d for d in drawings if d["group"] not in INTRADAY_ONLY]
     drawings += structure_drawings(candles, timeframe) + trend_drawings(candles, timeframe)
