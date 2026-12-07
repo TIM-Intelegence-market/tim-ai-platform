@@ -42,6 +42,8 @@ def _write_all(root: Path, liq: Path, *, age: timedelta = timedelta(0)) -> None:
     (root / "operational").mkdir()
     (root / "operational" / "backup_files.json").write_text(json.dumps({
         "status": "PASS", "completed_at": (NOW - timedelta(hours=10)).isoformat(), "bytes": 2_500_000, "mirror": "/Volumes/x"}))
+    (root / "operational" / "backup_recorders.json").write_text(json.dumps({
+        "status": "PASS", "completed_at": (NOW - timedelta(hours=10)).isoformat(), "sources": {"depth": {"copied": 1, "present": 9}}}))
     (root / "operational" / "gap_filler.json").write_text(json.dumps({
         "state": "IDLE", "checked_at_utc": (at - timedelta(minutes=1)).isoformat(), "open_gaps": 0, "missing_trades": 0,
         "resolved_total": 2}))
@@ -122,7 +124,7 @@ def test_cockpit_shows_the_summary_on_lage_and_every_source_on_betrieb(tmp_path:
     assert any(t["id"] == "own_data" for t in lage["attention"])
     betrieb = build_betrieb(state, now=NOW, sources=BudgetedSources(cache_seconds=0), budget=5)
     section = next(s for s in betrieb["sections"] if s["id"] == "own_data")
-    assert [t["id"] for t in section["tiles"]] == ["own_perp", "own_oi", "own_perp_xmr", "own_oi_xmr", "own_bybit", "own_gamma", "own_liq_binance", "own_liq_bybit", "own_backup", "own_gaps"]
+    assert [t["id"] for t in section["tiles"]] == ["own_perp", "own_oi", "own_perp_xmr", "own_oi_xmr", "own_bybit", "own_gamma", "own_liq_binance", "own_liq_bybit", "own_backup", "own_recorder_copy", "own_gaps"]
 
 
 def _gap_report(root: Path, **fields) -> None:
@@ -146,3 +148,23 @@ def test_gap_filler_tile_green_while_gaps_shrink_yellow_when_stuck(tmp_path: Pat
     assert tile.state == "warn" and "6 h" in tile.reason and "no data" in tile.reason
     _gap_report(root, state="ERROR", open_gaps=1, last_error="OSError: db")
     assert own_data.gap_filler_tile(root / "operational", NOW).state == "fail"
+
+
+# Critique P34-4 point 4: nothing read backup_recorders.json, so a failed recorder copy was silent again.
+def _recorder_report(tmp_path: Path, **report) -> Path:
+    path = tmp_path / "data" / "operational" / "backup_recorders.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"command": "recorders", "completed_at": NOW.isoformat(), **report}))
+    return path
+
+
+def test_recorder_copy_tile_shows_fail_warn_and_missing_report(tmp_path: Path) -> None:
+    tile = lambda: _by_id(own_data.status(tmp_path / "data", tmp_path / "liq", NOW))["own_recorder_copy"]  # noqa: E731
+    assert tile().state == "unknown"                                              # no run yet
+    _recorder_report(tmp_path, status="FAIL", reason="BackupError: not enough free space for the recorder day files")
+    assert tile().state == "fail" and "free space" in tile().reason
+    _recorder_report(tmp_path, status="WARN", reason="missing or empty source: bitunix",
+                     sources={"depth@documents": {"copied": 3, "present": 40}})
+    assert tile().state == "warn" and "bitunix" in tile().reason and tile().value == "3 neu, 40 vorhanden"
+    _recorder_report(tmp_path, status="PASS", sources={"depth@documents": {"copied": 1, "present": 43}})
+    assert tile().state == "ok" and "Mac-Laufwerk" in tile().reason                # honest: no second copy outside

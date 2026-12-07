@@ -42,6 +42,11 @@ REPORT_PATH = ROOT / "data/operational/restore_test.json"
 BACKUP_REPORT_PATH = ROOT / "data/operational/backup_last_run.json"
 MIRROR_REPORT_PATH = ROOT / "data/operational/backup_mirror.json"
 FILES_REPORT_PATH = ROOT / "data/operational/backup_files.json"
+RECORDER_REPORT_PATH = ROOT / "data/operational/backup_recorders.json"
+# Closed recorder day files are copied once below the backup directory (P34-I), never into the full archive.
+RECORDER_COPY_DIR = "recorder-days"
+RECORDER_INDEX = ".index.json"
+DAY_IN_NAME = re.compile(r"(\d{4}-\d{2}-\d{2})")
 FILES_PATTERN = re.compile(r"^tim_files_(\d{8}T\d{6}Z)\.tar\.gz$")
 FILES_KEEP_COUNT = 7
 # Second copy: an external volume mounted on the Mac (APFS, encrypted), never the system disk.
@@ -533,11 +538,56 @@ def options_raw_root(home: Path | None = None) -> Path:
     return Path(env) if env else (home or Path.home()) / "Library/Application Support/TIM/research-lab/options/raw"
 
 
-def own_data_sources(root: Path = ROOT, home: Path | None = None) -> dict[str, Path]:
-    """Archive name -> folder of TIM's own collected data. Missing folders are skipped.
+# Further folders of a recorder, relative to home (P34): the running recorders were started with these ``--root``
+# folders, not with the ~/TIM-research ones their run commands document. Only these folders, never Documents itself.
+RECORDER_ALTERNATES = {
+    "depth": "Documents/TIM/orderbook/binance",
+    "bitunix": "Documents/TIM/bitunix-check/rec",
+    "options_flow": "Documents/TIM/options-flow/rec",
+}
+# More recorder folders without a code change: "name=/absolute/folder" entries separated by os.pathsep.
+RECORDER_ROOTS_ENV = "TIM_RECORDER_ROOTS"
+# Archive name "group@variant": every variant is copied; a group is missing when none of its folders exists.
+VARIANT = "@"
+# Never archived, whatever folder they sit in: a recorder folder holds market data, not secrets.
+SECRET_NAMES = (".env",)
+SECRET_SUFFIXES = (".key", ".pem", ".p12", ".pfx")
 
-    The recorder raw roots are the ones their run commands document (``--root ~/TIM-research/...``) and the options
-    recorder's default; a recorder started with another ``--root`` is not covered here (P21-1-01)."""
+
+def _configured_roots(home: Path) -> dict[str, Path]:
+    """``TIM_RECORDER_ROOTS`` as archive names; fails closed on anything that would copy a whole home or Documents.
+
+    Checked on the resolved path (".." and symlinks, critique P34-K): never /, a home, a parent of them, ~/.ssh or
+    ~/Library; below ~/Documents only the recorder folders of ``RECORDER_ALTERNATES`` (Documents/TIM/orderbook,
+    options-flow, bitunix-check) or a folder inside them, never Documents/TIM/keys or another sibling (P34-H)."""
+    roots: dict[str, Path] = {}
+    entries = [item for item in os.environ.get(RECORDER_ROOTS_ENV, "").split(os.pathsep) if item.strip()]
+    home = home.resolve()
+    documents = home / "Documents"
+    recorder_folders = {home / Path(rel).parts[0] / Path(rel).parts[1] / Path(rel).parts[2]
+                        for rel in RECORDER_ALTERNATES.values()}  # ~/Documents/TIM/<recorder>
+    for index, entry in enumerate(entries, start=1):
+        name, separator, raw = entry.partition("=")
+        name, path = name.strip(), Path(raw.strip()).expanduser()
+        if not separator or not name or VARIANT in name or not path.is_absolute():
+            raise BackupError(f"{RECORDER_ROOTS_ENV}: entry {index} must be name=/absolute/folder")
+        path = path.resolve()
+        inside = lambda folder: path == folder or folder in path.parents  # noqa: E731
+        whole = path == Path("/") or path in home.parents or path == home
+        secret = inside(home / ".ssh") or inside(home / "Library")
+        documents_too_wide = inside(documents) and not any(inside(folder) for folder in recorder_folders)
+        if whole or secret or documents_too_wide:
+            raise BackupError(f"{RECORDER_ROOTS_ENV}: entry {index} names a folder that must not be copied")
+        roots[f"{name}{VARIANT}env{index}"] = path
+    return roots
+
+
+def own_data_sources(root: Path = ROOT, home: Path | None = None) -> dict[str, Path]:
+    """Archive name -> folder of TIM's own collected data. Missing folders are reported by ``files_backup``.
+
+    The recorder raw roots are the ones their run commands document (``--root ~/TIM-research/...``), the options
+    recorder's default, the folders the running recorders really use (``RECORDER_ALTERNATES``, P34) and any folder
+    named in ``TIM_RECORDER_ROOTS``."""
     from src.research_lab.liquidations.store import data_root
 
     home = home or Path.home()
@@ -549,14 +599,35 @@ def own_data_sources(root: Path = ROOT, home: Path | None = None) -> dict[str, P
         "bitunix": home / "TIM-research/bitunix",
         "options_flow": home / "TIM-research/options-flow",
         "options_raw": options_raw_root(home),
+        **{f"{name}{VARIANT}documents": home / rel for name, rel in RECORDER_ALTERNATES.items()},
+        **_configured_roots(home),
     }
+
+
+def is_recorder(name: str) -> bool:
+    """Recorder raw folders (growing day files) go to ``recorder_copy``, not into the daily full archive (P34-I)."""
+    group = name.split(VARIANT)[0]
+    return group in RECORDER_ALTERNATES or f"{VARIANT}env" in name
+
+
+def _missing(sources: dict[str, Path], filled: set[str]) -> dict[str, list[str]]:
+    """Groups ("depth" with "depth@documents" ...) none of whose folders holds a file, with every folder tried."""
+    groups: dict[str, list[str]] = {}
+    for name in sources:
+        groups.setdefault(name.split(VARIANT)[0], []).append(name)
+    return {group: sorted(str(sources[name]) for name in names if name not in filled)
+            for group, names in sorted(groups.items()) if not any(name in filled for name in names)}
+
+
+def _secret_like(path: Path) -> bool:
+    return path.name.startswith(SECRET_NAMES) or path.name.lower().endswith(SECRET_SUFFIXES)
 
 
 def tree_size(folder: Path) -> tuple[int, int]:
     """Files and bytes ``_add_tree`` would take from ``folder`` (same skip rules)."""
     files = size = 0
     for path in folder.rglob("*"):
-        if path.name.endswith((".tmp", ".lock")) or path.is_symlink() or not path.is_file():
+        if path.name.endswith((".tmp", ".lock")) or _secret_like(path) or path.is_symlink() or not path.is_file():
             continue
         try:
             size += path.stat().st_size
@@ -576,7 +647,7 @@ def _add_tree(archive: Any, folder: Path, arcname: str) -> int:
     """Add the regular files below ``folder``; temporaries, locks and files that vanish meanwhile are skipped."""
     added = 0
     for path in sorted(folder.rglob("*")):
-        if path.name.endswith((".tmp", ".lock")) or path.is_symlink() or not path.is_file():
+        if path.name.endswith((".tmp", ".lock")) or _secret_like(path) or path.is_symlink() or not path.is_file():
             continue
         try:
             archive.add(path, arcname=f"{arcname}/{path.relative_to(folder).as_posix()}", recursive=False)
@@ -609,6 +680,9 @@ def files_backup(
     if not included:
         raise BackupError("no own-data folder found", evidence={"sources": {k: str(v) for k, v in sources.items()}})
     sizes = {name: tree_size(Path(path)) for name, path in included.items()}
+    # A folder without a single file counts as missing too (critique P34-K: e.g. no macOS access for the job).
+    # P34: a source none of whose folders holds a file is named, not skipped silently, and turns the report to WARN.
+    missing = _missing(sources, {name for name, (count, _) in sizes.items() if count > 0})
     raw_bytes = sum(size for _, size in sizes.values())
     # The raw recorder trees are large and mostly gzip already: never start an archive that could fill the disk
     # the database dumps and the recorders share; the report says why instead.
@@ -652,7 +726,9 @@ def files_backup(
         except BackupError as exc:
             mirror_reason = str(exc)[:300]
     return {
-        "status": "PASS",
+        "status": "WARN" if missing else "PASS",
+        **({"reason": "missing or empty source: " + ", ".join(missing)} if missing else {}),
+        "missing_sources": missing,
         "command": "files",
         "started_at": started.isoformat(),
         "completed_at": utc_now().isoformat(),
@@ -672,11 +748,140 @@ def files_backup(
     }
 
 
+def _copy_once(source: Path, destination: Path) -> str:
+    """Copy ``source`` to a new ``destination`` and return its sha256; an existing destination is never replaced."""
+    destination.parent.mkdir(parents=True, exist_ok=True, mode=0o750)
+    descriptor, temporary = tempfile.mkstemp(prefix=".tim_rec.", dir=destination.parent)
+    digest = hashlib.sha256()
+    try:
+        with os.fdopen(descriptor, "wb") as out, source.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+                out.write(chunk)
+            out.flush()
+            os.fsync(out.fileno())  # the index must never name a copy that is not on the disk (critique P34-4)
+        os.chmod(temporary, 0o640)
+        os.link(temporary, destination)  # fails if the destination appeared meanwhile: never overwrite
+    finally:
+        os.unlink(temporary)
+    return digest.hexdigest()
+
+
+def recorder_copy(target: Path, sources: dict[str, Path], *, now: datetime | None = None) -> dict[str, Any]:
+    """Copy every closed recorder day file once to ``target/<source>/<relative path>`` (P34-I).
+
+    A day file is closed when the date in its name is before today (UTC); today's file, status files and undated
+    files stay out. A file already in the copy with the same size and sha256 is skipped (the index spares hashing it
+    again); a different file there is never overwritten but reported as a conflict. Nothing is ever deleted.
+    On Sundays every indexed copy is hashed again against the index; a damaged copy is reported, never touched."""
+    now = now or utc_now()
+    started = utc_now()
+    verify = now.astimezone(UTC).weekday() == 6  # weekly: cheap on weekdays, still finds a silently damaged copy
+    target.mkdir(parents=True, exist_ok=True, mode=0o750)
+    index_path = target / RECORDER_INDEX
+    try:
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        index = {}
+    plan: list[tuple[str, Path, Path, str]] = []
+    report: dict[str, dict[str, Any]] = {}
+    filled: set[str] = set()
+    for name, folder in sources.items():
+        entry = report[name] = {"path": str(folder), "copied": 0, "present": 0, "open_or_undated": 0,
+                                "conflicts": [], "damaged": [], "bytes_copied": 0}
+        if not folder.is_dir():
+            continue
+        for path in sorted(folder.rglob("*")):
+            if path.name.endswith((".tmp", ".lock")) or _secret_like(path) or path.is_symlink() or not path.is_file():
+                continue
+            filled.add(name)
+            day = DAY_IN_NAME.search(path.name)
+            if not day or day.group(1) >= now.astimezone(UTC).strftime("%Y-%m-%d"):
+                entry["open_or_undated"] += 1
+                continue
+            relative = path.relative_to(folder).as_posix()
+            destination, key = target / name / relative, f"{name}/{relative}"
+            if not destination.exists():
+                plan.append((name, path, destination, key))
+                continue
+            size = path.stat().st_size
+            known = index.get(key)
+            if known and known.get("size") == size == destination.stat().st_size:
+                if verify:  # the result is remembered, so a damage found on Sunday stays reported (critique P34-5)
+                    known["damaged"] = sha256_file(destination) != known.get("sha256")
+                if known.get("damaged"):
+                    entry["damaged"].append(relative)
+                    continue
+                entry["present"] += 1
+            elif size == destination.stat().st_size and sha256_file(path) == sha256_file(destination):
+                index[key] = {"size": size, "sha256": sha256_file(destination)}
+                entry["present"] += 1
+            else:
+                entry["conflicts"].append(relative)
+    needed = int(sum(path.stat().st_size for _, path, _, _ in plan) * 1.05)
+    free = free_bytes(target)
+    if plan and free < needed:
+        raise BackupError("not enough free space for the recorder day files",
+                          evidence={"space_needed_bytes": needed, "space_free_bytes": free, "files_to_copy": len(plan)})
+    for name, path, destination, key in plan:
+        try:
+            checksum = _copy_once(path, destination)
+        except FileExistsError:
+            report[name]["conflicts"].append(key.split("/", 1)[1])
+            continue
+        size = destination.stat().st_size
+        index[key] = {"size": size, "sha256": checksum}
+        report[name]["copied"] += 1
+        report[name]["bytes_copied"] += size
+    atomic_json(index_path, index)
+    missing = _missing(sources, filled)
+    conflicts = [name for name, entry in report.items() if entry["conflicts"]]
+    damaged = [name for name, entry in report.items() if entry["damaged"]]
+    reasons = ([f"missing or empty source: {', '.join(missing)}"] if missing else []) + (
+        [f"conflicting copies (not overwritten): {', '.join(conflicts)}"] if conflicts else []) + (
+        [f"damaged copies (checksum differs from the index): {', '.join(damaged)}"] if damaged else [])
+    return {
+        "status": "WARN" if reasons else "PASS",
+        **({"reason": "; ".join(reasons)} if reasons else {}),
+        "command": "recorders",
+        "started_at": started.isoformat(),
+        "completed_at": utc_now().isoformat(),
+        "target": str(target),
+        "sources": report,
+        "missing_sources": missing,
+        "space_needed_bytes": needed,
+        "space_free_before_bytes": free,
+        "verified": verify,
+        "trading_actions": 0,
+    }
+
+
+def run_recorder_copy(directory: Path) -> dict[str, Any]:
+    """``recorder_copy`` after the archive, at low priority, with its report written; never raises."""
+    try:
+        try:
+            os.nice(10)  # the recorders and TIM keep running on the same Mac
+        except OSError:
+            pass
+        sources = {name: path for name, path in own_data_sources().items() if is_recorder(name)}
+        payload = recorder_copy(directory / RECORDER_COPY_DIR, sources)
+    except Exception as exc:  # noqa: BLE001 - leave evidence, never stop the caller
+        payload = {"status": "FAIL", "command": "recorders", "reason": f"{type(exc).__name__}: {exc}"[:500],
+                   "completed_at": utc_now().isoformat(), "trading_actions": 0}
+        if isinstance(exc, BackupError):
+            payload.update(exc.evidence)
+    atomic_json(RECORDER_REPORT_PATH, payload)
+    return payload
+
+
 def run_files(directory: Path, target: Path | None, no_diskutil: bool) -> dict[str, Any]:
-    """``files_backup`` with its report written; never raises (the DB backup must not depend on it)."""
+    """``files_backup`` with its report written; never raises (the DB backup must not depend on it).
+
+    The recorder raw folders are left to ``run_recorder_copy`` (P34-I): 7 full copies of them would fill the disk."""
     try:
         diskutil = None if no_diskutil or sys.platform != "darwin" else shutil.which("diskutil")
-        payload = files_backup(directory, own_data_sources(), mirror_target=target, diskutil=diskutil)
+        sources = {name: path for name, path in own_data_sources().items() if not is_recorder(name)}
+        payload = files_backup(directory, sources, mirror_target=target, diskutil=diskutil)
     except Exception as exc:  # noqa: BLE001 - leave evidence, never stop the caller
         payload = {"status": "FAIL", "command": "files", "reason": f"{type(exc).__name__}: {exc}"[:500],
                    "completed_at": utc_now().isoformat(), "trading_actions": 0}
@@ -708,8 +913,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--keep-count must be at least 1")
     if args.command == "files":
         payload = run_files(args.dir, args.target, args.no_diskutil)
+        recorders = run_recorder_copy(args.dir)
+        payload = {**payload, "recorders": {"status": recorders["status"], "report": str(RECORDER_REPORT_PATH)}}
         print(json.dumps(payload, indent=2, sort_keys=True))
-        return 0 if payload["status"] == "PASS" else 2
+        # WARN: the copy exists, a source is missing. A failed recorder copy fails the run too (critique P34-4).
+        return 0 if payload["status"] in {"PASS", "WARN"} and recorders["status"] in {"PASS", "WARN"} else 2
     report_path = {"backup": BACKUP_REPORT_PATH, "restore-test": REPORT_PATH, "mirror": MIRROR_REPORT_PATH}[args.command]
     try:
         if args.command == "mirror":
@@ -736,7 +944,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "backup":
         # The daily job also copies TIM's own collected data; its result has its own report.
         files = run_files(args.dir, args.target, args.no_diskutil)
-        payload = {**payload, "files": {"status": files["status"], "report": str(FILES_REPORT_PATH)}}
+        recorders = run_recorder_copy(args.dir)  # after the archive, at low priority (P34-I)
+        payload = {**payload, "files": {"status": files["status"], "report": str(FILES_REPORT_PATH)},
+                   "recorders": {"status": recorders["status"], "report": str(RECORDER_REPORT_PATH)}}
     print(json.dumps(payload, indent=2, sort_keys=True))
     return 0 if payload["status"] == "PASS" else 2
 
