@@ -93,6 +93,9 @@ def test_snapshot_from_real_deribit_excerpt() -> None:
     assert [item["key"] for item in snap["levels"]] == ["flip", "call_wall", "put_wall", "max_pain", "em_high", "em_low", "oi_call", "oi_put"]
     assert snap["analysis_input"]["gamma_flip"] == overall["gamma_flip"]
     assert snap["skipped"]["no_open_interest"] == 4
+    # Max pain over all expiries mixes expiries and is not tradeable: it is labelled as such (P21-2-05).
+    assert "max_pain" not in overall and overall["max_pain_mixed"] is not None
+    assert snap["analysis_input"]["max_pain"] == main["max_pain"]
     assert len(snap["input_hash"]) == 64 and _snapshot()["input_hash"] == snap["input_hash"]
 
 
