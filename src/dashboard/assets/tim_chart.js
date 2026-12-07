@@ -1447,11 +1447,11 @@
                   ctx.strokeStyle = i === profile.poc ? 'rgba(245,197,66,0.95)' : 'rgba(120,175,255,0.8)'; ctx.lineWidth = 1;
                   ctx.strokeRect(x0 + 0.5, yTop + 0.5, width - 1, Math.max(1, h - 1));
                 }
-                // Delta of the row as a thin bar on the outer side: green = more buying, red = more selling.
+                // Delta of the row as a thin bar right after the row: green = more buying, red = more selling.
                 const d = profile.delta[i], dw = Math.abs(d) / deltaMax * maxWidth * 0.35;
                 if (dw >= 1) {
                   ctx.fillStyle = d > 0 ? 'rgba(38,166,154,0.9)' : 'rgba(239,83,80,0.9)';
-                  ctx.fillRect(x0 + maxWidth + 4, yTop + 0.5 + h * 0.25, dw, Math.max(1, h * 0.5));
+                  ctx.fillRect(x0 + width + 3, yTop + 0.5 + h * 0.25, dw, Math.max(1, h * 0.5));  // right after its own row
                 }
               }
               ctx.save();
