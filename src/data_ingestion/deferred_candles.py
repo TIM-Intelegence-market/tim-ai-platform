@@ -38,6 +38,10 @@ from src.models.market_data import Candle
 _monotonic = time.monotonic  # patched in tests; never patch time.monotonic itself
 
 
+class InventoryTimeout(TimeoutError):
+    """The inventory query timed out: the caller may plan a smaller step next time."""
+
+
 UTC = timezone.utc
 ONE_MINUTE = timedelta(minutes=1)
 REBUILD_VERSION = "DEFERRED_CANDLE_REBUILD_V1"
@@ -568,7 +572,7 @@ async def rebuild_deferred_candles(
             min_trade_id=min_trade_id, max_rows=max_rows,
         )
     except TimeoutError as error:
-        raise TimeoutError(f"inventory from trade {min_trade_id}") from error
+        raise InventoryTimeout(f"inventory from trade {min_trade_id}") from error
     report = RebuildReport(
         symbol=symbol,
         mode="OBSERVE",

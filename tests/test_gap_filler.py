@@ -17,7 +17,12 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 import pytest_asyncio
 
-from src.data_ingestion.catchup import CatchUpCoordinator, CatchUpResult, HttpResponse, PublicBinanceAggTradeClient
+from src.data_ingestion.catchup import (
+    CatchUpCoordinator,
+    CatchUpResult,
+    HttpResponse,
+    PublicBinanceAggTradeClient,
+)
 from src.data_ingestion.durable import DurableIngestionError
 from src.data_ingestion.gap_filler import GapFiller, RebuildProgress
 from src.data_ingestion.ingress import DurableIngress
@@ -359,7 +364,11 @@ async def test_large_gap_live_first_then_filled_in_background(database, tmp_path
 
 @pytest.mark.asyncio
 async def test_historical_batch_rules(database) -> None:
-    from src.data_ingestion.durable import CursorConflictError, DurableIngestionStore, HistoricalBatchError
+    from src.data_ingestion.durable import (
+        CursorConflictError,
+        DurableIngestionStore,
+        HistoricalBatchError,
+    )
 
     store = DurableIngestionStore(database)
     symbol = "GAPFILLB"
@@ -548,3 +557,97 @@ async def test_held_aside_minute_is_revisited_without_a_fill_and_moving_past_it_
     now[0] = 3601.0
     await filler.run_once()
     assert seen == [100, 200, 120] and filler.status.rebuild_gap_blocked_from is None
+
+
+
+@pytest.mark.asyncio
+async def test_rebuilder_plans_less_after_an_inventory_timeout_and_grows_back(monkeypatch) -> None:
+    """07.12.2026: the inventory timed out on every run; the next run must plan less, not the same again."""
+    import contextlib
+
+    from src.data_ingestion import deferred_candles
+    from src.data_ingestion.gap_filler import (
+        REBUILD_GROW_AFTER,
+        deferred_candle_rebuilder,
+    )
+
+    executed: list[str] = []
+
+    class Connection:
+        async def execute(self, sql: str, *_args: object) -> str:
+            executed.append(sql)
+            return "SET"
+
+    class Database:
+        @contextlib.asynccontextmanager
+        async def acquire(self):
+            yield Connection()
+
+    sizes: list[tuple[int, int]] = []
+    outcomes: list[str] = []
+
+    async def fake(_connection, _symbol, *, max_minutes, max_rows, **_kwargs):
+        sizes.append((max_minutes, max_rows))
+        outcome = outcomes.pop(0)
+        if outcome == "inventory":
+            raise deferred_candles.InventoryTimeout("inventory from trade 7")
+        if outcome == "minute":
+            raise TimeoutError("minute 2026-11-15T00:00:00+00:00 after 0 rebuilt")
+        return SimpleNamespace(rebuilt_minutes=1, next_min_trade_id=8, gap_blocked_min_trade_id=None)
+
+    monkeypatch.setattr(deferred_candles, "rebuild_deferred_candles", fake)
+    rebuild = deferred_candle_rebuilder(Database(), SYMBOL)  # defaults: 60 minutes, 50,000 rows
+
+    async def run(outcome: str) -> None:
+        outcomes.append(outcome)
+        if outcome == "ok":
+            assert (await rebuild(7)).next_floor == 8
+        else:
+            with pytest.raises(TimeoutError):
+                await rebuild(7)
+
+    for _ in range(6):  # down to the floor and it stays there
+        await run("inventory")
+    assert sizes == [(60, 50_000), (30, 25_000), (15, 12_500), (7, 6_250), (5, 3_125), (5, 2_000)]
+    sizes.clear()
+    for _ in range(REBUILD_GROW_AFTER - 1):  # a few successes do not jump straight back to the size that failed
+        await run("ok")
+    await run("minute")  # a slow minute is no inventory problem: size kept, success streak restarts
+    for _ in range(REBUILD_GROW_AFTER):
+        await run("ok")
+    await run("ok")
+    assert sizes == [(5, 2_000)] * (2 * REBUILD_GROW_AFTER) + [(10, 4_000)]
+    for _ in range(4 * REBUILD_GROW_AFTER):  # grows back, but never past the configured maximum
+        await run("ok")
+    assert sizes[-1] == (60, 50_000)
+    assert executed.count("RESET plan_cache_mode") == len(executed) // 2  # reset after every run, failed ones too
+
+
+@pytest.mark.asyncio
+async def test_rebuilder_floor_never_exceeds_a_small_maximum(monkeypatch) -> None:
+    import contextlib
+
+    from src.data_ingestion import deferred_candles
+    from src.data_ingestion.gap_filler import deferred_candle_rebuilder
+
+    class Database:
+        @contextlib.asynccontextmanager
+        async def acquire(self):
+            yield SimpleNamespace(execute=_noop)
+
+    sizes: list[tuple[int, int]] = []
+
+    async def fake(_connection, _symbol, *, max_minutes, max_rows, **_kwargs):
+        sizes.append((max_minutes, max_rows))
+        raise deferred_candles.InventoryTimeout("inventory from trade 7")
+
+    monkeypatch.setattr(deferred_candles, "rebuild_deferred_candles", fake)
+    rebuild = deferred_candle_rebuilder(Database(), SYMBOL, max_minutes=2, max_rows=1_000)
+    for _ in range(3):
+        with pytest.raises(TimeoutError, match=r"next run plans 2 minutes, 1000 rows"):
+            await rebuild(7)
+    assert sizes == [(2, 1_000)] * 3
+
+
+async def _noop(*_args: object) -> str:
+    return "OK"
