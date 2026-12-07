@@ -993,8 +993,8 @@
     return 10 * power;
   };
   const shortQty = q => q >= 1000 ? (q / 1000).toFixed(1) + 'K' : q >= 100 ? q.toFixed(0) : q >= 10 ? q.toFixed(1) : q.toFixed(2);
-  const TAPE_T = EN ? { buys: 'Big buys', sells: 'Big sells', mixed: 'Big orders, mixed' }
-    : { buys: 'Große Käufe', sells: 'Große Verkäufe', mixed: 'Große Orders, gemischt' };
+  const TAPE_T = EN ? { buys: 'big buys', sells: 'big sells', mixed: 'big orders, mixed' }
+    : { buys: 'große Käufe', sells: 'große Verkäufe', mixed: 'große Orders, gemischt' };
   function tapeZones() {
     const data = model && model.bubbles;
     if (!data || !data.items || !data.items.length) return [];
@@ -1038,51 +1038,38 @@
                 const center = scale.timeToCoordinate(local(item.bar));
                 return center === null ? null : center + ((item.time - item.bar) / seconds - 0.5) * barWidth;
               };
-              // Calm lines instead of boxes (Uzi 07.12.2026, reference picture): a thin line at the zone's price from
-              // its first big order on. While no later candle came back to that price the zone is open and the line
-              // runs to the newest candle; once price traded there again it ends at that candle and fades.
+              ctx.font = '600 10px ui-sans-serif, system-ui, sans-serif';
+              ctx.textBaseline = 'middle';
               const unit = (model.symbol || 'BTC').replace(/USDT$/, '');
-              const right = scale.logicalToCoordinate(n - 1 + 0.5);
-              const labels = [];
-              for (const z of zones) {
+              const boxes = [];  // labels already written: a label that would cover another is left out (strongest first)
+              for (const z of zones.slice().sort((a, b) => b.qty - a.qty)) {
+                // A thin bar at the volume-weighted price of the zone's orders, as on the reel.
                 const y = tape.series.priceToCoordinate(z.price);
-                const x1 = xOf(z.first);
-                if (y === null || x1 === null) continue;
-                const after = model.candles.findIndex(c => c.time > z.last.bar && c.low <= z.price && c.high >= z.price);
-                const open = after < 0;
-                const xEnd = open ? right : scale.timeToCoordinate(local(model.candles[after].time));
-                if (xEnd === null || xEnd < 0 || x1 > mediaSize.width) continue;
+                let x2 = xOf(z.last), x1 = xOf(z.first);
+                if (y === null || x2 === null) continue;
+                x2 += barWidth / 2;
+                if (x1 === null || x2 - x1 < TAPE.minWidth) x1 = x2 - TAPE.minWidth;
+                const h = TAPE.height, top = y - h / 2;
                 const share = z.buy + z.sell ? z.buy / (z.buy + z.sell) : 0.5;  // orders without a side count for neither
                 const rgb = share >= 0.6 ? '38,200,140' : share <= 0.4 ? '239,83,80' : '201,140,58';
-                const yy = Math.round(y) + 0.5;
-                ctx.strokeStyle = `rgba(${rgb},${open ? 0.9 : 0.3})`;
-                ctx.lineWidth = open ? 1.5 : 1;
-                ctx.beginPath(); ctx.moveTo(Math.max(0, x1), yy); ctx.lineTo(Math.min(mediaSize.width, xEnd), yy); ctx.stroke();
-                ctx.fillStyle = `rgba(${rgb},${open ? 0.9 : 0.35})`;
-                ctx.beginPath(); ctx.arc(Math.max(0, x1), yy, 2.5, 0, Math.PI * 2); ctx.fill();  // where it began
-                if (open) labels.push({ z, y, share, rgb, x: Math.min(mediaSize.width, xEnd) });
-              }
-              // Labels only for open zones, in one column right of the newest candle, pushed apart instead of dropped.
-              labels.sort((a, b) => a.y - b.y);
-              let last = -Infinity;
-              for (const l of labels) { l.at = Math.max(l.y, last + 15); last = l.at; }
-              ctx.font = '600 10px ui-sans-serif, system-ui, sans-serif';
-              ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
-              for (const l of labels) {
+                ctx.fillStyle = `rgba(${rgb},0.28)`;
+                ctx.fillRect(x1, top, x2 - x1, h);
+                ctx.strokeStyle = `rgba(${rgb},0.55)`;
+                ctx.lineWidth = 1;
+                ctx.strokeRect(x1 + 0.5, top + 0.5, x2 - x1 - 1, h - 1);
                 // Plain words (Uzi 06.12.2026: "3× | 0%" was not understandable): who hit the price, how often, how much.
-                const who = l.share >= 0.6 ? TAPE_T.buys : l.share <= 0.4 ? TAPE_T.sells : TAPE_T.mixed;
-                const text = `${who} · ${shortQty(l.z.qty)} ${unit} · ${l.z.hits}×`;
-                const w = ctx.measureText(text).width + 8;
-                const lx = Math.min(l.x + 6, mediaSize.width - w - 2);
-                if (l.at > mediaSize.height - 8) continue;
-                if (Math.abs(l.at - l.y) > 1) {
-                  ctx.strokeStyle = `rgba(${l.rgb},0.5)`; ctx.lineWidth = 1;
-                  ctx.beginPath(); ctx.moveTo(l.x, l.y); ctx.lineTo(lx, l.at); ctx.stroke();
-                }
+                const who = share >= 0.6 ? TAPE_T.buys : share <= 0.4 ? TAPE_T.sells : TAPE_T.mixed;
+                const label = `${z.hits}× ${who} · ${shortQty(z.qty)} ${unit}`;
+                const w = ctx.measureText(label).width + 8;
+                // No room right of the bar (phone, order book at the edge): the label goes left of the bar.
+                const lx = x2 + 3 + w <= mediaSize.width - 60 ? x2 + 3 : Math.max(0, x1 - 3 - w);
+                if (boxes.some(b => lx < b.x + b.w && b.x < lx + w && Math.abs(b.y - y) < 16)) continue;
+                boxes.push({ x: lx, y, w });
                 ctx.fillStyle = 'rgba(11,15,22,0.85)';
-                ctx.fillRect(lx, l.at - 7, w, 14);
-                ctx.fillStyle = l.share >= 0.6 ? '#5ee0a8' : l.share <= 0.4 ? '#ff8a87' : '#e6b56a';
-                ctx.fillText(text, lx + 4, l.at);
+                ctx.fillRect(lx, y - 8, w, 16);
+                ctx.textAlign = 'left';
+                ctx.fillStyle = share >= 0.6 ? '#5ee0a8' : share <= 0.4 ? '#ff8a87' : '#e6b56a';
+                ctx.fillText(label, lx + 4, y);
               }
               ctx.textAlign = 'left';
             });
