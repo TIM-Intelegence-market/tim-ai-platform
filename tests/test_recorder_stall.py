@@ -131,6 +131,11 @@ def _ob_msg(n: int) -> str:
     return json.dumps({"stream": "btcusdt@depth@100ms", "data": data})
 
 
+def _ob_after(n: int) -> str:
+    """A feed after a reconnect: Binance goes on with later update ids (P38 writes a gap only on a broken chain)."""
+    return _ob_msg(n + 1000)
+
+
 SNAP = {"lastUpdateId": 1, "bids": [["99.0", "1"]], "asks": [["101.0", "1"]]}
 
 
@@ -143,7 +148,7 @@ def _run_orderbook(tmp_path, conns, clock, stop_after, monkeypatch):
 def test_orderbook_silent_connection_is_a_stall(tmp_path, monkeypatch):
     clock = Clock()
     silent = SilentWS(clock, first=[_ob_msg(1)])
-    live = SlowWS(clock, 1.0, _ob_msg)
+    live = SlowWS(clock, 1.0, _ob_after)
     counts = _run_orderbook(tmp_path, [silent, live], clock, binance.STALL_SECONDS + 30, monkeypatch)
     assert counts["stalls"] == 1
     gaps = _gaps(tmp_path / "BTCUSDT")
@@ -215,7 +220,7 @@ def test_ordinary_reconnect_gap_has_no_stall_reason(tmp_path, monkeypatch):
                 return self.first.pop(0)
             raise ConnectionError("closed")
 
-    counts = _run_orderbook(tmp_path, [Drops(clock, first=[_ob_msg(1)]), SlowWS(clock, 1.0, _ob_msg)], clock, 20,
+    counts = _run_orderbook(tmp_path, [Drops(clock, first=[_ob_msg(1)]), SlowWS(clock, 1.0, _ob_after)], clock, 20,
                             monkeypatch)
     gaps = _gaps(tmp_path / "BTCUSDT")
     assert counts.get("stalls", 0) == 0 and len(gaps) == 1 and "reason" not in gaps[0]
@@ -259,7 +264,7 @@ def test_bitunix_stall_is_seen_within_a_second_not_at_the_next_ping(tmp_path, mo
 def test_orderbook_stall_is_seen_within_a_second_not_at_the_next_flush(tmp_path, monkeypatch):
     _spy_wait_for(monkeypatch)
     clock = Clock()
-    counts = _run_orderbook(tmp_path, [HonourWS(clock, first=[_ob_msg(1)]), SlowWS(clock, 0.1, _ob_msg)], clock,
+    counts = _run_orderbook(tmp_path, [HonourWS(clock, first=[_ob_msg(1)]), SlowWS(clock, 0.1, _ob_after)], clock,
                             binance.STALL_SECONDS + 60, monkeypatch)
     gap = _gaps(tmp_path / "BTCUSDT")[0]
     assert counts["stalls"] == 1
@@ -326,7 +331,7 @@ def test_bitunix_two_silent_connections_are_one_gap(tmp_path, monkeypatch):
 
 def test_orderbook_gap_ends_at_first_message_and_a_snapshot_follows(tmp_path, monkeypatch):
     clock = Clock()
-    counts = _run_orderbook(tmp_path, [SilentWS(clock, first=[_ob_msg(1)]), LateWS(clock, 30.0, _ob_msg)], clock,
+    counts = _run_orderbook(tmp_path, [SilentWS(clock, first=[_ob_msg(1)]), LateWS(clock, 30.0, _ob_after)], clock,
                             binance.STALL_SECONDS + 60, monkeypatch)
     rows = _rows(tmp_path / "BTCUSDT")
     gap, first = _gap_then_data(rows, "depth")
@@ -340,7 +345,7 @@ def test_orderbook_gap_ends_at_first_message_and_a_snapshot_follows(tmp_path, mo
 
 def test_orderbook_two_silent_connections_are_one_gap(tmp_path, monkeypatch):
     clock = Clock()
-    conns = [SilentWS(clock, first=[_ob_msg(1)]), SilentWS(clock), SlowWS(clock, 1.0, _ob_msg)]
+    conns = [SilentWS(clock, first=[_ob_msg(1)]), SilentWS(clock), SlowWS(clock, 1.0, _ob_after)]
     counts = _run_orderbook(tmp_path, conns, clock, 2 * binance.STALL_SECONDS + 30, monkeypatch)
     gaps = _gaps(tmp_path / "BTCUSDT")
     assert counts["stalls"] == 2 and counts["gaps"] == 1 and len(gaps) == 1
@@ -356,7 +361,7 @@ def test_orderbook_stall_then_drop_is_still_one_stall_gap(tmp_path, monkeypatch)
             await _yield(0)
             raise ConnectionError("closed")
 
-    conns = [SilentWS(clock, first=[_ob_msg(1)]), DropsAtOnce(clock), SlowWS(clock, 1.0, _ob_msg)]
+    conns = [SilentWS(clock, first=[_ob_msg(1)]), DropsAtOnce(clock), SlowWS(clock, 1.0, _ob_after)]
     _run_orderbook(tmp_path, conns, clock, binance.STALL_SECONDS + 30, monkeypatch)
     gaps = _gaps(tmp_path / "BTCUSDT")
     assert len(gaps) == 1 and gaps[0]["reason"] == "stall" and gaps[0]["from_ms"] == int((T0 + 0.1) * 1000)
