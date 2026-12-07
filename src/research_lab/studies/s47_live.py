@@ -40,6 +40,7 @@ VARIANTS: dict[str, dict[str, Any]] = {
     "V2_WEIT": {"model": "TAKER", "min_stop": 0.004},    # wider minimum stop: fees are a smaller share of 1 R
 }
 WARMUP_DAYS = 2
+START_DAYS_BACK = 1   # first start: yesterday 00:00 UTC (>= 24 h profile, >= 200 bars for the z-scores)
 MAX_LAG_MS = 10 * M1_MS      # recorder further behind than this: no new signals (kill switch)
 TARGET_N, ABORT_N, ABORT_MEAN = 150, 75, -0.20
 Fetch = Callable[[str, Mapping[str, str]], Any]
@@ -93,7 +94,8 @@ class LiveFootprint:
         if self.next_id is not None:
             return
         now = int(self.clock() * 1000)
-        start = _ms(datetime.fromtimestamp(now / 1000, tz=timezone.utc).date() - timedelta(days=WARMUP_DAYS))
+        # Binance searches aggTrades by time only within the last 2 days: start at 00:00 UTC yesterday
+        start = _ms(datetime.fromtimestamp(now / 1000, tz=timezone.utc).date() - timedelta(days=START_DAYS_BACK))
         rows = self.fetch("/fapi/v1/aggTrades", {"symbol": SYMBOL, "startTime": str(start),
                                                  "endTime": str(start + 3_600_000 - 1), "limit": "1"})
         if not rows:
