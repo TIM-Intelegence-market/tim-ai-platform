@@ -157,7 +157,7 @@ NOTES_EN: tuple[tuple[str, str], ...] = (
     (r"^Nasdaq-100: Zeitrahmen (\w+) gibt es nicht", r"Nasdaq-100: timeframe \1 is not available (the source offers 1m, 5m, 15m, 30m, 1h, 2h, 4h, 1d, 1w, 1M)."),
     (r"^Gamma: Deribit-Stand ist (\d+) min alt", r"Gamma: Deribit data is \1 min old, levels hidden."),
     (r"^Liquidations-Heatmap: Binance-Stand ist (\d+) min alt", r"Liquidation heatmap: Binance data is \1 min old, hidden."),
-    (r"^Liquidations-Heatmap: Modell aus Open Interest", "Liquidation heatmap: a model from open interest and price, not real liquidations (real events: issue #162)."),
+    (r"^Liquidations-Heatmap: Modell aus Open Interest", "Liquidation heatmap: a model from open interest and price, not real liquidations; calibrated 07.12. on 5 weeks of real Binance liquidations: bright bands hit 1.3 to 2 times as often as chance (weak)."),
     (r"^Keine großen Market Orders", "No large market orders in the shown window."),
     (r"^Noch keine Trades", "No trades from the TIM database yet (the runtime delivers them every 2 minutes)."),
     (r"^(Level \S+: )?Börse nicht erreichbar", r"\1Exchange not reachable, retrying shortly."),

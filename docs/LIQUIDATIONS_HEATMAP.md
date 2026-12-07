@@ -70,3 +70,19 @@ Zeilen geparst; Duplikate fallen weg (gleiche Regel wie in der Studie).
 
 Damit lässt sich sehen, ob die geschätzten Bänder oben getroffen werden; ein Vergleich als Zahl ist
 Sache von S12 (Gate 16.11.2026), nicht der Anzeige.
+
+## Eichung 07.12.2026 (Uzi: "unbedingt verbessern und kalibrieren")
+
+Messung mit `python3 -m src.liquidation_map.calibration` auf Uzis Mac: 89 Fenster zu 24 h (alle 6 h, 4h-Modell wie im
+Chart) gegen 69 672 echte Binance-BTC-Liquidationen aus der S12-Sammlung (Uzis Freigabe per Karte, die Regeln der
+Studie S12 bleiben unverändert, S12 rechnet mit dem eingefrorenen Modell). Gezählt werden nur Preisstufen, die der Kurs
+im Fenster erreicht hat. Trefferquote der hellen Bänder (mindestens 20 % des stärksten) gegen Zufall:
+
+| Annahmen | erste Hälfte | zweite Hälfte | alle |
+|---|---|---|---|
+| bisher (10x/25x/50x/100x, ohne Erhaltungsmarge) | 1,34 | 1,10 | 1,26 |
+| geeicht (weniger Hebel 5x–100x, Erhaltungsmarge 0,4 %) | 2,21 | 1,32 | 1,94 |
+
+Der Chart nutzt seitdem die geeichten Annahmen (`DISPLAY_LEVERAGE_MIX`, `DISPLAY_MAINTENANCE_MARGIN`) und schreibt die
+Trefferquote unten links an die Heatmap. Ehrlich: das Modell bleibt schwach, die Fenster überlappen, Binance meldet
+höchstens eine Liquidation je Sekunde (Untergrenze).

@@ -559,6 +559,15 @@
                 ctx.fillStyle = heatColor(cell.usd / max, cell.end == null);
                 ctx.fillRect(Math.max(0, x0), yTop, Math.max(1, Math.min(mediaSize.width, x1) - Math.max(0, x0)), Math.max(1, yBottom - yTop));
               }
+              // Say on the chart itself that this is an estimate and how well it met real liquidations (Uzi 07.12.2026).
+              const cal = heat.calibration;
+              if (cal) {
+                const text = EN ? cal.text_en : cal.text;
+                ctx.font = '500 9px ui-sans-serif, system-ui, sans-serif'; ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
+                const w = ctx.measureText(text).width + 8;
+                ctx.fillStyle = 'rgba(11,15,22,0.75)'; ctx.fillRect(4, mediaSize.height - 15, w, 13);
+                ctx.fillStyle = 'rgba(230,181,106,0.9)'; ctx.fillText(text, 8, mediaSize.height - 8);
+              }
             });
           },
         };
@@ -984,8 +993,8 @@
     return 10 * power;
   };
   const shortQty = q => q >= 1000 ? (q / 1000).toFixed(1) + 'K' : q >= 100 ? q.toFixed(0) : q >= 10 ? q.toFixed(1) : q.toFixed(2);
-  const TAPE_T = EN ? { buys: 'big buys', sells: 'big sells', mixed: 'big orders, mixed' }
-    : { buys: 'große Käufe', sells: 'große Verkäufe', mixed: 'große Orders, gemischt' };
+  const TAPE_T = EN ? { buys: 'Big buys', sells: 'Big sells', mixed: 'Big orders, mixed' }
+    : { buys: 'Große Käufe', sells: 'Große Verkäufe', mixed: 'Große Orders, gemischt' };
   function tapeZones() {
     const data = model && model.bubbles;
     if (!data || !data.items || !data.items.length) return [];
@@ -1029,38 +1038,51 @@
                 const center = scale.timeToCoordinate(local(item.bar));
                 return center === null ? null : center + ((item.time - item.bar) / seconds - 0.5) * barWidth;
               };
-              ctx.font = '600 10px ui-sans-serif, system-ui, sans-serif';
-              ctx.textBaseline = 'middle';
+              // Calm lines instead of boxes (Uzi 07.12.2026, reference picture): a thin line at the zone's price from
+              // its first big order on. While no later candle came back to that price the zone is open and the line
+              // runs to the newest candle; once price traded there again it ends at that candle and fades.
               const unit = (model.symbol || 'BTC').replace(/USDT$/, '');
-              const boxes = [];  // labels already written: a label that would cover another is left out (strongest first)
-              for (const z of zones.slice().sort((a, b) => b.qty - a.qty)) {
-                // A thin bar at the volume-weighted price of the zone's orders, as on the reel.
+              const right = scale.logicalToCoordinate(n - 1 + 0.5);
+              const labels = [];
+              for (const z of zones) {
                 const y = tape.series.priceToCoordinate(z.price);
-                let x2 = xOf(z.last), x1 = xOf(z.first);
-                if (y === null || x2 === null) continue;
-                x2 += barWidth / 2;
-                if (x1 === null || x2 - x1 < TAPE.minWidth) x1 = x2 - TAPE.minWidth;
-                const h = TAPE.height, top = y - h / 2;
+                const x1 = xOf(z.first);
+                if (y === null || x1 === null) continue;
+                const after = model.candles.findIndex(c => c.time > z.last.bar && c.low <= z.price && c.high >= z.price);
+                const open = after < 0;
+                const xEnd = open ? right : scale.timeToCoordinate(local(model.candles[after].time));
+                if (xEnd === null || xEnd < 0 || x1 > mediaSize.width) continue;
                 const share = z.buy + z.sell ? z.buy / (z.buy + z.sell) : 0.5;  // orders without a side count for neither
                 const rgb = share >= 0.6 ? '38,200,140' : share <= 0.4 ? '239,83,80' : '201,140,58';
-                ctx.fillStyle = `rgba(${rgb},0.28)`;
-                ctx.fillRect(x1, top, x2 - x1, h);
-                ctx.strokeStyle = `rgba(${rgb},0.55)`;
-                ctx.lineWidth = 1;
-                ctx.strokeRect(x1 + 0.5, top + 0.5, x2 - x1 - 1, h - 1);
+                const yy = Math.round(y) + 0.5;
+                ctx.strokeStyle = `rgba(${rgb},${open ? 0.9 : 0.3})`;
+                ctx.lineWidth = open ? 1.5 : 1;
+                ctx.beginPath(); ctx.moveTo(Math.max(0, x1), yy); ctx.lineTo(Math.min(mediaSize.width, xEnd), yy); ctx.stroke();
+                ctx.fillStyle = `rgba(${rgb},${open ? 0.9 : 0.35})`;
+                ctx.beginPath(); ctx.arc(Math.max(0, x1), yy, 2.5, 0, Math.PI * 2); ctx.fill();  // where it began
+                if (open) labels.push({ z, y, share, rgb, x: Math.min(mediaSize.width, xEnd) });
+              }
+              // Labels only for open zones, in one column right of the newest candle, pushed apart instead of dropped.
+              labels.sort((a, b) => a.y - b.y);
+              let last = -Infinity;
+              for (const l of labels) { l.at = Math.max(l.y, last + 15); last = l.at; }
+              ctx.font = '600 10px ui-sans-serif, system-ui, sans-serif';
+              ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
+              for (const l of labels) {
                 // Plain words (Uzi 06.12.2026: "3× | 0%" was not understandable): who hit the price, how often, how much.
-                const who = share >= 0.6 ? TAPE_T.buys : share <= 0.4 ? TAPE_T.sells : TAPE_T.mixed;
-                const label = `${z.hits}× ${who} · ${shortQty(z.qty)} ${unit}`;
-                const w = ctx.measureText(label).width + 8;
-                // No room right of the bar (phone, order book at the edge): the label goes left of the bar.
-                const lx = x2 + 3 + w <= mediaSize.width - 60 ? x2 + 3 : Math.max(0, x1 - 3 - w);
-                if (boxes.some(b => lx < b.x + b.w && b.x < lx + w && Math.abs(b.y - y) < 16)) continue;
-                boxes.push({ x: lx, y, w });
+                const who = l.share >= 0.6 ? TAPE_T.buys : l.share <= 0.4 ? TAPE_T.sells : TAPE_T.mixed;
+                const text = `${who} · ${shortQty(l.z.qty)} ${unit} · ${l.z.hits}×`;
+                const w = ctx.measureText(text).width + 8;
+                const lx = Math.min(l.x + 6, mediaSize.width - w - 2);
+                if (l.at > mediaSize.height - 8) continue;
+                if (Math.abs(l.at - l.y) > 1) {
+                  ctx.strokeStyle = `rgba(${l.rgb},0.5)`; ctx.lineWidth = 1;
+                  ctx.beginPath(); ctx.moveTo(l.x, l.y); ctx.lineTo(lx, l.at); ctx.stroke();
+                }
                 ctx.fillStyle = 'rgba(11,15,22,0.85)';
-                ctx.fillRect(lx, y - 8, w, 16);
-                ctx.textAlign = 'left';
-                ctx.fillStyle = share >= 0.6 ? '#5ee0a8' : share <= 0.4 ? '#ff8a87' : '#e6b56a';
-                ctx.fillText(label, lx + 4, y);
+                ctx.fillRect(lx, l.at - 7, w, 14);
+                ctx.fillStyle = l.share >= 0.6 ? '#5ee0a8' : l.share <= 0.4 ? '#ff8a87' : '#e6b56a';
+                ctx.fillText(text, lx + 4, l.at);
               }
               ctx.textAlign = 'left';
             });
@@ -1071,31 +1093,38 @@
   };
   candles.attachPrimitive(tape);
 
-  // Filter (Uzi 06.12.2026: "Orders sehen, die wichtig sind"): "important" keeps only rows with at least bigX times the
-  // typical (median) row of the book that have stood for standMs in this browser; a big row that is still young is drawn
-  // as an outline (it may be pulled again, spoofing). "all" shows every row. The choice stays in this browser.
-  const DEPTH = { everyMs: 5000, maxShare: 0.22, maxPx: 200, bigX: 5, standMs: 60000, labels: 8,
+  // Filter (Uzi 06.12.2026: "Orders sehen, die wichtig sind"; 07.12.: "Professionalität und wirklich kalibrierte
+  // Genauigkeit"). "important" draws the walls the server found (depth_profile.find_walls: big against the rows around
+  // them, touching rows merged) with their standing time, measured on the server across all visitors; a wall younger
+  // than a minute may still be pulled (spoofing) and is only outlined. "all" shows every row. The choice stays here.
+  // A spot book on perp candles is moved by the perp-spot difference (book.shift), so a wall sits where the perp is.
+  const DEPTH = { everyMs: 5000, maxShare: 0.22, maxPx: 200, labels: 6, gap: 15,
     symbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XMRUSDT', 'PAXGUSDT'], store: 'tim-chart-depth-filter-v1' };
-  const DEPTH_T = EN ? { important: 'Order book: important only', all: 'Order book: all', title: 'Important = at least 5× the usual size and standing for a minute', min: 'min', fresh: 'new', sell: 'sell', buy: 'buy', deep: 'spot book (deeper)' }
-    : { important: 'Orderbuch: nur wichtige', all: 'Orderbuch: alle', title: 'Wichtig = mindestens 5× so groß wie üblich und seit einer Minute stehend', min: 'Min', fresh: 'neu', sell: 'Verkauf', buy: 'Kauf', deep: 'Spot-Orderbuch (tiefer)' };
+  const DEPTH_T = EN
+    ? { important: 'Order book: important only', all: 'Order book: all', title: 'Important = several times the orders around it, standing for at least a minute (outlined: younger, may be pulled)', min: 'min', hour: 'h', fresh: 'new', least: '≥', sell: 'Sell', buy: 'Buy', spot: 'Spot book', perp: 'Perp book', moved: 'moved to perp', ends: 'book data ends', ago: 'as of', s: 's' }
+    : { important: 'Orderbuch: nur wichtige', all: 'Orderbuch: alle', title: 'Wichtig = ein Mehrfaches der Aufträge drumherum, steht seit mindestens einer Minute (nur Umriss: jünger, kann wieder verschwinden)', min: 'Min', hour: 'Std', fresh: 'neu', least: '≥', sell: 'Verkauf', buy: 'Kauf', spot: 'Spot-Orderbuch', perp: 'Perp-Orderbuch', moved: 'auf Perp-Kurs verschoben', ends: 'Ende der Buchdaten', ago: 'Stand vor', s: 's' };
+  const standText = w => {
+    const m = Math.floor((w.standing_s || 0) / 60);
+    if (!w.confirmed) return DEPTH_T.fresh;
+    const t = m >= 60 ? `${Math.floor(m / 60)} ${DEPTH_T.hour} ${m % 60} ${DEPTH_T.min}` : `${m} ${DEPTH_T.min}`;
+    return w.from_start ? `${DEPTH_T.least} ${t}` : t;  // there before TIM looked: at least this long
+  };
   const depth = {
     chart: null, series: null, requestUpdate: null, visible: false, book: null, timer: null, ticket: 0, busy: null, abort: null,
-    seen: new Map(), seenFor: '', button: null,
+    button: null, scale: 0, scaleFor: '',
     filter: (() => { try { return localStorage.getItem(DEPTH.store) || 'important'; } catch (error) { return 'important'; } })(),
     attached(param) { this.chart = param.chart; this.series = param.series; this.requestUpdate = param.requestUpdate; },
     detached() { this.chart = null; this.series = null; },
     updateAllViews() {},
     autoscaleInfo() { return null; },
     paneViews() { return [this.view]; },
-    // Remember since when each big row stands; a row that shrinks below "big" or vanishes starts again.
-    track(book) {
-      const id = `${book.symbol}|${book.market}|${book.step}|${timeframe}`;  // a new view starts the clocks again (Codex P30)
-      if (id !== depth.seenFor) { depth.seen = new Map(); depth.seenFor = id; }
-      const now = Date.now(), floor = DEPTH.bigX * (book.median_qty || Infinity), keep = new Map();
-      for (const [rows, side] of [[book.asks || [], 'a'], [book.bids || [], 'b']]) {
-        for (const [price, qty] of rows) if (qty >= floor) keep.set(side + price, depth.seen.get(side + price) || now);
-      }
-      depth.seen = keep;
+    // Bars keep their length from poll to poll: the scale follows a bigger maximum at once and a smaller one slowly,
+    // so a wall does not jump because another one far away came or went (Uzi 07.12.: "unruhig").
+    steady(target) {
+      const id = `${symbol}|${market}|${timeframe}|${depth.filter}`;
+      if (id !== depth.scaleFor || !depth.scale) { depth.scale = target; depth.scaleFor = id; }
+      else depth.scale = target > depth.scale ? target : depth.scale * 0.9 + target * 0.1;
+      return depth.scale;
     },
     showButton() {
       if (!depth.button) {
@@ -1130,7 +1159,7 @@
         const response = await fetch(`/api/chart/depth?symbol=${encodeURIComponent(symbol)}&market=${encodeURIComponent(market)}&tf=${encodeURIComponent(timeframe)}`, { cache: 'no-store', signal: abort.signal });
         if (response.ok) {
           const book = await response.json();
-          if (ticket === depth.ticket && book && book.symbol === symbol) { depth.book = book; depth.track(book); }
+          if (ticket === depth.ticket && book && book.symbol === symbol) depth.book = book;
         }
       } catch (error) { /* aborted or offline: keep the last book; the next poll tries again */ }
       if (ticket !== depth.ticket) return;  // a newer poll took over
@@ -1142,8 +1171,7 @@
       clearTimeout(depth.timer);
       depth.ticket += 1;  // an answer still on its way is ignored
       if (depth.abort) depth.abort.abort();
-      depth.busy = null; depth.abort = null; depth.book = null;
-      depth.seen = new Map(); depth.seenFor = '';  // switched off: standing times start again when it comes back
+      depth.busy = null; depth.abort = null; depth.book = null; depth.scale = 0;
       if (depth.button) depth.button.hidden = !depth.visible;
     },
     view: {
@@ -1155,66 +1183,93 @@
             if (!depth.visible || !depth.series || !book || !book.max_qty || !book.step || book.symbol !== symbol) return;
             target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
               const important = depth.filter === 'important';
-              const floor = DEPTH.bigX * (book.median_qty || 0), now = Date.now();
+              const shift = Number(book.shift) || 0, step = book.step;
               const unit = symbol.replace(/USDT$/, '');
-              const rows = [];
-              for (const [list, ask] of [[book.asks || [], true], [book.bids || [], false]]) {
-                for (const [price, qty] of list) {
-                  const since = depth.seen.get((ask ? 'a' : 'b') + price);
-                  const big = book.median_qty ? qty >= floor : false;
-                  if (important && !big) continue;
-                  rows.push({ price, qty, ask, standing: since ? now - since : 0 });
+              const y = price => depth.series.priceToCoordinate(price + shift);
+              const right = mediaSize.width, H = mediaSize.height;
+              const maxW = Math.min(DEPTH.maxPx, right * DEPTH.maxShare);
+              // Blocks: an ask row holds the orders between price - step and price, a bid row between price and
+              // price + step; a wall spans its rows low..high.
+              const blocks = [];
+              if (important) {
+                for (const w of book.important || []) {
+                  const ask = w.side === 'ask';
+                  blocks.push({ ask, top: ask ? w.high : w.high + step, bottom: ask ? w.low - step : w.low, qty: w.qty, wall: w });
+                }
+              } else {
+                for (const [list, ask] of [[book.asks || [], true], [book.bids || [], false]]) {
+                  for (const [price, qty] of list) blocks.push({ ask, top: ask ? price : price + step, bottom: ask ? price - step : price, qty });
                 }
               }
-              // Only what is on screen counts (Uzi 07.12.2026 "viel zu wenig"): the bars scale to the biggest visible
-              // row and the labels go to the strongest visible rows, so zooming out shows more of the deep book.
-              const inView = r => {
-                const y = depth.series.priceToCoordinate(r.price);
-                return y !== null && y >= 0 && y <= mediaSize.height;
-              };
-              const seen = rows.filter(inView);
-              if (!seen.length) return;
-              const maxQty = Math.max(...seen.map(r => r.qty));
-              const maxW = Math.min(DEPTH.maxPx, mediaSize.width * DEPTH.maxShare);
-              const right = mediaSize.width;
-              const walls = new Set((book.walls || []).map(w => w.side + ':' + w.price));
-              const named = important
-                ? new Set([true, false].flatMap(ask => seen.filter(r => r.ask === ask).sort((a, b) => b.qty - a.qty).slice(0, DEPTH.labels)).map(r => (r.ask ? 'ask:' : 'bid:') + r.price))  // the strongest per side (Codex P30)
-                : walls;
-              ctx.font = '600 10px ui-sans-serif, system-ui, sans-serif';
-              ctx.textBaseline = 'middle';
-              ctx.textAlign = 'right';
-              const labels = [];  // y of the numbers already written: one that would touch another is left out
-              for (const r of rows) {
-                // An ask row holds the orders between price - step and price, a bid row between price and price + step.
-                const ya = depth.series.priceToCoordinate(r.ask ? r.price : r.price + book.step);
-                const yb = depth.series.priceToCoordinate(r.ask ? r.price - book.step : r.price);
+              const shown = [];
+              for (const b of blocks) {
+                const ya = y(b.top), yb = y(b.bottom);
                 if (ya === null || yb === null) continue;
-                const top = Math.min(ya, yb), h = Math.max(important ? 4 : 1, Math.abs(yb - ya) - 0.5);
-                if (top > mediaSize.height || top + h < 0) continue;
-                const w = Math.max(2, maxW * r.qty / maxQty);
-                const key = (r.ask ? 'ask:' : 'bid:') + r.price;
-                const strong = named.has(key);
-                const young = important && r.standing < DEPTH.standMs;
-                const rgb = r.ask ? '239,83,80' : '38,200,140';
-                // Young = big, but not standing a minute yet: may be pulled again, so lighter with an outline.
-                ctx.fillStyle = `rgba(${rgb},${young ? 0.35 : strong ? 0.9 : 0.55})`;
-                ctx.fillRect(right - w, top, w, h);
-                if (young) {
-                  ctx.strokeStyle = `rgba(${rgb},0.9)`; ctx.lineWidth = 1;
-                  ctx.strokeRect(right - w + 0.5, top + 0.5, w - 1, Math.max(1, h - 1));
+                const top = Math.min(ya, yb), h = Math.max(important ? 3 : 1, Math.abs(yb - ya) - 0.5);
+                if (top > H || top + h < 0) continue;
+                shown.push({ ...b, y0: top, h });
+              }
+              if (shown.length) {
+                const scale = depth.steady(Math.max(...shown.map(b => b.qty)));
+                const named = important ? null : new Set((book.walls || []).map(w => (w.side === 'ask' ? 'a' : 'b') + w.price));
+                for (const b of shown) {
+                  const w = Math.max(2, Math.min(maxW, maxW * b.qty / scale));
+                  const rgb = b.ask ? '239,83,80' : '38,200,140';
+                  const young = important && b.wall && !b.wall.confirmed;
+                  ctx.fillStyle = `rgba(${rgb},${young ? 0.18 : important ? 0.78 : 0.5})`;
+                  ctx.fillRect(right - w, b.y0, w, b.h);
+                  if (young) {
+                    ctx.strokeStyle = `rgba(${rgb},0.85)`; ctx.lineWidth = 1;
+                    ctx.strokeRect(right - w + 0.5, b.y0 + 0.5, w - 1, Math.max(1, b.h - 1));
+                  }
+                  b.w = w;
+                  b.named = important ? b.wall && b.wall.confirmed : named.has((b.ask ? 'a' : 'b') + (b.ask ? b.top : b.bottom));
                 }
-                if (strong && !labels.some(y => Math.abs(y - (top + h / 2)) < 12)) {
-                  labels.push(top + h / 2);
-                  const minutes = Math.floor(r.standing / 60000);
-                  const text = important ? `${r.ask ? DEPTH_T.sell : DEPTH_T.buy} ${shortQty(r.qty)} ${unit} · ${minutes >= 1 ? `${minutes} ${DEPTH_T.min}` : DEPTH_T.fresh}` : shortQty(r.qty);
-                  const tw = ctx.measureText(text).width + 6;
-                  ctx.fillStyle = 'rgba(11,15,22,0.8)';
-                  ctx.fillRect(right - w - tw - 4, top + h / 2 - 7, tw, 14);
-                  ctx.fillStyle = r.ask ? '#ff8a87' : '#5ee0a8';  // the side in the colour too (Uzi 07.12.: "ich seh keine roten")
-                  ctx.fillText(text, right - w - 7, top + h / 2);
+                // Labels in one column left of the bars, sorted top to bottom and pushed apart instead of dropped, each
+                // with a thin line to its wall when it had to move (Uzi 07.12.: labels on top of each other).
+                const labels = shown.filter(b => b.named).sort((a, b) => b.qty - a.qty).slice(0, DEPTH.labels * 2)
+                  .map(b => ({ b, want: b.y0 + b.h / 2 })).sort((a, b) => a.want - b.want);
+                let last = -Infinity;
+                for (const l of labels) { l.at = Math.max(l.want, last + DEPTH.gap, 8); last = l.at; }
+                let floor = H - 22;
+                for (let i = labels.length - 1; i >= 0; i -= 1) { labels[i].at = Math.min(labels[i].at, floor); floor = labels[i].at - DEPTH.gap; }
+                ctx.font = '600 10px ui-sans-serif, system-ui, sans-serif';
+                ctx.textBaseline = 'middle'; ctx.textAlign = 'right';
+                const col = right - maxW - 8;
+                for (const { b, want, at } of labels) {
+                  if (at < 4) continue;
+                  const w = b.wall;
+                  // The book's own price (round numbers like 49 000 stay round); the bar itself sits at the perp price.
+                  const where = w ? (w.low === w.high ? fmt(w.peak) : `${fmt(w.low)}–${fmt(w.high)}`) : fmt(b.ask ? b.top : b.bottom);
+                  const text = w ? `${b.ask ? DEPTH_T.sell : DEPTH_T.buy} ${where} · ${shortQty(b.qty)} ${unit} · ${standText(w)}` : `${where} · ${shortQty(b.qty)}`;
+                  const tw = ctx.measureText(text).width + 8;
+                  ctx.fillStyle = 'rgba(11,15,22,0.86)';
+                  ctx.fillRect(col - tw, at - 7, tw, 14);
+                  ctx.fillStyle = b.ask ? '#ff8a87' : '#5ee0a8';
+                  ctx.fillText(text, col - 4, at);
+                  ctx.strokeStyle = b.ask ? 'rgba(255,138,135,0.55)' : 'rgba(94,224,168,0.55)'; ctx.lineWidth = 1;
+                  ctx.beginPath(); ctx.moveTo(col, at); ctx.lineTo(right - b.w - 2, want); ctx.stroke();
                 }
               }
+              // Where the book read ends: beyond it nothing is known, an empty space there is not an empty book.
+              ctx.setLineDash([3, 3]); ctx.strokeStyle = 'rgba(148,163,184,0.45)'; ctx.lineWidth = 1;
+              ctx.font = '500 9px ui-sans-serif, system-ui, sans-serif'; ctx.textAlign = 'right'; ctx.fillStyle = 'rgba(148,163,184,0.8)';
+              for (const [edge, ask] of [[book.high, true], [book.low, false]]) {
+                const ye = edge == null ? null : y(edge);
+                if (ye === null || ye < 0 || ye > H) continue;
+                ctx.beginPath(); ctx.moveTo(right - maxW, Math.round(ye) + 0.5); ctx.lineTo(right, Math.round(ye) + 0.5); ctx.stroke();
+                ctx.fillText(DEPTH_T.ends, right - 4, ye + (ask ? -6 : 7));
+              }
+              ctx.setLineDash([]);
+              // Source and age in one line at the foot: which book, moved by how much, how old.
+              const age = Math.max(0, Math.round((Date.now() - Date.parse(book.as_of || '')) / 1000));
+              const parts = [book.market === 'spot' ? DEPTH_T.spot : DEPTH_T.perp];
+              if (shift) parts.push(`${DEPTH_T.moved} ${shift > 0 ? '+' : '−'}${fmt(Math.abs(shift))}`);
+              if (Number.isFinite(age)) parts.push(`${DEPTH_T.ago} ${age} ${DEPTH_T.s}`);
+              ctx.font = '500 9px ui-sans-serif, system-ui, sans-serif'; ctx.textAlign = 'right';
+              const foot = parts.join(' · '), fw = ctx.measureText(foot).width + 8;
+              ctx.fillStyle = 'rgba(11,15,22,0.75)'; ctx.fillRect(right - fw - 2, H - 15, fw, 13);
+              ctx.fillStyle = 'rgba(203,213,225,0.85)'; ctx.fillText(foot, right - 6, H - 8);
               ctx.textAlign = 'left';
             });
           },
