@@ -32,6 +32,7 @@ RECHECK_SECONDS = 3600  # a finished day is aggregated again after this long (la
 OLD_RECHECK_SECONDS = 12 * 3600  # days older than the day before yesterday: late inserts are rare there (07.12.2026)
 RECENT_DAYS = 2  # finished days that keep the hourly recheck
 TAIL_SECONDS = 600  # the running day is read again only from this far before the last read on (late trades, open bucket)
+FULL_RUNNING_SECONDS = 3600  # ...and in full once an hour, so hours-old trades the gap filler writes arrive the same day
 PROFILE_BINS = 40  # price rows per day profile
 FOOTPRINT_ROWS = 40  # target price rows per footprint bar (finest step sent; the chart merges rows to fit the zoom)
 IMBALANCE_RATIO = 4.0  # diagonal bid/ask ratio that marks an imbalance (same as orderflow_scenario.footprint, F1)
@@ -99,6 +100,7 @@ async def refresh(repository: Any, state: Any, symbol: str, now: datetime | None
         # 2 minutes (by evening most of a day of trades per pass, ending in TimeoutError under load); now only the
         # last TAIL_SECONDS before that point and what came after are read again.
         read_to = dict(current.get("read_to") or {})
+        full_at = dict(current.get("full_at") or {})  # running day -> epoch of its last full read
     fetched: dict[str, int] = {}
     wanted = [today - timedelta(days=offset) for offset in range(days, -1, -1)]
 
@@ -119,7 +121,8 @@ async def refresh(repository: Any, state: Any, symbol: str, now: datetime | None
             continue
         since = start
         running = end < start + timedelta(days=1)
-        if running and key in kept and key in bubbles and isinstance(read_to.get(key), (int, float)):
+        fresh_full = isinstance(full_at.get(key), (int, float)) and now.timestamp() - full_at[key] < FULL_RUNNING_SECONDS
+        if running and fresh_full and key in kept and key in bubbles and isinstance(read_to.get(key), (int, float)):
             cut = min(int(read_to[key]), int(end.timestamp())) - TAIL_SECONDS
             cut -= cut % BUCKET_SECONDS  # whole buckets only: a bucket is replaced, never half merged
             since = max(start, datetime.fromtimestamp(cut, timezone.utc))
@@ -143,15 +146,19 @@ async def refresh(repository: Any, state: Any, symbol: str, now: datetime | None
         fetched[key] = len(records)
         if running:
             read_to[key] = int(end.timestamp())
+            if since == start:
+                full_at[key] = int(now.timestamp())
         else:
             read_to.pop(key, None)
+            full_at.pop(key, None)
             complete[key] = int(now.timestamp())
     keys = sorted(kept)[-(days + 1):]
     store = {"symbol": symbol, "tick": tick, "bucket_seconds": BUCKET_SECONDS, "source": SOURCE,
              "updated_at": (current.get("updated_at") if error else None) or now.isoformat(),
              "days": {k: kept[k] for k in keys}, "bubbles": {k: bubbles[k] for k in keys if k in bubbles},
              "bubble_min_usd": BUBBLE_MIN_USD, "complete": {k: v for k, v in complete.items() if k in keys},
-             "read_to": {k: v for k, v in read_to.items() if k in keys}}
+             "read_to": {k: v for k, v in read_to.items() if k in keys},
+             "full_at": {k: v for k, v in full_at.items() if k in keys}}
     with state.lock:
         state.footprint = store
     if error is not None:

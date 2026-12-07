@@ -168,7 +168,7 @@ WITH deferred AS (
     FROM ingestion_outbox o
     JOIN agg_trades t ON t.symbol=o.symbol AND t.aggregate_trade_id=o.aggregate_trade_id
     WHERE o.worker_name=$2 AND o.symbol=$1 AND o.status='DEFERRED'
-      AND ($5::bigint IS NULL OR o.aggregate_trade_id >= $5::bigint)
+      AND o.aggregate_trade_id >= COALESCE($5::bigint, 0)  -- an index range even in a generic plan
     ORDER BY o.aggregate_trade_id
     LIMIT $6
 ), minutes AS (

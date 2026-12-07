@@ -525,3 +525,26 @@ async def test_rebuild_start_never_moves_down_by_the_rebuilder_and_a_fill_return
     assert filler.status.rebuild_gap_blocked_from == 80
     filler._note_filled({"missing_from_id": 900, "missing_to_id": 950})
     assert filler.status.rebuild_from_trade_id == 80 and filler.status.rebuild_gap_blocked_from is None
+
+
+@pytest.mark.asyncio
+async def test_held_aside_minute_is_revisited_without_a_fill_and_moving_past_it_counts_as_progress() -> None:
+    """Review 07.12.: a gap closed by the inline catch-up never reaches _note_filled; the held minute comes back hourly."""
+    now = [0.0]
+    seen = []
+
+    async def rebuilder(min_trade_id):
+        seen.append(min_trade_id)
+        return RebuildProgress(0, next_floor=200, gap_blocked_from=120) if len(seen) == 1 else RebuildProgress(0)
+
+    filler = GapFiller(FillerStore([]), ScriptedCoordinator({}), "BTCUSDT", candle_rebuilder=rebuilder, status_path=None,
+                       clock=lambda: now[0], rebuild_idle_seconds=1800.0, held_revisit_seconds=3600.0)
+    filler.status.rebuild_from_trade_id = 100
+    assert (await filler.run_once()).work_left  # nothing built, but the start moved past the held minute: go on
+    assert filler.status.rebuild_from_trade_id == 200 and filler.status.rebuild_gap_blocked_from == 120
+    now[0] = 1.0
+    await filler.run_once()
+    assert seen == [100, 200]  # no immediate revisit
+    now[0] = 3601.0
+    await filler.run_once()
+    assert seen == [100, 200, 120] and filler.status.rebuild_gap_blocked_from is None

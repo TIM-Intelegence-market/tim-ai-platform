@@ -218,3 +218,29 @@ def test_browser_draws_bubbles_and_hides_them_with_the_layer(tmp_path, monkeypat
     assert report["bubblePixels"] > 200 and report["bubblePixelsHidden"] == 0
     assert report["checked"] == ["bubbles"]
     assert (tmp_path / "bubbles-5m.png").stat().st_size > 10_000
+
+
+class RangeBubbles:
+    """Bubbles only inside the asked range: one order per 5 minutes, notional growing with time."""
+
+    async def agg_trade_levels(self, symbol, start, end, tick, bucket_seconds):
+        return []
+
+    async def agg_trade_bubbles(self, symbol, start, end, min_usd, limit):
+        rows, moment = [], start
+        while moment < end:
+            rows.append({"time": moment, "buy": True, "quantity": 1.0 + moment.hour, "price": 100_000.0, "usd": 0.0, "trades": 1})
+            moment += timedelta(minutes=5)
+        return rows
+
+
+def test_running_day_bubbles_are_merged_without_duplicates_and_capped(monkeypatch) -> None:
+    from src.dashboard import footprint_data
+
+    monkeypatch.setattr(footprint_data, "BUBBLES_PER_DAY", 100)
+    state = DashboardState()
+    asyncio.run(refresh(RangeBubbles(), state, "BTCUSDT", NOW, days=0))
+    asyncio.run(refresh(RangeBubbles(), state, "BTCUSDT", NOW + timedelta(minutes=7), days=0))
+    rows = state.footprint["bubbles"]["2026-10-26"]
+    assert len(rows) == 100 and len({row[0] for row in rows}) == 100 and rows == sorted(rows)
+    assert min(row[2] for row in rows) >= 14.0  # the largest orders of the day are kept (later hours, larger size)

@@ -117,6 +117,7 @@ class GapFiller:
         max_backoff_seconds: float = 6 * 3600.0,
         max_gap_trades: int = 20_000_000,
         rebuild_idle_seconds: float = 1800.0,
+        held_revisit_seconds: float = 3600.0,
         on_status: Callable[[dict[str, Any]], None] | None = None,
         status_path: Path | None = STATUS_PATH,
         clock: Callable[[], float] = time.monotonic,
@@ -141,6 +142,10 @@ class GapFiller:
         self.rebuild_idle_seconds = rebuild_idle_seconds
         self._rebuild_due = 0.0
         self._rebuild_failures = 0
+        # A minute held aside (open gap, stuck live work) is also revisited on this clock, not only after a fill:
+        # the stream's inline catch-up or another tool may close the gap, or the live work may finish.
+        self.held_revisit_seconds = held_revisit_seconds
+        self._held_due = 0.0
         self.on_status = on_status
         self.status_path = status_path
         self.clock = clock
@@ -248,9 +253,15 @@ class GapFiller:
         them all took over ten minutes (07.11.) and they stay with the offline tool
         (scripts/rebuild_deferred_candles.py).
         """
-        floor = self.status.rebuild_from_trade_id
-        if self.candle_rebuilder is None or floor is None:
+        if self.candle_rebuilder is None or self.status.rebuild_from_trade_id is None:
             return
+        held = self.status.rebuild_gap_blocked_from
+        if held is not None and self.clock() >= self._held_due:
+            self.status.rebuild_from_trade_id = min(self.status.rebuild_from_trade_id, held)
+            self.status.rebuild_gap_blocked_from = None
+            self._held_due = self.clock() + self.held_revisit_seconds
+            self._rebuild_due = 0.0
+        floor = self.status.rebuild_from_trade_id
         if not report.persisted and self.clock() < self._rebuild_due:
             return
         try:
@@ -265,6 +276,7 @@ class GapFiller:
             return
         self._rebuild_failures = 0
         self.status.candle_error = None
+        advanced = False
         if isinstance(result, RebuildProgress):
             report.candles_rebuilt = result.rebuilt
             # 07.12.2026: the start used to move only down (min of every fill), so each run read all DEFERRED rows
@@ -272,12 +284,15 @@ class GapFiller:
             # Only this coroutine moves it up, and _note_filled ran before it in the same round.
             if result.next_floor is not None and result.next_floor > floor and self.status.rebuild_from_trade_id == floor:
                 self.status.rebuild_from_trade_id = result.next_floor
+                advanced = True
             if result.gap_blocked_from is not None:
                 held = self.status.rebuild_gap_blocked_from
+                if held is None:
+                    self._held_due = max(self._held_due, self.clock() + self.held_revisit_seconds)
                 self.status.rebuild_gap_blocked_from = result.gap_blocked_from if held is None else min(held, result.gap_blocked_from)
         else:
             report.candles_rebuilt = int(result or 0)
-        if report.candles_rebuilt:
+        if report.candles_rebuilt or advanced:  # a start that moved past held-aside minutes is progress too
             report.work_left = True  # more DEFERRED minutes may wait
             self._rebuild_due = 0.0
         else:

@@ -89,6 +89,17 @@ def test_running_day_is_read_again_only_from_its_last_minutes() -> None:
     assert "2026-10-26" in state.footprint["complete"] and "2026-10-26" not in state.footprint["read_to"]
 
 
+def test_running_day_is_read_in_full_once_an_hour_for_trades_the_gap_filler_writes_late() -> None:
+    state, repo = DashboardState(), FakeRepository()
+    asyncio.run(refresh(repo, state, "BTCUSDT", NOW, days=0))
+    repo.calls.clear()
+    asyncio.run(refresh(repo, state, "BTCUSDT", NOW + timedelta(minutes=30), days=0))
+    assert repo.calls[0][1] > DAY  # tail only
+    repo.calls.clear()
+    asyncio.run(refresh(repo, state, "BTCUSDT", NOW + timedelta(minutes=61), days=0))
+    assert repo.calls[0][1] == DAY  # an hour after the last full read: whole day again
+
+
 def test_older_finished_days_are_checked_again_less_often() -> None:
     state, repo = DashboardState(), FakeRepository()
     asyncio.run(refresh(repo, state, "BTCUSDT", NOW, days=4))
