@@ -222,8 +222,7 @@ def test_timeout_quarantined_head_is_replayed_once_after_the_cooldown(monkeypatc
     ('TimeoutError: ', 2),                                   # inside the cool-down
     ('ValueError: price is not finite', 30),                 # a real data defect
     ('recovery_error=ValueError: bad; previous_error=TimeoutError: ', 30),
-    ('recovery_error=TimeoutError: ; previous_error=recovery_error=TimeoutError: ; '
-     'previous_error=recovery_error=TimeoutError: ; previous_error=TimeoutError: ', 30),  # cap reached
+    ('recovery_error=TimeoutError: ; previous_error=' * 3 + 'TimeoutError: ', 30),  # cap reached
     ('RuntimeError: recovery cancelled', 30),                # shutdown mid-replay: fail closed
     (None, 30),
 ])
