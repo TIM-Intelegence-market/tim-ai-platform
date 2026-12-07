@@ -43,6 +43,8 @@ VERSION = "S47/1.0"
 VARIANTS = {"a": {"studie": "S47", "version": "S47/1.0", "pause": "24h", "holm_m": 3},
             "b": {"studie": "S47b", "version": "S47b/1.0", "pause": "zurueck", "holm_m": 6}}
 FOREVER = 2 ** 62
+HOLDOUT = (date(2025, 1, 1), date(2025, 12, 31))
+LIVE_FIRST = date(2026, 12, 1)   # forward paper run (S47 live) reads only its own recordings from here on
 TRAIN = (date(2020, 1, 1), date(2022, 12, 31))
 VALID = (date(2023, 1, 1), date(2024, 12, 31))
 SETUPS = ("A", "B", "C")
@@ -180,9 +182,12 @@ class _Rolling:
 class Market:
     """Minute grid, 5m bars with range state, 30m footprint flags. Built once per run from the S42 data."""
 
-    def __init__(self, root: str | Path, first: date, last: date, pause: str = "24h") -> None:
-        if last >= date(2025, 1, 1):
+    def __init__(self, root: str | Path, first: date, last: date, pause: str = "24h", reader: Any = None) -> None:
+        if first <= HOLDOUT[1] and last >= HOLDOUT[0]:
             raise ValueError("S47 never reads 2025 (holdout)")
+        if last > HOLDOUT[1] and (reader is None or first < LIVE_FIRST):
+            raise ValueError("after 2025 only the live reader (forward paper run) may be used")
+        read = reader or read_day
         if pause not in ("24h", "zurueck"):
             raise ValueError(pause)
         self.pause = pause
@@ -194,7 +199,7 @@ class Market:
         self.missing_days: list[str] = []
         d = first
         while d <= last:
-            fp = read_day(Path(root), d)
+            fp = read(Path(root), d)
             if fp is None:
                 self.missing_days.append(d.isoformat())
                 d += timedelta(days=1)
@@ -434,7 +439,7 @@ def _bar_at_end(m: Market, end: int) -> int | None:
     return lo if lo < len(m.ends) and m.ends[lo] == end else None
 
 
-def simulate(m: Market, sig: dict[str, Any], model: str) -> dict[str, Any]:
+def simulate(m: Market, sig: dict[str, Any], model: str, min_stop: float = MIN_STOP_FRAC) -> dict[str, Any]:
     """Play one signal on the minute grid. Returns a trade or a ``skip`` record with the reason."""
     d = sig["dir"]
     i = m.minute(sig["end"])
@@ -453,9 +458,9 @@ def simulate(m: Market, sig: dict[str, Any], model: str) -> dict[str, Any]:
     stop = sig["stop"]
     if d * (entry - stop) <= 0:
         return {"skip": "jenseits_stop"}
-    widened = d * (entry - stop) < MIN_STOP_FRAC * entry
+    widened = d * (entry - stop) < min_stop * entry
     if widened:
-        stop = entry - d * MIN_STOP_FRAC * entry
+        stop = entry - d * min_stop * entry
     t1 = sig["va"]["POC"]
     t2 = sig["va"]["VAH"] if d == 1 else sig["va"]["VAL"]
     if d * (t1 - entry) <= 0:

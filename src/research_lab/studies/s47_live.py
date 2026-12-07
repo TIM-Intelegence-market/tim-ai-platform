@@ -1,0 +1,293 @@
+"""S47 live: forward paper run of the sniper range setups on live Binance-Perp trades (Uzi 07.12.2026).
+
+Uzi: "danach live test mit aktiver verbesserung". Plan: ``docs/research_lab/studien/S47_LIVE_PAPIER_PLAN.md``.
+
+- ``LiveFootprint`` reads ``/fapi/v1/aggTrades`` by id (no key, gapless while the ids run on) and keeps per UTC day the
+  same footprint file as the S42 loader (minute rows with aggressive buy/sell, 30m rows with 0.02 % cells), so the S47
+  detectors run unchanged on live data.
+- ``step`` (every 5 min) settles open paper trades, then looks at every newly closed 5m bar with the frozen S47b rules
+  (range break ends at a close back inside the value area). Setups A, B, C and the baseline.
+- Active improvement: every signal is played by the main rule and by two variants fixed before the start
+  (``VARIANTS``). Only the main rule counts for the verdict; a variant can replace it only through a new, separately
+  counted run after Uzi's word. Nothing here changes a rule by itself.
+- Every signal and result goes into a hash-chained log. Paper only: no key, no account, no order. Funding is not counted
+  live (shown in the report as a limit).
+"""
+from __future__ import annotations
+
+import argparse
+import gzip
+import json
+import math
+import statistics
+import time
+from collections.abc import Callable, Mapping
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from src.research_lab.ki_filter.decide import append_log, read_log
+from src.research_lab.studies import s47
+
+VERSION = "S47-live/1.0"
+SYMBOL = "BTCUSDT"
+BIN_FRACTION = 0.0002
+M1_MS, M30_MS, DAY_MS = 60_000, 1_800_000, 86_400_000
+SETUPS = ("A", "B", "C", "BASE")
+VARIANTS: dict[str, dict[str, Any]] = {
+    "HAUPT": {"model": "TAKER", "min_stop": 0.002},      # the frozen S47b rule: counts for the verdict
+    "V1_LIMIT": {"model": "MAKER", "min_stop": 0.002},   # limit entry: lower fees (S47b: fees ate the edge)
+    "V2_WEIT": {"model": "TAKER", "min_stop": 0.004},    # wider minimum stop: fees are a smaller share of 1 R
+}
+WARMUP_DAYS = 2
+MAX_LAG_MS = 10 * M1_MS      # recorder further behind than this: no new signals (kill switch)
+TARGET_N, ABORT_N, ABORT_MEAN = 150, 75, -0.20
+Fetch = Callable[[str, Mapping[str, str]], Any]
+
+
+def _day_key(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).date().isoformat()
+
+
+def _ms(d: date) -> int:
+    return int(datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp() * 1000)
+
+
+def read_live_day(root: Path, d: date) -> dict[str, Any] | None:
+    """Same layout as the S42 loader, but only for the live recording (no 2025, nothing before LIVE_FIRST)."""
+    if d < s47.LIVE_FIRST:
+        raise ValueError(f"{d} is not a live day")
+    f = Path(root) / "fp" / SYMBOL / f"{d.isoformat()}.json.gz"
+    return json.loads(gzip.decompress(f.read_bytes())) if f.exists() else None
+
+
+class LiveFootprint:
+    """Incremental version of ``s42_daten.footprint_day`` fed by aggTrades ids."""
+
+    def __init__(self, root: Path | str, fetch: Fetch, clock: Callable[[], float] = time.time) -> None:
+        self.root, self.fetch, self.clock = Path(root), fetch, clock
+        self.days: dict[str, dict[str, Any]] = {}
+        self.next_id: int | None = None
+        self.last_ms = 0
+        self.gaps: list[dict[str, Any]] = []
+        self.dirty: set[str] = set()
+        state = self.root / "state.json"
+        if state.exists():
+            st = json.loads(state.read_text())
+            self.next_id, self.last_ms, self.gaps = st.get("next_id"), int(st.get("last_ms") or 0), st.get("gaps") or []
+            for key in st.get("open_days") or []:
+                f = self.root / "fp" / SYMBOL / f"{key}.json.gz"
+                if f.exists():
+                    self.days[key] = self._from_file(json.loads(gzip.decompress(f.read_bytes())))
+
+    @staticmethod
+    def _from_file(fp: dict[str, Any]) -> dict[str, Any]:
+        return {"w": fp["w"], "n": fp.get("trades", 0), "m1": {r[0]: list(r) for r in fp["m1"]},
+                "b30": {r[0]: list(r[:7]) + [{int(k): list(v) for k, v in r[7].items()}] for r in fp["b30"]}}
+
+    def start(self) -> None:
+        if self.next_id is not None:
+            return
+        now = int(self.clock() * 1000)
+        start = _ms(datetime.fromtimestamp(now / 1000, tz=timezone.utc).date() - timedelta(days=WARMUP_DAYS))
+        rows = self.fetch("/fapi/v1/aggTrades", {"symbol": SYMBOL, "startTime": str(start),
+                                                 "endTime": str(start + 3_600_000 - 1), "limit": "1"})
+        if not rows:
+            raise ValueError("no aggTrade to start from")
+        self.next_id = int(rows[0]["a"])
+
+    def step(self) -> int:
+        self.start()
+        rows = self.fetch("/fapi/v1/aggTrades", {"symbol": SYMBOL, "fromId": str(self.next_id), "limit": "1000"})
+        if not isinstance(rows, list):
+            raise TypeError("aggTrades answer is not a list")
+        for r in rows:
+            self.add(int(r["a"]), int(r["T"]), float(r["p"]), float(r["q"]), r.get("m"))
+        return len(rows)
+
+    def add(self, agg_id: int, ms: int, p: float, q: float, maker: Any) -> None:
+        if self.next_id is not None and agg_id < self.next_id:
+            return
+        if self.next_id is not None and agg_id > self.next_id:
+            self.gaps.append({"after_id": self.next_id - 1, "resume_id": agg_id, "at_ms": ms})
+        self.next_id = agg_id + 1
+        self.last_ms = max(self.last_ms, ms)
+        if not isinstance(maker, bool):
+            return  # unknown side: on neither side (as the chart recorder)
+        side = -1 if maker else 1
+        key = _day_key(ms)
+        day = self.days.get(key)
+        if day is None:
+            day = self.days[key] = {"w": p * BIN_FRACTION, "n": 0, "m1": {}, "b30": {}}
+        day["n"] += 1
+        w = day["w"]
+        for book, width in ((day["m1"], M1_MS), (day["b30"], M30_MS)):
+            k = ms - ms % width
+            b = book.get(k)
+            if b is None:
+                b = [k, p, p, p, p, 0.0, 0.0] + ([{}] if width == M30_MS else [])
+                book[k] = b
+            else:
+                b[2], b[3], b[4] = max(b[2], p), min(b[3], p), p
+            b[5 if side == 1 else 6] += q
+            if width == M30_MS:
+                cell = b[7].setdefault(math.floor(p / w), [0.0, 0.0])
+                cell[0 if side == 1 else 1] += q
+        self.dirty.add(key)
+
+    def save(self) -> None:
+        out = self.root / "fp" / SYMBOL
+        out.mkdir(parents=True, exist_ok=True)
+        for key in sorted(self.dirty):
+            d = self.days[key]
+            rows30 = []
+            for k in sorted(d["b30"]):
+                r = d["b30"][k]
+                rows30.append(r[:7] + [{str(i): [round(v[0], 6), round(v[1], 6)] for i, v in sorted(r[7].items())}])
+            body = {"version": VERSION, "day": key, "symbol": SYMBOL, "w": d["w"], "trades": d["n"], "outside_day": 0,
+                    "m1": [d["m1"][k] for k in sorted(d["m1"])], "b30": rows30}
+            tmp = out / f"{key}.json.gz.tmp"
+            tmp.write_bytes(gzip.compress(json.dumps(body).encode()))
+            tmp.replace(out / f"{key}.json.gz")
+        self.dirty.clear()
+        keep = sorted(self.days)[-2:]   # only today and yesterday stay in memory
+        for key in list(self.days):
+            if key not in keep:
+                del self.days[key]
+        st = {"next_id": self.next_id, "last_ms": self.last_ms, "gaps": self.gaps[-200:], "open_days": keep,
+              "updated_ms": int(self.clock() * 1000)}
+        (self.root / "state.json").write_text(json.dumps(st))
+
+
+def _final(t: dict[str, Any], data_end_ms: int) -> bool:
+    """A paper trade is final once it is skipped, has no time-exit leg, or the 4 h hold lies inside the data."""
+    if "skip" in t:
+        return True
+    if all(how != "ZEIT" for how, _px in t["legs"]):
+        return True
+    return data_end_ms >= t["entry_ms"] + s47.HOLD_MINUTES * M1_MS
+
+
+def _costed(t: dict[str, Any]) -> dict[str, Any]:
+    if "skip" in t:
+        return t
+    cost_r = t["cost_frac"] / t["risk_frac"]
+    return {**t, "cost_r": cost_r, "net_r": t["gross_r"] - cost_r}
+
+
+def step(root: Path | str, now_ms: int, log: Path | str | None = None) -> dict[str, Any]:
+    """Settle open trades, then judge every 5m bar closed since the last step. Returns a short status."""
+    root = Path(root)
+    log = Path(log) if log else root / "journal.jsonl"
+    records = read_log(log)
+    st_path = root / "runner.json"
+    st = json.loads(st_path.read_text()) if st_path.exists() else {}
+    rec = json.loads((root / "state.json").read_text()) if (root / "state.json").exists() else {}
+    data_end = int(rec.get("last_ms") or 0) // M1_MS * M1_MS   # last fully closed minute ends here
+    today = datetime.fromtimestamp(now_ms / 1000, tz=timezone.utc).date()
+    first = max(today - timedelta(days=WARMUP_DAYS + 1), s47.LIVE_FIRST)
+    m = s47.Market(root, first, today, pause="zurueck", reader=read_live_day)
+    open_ = [r for r in records if r["kind"] == "signal" and not any(
+        x["kind"] == "ergebnis" and x["signal_hash"] == r["hash"] for x in records)]
+    settled = 0
+    for r in open_:
+        v = VARIANTS[r["variant"]]
+        sig = r["sig"]
+        if data_end < sig["end"] + M1_MS:
+            continue   # the entry minute is not closed yet
+        t = s47.simulate(m, sig, v["model"], v["min_stop"])
+        if _final(t, data_end):
+            append_log(log, {"kind": "ergebnis", "version": VERSION, "setup": r["setup"], "variant": r["variant"],
+                             "signal_hash": r["hash"], "trade": _costed(t), "at_ms": now_ms}, records)
+            settled += 1
+    busy_until: dict[tuple[str, str], int] = {}
+    for r in records:
+        key = (r["setup"], r["variant"])
+        if r["kind"] == "signal":
+            busy_until[key] = max(busy_until.get(key, 0), s47.FOREVER)
+        elif r["kind"] == "ergebnis":
+            t = r["trade"]
+            busy_until[key] = t.get("exit_ms", 0) if "skip" not in t else 0
+    lag = now_ms - data_end
+    last_done = int(st.get("last_done_end") or 0)
+    if not last_done:
+        last_done = data_end   # first start: no signals from the warm-up days
+    signals = 0
+    if lag <= MAX_LAG_MS:
+        for k, b in enumerate(m.bars):
+            if b["end"] <= last_done or b["end"] > data_end:
+                continue
+            for setup in SETUPS:
+                sig = s47.detect(m, setup, k)
+                if sig is None or sig["end"] > data_end:
+                    continue
+                for variant in VARIANTS:
+                    if busy_until.get((setup, variant), 0) > sig["end"]:
+                        continue
+                    append_log(log, {"kind": "signal", "version": VERSION, "setup": setup, "variant": variant,
+                                     "sig": sig, "bar_end_ms": b["end"], "at_ms": now_ms}, records)
+                    busy_until[(setup, variant)] = s47.FOREVER
+                    signals += 1
+            last_done = b["end"]
+    st.update(last_done_end=last_done, last_step_ms=now_ms, lag_ms=lag, paused=lag > MAX_LAG_MS)
+    st_path.write_text(json.dumps(st))
+    return {"settled": settled, "signals": signals, "lag_s": lag // 1000, "paused": lag > MAX_LAG_MS}
+
+
+def report(log: Path | str) -> dict[str, Any]:
+    """Per setup and variant: trades, net R, abort check. Only HAUPT counts for the verdict."""
+    records = read_log(Path(log))
+    out: dict[str, Any] = {"version": VERSION, "grenzen": "Papier, ohne Funding; Urteil nur fuer HAUPT nach 150 Trades"}
+    for setup in SETUPS:
+        for variant in VARIANTS:
+            res = [r["trade"] for r in records if r["kind"] == "ergebnis" and r["setup"] == setup and r["variant"] == variant]
+            trades = [t for t in res if "skip" not in t]
+            net = [t["net_r"] for t in trades]
+            row: dict[str, Any] = {"signale": len(res), "trades": len(trades),
+                                   "auslassungen": {k: sum(t.get("skip") == k for t in res) for k in {t.get("skip") for t in res} if k}}
+            if net:
+                mean = statistics.fmean(net)
+                sd = statistics.stdev(net) if len(net) > 1 else 0.0
+                upper = mean + 1.96 * sd / math.sqrt(len(net))
+                row.update(netto_mittel_r=mean, netto_summe_r=sum(net), gewinner=sum(x > 0 for x in net),
+                           obere_grenze_95=upper, verworfen=len(net) >= ABORT_N and mean < ABORT_MEAN and upper < 0,
+                           urteil_faellig=variant == "HAUPT" and len(net) >= TARGET_N)
+            out[f"{setup}/{variant}"] = row
+    return out
+
+
+def run(root: Path | str, fetch: Fetch, stop_file: Path | str) -> None:  # pragma: no cover - long-running loop
+    rec = LiveFootprint(root, fetch)
+    last_save = last_step = 0.0
+    while not Path(stop_file).exists():
+        try:
+            n = rec.step()
+            now = time.time()
+            if now - last_save >= 30 or n < 1000:
+                rec.save()
+                last_save = now
+            if n < 1000 and now - last_step >= 300:
+                print(json.dumps({"t": datetime.now(timezone.utc).isoformat(), **step(root, int(now * 1000))}), flush=True)
+                last_step = now
+            time.sleep(0.3 if n >= 1000 else 5)
+        except Exception as exc:  # noqa: BLE001 - keep running; the log shows it, the lag guard stops new signals
+            print(datetime.now(timezone.utc).isoformat(), type(exc).__name__, str(exc)[:300], flush=True)
+            time.sleep(30)
+    rec.save()
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("phase", choices=("run", "report"))
+    ap.add_argument("--dir", required=True)
+    a = ap.parse_args(argv)
+    if a.phase == "report":
+        print(json.dumps(report(Path(a.dir) / "journal.jsonl"), indent=1, ensure_ascii=False))
+        return 0
+    from src.dashboard.perp_flow import fetch_json
+    run(a.dir, fetch_json, Path(a.dir) / "STOP")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
