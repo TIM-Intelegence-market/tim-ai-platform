@@ -237,6 +237,8 @@ TILES: list[tuple[str, str, str, str]] = [
     ("own_liq_{venue}", "Liquidationen Binance / Bybit", "Betrieb", "Rohdaten der echten Liquidationen je Börse (Quelle der Dreiecke im Chart)."),
     ("own_gamma", "Gamma-Walls", "Betrieb", "Gespeicherte Schnappschüsse von Call/Put Wall und Gamma Flip (alle 5 min)."),
     ("own_backup", "Kopie eigene Daten", "Betrieb", "Tägliche Kopie der eigenen Daten: wann zuletzt, wie groß, ob vollständig."),
+    ("own_recorder_copy", "Kopie Recorder-Tage", "Betrieb",
+     "Abgeschlossene Tagesdateien der Recorder (Orderbuch, Bitunix, Options-Flow), einmal kopiert: neu, vorhanden, fehlende Quelle."),
     ("own_gaps", "Datenlücken (Nachholer)", "Betrieb", "Offene Lücken in den eigenen Daten und ob der Nachholer sie füllt."),
     ("hermes", "TIM-KI (Hermes)", "Cockpit", "Läuft der lokale KI-Agent Hermes (liest TIM nur, kann nicht handeln)."),
     ("hermes_mcp", "TIM-Anbindung", "TIM-KI", "Ob Hermes TIMs Daten lesen kann."),
