@@ -67,3 +67,10 @@ def test_verdict_needs_enough_cases_better_than_impulse_and_positive_bound():
     assert s48.verdict(table)["weiter_pruefen"] is True
     table["B_bestaetigt"]["SELL_ABSORPTION"]["30"] = cell(99, 6.0, 1.0)
     assert s48.verdict(table)["weiter_pruefen"] is False
+
+
+def test_verdict_without_impulse_comparison_is_not_evaluable():
+    empty = {str(h): {"n": 0} for h in s48.HORIZONS}
+    table = {"B_bestaetigt": {k: dict(empty) for k in s48.KINDS}}
+    table["B_bestaetigt"]["SELL_ABSORPTION"]["30"] = {"n": 100, "mean_bps": 20.0, "ci95_bps": [5.0, 30.0]}
+    assert s48.verdict(table) == {"weiter_pruefen": False, "passed": []}

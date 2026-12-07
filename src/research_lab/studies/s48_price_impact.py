@@ -205,8 +205,9 @@ def verdict(table: dict) -> dict:
             impulse = table["B_bestaetigt"][f"{side}_IMPULSE"][h]
             if absorption.get("n", 0) < MIN_CASES:
                 continue
-            better = impulse.get("n", 0) == 0 or absorption["mean_bps"] > impulse["mean_bps"]
-            if better and absorption["ci95_bps"][0] > 0:
+            if impulse.get("n", 0) == 0:
+                continue  # no comparison group of the same side: not evaluable, never a pass
+            if absorption["mean_bps"] > impulse["mean_bps"] and absorption["ci95_bps"][0] > 0:
                 passed.append({"side": side, "horizon_min": int(h), "mean_bps": absorption["mean_bps"],
                                "after_costs": absorption["mean_bps"] > COST_BPS})
     return {"weiter_pruefen": bool(passed), "passed": passed}
