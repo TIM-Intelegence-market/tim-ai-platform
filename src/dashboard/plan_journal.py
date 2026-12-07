@@ -1252,7 +1252,23 @@ def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], now: d
         latest = _minute_ceil(closed_30m[-1]["close_time"])
         close_hash = journal_log.content_hash(plan_candles[-PLAN_VISIBLE:])
         age = now - latest
-        if journal.get("last_plan_candle") != _iso(latest) and age > stale_after(timeframe):
+        last_done = journal.get("last_plan_candle")
+        # P32: a series that briefly lacks its newest close (restart, rebuild) yields an older ``latest``. Such a
+        # close is behind the journal: it is neither planned again nor noted, so last_plan_candle never moves back
+        # and the newest close is not processed twice. Only a newer close counts as new.
+        behind = last_done is not None and datetime.fromisoformat(str(last_done).replace("Z", "+00:00")) > latest
+        if behind:
+            # Not silent (critique of the P32 fix): a series stuck behind the journal stops new plans like stale data
+            # does. Past the stale limit it is noted once per close (append is idempotent on event_id) and logged.
+            if age > stale_after(timeframe):
+                logging.getLogger(__name__).warning("plan journal %s: candle series %s behind the journal (%s)",
+                                                    path.name, _iso(latest), last_done)
+                new_events.append({"event_id": journal_log.event_id(CANDLE_CLOSE_SKIPPED, _iso(latest), "series_behind"),
+                                   "kind": CANDLE_CLOSE_SKIPPED, "aggregate_id": "journal", "recorded_at": _iso(now),
+                                   "source_hash": close_hash, "source_range": source_range,
+                                   "payload": {"close_time": _iso(latest), "reason": "series_behind",
+                                               "journal_close": last_done, "age_seconds": int(age.total_seconds())}})
+        elif last_done != _iso(latest) and age > stale_after(timeframe):
             # Stale market data: no new plans (section 2). Noted once per close; the next close records again.
             new_events.append({"event_id": journal_log.event_id(CANDLE_CLOSE_SKIPPED, _iso(latest), "stale"), "kind": CANDLE_CLOSE_SKIPPED,
                                "aggregate_id": "journal", "recorded_at": _iso(now), "source_hash": close_hash, "source_range": source_range,
