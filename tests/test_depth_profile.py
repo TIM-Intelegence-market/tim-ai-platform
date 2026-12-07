@@ -252,3 +252,9 @@ def test_a_success_does_not_clear_a_newer_failure_pause():
     assert cache.failed_at is not None
     paused = cache.get("SOLUSDT", "perp", "1m")
     assert "SOLUSDT" not in calls and "Kürze" in paused["note"]
+
+
+def test_chart_labels_the_strongest_orders_on_each_side():
+    """Codex P30: the labels go to the strongest rows per side, so one side never takes them all."""
+    script = (Path(__file__).resolve().parents[1] / "src/dashboard/assets/tim_chart.js").read_text(encoding="utf-8")
+    assert "[true, false].flatMap(ask => seen.filter(r => r.ask === ask).sort((a, b) => b.qty - a.qty).slice(0, DEPTH.labels))" in script
