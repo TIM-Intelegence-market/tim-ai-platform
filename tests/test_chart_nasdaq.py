@@ -69,3 +69,17 @@ def test_index_has_its_own_failure_pause() -> None:
 def test_public_chart_page_lists_nasdaq_tab() -> None:
     html = chart_page("NDX", "1h")
     assert ">NASDAQ</a>" in html and "symbol=NDX" in html
+
+
+def test_nasdaq_layout_uses_only_real_nasdaq_layers() -> None:
+    """Uzi 07.12.2026: a Nasdaq layout. Only layers with Nasdaq data; no gamma, bubbles or order book (BTC sources)."""
+    import re
+    from pathlib import Path
+
+    script = (Path(__file__).resolve().parents[1] / "src/dashboard/assets/tim_chart.js").read_text(encoding="utf-8")
+    line = next(row for row in script.splitlines() if "id: 'tim:nasdaq'" in row)
+    assert "symbol: 'NDX'" in line and "clean: true" in line
+    groups = re.findall(r"'([a-z_]+)'", line.split("groups: [")[1])
+    assert set(groups) <= set(chart_live.GROUP_NAMES)
+    assert not set(groups) & {"gamma", "gamma_ob", "bubbles", "tape", "depth", "oi", "funding", "liqev", "plans_short"}
+    assert "Gamma fehlt noch" in script and "no gamma yet" in script

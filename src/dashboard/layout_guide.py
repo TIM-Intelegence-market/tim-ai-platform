@@ -99,6 +99,15 @@ LAYOUTS: tuple[tuple[str, str, str, str, str, str, str], ...] = (
      "schon stehen, unten Kauf minus Verkauf je Kerze, TIMs kurze Pläne. Für den Überblick auf 4 Std. umschalten.",
      "Trading from zone to zone: where is the zone, who hits it, where do orders wait.",
      "Von Zone zu Zone handeln: wo ist die Zone, wer schlägt ein, wo warten Aufträge."),
+    ("tim:nasdaq", "Nasdaq", "Nasdaq",
+     "Nasdaq-100 5 min, only during US trading hours: the day's and week's high and low, sessions with the first hour, "
+     "VWAP, the day's volume profile and buying minus selling per candle. Volume profile and buying/selling are estimated "
+     "from 1-minute candles, because there are no single Nasdaq trades. No option zones yet: TIM has no Nasdaq option data.",
+     "Nasdaq-100 5 Min, nur zu US-Handelszeiten: Tages- und Wochenhoch und -tief, Sessions mit der ersten Stunde, VWAP, "
+     "das Volumenprofil des Tages und Kauf minus Verkauf je Kerze. Volumenprofil und Kauf/Verkauf sind aus 1-Minuten-Kerzen "
+     "geschätzt, weil es keine einzelnen Nasdaq-Trades gibt. Noch keine Options-Zonen: TIM hat keine Nasdaq-Optionsdaten.",
+     "Following the Nasdaq next to Bitcoin: where are the day's levels, where did volume trade.",
+     "Den Nasdaq neben Bitcoin verfolgen: wo liegen die Tageslevel, wo wurde gehandelt."),
     ("tim:standard", "TIM standard", "TIM Standard",
      "Every standard layer at once.", "Alle Standard-Ebenen auf einmal.",
      "A large screen; too full on a phone.", "Großer Bildschirm; am Handy zu voll."),
