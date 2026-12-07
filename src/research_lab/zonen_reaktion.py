@@ -50,7 +50,7 @@ def druck(besuch: Mapping[str, Any]) -> str | None:
     return "gemischt"
 
 
-def _band(tage: dict[str, list[int]], seed: int) -> tuple[float, float] | None:
+def _band(tage: dict[str, list[int]], seed: int, stufe: float = 0.95) -> tuple[float, float] | None:
     schluessel = sorted(tage)
     if len(schluessel) < 2:
         return None
@@ -67,7 +67,8 @@ def _band(tage: dict[str, list[int]], seed: int) -> tuple[float, float] | None:
     if len(werte) < ZUEGE // 2:
         return None
     werte.sort()
-    return round(werte[int(0.025 * len(werte))], 4), round(werte[int(0.975 * len(werte)) - 1], 4)
+    rand = (1 - stufe) / 2
+    return round(werte[int(rand * len(werte))], 4), round(werte[int((1 - rand) * len(werte)) - 1], 4)
 
 
 def auswerten(besuche: Sequence[Mapping[str, Any]], *, seed: int = SEED) -> dict[str, Any]:
@@ -76,6 +77,7 @@ def auswerten(besuche: Sequence[Mapping[str, Any]], *, seed: int = SEED) -> dict
     gemessen = [b for b in fertig if druck(b) is not None]
     gruppen: list[tuple[str, str, Any]] = [("druck", g, None) for g in sorted({druck(b) for b in gemessen})]
     gruppen.append(("absorption", "Absorption beim Betreten", True))
+    stufe = 1 - 0.05 / len(gruppen)  # Bonferroni über alle gezeigten Gruppen
     zeilen = []
     for i, (art, name, _wert) in enumerate(gruppen):
         basis = gemessen if art == "druck" else fertig
@@ -96,7 +98,7 @@ def auswerten(besuche: Sequence[Mapping[str, Any]], *, seed: int = SEED) -> dict
         quote = sum(b["outcome"] == "abgelehnt" for b in mit) / len(mit)
         rest = sum(b["outcome"] == "abgelehnt" for b in ohne) / len(ohne)
         n_tage = len({_tag(b) for b in mit})
-        band = _band(tage, seed + i) if n_tage >= MIN_TAGE else None
+        band = _band(tage, seed + i, stufe) if n_tage >= MIN_TAGE else None
         zeilen.append({"gruppe": name, "besuche": len(mit), "tage": n_tage,
                        "haelt": round(quote, 4), "haelt_rest": round(rest, 4), "band": list(band) if band else None,
                        "deutlich": ("öfter" if band and band[0] > 0 else ("seltener" if band and band[1] < 0 else None))})
@@ -112,7 +114,7 @@ def render(ergebnis: Mapping[str, Any]) -> list[str]:
     if not ergebnis.get("besuche"):
         return []
     out = [(f"Zonen und Orderflow: {ergebnis['besuche']} Zonenbesuche, Zone hielt {_prozent(ergebnis['haelt'])}; "
-            f"mit Orderflow der ersten Minuten gemessen: {ergebnis['gemessen']}.")]
+            f"Orderflow der ersten 15 Minuten gemessen bei {ergebnis['gemessen']} (nur Besuche, die länger dauerten).")]
     for z in ergebnis["zeilen"]:
         if z.get("zu_wenig"):
             out.append(f"- {z['gruppe']}: {z['besuche']} Besuche, noch zu wenige.")

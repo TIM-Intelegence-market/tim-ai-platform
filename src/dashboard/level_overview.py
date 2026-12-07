@@ -51,6 +51,7 @@ SKIPPED_GROUPS = ("fib",)
 DEFAULT_PATH = Path("data/journal/tim_level_watch.json")
 SCHEMA = "tim_level_watch/1"
 START_MINUTES = 15  # orderflow of the first minutes of a visit, before its outcome
+START_MARGIN_MINUTES = 5
 MAX_VISITS = 500  # closed visits kept in the shadow log
 MISSING = ("Single Prints der Woche", "Liquidations-Heatmap", "Footprint je Preisstufe")  # on the chart, not in this overview
 
@@ -363,7 +364,7 @@ def reaction(trades: Mapping[str, Any] | None, low: float, high: float, start: A
 
     From the footprint store that the runtime already holds: large taker orders (bubbles, ``[ms, price, qty, side]``)
     and the footprint rows (``[bucket_s, level, bid, ask]``: bid = aggressive sellers, ask = aggressive buyers) whose
-    price lies in ``low``..``high`` and whose time lies in the visit. Only counted, nothing decided. None without data."""
+    price lies in ``low``..``high`` and whose time lies in the visit (rows: only whole buckets inside the window). Only counted, nothing decided. None without data."""
     if not trades:
         return None
     try:
@@ -372,7 +373,9 @@ def reaction(trades: Mapping[str, Any] | None, low: float, high: float, start: A
         return None
     if t1 < t0:
         return None
-    days = {(_time(start) + timedelta(days=i)).date().isoformat() for i in range(int((t1 - t0) // 86400) + 2)}
+    first = _time(start).astimezone(timezone.utc)
+    days = {(first + timedelta(days=i)).date().isoformat() for i in range(int((t1 - t0) // 86400) + 2)}
+    width = float(trades.get("bucket_seconds") or 300)
     out = {"kaeufe_gross_n": 0, "kaeufe_gross_btc": 0.0, "verkaeufe_gross_n": 0, "verkaeufe_gross_btc": 0.0,
            "kaeufe_btc": 0.0, "verkaeufe_btc": 0.0}
     seen = False
@@ -391,7 +394,7 @@ def reaction(trades: Mapping[str, Any] | None, low: float, high: float, start: A
                 bucket, level, bid, ask = float(row[0]), float(row[1]), float(row[2]), float(row[3])
             except (TypeError, ValueError, IndexError):
                 continue
-            if t0 <= bucket <= t1 and low <= level <= high:
+            if t0 <= bucket and bucket + width <= t1 and low <= level <= high:  # only whole buckets inside the window
                 seen = True
                 out["verkaeufe_btc"] += bid
                 out["kaeufe_btc"] += ask
@@ -427,7 +430,8 @@ def track(state: Mapping[str, Any] | None, view: Mapping[str, Any], previous_pri
                 flow = start = None
             if flow:
                 closed["orderflow"] = flow
-            if start and _time(view["as_of"]) > cut:  # only when the visit outlasted the first minutes
+            # only when the visit clearly outlasted the first minutes (the exit is noticed one runtime step late)
+            if start and _time(view["as_of"]) >= cut + timedelta(minutes=START_MARGIN_MINUTES):
                 closed["orderflow_start"] = {**start, "minuten": START_MINUTES}
             out["visits"].append(closed)
         else:

@@ -150,3 +150,10 @@ def test_track_writes_the_reaction_on_closed_visits_and_survives_a_broken_store(
     assert closed["orderflow"]["verkaeufe_gross_btc"] == 20.0
     broken = lo.track(state, view(160.0), trades={"bubbles": {day: "kaputt"}})["visits"][-1]
     assert "orderflow" not in broken and broken["outcome"] == "abgelehnt"
+
+
+def test_reaction_counts_only_whole_footprint_buckets_inside_the_window():
+    t = 1796655600
+    trades = {"bucket_seconds": 300, "bubbles": {}, "days": {"2026-12-07": [[t, 100.5, 1.0, 0.0], [t + 600, 100.5, 7.0, 0.0]]}}
+    r = lo.reaction(trades, 100.0, 101.0, "2026-12-07T16:00:00+01:00", "2026-12-07T15:12:00Z")  # offset start = 15:00 UTC
+    assert r["verkaeufe_btc"] == 1.0  # the bucket from 15:10 runs past 15:12 and stays out
