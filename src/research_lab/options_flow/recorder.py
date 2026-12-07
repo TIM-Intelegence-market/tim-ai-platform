@@ -23,6 +23,7 @@ run on the Mac must be checked with ``audit`` (see the data contract). Raw rows 
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -35,7 +36,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from src.research_lab import logline
-from src.research_lab.bitunix.recorder import DayWriter, StorageError
+from src.research_lab.bitunix.recorder import DayWriter, StorageError, read_segment
 
 DERIBIT_PUBLIC = "https://www.deribit.com/api/v2/public"
 TRADES_POLL_S = 10.0
@@ -73,25 +74,82 @@ def streams(currency: str) -> dict[str, str]:
     return {k: f"{currency}OPT{k}" for k in ("TRADES", "SUMMARY", "DVOL")}
 
 
+def trade_key(trade: Any) -> tuple[int, str] | None:
+    """``(timestamp, trade_id)`` of a row the cursor can place, or None (P21-1-04).
+
+    A row without an int timestamp (bool is no timestamp) or without a non-empty string trade_id cannot move the
+    cursor, so with ``include_old`` it would come back in every poll; such rows are counted and never written.
+    """
+    if not isinstance(trade, Mapping):
+        return None
+    ts, tid = trade.get("timestamp"), trade.get("trade_id")
+    if not isinstance(ts, int) or isinstance(ts, bool) or not isinstance(tid, str) or not tid:
+        return None
+    return ts, tid
+
+
+MAX_REMEMBERED = 100_000  # trade ids (and invalid-row digests) kept in memory per run; oldest dropped first
+
+
+def _remember(memory: dict[str, None], item: str) -> None:
+    memory[item] = None
+    if len(memory) > MAX_REMEMBERED:
+        del memory[next(iter(memory))]
+
+
 class Cursor:
-    """Trade cursor: last exchange timestamp seen and the trade ids already stored at exactly that millisecond."""
+    """Trade cursor: last exchange timestamp seen and the trade ids already stored at exactly that millisecond.
+
+    ``recent`` also remembers the last ``MAX_REMEMBERED`` stored trade ids, so the same trade id is not stored twice
+    when it comes back with another timestamp (review P31-N3). At start it is filled from the trade day files already
+    on disk (:meth:`seed`), so it survives a restart; ``dump`` and the status format are unchanged, no new file.
+    """
 
     def __init__(self, ts_ms: int | None = None, ids: set[str] | None = None) -> None:
         self.ts_ms = ts_ms
         self.ids = ids or set()
+        self.recent: dict[str, None] = dict.fromkeys(sorted(self.ids))
+        self.invalid_seen: dict[str, None] = {}
+        self.repeats_logged: dict[str, None] = {}
+
+    def seed(self, folder: Path) -> None:
+        """Remember the trade ids of the two newest days already written in ``folder`` (oldest first, so the newest
+        ``MAX_REMEMBERED`` stay). Cut segment tails are tolerated; unreadable segments are passed over."""
+        days = sorted({p.name.split(".", 1)[0] for p in folder.glob("*.jsonl.gz")})[-2:] if folder.is_dir() else []
+        for day in days:
+            for path in sorted(folder.glob(f"{day}.*.jsonl.gz"), key=lambda p: (len(p.name), p.name)):
+                try:
+                    rows, _ = read_segment(path)
+                except (OSError, ValueError, EOFError):
+                    continue
+                for row in rows:
+                    key = trade_key(row.get("raw")) if isinstance(row, Mapping) and row.get("kind") == "trade" else None
+                    if key is not None:
+                        _remember(self.recent, key[1])
+
+    def repeated_id(self, trade: Mapping[str, Any]) -> bool:
+        """True when ``trade`` would be new by its timestamp and is refused only because its id was stored before."""
+        key = trade_key(trade)
+        if key is None or (self.ts_ms is not None and key[0] < self.ts_ms):
+            return False
+        return not (key[0] == self.ts_ms and key[1] in self.ids) and key[1] in self.recent
 
     def accept(self, trade: Mapping[str, Any]) -> bool:
-        ts, tid = trade.get("timestamp"), trade.get("trade_id")
-        if not isinstance(ts, int) or not isinstance(tid, str):
-            return True  # stored raw anyway; the contract rejects it later and counts it
+        """True for a row not stored yet; rows without a cursor key are never accepted (see :func:`trade_key`)."""
+        key = trade_key(trade)
+        if key is None:
+            return False
+        ts, tid = key
         if self.ts_ms is not None and ts < self.ts_ms:
             return False
-        return not (ts == self.ts_ms and tid in self.ids)
+        return not (ts == self.ts_ms and tid in self.ids) and tid not in self.recent
 
     def advance(self, trade: Mapping[str, Any]) -> None:
-        ts, tid = trade.get("timestamp"), trade.get("trade_id")
-        if not isinstance(ts, int) or not isinstance(tid, str):
+        key = trade_key(trade)
+        if key is None:
             return
+        ts, tid = key
+        _remember(self.recent, tid)
         if self.ts_ms is None or ts > self.ts_ms:
             self.ts_ms, self.ids = ts, {tid}
         elif ts == self.ts_ms:
@@ -129,6 +187,31 @@ class Status:
             raise StorageError(f"status write: {exc}") from exc
 
 
+def _note_invalid(cursor: Cursor, trade: Any, counts: dict[str, int]) -> None:
+    """Count a distinct invalid row once per run and log its content once, so it is not lost (the day file keeps its
+    format). ``invalid_skipped`` appears only once something was skipped: a clean run's status stays byte-identical."""
+    text = json.dumps(trade, sort_keys=True, separators=(",", ":"), default=str)
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    if digest in cursor.invalid_seen:
+        return
+    _remember(cursor.invalid_seen, digest)
+    counts["invalid_skipped"] = counts.get("invalid_skipped", 0) + 1
+    logline.emit(f"options-flow recorder: invalid trade row skipped: {text[:300]}", _log_now())
+
+
+def _note_repeat(cursor: Cursor, trade: Mapping[str, Any], counts: dict[str, int]) -> None:
+    """A row dropped only because its trade_id was stored with another timestamp: counted and logged once per id, so
+    a real loss is told apart from ordinary repeats (critique P31-N3). The key appears only when it happened."""
+    tid = trade["trade_id"]
+    if tid in cursor.repeats_logged:
+        return
+    _remember(cursor.repeats_logged, tid)
+    counts["id_repeats"] = counts.get("id_repeats", 0) + 1
+    text = json.dumps(trade, sort_keys=True, separators=(",", ":"), default=str)
+    logline.emit(f"options-flow recorder: trade_id repeated with another timestamp, not written: {text[:300]}",
+                 _log_now())
+
+
 def poll_trades(currency: str, cursor: Cursor, writer: DayWriter, fetch: Fetch, now_ms: int, recv: Callable[[], int],
                 counts: dict[str, int], backfill_ms: int = 3_600_000) -> None:
     """One paged poll. The cursor only advances over rows already written to disk."""
@@ -143,8 +226,13 @@ def poll_trades(currency: str, cursor: Cursor, writer: DayWriter, fetch: Fetch, 
             raise TypeError("deribit trades: no trades list")
         fresh = 0
         for trade in trades:
-            if not isinstance(trade, Mapping) or not cursor.accept(trade):
+            if trade_key(trade) is None:  # P21-1-04: not written (it would repeat in every poll)
+                _note_invalid(cursor, trade, counts)
+                continue
+            if not cursor.accept(trade):
                 counts["duplicates_skipped"] += 1
+                if cursor.repeated_id(trade):
+                    _note_repeat(cursor, trade, counts)
                 continue
             r = recv()
             writer.write(stream, {"kind": "trade", "recv_ms": r, "raw": trade}, r)
@@ -198,6 +286,7 @@ def record(root: Path, currency: str = "BTC", *, stop_after: float | None = None
     prev = status.load()
     writer = DayWriter(root, list(s.values()), run_id=int(clock() * 1000))
     cursor = Cursor.load(prev.get("cursor"))
+    cursor.seed(root / s["TRADES"])
     counts = dict.fromkeys(("trades", "duplicates_skipped", "cursor_skips", "page_limit_hits", "summaries", "dvol",
                             "gaps", "errors", "consecutive_errors"), 0)
     started = clock()
