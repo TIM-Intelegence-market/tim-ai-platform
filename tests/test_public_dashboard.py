@@ -528,3 +528,17 @@ def test_chart_overlay_is_sent_only_after_login(server):
     assert "reading" not in anonymous
     assert member["reading"] and {"en", "de"} <= set(member["reading"])
     assert {"reading", "reading_de"} <= set(member["groups"]) and "reading" not in member["default_groups"]
+
+
+def test_analysis_log_needs_login_and_reads_the_archive(server, tmp_path):
+    public, base = server
+    from tests.test_chart_reading import NOW, _model, _pump_then_sell
+    from src.dashboard.reading_archive import ReadingArchive
+
+    public.archive = ReadingArchive(tmp_path / "archive")
+    public.archive.record(_model(*_pump_then_sell()), "4h", NOW)
+    assert _get(base + "/analyses", headers={"Authorization": ""})[0] == 401
+    status, headers, body = _get(base + "/analyses?tf=4h&lang=de")
+    assert status == 200 and "TIM-Analyse-Protokoll" in body and "Protokoll BTC 4h" in body
+    assert "script-src 'none'" in headers["Content-Security-Policy"] and headers["Cache-Control"] == "no-store"
+    assert "href='/analyses'" in _get(base + "/chart")[2]

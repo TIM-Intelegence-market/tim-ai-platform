@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import re
+from datetime import datetime
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
@@ -27,7 +28,7 @@ from src.dashboard.plan_journal import FILLED, OPEN, RULE_LEVEL, RULE_STRUCT, RU
 LOCAL = ZoneInfo("Europe/Berlin")
 DISCLAIMER = ("Research, not financial advice. Observation and paper tracking only: no orders, no recommendations. "
               "Data: public Binance candles and TIM's own analysis; the view can be delayed or incomplete.")
-NAV = (("/chart", "Chart"), ("/guide", "Layout guide"), ("/reading", "Chart reading"), ("/journal", "Paper journal"), ("/live", "Live account"))
+NAV = (("/chart", "Chart"), ("/guide", "Layout guide"), ("/reading", "Chart reading"), ("/analyses", "Analysis log"), ("/journal", "Paper journal"), ("/live", "Live account"))
 REPO = "https://github.com/TIM-Intelegence-market/tim-ai-platform"
 
 GROUPS_EN = {
@@ -927,6 +928,94 @@ def reading_page(card: str, timeframe: str, lang: str) -> str:
     bar = "<div class='rd-bar'>" + link("en", "English", not de) + link("de", "Deutsch", de) + "</div>"
     body = _hero(title, intro) + f"<section class='cc-section'>{bar}</section>" + chart + f"<section class='cc-section'>{card}</section>"
     return shell(title, "/reading", body, extra_css=READING_CSS, disclaimer=READING_DISCLAIMER)
+
+
+ARCHIVE_CSS = READING_CSS + (
+    ".ar-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}"
+    ".ar-card{padding:14px 16px;border:1px solid var(--line);border-radius:10px;background:var(--surface)}"
+    ".ar-card h3{margin:0 0 4px;font-size:1.05rem}.ar-meta{margin:0 0 10px;color:var(--text-soft);font-size:.9rem}"
+    ".ar-card .rd-list{margin:0;padding:0;list-style:none;display:grid;gap:6px}.ar-card .rd-item{font-size:.92rem}"
+    ".ar-log details{border-bottom:1px solid var(--line);padding:8px 0}.ar-log summary{cursor:pointer;font-family:var(--font-mono)}"
+    ".ar-log .rd-list{margin:8px 0 0;padding:0;list-style:none;display:grid;gap:6px}"
+)
+ARCHIVE_STYLE = CSS + EXTRA_CSS + ARCHIVE_CSS
+ARCHIVE_LIMIT = 200  # entries listed per timeframe on the page (the file keeps more)
+
+
+def archive_csp() -> str:
+    """The analysis log is plain HTML (no script), with its own style block."""
+    style_hash = base64.b64encode(hashlib.sha256(ARCHIVE_STYLE.encode()).digest()).decode()
+    return (f"default-src 'none'; style-src 'sha256-{style_hash}'; script-src 'none'; connect-src 'none'; img-src 'self' data:; "
+            "font-src 'none'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+
+
+def _archive_items(entry: Mapping[str, Any], lang: str) -> str:
+    text = (entry.get("text") or {}).get(lang) or {}
+    items = "".join(
+        f"<li class='rd-item rd-{_safe(s.get('tone'))}'>"
+        + ("" if str(s.get("text", "")).startswith(str(s.get("title", ""))) else f"<b>{_safe(s.get('title'))}:</b> ")
+        + f"{_safe(s.get('text'))}</li>" for s in text.get("sentences") or [])
+    now = f"<li class='rd-item rd-level'><b>{_safe(text.get('now'))}</b></li>" if text.get("now") else ""
+    return f"<ol class='rd-list'>{items}{now}</ol>"
+
+
+def _px(value: Any) -> str:
+    return f"{float(value):,.0f}" if isinstance(value, (int, float)) else "–"
+
+
+def _pct_text(value: Any) -> str:
+    return f"{float(value):+.2f} %" if isinstance(value, (int, float)) else "–"
+
+
+def _archive_stamp(entry: Mapping[str, Any]) -> str:
+    try:
+        return _safe(datetime.fromisoformat(str(entry["closed_at"])).astimezone(ZoneInfo("Europe/Berlin")).strftime("%d.%m.%Y %H:%M"))
+    except (KeyError, ValueError):
+        return "–"
+
+
+def archive_page(entries: Mapping[str, list[Mapping[str, Any]]], timeframe: str, lang: str) -> str:
+    """TIM's analysis log (Uzi 07.12.2026): the newest reading per timeframe on top, the log of one timeframe below."""
+    de = lang == "de"
+    tfs = list(entries)
+    timeframe = timeframe if timeframe in tfs else (tfs[0] if tfs else "30m")
+    title = "TIM-Analyse-Protokoll" if de else "TIM analysis log"
+    intro = ("Nach jeder geschlossenen Kerze (30m, 1h, 4h, 1d, 1w) schreibt TIM seine Chart-Deutung für BTC hier fest. "
+             "Oben die neueste je Zeitrahmen, darunter das Protokoll." if de else
+             "After every closed candle (30m, 1h, 4h, 1d, 1w) TIM writes its BTC chart reading down here. "
+             "The newest per timeframe on top, the log below.")
+    closed, price_word = ("Kerze geschlossen", "Preis") if de else ("Candle closed", "Price")
+
+    def link(tf: str, lg: str, label: str, current: bool) -> str:
+        return f"<a href='/analyses?tf={_safe(tf)}&amp;lang={lg}'" + (" aria-current='page'" if current else "") + f">{_safe(label)}</a>"
+
+    bar = "<div class='rd-bar'>" + link(timeframe, "en", "English", not de) + link(timeframe, "de", "Deutsch", de) + "</div>"
+    cards = []
+    for tf in tfs:
+        newest = entries[tf][0] if entries[tf] else None
+        if newest is None:
+            body = f"<p class='pj-empty'>{'Noch keine Analyse.' if de else 'No reading yet.'}</p>"
+            meta = ""
+        else:
+            meta = (f"<p class='ar-meta'>{closed} {_archive_stamp(newest)} · {price_word} "
+                    f"{_px(newest.get('price'))}</p>")
+            body = _archive_items(newest, lang)
+        cards.append(f"<article class='ar-card'><h3>BTC {_safe(tf)}</h3>{meta}{body}</article>")
+    newest_title = "Neueste Analyse je Zeitrahmen" if de else "Newest reading per timeframe"
+    tabs = "<div class='rd-bar'>" + "".join(link(tf, lang, tf, tf == timeframe) for tf in tfs) + "</div>"
+    log = entries.get(timeframe) or []
+    rows = "".join(
+        f"<details><summary>{_archive_stamp(e)} · {_px(e.get('price'))} · "
+        f"{_pct_text(e.get('change_pct'))}</summary>{_archive_items(e, lang)}</details>"
+        for e in log[:ARCHIVE_LIMIT])
+    if not rows:
+        rows = f"<p class='pj-empty'>{'Noch keine Einträge.' if de else 'No entries yet.'}</p>"
+    log_title = f"Protokoll BTC {timeframe}" if de else f"Log BTC {timeframe}"
+    note = (f"Die neuesten {ARCHIVE_LIMIT} Einträge; Zeiten in deutscher Zeit. Regeln wie auf der Seite Chart-Deutung."
+            if de else f"The newest {ARCHIVE_LIMIT} entries; times in Central European time. Same rules as the chart reading page.")
+    body = (_hero(title, intro) + f"<section class='cc-section'>{bar}<h2>{newest_title}</h2><div class='ar-grid'>{''.join(cards)}</div></section>"
+            f"<section class='cc-section ar-log'><h2>{_safe(log_title)}</h2>{tabs}{rows}<p class='rd-stamp'>{note}</p></section>")
+    return shell(title, "/analyses", body, extra_css=ARCHIVE_CSS, disclaimer=READING_DISCLAIMER)
 
 
 def guide_page(lang: str | None) -> str:

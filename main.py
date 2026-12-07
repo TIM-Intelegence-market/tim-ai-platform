@@ -1018,6 +1018,8 @@ class TIMApplication:
         self.dashboard.start()
         if self.public_dashboard is not None:
             self.public_dashboard.start()
+            # Uzi 07.12.2026: TIM's chart reading per closed 30m/1h/4h/1d/1w candle, kept for the page /analyses.
+            self.public_dashboard.start_archive()
         # USDT.D recorder (daemon thread, one CoinGecko read every 5 minutes): from process start on, not only after the
         # first call of the USDT.D chart (gap 22:06-22:35 on 18.11.2026 after the Mac restart).
         from src.dashboard.usdt_dominance import RECORDER as usdt_dominance_recorder
