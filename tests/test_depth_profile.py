@@ -152,7 +152,8 @@ def test_parallel_misses_after_a_failure_wait_for_the_pause():
 def test_long_views_read_the_deep_book_with_coarser_rows():
     """Uzi 06.12.2026: the order book on 4h. The perp book has at most 1000 levels, so 1h and up read 5000 spot levels."""
     assert dp.plan("BTCUSDT", "perp", "1m") == ("perp", 1000, 0.0001, dp.TTL)
-    assert dp.plan("BTCUSDT", "perp", "15m") == ("perp", 1000, 0.0002, dp.TTL)
+    assert dp.plan("BTCUSDT", "perp", "15m") == ("spot", 5000, 0.0002, dp.DEEP_TTL)
+    assert dp.plan("BTCUSDT", "spot", "5m") == ("spot", 1000, 0.0001, dp.SPOT_TTL)
     assert dp.plan("BTCUSDT", "perp", "4h") == ("spot", 5000, 0.001, dp.DEEP_TTL)
     assert dp.plan("XMRUSDT", "spot", "4h")[:2] == ("perp", 1000)  # no XMR spot market
     calls = []

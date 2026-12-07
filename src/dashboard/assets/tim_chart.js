@@ -1074,7 +1074,7 @@
   // Filter (Uzi 06.12.2026: "Orders sehen, die wichtig sind"): "important" keeps only rows with at least bigX times the
   // typical (median) row of the book that have stood for standMs in this browser; a big row that is still young is drawn
   // as an outline (it may be pulled again, spoofing). "all" shows every row. The choice stays in this browser.
-  const DEPTH = { everyMs: 5000, maxShare: 0.22, maxPx: 200, bigX: 5, standMs: 60000, labels: 5,
+  const DEPTH = { everyMs: 5000, maxShare: 0.22, maxPx: 200, bigX: 5, standMs: 60000, labels: 8,
     symbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XMRUSDT', 'PAXGUSDT'], store: 'tim-chart-depth-filter-v1' };
   const DEPTH_T = EN ? { important: 'Order book: important only', all: 'Order book: all', title: 'Important = at least 5× the usual size and standing for a minute', min: 'min', fresh: 'new', deep: 'spot book (deeper)' }
     : { important: 'Orderbuch: nur wichtige', all: 'Orderbuch: alle', title: 'Wichtig = mindestens 5× so groß wie üblich und seit einer Minute stehend', min: 'Min', fresh: 'neu', deep: 'Spot-Orderbuch (tiefer)' };
@@ -1166,13 +1166,20 @@
                   rows.push({ price, qty, ask, standing: since ? now - since : 0 });
                 }
               }
-              if (!rows.length) return;
-              const maxQty = Math.max(...rows.map(r => r.qty));
+              // Only what is on screen counts (Uzi 07.12.2026 "viel zu wenig"): the bars scale to the biggest visible
+              // row and the labels go to the strongest visible rows, so zooming out shows more of the deep book.
+              const inView = r => {
+                const y = depth.series.priceToCoordinate(r.price);
+                return y !== null && y >= 0 && y <= mediaSize.height;
+              };
+              const seen = rows.filter(inView);
+              if (!seen.length) return;
+              const maxQty = Math.max(...seen.map(r => r.qty));
               const maxW = Math.min(DEPTH.maxPx, mediaSize.width * DEPTH.maxShare);
               const right = mediaSize.width;
               const walls = new Set((book.walls || []).map(w => w.side + ':' + w.price));
               const named = important
-                ? new Set(rows.slice().sort((a, b) => b.qty - a.qty).slice(0, 2 * DEPTH.labels).map(r => (r.ask ? 'ask:' : 'bid:') + r.price))
+                ? new Set(seen.slice().sort((a, b) => b.qty - a.qty).slice(0, 2 * DEPTH.labels).map(r => (r.ask ? 'ask:' : 'bid:') + r.price))
                 : walls;
               ctx.font = '600 10px ui-sans-serif, system-ui, sans-serif';
               ctx.textBaseline = 'middle';

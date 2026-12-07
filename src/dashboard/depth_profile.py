@@ -29,7 +29,7 @@ LIMIT = 1000           # levels per side (spot weight 50, perp weight 20 per req
 DEEP_LIMIT = 5000      # deep book for 1h and above (Uzi 06.12.2026: "auf 4H das Orderbuch rechts"); spot only, weight 250
 TTL = 5.0              # seconds a perp book is reused (weight 20): at most 240 weight a minute per symbol
 SPOT_TTL = 10.0        # near spot book (weight 50): at most 300 a minute per symbol
-DEEP_TTL = 60.0        # deep spot book for 1h and up (weight 250): once a minute per symbol, enough for 1h-1M candles
+DEEP_TTL = 30.0        # deep spot book for 15m and up (weight 250): twice a minute per symbol, 500 weight
 FAIL_PAUSE = 30.0      # no request for this long after a failure
 # Request weight per minute and market for all depth calls of this process (Binance allows 6000 spot and 2400 perp
 # per IP; the trade recorders use the rest). Codex P30: one visitor with BTC 4h + ETH 5m needs 250 + 300 = 550.
@@ -37,7 +37,9 @@ WEIGHT_BUDGET = {"spot": 2400, "perp": 1200}
 ROW_SHARE = 0.0001     # row height about 0.01 % of price, rounded up to 1, 2 or 5 x 10^n (BTC near 90k: 10 USDT)
 # Coarser rows on longer views, so the bars stay readable: view timeframe -> share of price per row.
 TF_SHARE = {"1m": 0.0001, "3m": 0.0001, "5m": 0.0001, "15m": 0.0002, "30m": 0.0002, "1h": 0.0005, "2h": 0.0005}
-DEEP_TFS = frozenset({"1h", "2h", "4h", "6h", "12h", "1d", "3d", "1w", "1M"})
+# Uzi 07.12.2026 ("viel zu wenig", the perp book covered only about ±0.3 %): from 15m up the deep spot book (on BTC
+# about ±4 %, measured 07.12.); 1m to 5m keep the fast near book.
+DEEP_TFS = frozenset({"15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d", "3d", "1w", "1M"})
 LONG_SHARE = 0.001     # 4h and above
 MAX_ROWS = 400         # rows per side handed to the chart
 WALLS = 3              # biggest rows per side named as walls
@@ -49,7 +51,7 @@ Fetch = Callable[[str, str, int], Mapping[str, Any]]
 
 def plan(symbol: str, market: str, timeframe: str | None) -> tuple[str, int, float, float]:
     """(book market, levels, row share, cache seconds) for a view: the perp book holds at most 1000 levels,
-    so views from 1h up read the deeper spot book (5000 levels, roughly ±2 % on BTC)."""
+    so views from 15m up read the deeper spot book (5000 levels, about ±4 % on BTC)."""
     share = TF_SHARE.get(timeframe or "", LONG_SHARE if timeframe in DEEP_TFS else ROW_SHARE)
     if timeframe in DEEP_TFS and symbol not in PERP_ONLY:
         return "spot", DEEP_LIMIT, share, DEEP_TTL

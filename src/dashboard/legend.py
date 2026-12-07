@@ -118,8 +118,8 @@ LAYERS: dict[str, list[Mark]] = {
          "Red bars above the price: resting sell orders (limit orders) per price step, Binance live; green below: resting buy orders"),
         (("text", "#e8edf5", "120 BTC · 14 Min"), "Knopf \"Orderbuch: nur wichtige\" (Standard): nur Aufträge ab dem 5-Fachen der üblichen Stufe; Zahl = Menge und wie lange sie schon steht. \"neu\" und blass = jünger als 1 Minute (kann schnell verschwinden)",
          "Button \"Order book: important only\" (default): only orders of 5 times the usual step and more; number = size and how long it has stood. \"new\" and pale = younger than 1 minute (can vanish fast)"),
-        (("text", "#e8edf5", "4h"), "Ab 1 Std. das tiefe Spot-Buch (5000 Stufen je Seite, gröbere Stufen), darunter 1000 Stufen nahe am Preis. Aufträge können jederzeit zurückgezogen werden; kein Signal",
-         "From 1 h the deep spot book (5000 levels per side, coarser steps), below that 1000 levels near the price. Orders can be pulled at any time; no signal"),
+        (("text", "#e8edf5", "4h"), "Ab 15 Min. das tiefe Spot-Buch (5000 Stufen je Seite, bei BTC etwa ±4 %): herauszoomen zeigt mehr; 1 bis 5 Min. das schnelle Buch nahe am Preis. Aufträge können jederzeit zurückgezogen werden; kein Signal",
+         "From 15 min the deep spot book (5000 levels per side, on BTC about ±4 %): zoom out to see more; 1 to 5 min the fast book near the price. Orders can be pulled at any time; no signal"),
     ],
     "vp_range": [
         (("box", "rgba(76,141,255,0.42)", "none"), "Volume Profile der letzten 240 Kerzen rechts neben der letzten Kerze (130 Zeilen, Breite 40, Abstand 13), Value Area 70 % kräftiger", "Volume profile of the last 240 candles right of the last candle (130 rows, width 40, offset 13), value area 70 % stronger"),
