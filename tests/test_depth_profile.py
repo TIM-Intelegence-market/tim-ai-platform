@@ -257,4 +257,51 @@ def test_a_success_does_not_clear_a_newer_failure_pause():
 def test_chart_labels_the_strongest_orders_on_each_side():
     """Codex P30: the labels go to the strongest rows per side, so one side never takes them all."""
     script = (Path(__file__).resolve().parents[1] / "src/dashboard/assets/tim_chart.js").read_text(encoding="utf-8")
-    assert "[true, false].flatMap(ask => seen.filter(r => r.ask === ask).sort((a, b) => b.qty - a.qty).slice(0, DEPTH.labels))" in script
+    assert "for (const w of book.important || [])" in script  # walls from the server, both sides
+    assert "l.at = Math.max(l.want, last + DEPTH.gap, 8)" in script  # labels pushed apart, not on top of each other
+    assert "const y = price => depth.series.priceToCoordinate(price + shift);" in script  # spot book moved to perp
+
+
+def test_walls_count_against_their_neighbours_and_merge_touching_rows():
+    """Uzi 07.12.2026 "kalibrierte Genauigkeit": a wall is big against the rows around it, not against the whole book."""
+    step = 10.0
+    rows = [[47_000.0 + i * step, 1.0] for i in range(1, 120)]
+    rows[9][1] = 30.0   # 47 100: a wall of two touching rows
+    rows[10][1] = 20.0  # 47 110
+    rows[59][1] = 6.0   # 47 600: big against 1.0 neighbours, but also clearly above the side's top tenth
+    walls = dp.find_walls(rows, step, "ask")
+    assert walls[0]["low"] == 47_100.0 and walls[0]["high"] == 47_110.0 and walls[0]["qty"] == 50.0
+    assert walls[0]["peak"] == 47_100.0 and walls[0]["x"] == 30.0
+    assert [w["peak"] for w in walls] == [47_100.0, 47_600.0]
+    # A thin book far out: 2.0 among 0.5 rows is big there, a 2.0 among 2.0 rows is not.
+    far = [[47_000.0 + i * step, 2.0 if i < 60 else 0.5] for i in range(1, 120)]
+    far[100][1] = 2.0
+    assert [w["peak"] for w in dp.find_walls(far, step, "ask")] == [48_010.0]
+    assert dp.find_walls([], step, "bid") == []
+
+
+def test_wall_clock_keeps_standing_time_and_restarts_pulled_walls():
+    clock = dp.WallClock()
+    wall = {"side": "bid", "low": 100.0, "high": 110.0, "peak": 100.0, "qty": 50.0, "usd": 5000.0, "x": 9.0}
+    first = clock.update("k", [wall], 1000.0, 10.0)
+    assert first[0]["standing_s"] == 0 and first[0]["from_start"] and not first[0]["confirmed"]
+    later = clock.update("k", [{**wall, "low": 110.0, "high": 120.0, "qty": 40.0}], 1090.0, 10.0)
+    assert later[0]["standing_s"] == 90 and later[0]["confirmed"] and later[0]["from_start"]
+    shrunk = clock.update("k", [{**wall, "qty": 10.0}], 1120.0, 10.0)  # under half its biggest size: pulled
+    assert shrunk[0]["standing_s"] == 0 and not shrunk[0]["from_start"]
+    again = clock.update("k", [wall], 1120.0 + dp.FORGET_S + 1, 10.0)  # nobody watched: unknown again
+    assert again[0]["standing_s"] == 0 and again[0]["from_start"]
+
+
+def test_spot_book_on_a_perp_chart_is_moved_to_the_perp_price_and_says_where_it_ends():
+    """Measured 07.12.2026: perp 18 to 29 USDT under spot, so a spot wall drawn at its spot price sat two rows off."""
+    raw = book([(46_000.0 - i * 7, 1.0) for i in range(300)], [(46_001.0 + i * 7, 1.0) for i in range(300)])
+    cache = dp.DepthCache(lambda s, m, limit=1000: raw, ticker=lambda s: 45_975.5)
+    view = cache.get("BTCUSDT", "perp", "15m")
+    assert view["market"] == "spot" and view["chart_market"] == "perp"
+    assert view["shift"] == pytest.approx(45_975.5 - view["mid"])
+    assert view["low"] == view["bids"][-1][0] and view["high"] == view["asks"][-1][0]
+    spot = dp.DepthCache(lambda s, m, limit=1000: raw, ticker=lambda s: 45_975.5).get("BTCUSDT", "spot", "15m")
+    assert spot["shift"] == 0.0  # a spot chart keeps spot prices
+    broken = dp.DepthCache(lambda s, m, limit=1000: raw, ticker=lambda s: 1.0).get("BTCUSDT", "perp", "15m")
+    assert broken["shift"] == 0.0  # an implausible perp price is ignored

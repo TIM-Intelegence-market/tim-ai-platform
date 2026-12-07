@@ -45,6 +45,19 @@ MAX_ROWS = 400         # rows per side handed to the chart
 WALLS = 3              # biggest rows per side named as walls
 MAX_BYTES = 2_000_000
 PROVENANCE = "BINANCE_PUBLIC_DEPTH_DISPLAY"
+# "Important" orders (Uzi 07.12.2026: "wirklich kalibrierte Genauigkeit"). Measured on the live BTC spot book the same
+# day: a fixed 5x of the median of all rows marked about 110 rows as big, because the book thins out away from the
+# price. A row now counts against its neighbours: at least WALL_X times the median of the WALL_WINDOW rows on each
+# side, and in the top WALL_PCT of the whole side. Touching big rows form one wall; the WALL_TOP biggest per side go to
+# the chart with their standing time, measured on this server across all visitors.
+WALL_WINDOW = 25
+WALL_X = 4.0
+WALL_PCT = 0.90
+WALL_TOP = 6
+CONFIRM_S = 60.0       # a wall seen for this long counts as standing; younger ones may be pulled again (spoofing)
+KEEP_SHARE = 0.5       # a wall that shrinks below half its biggest size starts again
+FORGET_S = 300.0       # no book read for this long: nobody watched, standing times start again
+PERP_TICKER = "https://fapi.binance.com/fapi/v1/ticker/bookTicker?"
 
 Fetch = Callable[[str, str, int], Mapping[str, Any]]
 
@@ -87,6 +100,85 @@ def fetch_depth(symbol: str, market: str, limit: int = LIMIT) -> Mapping[str, An
     return book
 
 
+def fetch_mid(symbol: str) -> float | None:
+    """Mid of the USD-M perpetual (bookTicker, weight 2): the chart draws perp candles, the deep book is spot, so the
+    rows are moved by the difference (measured 07.12.2026 on BTC: perp 18 to 29 USDT under spot, two rows of 10)."""
+    with urlopen(PERP_TICKER + urlencode({"symbol": symbol}), timeout=5) as response:
+        data = json.loads(response.read(10_000))
+    bid, ask = float(data["bidPrice"]), float(data["askPrice"])
+    return (bid + ask) / 2 if bid > 0 and ask > 0 else None
+
+
+def find_walls(rows: Sequence[Sequence[float]], step: float, side: str) -> list[dict[str, Any]]:
+    """Rows (nearest the price first) -> the ``WALL_TOP`` biggest walls of one side, biggest first.
+
+    A row is big when it holds at least ``WALL_X`` times the median of its neighbours and lies in the top
+    ``WALL_PCT`` of its side; big rows at most one empty row apart form one wall (``low``..``high``, ``peak`` = its
+    biggest row, ``x`` = how many times the neighbours the peak holds)."""
+    if not rows or not step:
+        return []
+    sizes = [float(q) for _, q in rows]
+    cut = sorted(sizes)[min(len(sizes) - 1, int(len(sizes) * WALL_PCT))]
+    big = []
+    for i, (price, qty) in enumerate(rows):
+        near = sorted(sizes[max(0, i - WALL_WINDOW): i + WALL_WINDOW + 1])
+        local = near[len(near) // 2]
+        if qty >= cut and qty >= WALL_X * local:
+            big.append((float(price), float(qty), qty / local if local else 0.0))
+    walls: list[dict[str, Any]] = []
+    for price, qty, x in sorted(big):
+        last = walls[-1] if walls else None
+        if last and price - last["high"] <= 2 * step + 1e-9:
+            last["high"] = price
+            last["qty"] += qty
+            if qty > last["peak_qty"]:
+                last.update(peak=price, peak_qty=qty, x=x)
+        else:
+            walls.append({"side": side, "low": price, "high": price, "peak": price, "peak_qty": qty, "qty": qty, "x": x})
+    walls.sort(key=lambda w: -w["qty"])
+    out = []
+    for w in walls[:WALL_TOP]:
+        out.append({"side": side, "low": w["low"], "high": w["high"], "peak": w["peak"], "qty": round(w["qty"], 6),
+                    "usd": round(w["qty"] * w["peak"], 2), "x": round(w["x"], 1)})
+    return out
+
+
+class WallClock:
+    """Since when each wall stands, per book view, measured on the server from book read to book read.
+
+    A wall keeps its start time while a wall of the same side overlapping its rows (one row of slack) holds at least
+    ``KEEP_SHARE`` of its biggest size; otherwise, or after ``FORGET_S`` without a read, the clock starts again. A wall
+    already there at the first read gets ``from_start``: it stood at least that long, maybe much longer."""
+
+    def __init__(self) -> None:
+        self.views: dict[Any, dict[str, Any]] = {}
+
+    def update(self, key: Any, walls: list[dict[str, Any]], read_at: float, step: float) -> list[dict[str, Any]]:
+        view = self.views.get(key)
+        if view is None or read_at - view["last"] > FORGET_S or read_at < view["last"]:
+            view = {"since": read_at, "last": read_at, "walls": []}
+        elif read_at == view["last"] and view.get("out") is not None:
+            return view["out"]  # the same book again: same answer
+        known = []
+        for wall in walls:
+            match = next((old for old in view["walls"] if old["side"] == wall["side"]
+                          and old["low"] - step <= wall["high"] + 1e-9 and wall["low"] - step <= old["high"] + 1e-9
+                          and wall["qty"] >= KEEP_SHARE * old["max_qty"]), None)
+            first = match["first"] if match else read_at
+            max_qty = max(wall["qty"], match["max_qty"]) if match else wall["qty"]
+            known.append({**wall, "first": first, "max_qty": max_qty})
+        view.update(last=read_at, walls=known)
+        out = []
+        for wall in known:
+            stand = read_at - wall["first"]
+            out.append({k: v for k, v in wall.items() if k not in ("first", "max_qty")}
+                       | {"standing_s": round(stand), "from_start": wall["first"] == view["since"],
+                          "confirmed": stand >= CONFIRM_S})
+        view["out"] = out
+        self.views[key] = view
+        return out
+
+
 def _levels(rows: Sequence[Sequence[Any]]) -> list[tuple[float, float]]:
     out = []
     for row in rows:
@@ -99,17 +191,21 @@ def _levels(rows: Sequence[Sequence[Any]]) -> list[tuple[float, float]]:
     return out
 
 
-def profile(book: Mapping[str, Any], symbol: str, market: str, now: datetime | None = None, share: float = ROW_SHARE) -> dict[str, Any]:
+def profile(book: Mapping[str, Any], symbol: str, market: str, now: datetime | None = None, share: float = ROW_SHARE,
+            ref_mid: float | None = None) -> dict[str, Any]:
     """Book -> rows for the chart. Bids are floored to their row, asks ceiled, so no row holds both sides.
 
     ``bids``/``asks``: ``[row price, quantity]`` nearest the price first; ``walls``: the ``WALLS`` biggest rows per
-    side; ``max_qty``: the biggest row of both sides (the chart scales the bars to it).
+    side; ``max_qty``: the biggest row of both sides (the chart scales the bars to it); ``important``: the walls of
+    ``find_walls``; ``low``/``high``: where the book read ends (nothing is known beyond); ``shift``: ``ref_mid`` minus
+    the book mid, added by the chart to every price when a spot book is drawn on perp candles.
     """
     now = now or datetime.now(timezone.utc)
     bids, asks = _levels(book.get("bids") or []), _levels(book.get("asks") or [])
     out: dict[str, Any] = {"symbol": symbol, "market": "perp" if market == "perp" or symbol in PERP_ONLY else "spot",
                            "as_of": now.isoformat(), "provenance": PROVENANCE, "step": None, "mid": None,
-                           "bids": [], "asks": [], "walls": [], "max_qty": None, "median_qty": None, "note": None}
+                           "bids": [], "asks": [], "walls": [], "max_qty": None, "median_qty": None, "note": None,
+                           "important": [], "low": None, "high": None, "shift": 0.0}
     if not bids or not asks:
         out["note"] = "Orderbuch leer oder nicht lesbar."
         return out
@@ -135,6 +231,10 @@ def profile(book: Mapping[str, Any], symbol: str, market: str, now: datetime | N
     for side, name in (("bids", "bid"), ("asks", "ask")):
         for price, qty in sorted(out[side], key=lambda r: -r[1])[:WALLS]:
             out["walls"].append({"side": name, "price": price, "qty": qty, "usd": round(price * qty, 2)})
+    out["important"] = find_walls(out["asks"], step, "ask") + find_walls(out["bids"], step, "bid")
+    out["low"], out["high"] = out["bids"][-1][0], out["asks"][-1][0]  # the outermost rows sent
+    if ref_mid and math.isfinite(ref_mid) and ref_mid > 0 and abs(ref_mid / mid - 1) < 0.01:
+        out["shift"] = round(ref_mid - mid, 8)
     return out
 
 
@@ -151,8 +251,10 @@ class DepthCache:
     the exchange gets ``FAIL_PAUSE`` seconds (Codex P30: 1h and 4h fetched the same deep book twice). Only visitors of
     the same book wait for each other; the network call runs outside the shared lock."""
 
-    def __init__(self, fetch: Fetch | None = None) -> None:
+    def __init__(self, fetch: Fetch | None = None, ticker: Callable[[str], float | None] | None = None) -> None:
         self.fetch = fetch or fetch_depth
+        self.ticker = ticker if ticker is not None or fetch is not None else fetch_mid  # tests inject neither network
+        self.clock = WallClock()
         self.lock = threading.Lock()
         self.key_locks: dict[tuple[str, str, int], threading.Lock] = {}  # single flight per book
         self.books: dict[tuple[str, str, int], tuple[float, Mapping[str, Any], datetime]] = {}
@@ -165,13 +267,34 @@ class DepthCache:
             spent.popleft()
         return WEIGHT_BUDGET[market] - sum(w for _, w in spent)
 
+    def _ref_mid(self, symbol: str, market: str) -> float | None:
+        """Perp mid read right after a spot book (weight 2, booked on the perp budget); None when it fails."""
+        if market != "spot" or self.ticker is None:
+            return None
+        with self.lock:
+            now = time.monotonic()
+            if self._budget_left("perp", now) < 2:
+                return None
+            self.spent["perp"].append((now, 2))
+        try:
+            return self.ticker(symbol)
+        except Exception:  # noqa: BLE001 - without it the rows are drawn at spot prices and the chart says so
+            return None
+
     def get(self, symbol: str | None, market: str | None, timeframe: str | None = None) -> dict[str, Any]:
         symbol = symbol if symbol in SYMBOLS else "BTCUSDT"
+        chart = "perp" if market == "perp" or symbol in PERP_ONLY else "spot"
         market, limit, share, ttl = plan(symbol, market or "spot", timeframe)
         key = (symbol, market, limit)
 
-        def view(entry: tuple[float, Mapping[str, Any], datetime]) -> dict[str, Any]:
-            return profile(entry[1], symbol, market, now=entry[2], share=share)  # as_of = when the book was read
+        def view(entry: tuple) -> dict[str, Any]:
+            ref = entry[3] if len(entry) > 3 and chart == "perp" and market == "spot" else None
+            out = profile(entry[1], symbol, market, now=entry[2], share=share, ref_mid=ref)  # as_of = when the book was read
+            if out["step"]:
+                with self.lock:
+                    out["important"] = self.clock.update((key, share), out["important"], entry[0], out["step"])
+            out["chart_market"] = chart
+            return out
 
         with self.lock:
             cached = self.books.get(key)
@@ -201,7 +324,8 @@ class DepthCache:
             if error is None:
                 started = time.monotonic()
                 try:
-                    entry = (time.monotonic(), self.fetch(symbol, market, limit), datetime.now(timezone.utc))
+                    raw = self.fetch(symbol, market, limit)
+                    entry = (time.monotonic(), raw, datetime.now(timezone.utc), self._ref_mid(symbol, market))
                     shown = view(entry)
                 except Exception as exc:  # noqa: BLE001 - network trouble must not break the page
                     with self.lock:
