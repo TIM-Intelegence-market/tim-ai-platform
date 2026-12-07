@@ -124,3 +124,36 @@ def test_every_zone_with_every_line_name_is_in_the_folded_list():
     for zone in view["all"]:
         for label in zone["labels"]:
             assert label in html  # nothing hides behind "+N weitere"
+
+
+def test_reaction_counts_large_orders_and_delta_inside_the_zone_and_visit():
+    start = "2026-12-07T15:00:00+00:00"
+    t = 1796655600  # 2026-12-07T15:00:00Z
+    trades = {"bubbles": {"2026-12-07": [[(t + 60) * 1000, 100.5, 30.0, -1], [(t + 120) * 1000, 100.2, 10.0, 1],
+                                          [(t + 60) * 1000, 110.0, 99.0, -1], [(t - 60) * 1000, 100.5, 99.0, -1]]},
+              "days": {"2026-12-07": [[t + 60, 100.5, 40.0, 5.0], [t + 60, 120.0, 99.0, 0.0]]}}
+    r = lo.reaction(trades, 100.0, 101.0, start, "2026-12-07T15:10:00+00:00")
+    assert r == {"kaeufe_gross_n": 1, "kaeufe_gross_btc": 10.0, "verkaeufe_gross_n": 1, "verkaeufe_gross_btc": 30.0,
+                 "kaeufe_btc": 5.0, "verkaeufe_btc": 40.0, "delta_btc": -35.0}
+    assert lo.reaction(None, 100.0, 101.0, start, start) is None
+    assert lo.reaction({"bubbles": {}, "days": {}}, 100.0, 101.0, start, start) is None
+
+
+def test_track_writes_the_reaction_on_closed_visits_and_survives_a_broken_store():
+    zone = {"low": 100.0, "high": 101.0, "labels": ["1D VAL"], "weight": 3, "strength": "mittel"}
+    state = lo.track(lo.track(None, view(105.0)), view(100.5, zone))
+    opened = state["open"][0]["opened_at"]
+    t = int(datetime.fromisoformat(str(opened)).timestamp())
+    day = datetime.fromisoformat(str(opened)).date().isoformat()
+    store = {"bubbles": {day: [[t * 1000, 100.5, 20.0, -1]]}, "days": {}}
+    closed = lo.track(state, view(160.0), trades=store)["visits"][-1]
+    assert closed["orderflow"]["verkaeufe_gross_btc"] == 20.0
+    broken = lo.track(state, view(160.0), trades={"bubbles": {day: "kaputt"}})["visits"][-1]
+    assert "orderflow" not in broken and broken["outcome"] == "abgelehnt"
+
+
+def test_reaction_counts_only_whole_footprint_buckets_inside_the_window():
+    t = 1796655600
+    trades = {"bucket_seconds": 300, "bubbles": {}, "days": {"2026-12-07": [[t, 100.5, 1.0, 0.0], [t + 600, 100.5, 7.0, 0.0]]}}
+    r = lo.reaction(trades, 100.0, 101.0, "2026-12-07T16:00:00+01:00", "2026-12-07T15:12:00Z")  # offset start = 15:00 UTC
+    assert r["verkaeufe_btc"] == 1.0  # the bucket from 15:10 runs past 15:12 and stays out

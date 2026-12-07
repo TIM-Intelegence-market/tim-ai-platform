@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -50,6 +50,8 @@ GROUP_WEIGHT = {"session": 1, "ib": 1, "running": 1}
 SKIPPED_GROUPS = ("fib",)
 DEFAULT_PATH = Path("data/journal/tim_level_watch.json")
 SCHEMA = "tim_level_watch/1"
+START_MINUTES = 15  # orderflow of the first minutes of a visit, before its outcome
+START_MARGIN_MINUTES = 5
 MAX_VISITS = 500  # closed visits kept in the shadow log
 MISSING = ("Single Prints der Woche", "Liquidations-Heatmap", "Footprint je Preisstufe")  # on the chart, not in this overview
 
@@ -357,7 +359,54 @@ def summary(state: Mapping[str, Any]) -> dict[str, int]:
             "accepted": sum(1 for visit in visits if visit["outcome"] == "akzeptiert")}
 
 
-def track(state: Mapping[str, Any] | None, view: Mapping[str, Any], previous_price: float | None = None) -> dict[str, Any]:
+def reaction(trades: Mapping[str, Any] | None, low: float, high: float, start: Any, end: Any) -> dict[str, Any] | None:
+    """Orderflow inside a zone during a visit (Uzi 07.12.2026: Reaktionen an Preiszonen mit dem Orderflow verbinden).
+
+    From the footprint store that the runtime already holds: large taker orders (bubbles, ``[ms, price, qty, side]``)
+    and the footprint rows (``[bucket_s, level, bid, ask]``: bid = aggressive sellers, ask = aggressive buyers) whose
+    price lies in ``low``..``high`` and whose time lies in the visit (rows: only whole buckets inside the window). Only counted, nothing decided. None without data."""
+    if not trades:
+        return None
+    try:
+        t0, t1 = _time(start).timestamp(), _time(end).timestamp()
+    except (TypeError, ValueError):
+        return None
+    if t1 < t0:
+        return None
+    first = _time(start).astimezone(timezone.utc)
+    days = {(first + timedelta(days=i)).date().isoformat() for i in range(int((t1 - t0) // 86400) + 2)}
+    width = float(trades.get("bucket_seconds") or 300)
+    out = {"kaeufe_gross_n": 0, "kaeufe_gross_btc": 0.0, "verkaeufe_gross_n": 0, "verkaeufe_gross_btc": 0.0,
+           "kaeufe_btc": 0.0, "verkaeufe_btc": 0.0}
+    seen = False
+    for day in days:
+        for row in (trades.get("bubbles") or {}).get(day) or []:
+            try:
+                ms, price, qty, side = float(row[0]), float(row[1]), float(row[2]), int(row[3])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if t0 <= ms / 1000 <= t1 and low <= price <= high:
+                key = "kaeufe_gross" if side > 0 else "verkaeufe_gross"
+                out[key + "_n"] += 1
+                out[key + "_btc"] += qty
+        for row in (trades.get("days") or {}).get(day) or []:
+            try:
+                bucket, level, bid, ask = float(row[0]), float(row[1]), float(row[2]), float(row[3])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if t0 <= bucket and bucket + width <= t1 and low <= level <= high:  # only whole buckets inside the window
+                seen = True
+                out["verkaeufe_btc"] += bid
+                out["kaeufe_btc"] += ask
+    if not seen and not out["kaeufe_gross_n"] and not out["verkaeufe_gross_n"]:
+        return None
+    out = {k: (round(v, 3) if isinstance(v, float) else v) for k, v in out.items()}
+    out["delta_btc"] = round(out["kaeufe_btc"] - out["verkaeufe_btc"], 3)
+    return out
+
+
+def track(state: Mapping[str, Any] | None, view: Mapping[str, Any], previous_price: float | None = None,
+          trades: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """One step of the shadow log, pure: close visits the price has left, open one when it stands in a zone.
 
     A visit starts when the price stands in a zone and it is known from which side it came (the price of the step
@@ -370,8 +419,21 @@ def track(state: Mapping[str, Any] | None, view: Mapping[str, Any], previous_pri
     for visit in (state or {}).get("open") or []:
         if price < visit["low"] - visit["pad"] or price > visit["high"] + visit["pad"]:
             left = "unten" if price < visit["low"] else "oben"
-            out["visits"].append({**visit, "closed_at": view["as_of"], "exit_price": price, "left": left,
-                                  "outcome": "abgelehnt" if left == visit["from"] else "akzeptiert"})
+            closed = {**visit, "closed_at": view["as_of"], "exit_price": price, "left": left,
+                      "outcome": "abgelehnt" if left == visit["from"] else "akzeptiert"}
+            try:  # a broken footprint store must never stop the shadow log
+                flow = reaction(trades, visit["low"], visit["high"], visit["opened_at"], view["as_of"])
+                # the first minutes alone: known before the visit was decided, so they can be compared with the outcome
+                cut = min(_time(view["as_of"]), _time(visit["opened_at"]) + timedelta(minutes=START_MINUTES))
+                start = reaction(trades, visit["low"], visit["high"], visit["opened_at"], cut)
+            except Exception:  # noqa: BLE001
+                flow = start = None
+            if flow:
+                closed["orderflow"] = flow
+            # only when the visit clearly outlasted the first minutes (the exit is noticed one runtime step late)
+            if start and _time(view["as_of"]) >= cut + timedelta(minutes=START_MARGIN_MINUTES):
+                closed["orderflow_start"] = {**start, "minuten": START_MINUTES}
+            out["visits"].append(closed)
         else:
             out["open"].append(visit)
     here = view.get("here")
@@ -391,6 +453,6 @@ def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], lage: 
     view = build(series, now, trades, lage)
     if not view:
         return None
-    state = track(load(path), view)
+    state = track(load(path), view, trades=trades)
     _save(state, Path(path))
     return state

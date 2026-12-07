@@ -189,6 +189,15 @@ def _of_live_pull(root: Path) -> Mapping[str, Any]:
     return of_live_mirror.pull(root)
 
 
+def _level_watch(root: Path) -> Mapping[str, Any] | None:
+    """Besuchs-Protokoll der Level-Übersicht, nur gelesen; fehlt oder kaputt = kein Block."""
+    try:
+        from src.dashboard.level_overview import DEFAULT_PATH, load
+        return load(root / DEFAULT_PATH)
+    except Exception:  # noqa: BLE001 - der Wochenbericht läuft auch ohne
+        return None
+
+
 @dataclass
 class Workshop:
     """IO side. ``root`` is the checkout the LaunchAgent runs from (on the Mac ~/TIM-live)."""
@@ -315,7 +324,7 @@ class Workshop:
             from src.dashboard.exit_shadow import DEFAULT_PATH as shadow_path, load as load_shadow
             from src.dashboard.stop_shadow import DEFAULT_PATH as stop_shadow_path, load_or_none as load_stop_shadow
             week = weekly_report.build(journals, report, log.events(), now, load_shadow(self.root / shadow_path),
-                                       load_stop_shadow(self.root / stop_shadow_path))
+                                       load_stop_shadow(self.root / stop_shadow_path), level_watch=_level_watch(self.root))
             folder = self.research / "reports"
             folder.mkdir(parents=True, exist_ok=True)
             (folder / f"woche_{week['week']}.json").write_text(json.dumps(week, ensure_ascii=False, indent=2) + "\n",
