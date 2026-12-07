@@ -151,9 +151,10 @@ def test_parallel_misses_after_a_failure_wait_for_the_pause():
 
 def test_long_views_read_the_deep_book_with_coarser_rows():
     """Uzi 06.12.2026: the order book on 4h. The perp book has at most 1000 levels, so 1h and up read 5000 spot levels."""
-    assert dp.plan("BTCUSDT", "perp", "1m") == ("perp", 1000, 0.0001, dp.TTL)
+    assert dp.plan("BTCUSDT", "perp", "1m") == ("spot", 5000, 0.0001, dp.DEEP_TTL)
     assert dp.plan("BTCUSDT", "perp", "15m") == ("spot", 5000, 0.0002, dp.DEEP_TTL)
-    assert dp.plan("BTCUSDT", "spot", "5m") == ("spot", 1000, 0.0001, dp.SPOT_TTL)
+    assert dp.plan("BTCUSDT", "spot", "5m") == ("spot", 5000, 0.0001, dp.DEEP_TTL)
+    assert dp.plan("XMRUSDT", "perp", "1m") == ("perp", 1000, 0.0001, dp.TTL)
     assert dp.plan("BTCUSDT", "perp", "4h") == ("spot", 5000, 0.001, dp.DEEP_TTL)
     assert dp.plan("XMRUSDT", "spot", "4h")[:2] == ("perp", 1000)  # no XMR spot market
     calls = []
@@ -186,7 +187,7 @@ def test_views_share_one_raw_book_and_stay_under_the_weight_budget():
             cache.get(symbol, "perp", tf)
     for market in ("spot", "perp"):
         assert sum(dp.weight(m, limit) for _, m, limit in calls if m == market) <= dp.WEIGHT_BUDGET[market]
-    assert len(calls) == 9  # 4 deep spot books + 4 perp books; XMR has only the perp book, read once for both views
+    assert len(calls) == 5  # 1m and 4h share one deep spot book per symbol; XMR has only the perp book
     # A full minute budget: no request, a clear note instead.
     full = dp.DepthCache(fetch)
     full.spent["spot"].append((dp.time.monotonic(), dp.WEIGHT_BUDGET["spot"]))

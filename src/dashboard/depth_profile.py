@@ -38,8 +38,9 @@ ROW_SHARE = 0.0001     # row height about 0.01 % of price, rounded up to 1, 2 or
 # Coarser rows on longer views, so the bars stay readable: view timeframe -> share of price per row.
 TF_SHARE = {"1m": 0.0001, "3m": 0.0001, "5m": 0.0001, "15m": 0.0002, "30m": 0.0002, "1h": 0.0005, "2h": 0.0005}
 # Uzi 07.12.2026 ("viel zu wenig", the perp book covered only about ±0.3 %): from 15m up the deep spot book (on BTC
-# about ±4 %, measured 07.12.); 1m to 5m keep the fast near book.
-DEEP_TFS = frozenset({"15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d", "3d", "1w", "1M"})
+# about ±4 %, measured 07.12.). Uzi 07.12. 15:13 (screenshot BTC 1m): the perp book ended about 150 USDT from the price
+# and showed a single wall, so 1m to 5m read the same deep spot book (shifted onto the perp price, one shared cache).
+DEEP_TFS = frozenset({"1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d", "3d", "1w", "1M"})
 LONG_SHARE = 0.001     # 4h and above
 MAX_ROWS = 400         # rows per side handed to the chart
 WALLS = 3              # biggest rows per side named as walls
@@ -64,7 +65,7 @@ Fetch = Callable[[str, str, int], Mapping[str, Any]]
 
 def plan(symbol: str, market: str, timeframe: str | None) -> tuple[str, int, float, float]:
     """(book market, levels, row share, cache seconds) for a view: the perp book holds at most 1000 levels,
-    so views from 15m up read the deeper spot book (5000 levels, about ±4 % on BTC)."""
+    so every view reads the deeper spot book (5000 levels, about ±4 % on BTC)."""
     share = TF_SHARE.get(timeframe or "", LONG_SHARE if timeframe in DEEP_TFS else ROW_SHARE)
     if timeframe in DEEP_TFS and symbol not in PERP_ONLY:
         return "spot", DEEP_LIMIT, share, DEEP_TTL
