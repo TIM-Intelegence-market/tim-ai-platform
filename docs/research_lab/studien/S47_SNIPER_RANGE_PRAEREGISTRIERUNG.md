@@ -103,3 +103,25 @@ python -m src.research_lab.studies.s47 count --daten ~/tim-research/data/s42 --f
 python -m src.research_lab.studies.s47 train --daten … --funding … --out s47_train.json
 python -m src.research_lab.studies.s47 valid --daten … --funding … --train-result s47_train.json --out s47_valid.json
 ```
+
+## Ergebnis Training 2020–2022 (07.12.2026, Code dfceb62, PS5; nach dem Einfrieren angehängt)
+
+**Kein Setup bestanden, Validierung 2023–24 nicht geöffnet.** Minuten vorhanden 99,99 %, keine fehlenden Tage.
+
+| Setup | n | Netto R | Brutto R | Kosten R | PF | Vorteil vs. Basis | Holm p |
+|---|---|---|---|---|---|---|---|
+| Basis | 259 | −0,89 | −0,09 | 0,81 | 0,32 | – | – |
+| A Sweep + Reclaim | 35 | −0,55 | −0,12 | 0,43 | 0,32 | +0,34 | 0,38 |
+| B Absorption | 3 | −0,62 | −0,17 | 0,45 | 0,00 | +0,27 | 0,64 |
+| C Divergenz + Stack | 8 | −0,84 | −0,35 | 0,50 | 0,15 | +0,06 | 0,64 |
+
+Maker-Füllquote 0–8 %. Kein Setup erreicht n ≥ 100, alle sind auch brutto negativ.
+
+**Befund zur Range-Regel (beschreibend, keine Hürde):**
+- Der Range-Modus war nur **2,5 %** der Zeit aktiv. Breite und Mindestbreite hielten zu 87 %.
+- Die Bruchregel (zwei 15-m-Schlüsse jenseits der Randzone mit Delta, danach 24 h Pause) schaltete die Range **95 %**
+  der Zeit ab. Mit dieser Festlegung testet S47 die Idee also kaum.
+- Bei der Basis wurde der Stop in 73 % der Fälle auf 0,2 % verbreitert. Die Kosten liegen damit bei 0,8 R je Trade.
+
+Folge: S47 ist beendet. Jede geänderte Bruchregel wäre ein neuer Test (S47b) auf bereits gesehenen Trainingsjahren und
+zählt als zusätzlicher Versuch.
