@@ -1378,10 +1378,10 @@
     if (!(high > low)) return null;
     const size = Math.max((high - low) / cfg.rows, fpData.step);
     const count = Math.max(1, Math.ceil((high - low) / size - 1e-9));
-    const volume = new Array(count).fill(0), delta = new Array(count).fill(0);
+    const volume = new Array(count).fill(0), delta = new Array(count).fill(0), buys = new Array(count).fill(0);
     for (const bar of bars) for (const [price, bid, ask] of bar.levels) {
       const index = Math.min(count - 1, Math.floor((price - low) / size + 1e-9));
-      volume[index] += bid + ask; delta[index] += ask - bid;
+      volume[index] += bid + ask; delta[index] += ask - bid; buys[index] += ask;
     }
     const total = volume.reduce((a, b) => a + b, 0);
     if (!(total > 0)) return null;
@@ -1403,7 +1403,7 @@
       if (peak && i !== poc) hvn.push(i);
       if (trough && i > lo && i < hi) lvn.push(i);
     }
-    return { low, size, count, volume, delta, poc, lo, hi, max, hvn: new Set(hvn), lvn, bars: bars.length, total };
+    return { low, size, count, volume, delta, buys, poc, lo, hi, max, hvn: new Set(hvn), lvn, bars: bars.length, total };
   }
   const vpr = {
     chart: null, series: null, requestUpdate: null, visible: false,
@@ -1425,17 +1425,34 @@
               const lastX = scale.timeToCoordinate(local(model.candles[model.candles.length - 1].time));
               if (lastX === null) return;
               const barW = barPixels(scale, mediaSize.width);
-              const x0 = lastX + EXO.vp.offset * barW, maxWidth = EXO.vp.width * barW;
+              // Uzi 07.12.2026 "volumen profile mit delta": with the order book at the right edge the profile moves to
+              // the left edge, so the two never overlap.
+              const left = depth.visible;
+              const maxWidth = left ? Math.min(EXO.vp.width * barW, mediaSize.width * 0.18) : EXO.vp.width * barW;
+              const x0 = left ? 4 : lastX + EXO.vp.offset * barW;
               if (x0 > mediaSize.width) return;
               const unit = maxWidth / profile.max;
+              const deltaMax = Math.max(...profile.delta.map(Math.abs), 1e-12);
               for (let i = 0; i < profile.count; i++) {
                 const price = profile.low + i * profile.size;
                 const yTop = vpr.series.priceToCoordinate(price + profile.size), yBottom = vpr.series.priceToCoordinate(price);
                 if (yTop === null || yBottom === null || !profile.volume[i]) continue;
                 const inValue = i >= profile.lo && i <= profile.hi;
-                ctx.fillStyle = i === profile.poc ? 'rgba(245,197,66,0.85)' : profile.hvn.has(i) ? 'rgba(120,175,255,0.75)'
-                  : inValue ? 'rgba(76,141,255,0.45)' : 'rgba(76,141,255,0.2)';
-                ctx.fillRect(x0, yTop + 0.5, Math.max(1, profile.volume[i] * unit), Math.max(1, yBottom - yTop - 0.5));
+                // Volume split by aggressor: market sells (red) first, market buys (green) after; brighter in the value area.
+                const a = inValue ? 0.55 : 0.25, h = Math.max(1, yBottom - yTop - 0.5);
+                const width = Math.max(1, profile.volume[i] * unit), buyW = width * profile.buys[i] / profile.volume[i];
+                ctx.fillStyle = `rgba(239,83,80,${a})`; ctx.fillRect(x0, yTop + 0.5, width - buyW, h);
+                ctx.fillStyle = `rgba(38,166,154,${a})`; ctx.fillRect(x0 + width - buyW, yTop + 0.5, buyW, h);
+                if (i === profile.poc || profile.hvn.has(i)) {
+                  ctx.strokeStyle = i === profile.poc ? 'rgba(245,197,66,0.95)' : 'rgba(120,175,255,0.8)'; ctx.lineWidth = 1;
+                  ctx.strokeRect(x0 + 0.5, yTop + 0.5, width - 1, Math.max(1, h - 1));
+                }
+                // Delta of the row as a thin bar right after the row: green = more buying, red = more selling.
+                const d = profile.delta[i], dw = Math.abs(d) / deltaMax * maxWidth * 0.35;
+                if (dw >= 1) {
+                  ctx.fillStyle = d > 0 ? 'rgba(38,166,154,0.9)' : 'rgba(239,83,80,0.9)';
+                  ctx.fillRect(x0 + width + 3, yTop + 0.5 + h * 0.25, dw, Math.max(1, h * 0.5));  // right after its own row
+                }
               }
               ctx.save();
               ctx.setLineDash([2, 3]); ctx.lineWidth = 1; ctx.strokeStyle = 'rgba(160,170,190,0.7)';
@@ -1454,7 +1471,8 @@
               const yBot = vpr.series.priceToCoordinate(profile.low + profile.lo * profile.size);
               if (yTop !== null && yBot !== null) {
                 ctx.fillStyle = 'rgba(140,180,255,0.95)'; ctx.font = '11px ui-monospace, Menlo, monospace'; ctx.textBaseline = 'bottom';
-                ctx.fillText(`VP ${profile.bars} · POC ${fmt(profile.low + (profile.poc + 0.5) * profile.size)} · VA ${Math.round(EXO.vp.valueArea * 100)} %`, Math.min(x0, mediaSize.width - 190), Math.max(12, yTop - 3));
+                const net = profile.delta.reduce((s, v) => s + v, 0);
+                ctx.fillText(`VP ${profile.bars} · POC ${fmt(profile.low + (profile.poc + 0.5) * profile.size)} · VA ${Math.round(EXO.vp.valueArea * 100)} % · Δ ${net >= 0 ? '+' : '−'}${shortQty(Math.abs(net))}`, Math.min(x0, mediaSize.width - 260), Math.max(12, yTop - 3));
               }
             });
           },
@@ -2028,7 +2046,7 @@
     // Trading"): his way to trade in one view. Day levels and gamma zones as the zones of the day, big order zones and
     // the order book (only important orders) as the trigger, delta per candle for the reaction, TIM's short plans.
     // No footprint, bubbles, VWAP or week levels: a phone screen stays readable. 15m, 4h via the tab. Display, no signal.
-    { id: 'tim:mine', name: L.mine, symbol: 'BTCUSDT', tf: '15m', market: 'perp', clean: true, groups: ['day', 'gamma_ob', 'tape', 'depth', 'delta', 'plans_short'] },
+    { id: 'tim:mine', name: L.mine, symbol: 'BTCUSDT', tf: '15m', market: 'perp', clean: true, groups: ['day', 'gamma_ob', 'tape', 'depth', 'delta', 'vp_range', 'plans_short'] },
     // Nasdaq (Uzi 07.12.2026: "nasdaq orderflow optionflow gamma layout"): only what TIM has real data for. Nasdaq-100
     // candles (QQQ via Twelve Data scaled to index points, else Yahoo), day/week levels, sessions with the initial balance,
     // VWAP, the day's volume profile and delta per candle. Profile and delta are an approximation from 1m candles (the chart
