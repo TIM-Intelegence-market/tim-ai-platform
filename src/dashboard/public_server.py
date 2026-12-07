@@ -33,7 +33,7 @@ DEFAULT_PORT = 8780
 PLAN_PATHS = frozenset({"/chart", "/api/chart/live"})  # open, but TIM's plans on them need the login
 PAGES = ("/chart", "/guide", "/journal", "/journal/trade", "/live", "/reading")
 # Query keys a public page or API may pass on; everything else is dropped before rendering.
-QUERY_KEYS = {"/chart": ("symbol", "tf"), "/guide": ("lang",), "/journal": ("rule",), "/journal/trade": ("rule", "id"), "/live": (), "/reading": ("tf", "lang"), "/api/chart/live": ("symbol", "tf", "market"), "/api/chart/depth": ("symbol", "market"), "/api/plan-journal": ("rule",)}
+QUERY_KEYS = {"/chart": ("symbol", "tf"), "/guide": ("lang",), "/journal": ("rule",), "/journal/trade": ("rule", "id"), "/live": (), "/reading": ("tf", "lang"), "/api/chart/live": ("symbol", "tf", "market"), "/api/chart/depth": ("symbol", "market", "tf"), "/api/plan-journal": ("rule",)}
 PAGE_TTL = 10.0        # seconds a rendered public page is reused
 API_TTL = 5.0          # seconds a data answer is reused
 RATE_PER_MINUTE = 120  # requests per client and minute
@@ -349,7 +349,7 @@ class PublicDashboardServer:
         if path == "/api/chart/depth":  # public Binance order book in rows (depth_profile.py), no plans, no login needed
             from src.dashboard.depth_profile import CACHE as DEPTH_CACHE
 
-            return json.dumps(DEPTH_CACHE.get(query.get("symbol"), query.get("market")), default=str).encode()
+            return json.dumps(DEPTH_CACHE.get(query.get("symbol"), query.get("market"), query.get("tf")), default=str).encode()
         if path == "/api/chart/live":
             model = self.chart_model(query, member)
             from src.dashboard.pages.chart import APP_VERSION

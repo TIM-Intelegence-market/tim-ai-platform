@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -43,7 +45,7 @@ def test_profile_ignores_bad_rows_and_reports_an_empty_book():
 def test_cache_reuses_the_book_and_pauses_after_a_failure(monkeypatch):
     calls = []
 
-    def fetch(symbol, market):
+    def fetch(symbol, market, limit=1000):
         calls.append((symbol, market))
         return book([(100.0, 1.0)], [(100.2, 2.0)])
 
@@ -56,7 +58,7 @@ def test_cache_reuses_the_book_and_pauses_after_a_failure(monkeypatch):
     cache.get("XMRUSDT", "spot")
     assert calls[1:] == [("BTCUSDT", "spot"), ("XMRUSDT", "perp")]
 
-    def broken(symbol, market):
+    def broken(symbol, market, limit=1000):
         calls.append("broken")
         raise OSError("down")
 
@@ -75,15 +77,15 @@ def test_fetch_rejects_unknown_symbols():
 def test_public_server_allows_the_depth_api_without_plans():
     from src.dashboard import public_server
 
-    assert public_server.QUERY_KEYS["/api/chart/depth"] == ("symbol", "market")
+    assert public_server.QUERY_KEYS["/api/chart/depth"] == ("symbol", "market", "tf")
     assert "/api/chart/depth" not in public_server.PLAN_PATHS
-    assert public_server.clean_query("/api/chart/depth", {"symbol": ["BTCUSDT"], "market": ["perp"], "x": ["1"]}) == {"symbol": "BTCUSDT", "market": "perp"}
+    assert public_server.clean_query("/api/chart/depth", {"symbol": ["BTCUSDT"], "market": ["perp"], "tf": ["4h"], "x": ["1"]}) == {"symbol": "BTCUSDT", "market": "perp", "tf": "4h"}
 
 
 def test_render_api_returns_the_depth_view(monkeypatch):
     from src.dashboard import public_server
 
-    monkeypatch.setattr(dp, "CACHE", dp.DepthCache(lambda s, m: book([(100.0, 1.0)], [(100.2, 2.0)])))
+    monkeypatch.setattr(dp, "CACHE", dp.DepthCache(lambda s, m, limit=1000: book([(100.0, 1.0)], [(100.2, 2.0)])))
     payload = json.loads(public_server.PublicDashboardServer.render_api(object(), "/api/chart/depth", {"symbol": "SOLUSDT", "market": "spot"}))
     assert payload["symbol"] == "SOLUSDT" and payload["asks"] and payload["bids"]
 
@@ -108,7 +110,7 @@ def test_parallel_misses_fetch_once():
 
     calls = []
 
-    def slow(symbol, market):
+    def slow(symbol, market, limit=1000):
         calls.append(symbol)
         clock.sleep(0.05)
         return book([(100.0, 1.0)], [(100.2, 2.0)])
@@ -134,7 +136,7 @@ def test_parallel_misses_after_a_failure_wait_for_the_pause():
 
     calls = []
 
-    def broken(symbol, market):
+    def broken(symbol, market, limit=1000):
         calls.append(symbol)
         raise OSError("down")
 
@@ -145,3 +147,114 @@ def test_parallel_misses_after_a_failure_wait_for_the_pause():
     for t in threads:
         t.join()
     assert len(calls) == 1
+
+
+def test_long_views_read_the_deep_book_with_coarser_rows():
+    """Uzi 06.12.2026: the order book on 4h. The perp book has at most 1000 levels, so 1h and up read 5000 spot levels."""
+    assert dp.plan("BTCUSDT", "perp", "1m") == ("perp", 1000, 0.0001, dp.TTL)
+    assert dp.plan("BTCUSDT", "perp", "15m") == ("spot", 5000, 0.0002, dp.DEEP_TTL)
+    assert dp.plan("BTCUSDT", "spot", "5m") == ("spot", 1000, 0.0001, dp.SPOT_TTL)
+    assert dp.plan("BTCUSDT", "perp", "4h") == ("spot", 5000, 0.001, dp.DEEP_TTL)
+    assert dp.plan("XMRUSDT", "spot", "4h")[:2] == ("perp", 1000)  # no XMR spot market
+    calls = []
+
+    def fetch(symbol, market, limit=1000):
+        calls.append((market, limit))
+        return book([(46_000.0 - i * 7, 1.0 + (i == 40) * 50) for i in range(300)], [(46_001.0 + i * 7, 1.0) for i in range(300)])
+
+    view = dp.DepthCache(fetch).get("BTCUSDT", "perp", "4h")
+    assert calls == [("spot", 5000)] and view["market"] == "spot" and view["step"] == 50.0
+    assert view["median_qty"] and view["max_qty"] >= 50
+
+
+def test_views_share_one_raw_book_and_stay_under_the_weight_budget():
+    """Codex P30: 1h and 4h read the same deep book; one request serves both, and all requests stay under the budget."""
+    calls = []
+
+    def fetch(symbol, market, limit=1000):
+        calls.append((symbol, market, limit))
+        return book([(46_000.0 - i * 7, 1.0) for i in range(300)], [(46_001.0 + i * 7, 1.0) for i in range(300)])
+
+    cache = dp.DepthCache(fetch)
+    one, four = cache.get("BTCUSDT", "perp", "1h"), cache.get("BTCUSDT", "perp", "4h")
+    assert calls == [("BTCUSDT", "spot", 5000)] and one["step"] == four["step"] == 50.0
+    assert one["as_of"] == four["as_of"]
+    assert dp.weight("spot", 5000) == 250 and dp.weight("spot", 1000) == 50 and dp.weight("perp", 1000) == 20
+    # Every symbol on 4h and 1m: the deep books cost 250 each, the budget stops the rest within the minute.
+    for symbol in dp.SYMBOLS:
+        for tf in ("4h", "1m"):
+            cache.get(symbol, "perp", tf)
+    for market in ("spot", "perp"):
+        assert sum(dp.weight(m, limit) for _, m, limit in calls if m == market) <= dp.WEIGHT_BUDGET[market]
+    assert len(calls) == 9  # 4 deep spot books + 4 perp books; XMR has only the perp book, read once for both views
+    # A full minute budget: no request, a clear note instead.
+    full = dp.DepthCache(fetch)
+    full.spent["spot"].append((dp.time.monotonic(), dp.WEIGHT_BUDGET["spot"]))
+    before = len(calls)
+    blocked = full.get("ETHUSDT", "perp", "4h")
+    assert len(calls) == before and blocked["bids"] == [] and "Abrufgrenze" in blocked["note"]
+
+
+def test_one_visitor_with_two_charts_never_hits_the_limit(monkeypatch):
+    """Codex P30 critic: BTC 4h + ETH 5m, polled every 5 s for two minutes, must never see "Abrufgrenze"."""
+    clock = [1000.0]
+    monkeypatch.setattr(dp.time, "monotonic", lambda: clock[0])
+    cache = dp.DepthCache(lambda symbol, market, limit=1000: book([(100.0, 1.0)], [(100.2, 2.0)]))
+    notes = []
+    for _ in range(24):
+        for symbol, tf in (("BTCUSDT", "4h"), ("ETHUSDT", "5m")):
+            notes.append(cache.get(symbol, "spot", tf)["note"] or "")
+        clock[0] += 5.0
+    assert not [n for n in notes if "Abrufgrenze" in n]
+
+
+def test_a_hanging_book_does_not_block_another_book():
+    """Codex P30 critic: the network call must not hold the lock other books need."""
+    entered, release = threading.Event(), threading.Event()
+
+    def fetch(symbol, market, limit=1000):
+        if symbol == "BTCUSDT":
+            entered.set()
+            release.wait(5)
+        return book([(100.0, 1.0)], [(100.2, 2.0)])
+
+    cache = dp.DepthCache(fetch)
+    slow = threading.Thread(target=cache.get, args=("BTCUSDT", "perp", "1m"))
+    slow.start()
+    assert entered.wait(2)
+    started = time.monotonic()
+    view = cache.get("ETHUSDT", "perp", "1m")
+    assert time.monotonic() - started < 1 and view["bids"]
+    release.set()
+    slow.join(5)
+
+
+def test_a_success_does_not_clear_a_newer_failure_pause():
+    """Codex P30: BTC is in flight, ETH fails, BTC then succeeds: the pause from ETH's failure must stay."""
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def fetch(symbol, market, limit=1000):
+        calls.append(symbol)
+        if symbol == "BTCUSDT":
+            entered.set()
+            release.wait(5)
+            return book([(100.0, 1.0)], [(100.2, 2.0)])
+        raise OSError("down")
+
+    cache = dp.DepthCache(fetch)
+    slow = threading.Thread(target=cache.get, args=("BTCUSDT", "perp", "1m"))
+    slow.start()
+    assert entered.wait(2)
+    assert "nicht erreichbar" in cache.get("ETHUSDT", "perp", "1m")["note"]
+    release.set()
+    slow.join(5)
+    assert cache.failed_at is not None
+    paused = cache.get("SOLUSDT", "perp", "1m")
+    assert "SOLUSDT" not in calls and "Kürze" in paused["note"]
+
+
+def test_chart_labels_the_strongest_orders_on_each_side():
+    """Codex P30: the labels go to the strongest rows per side, so one side never takes them all."""
+    script = (Path(__file__).resolve().parents[1] / "src/dashboard/assets/tim_chart.js").read_text(encoding="utf-8")
+    assert "[true, false].flatMap(ask => seen.filter(r => r.ask === ask).sort((a, b) => b.qty - a.qty).slice(0, DEPTH.labels))" in script

@@ -86,10 +86,19 @@ LAYOUTS: tuple[tuple[str, str, str, str, str, str, str], ...] = (
      "Understanding how TIM reads the chart.", "TIMs Lesart des Charts verstehen."),
     ("tim:tape", "Tape & order book", "Tape & Orderbuch",
      "Bitcoin 1 min, perp: plain candles, big market orders as bubbles, zones where several big orders hit one price "
-     "(count | buy share) and the live order book at the right edge (red sell orders above, green buy orders below).",
+     "(count, side and size) and the live order book at the right edge (red sell orders above, green buy orders below).",
      "Bitcoin 1 Min, Perp: schlichte Kerzen, große Market Orders als Blasen, Zonen, an denen mehrere große Orders denselben "
-     "Preis trafen (Anzahl | Käuferanteil), und das Orderbuch live am rechten Rand (rot Verkauf oben, grün Kauf unten).",
+     "Preis trafen (Anzahl, Seite und Menge), und das Orderbuch live am rechten Rand (rot Verkauf oben, grün Kauf unten).",
      "Watching where big orders hit and where orders wait, minute by minute.", "Sehen, wo große Orders einschlagen und wo Aufträge warten, Minute für Minute."),
+    ("tim:mine", "My trading", "Mein Trading",
+     "Bitcoin 15 min, perp: the day's high and low, option zones, places where several big orders hit (green buyers, "
+     "red sellers, with count and size), the order book at the right edge with only the important orders and how long "
+     "they have been waiting, buying minus selling per candle at the bottom, TIM's short plans. Switch to 4 h for the big picture.",
+     "Bitcoin 15 Min, Perp: Tageshoch und -tief, Options-Zonen, Stellen, an denen mehrere große Orders einschlugen (grün "
+     "Käufer, rot Verkäufer, mit Anzahl und Menge), rechts das Orderbuch nur mit wichtigen Aufträgen und wie lange sie "
+     "schon stehen, unten Kauf minus Verkauf je Kerze, TIMs kurze Pläne. Für den Überblick auf 4 Std. umschalten.",
+     "Trading from zone to zone: where is the zone, who hits it, where do orders wait.",
+     "Von Zone zu Zone handeln: wo ist die Zone, wer schlägt ein, wo warten Aufträge."),
     ("tim:standard", "TIM standard", "TIM Standard",
      "Every standard layer at once.", "Alle Standard-Ebenen auf einmal.",
      "A large screen; too full on a phone.", "Großer Bildschirm; am Handy zu voll."),
