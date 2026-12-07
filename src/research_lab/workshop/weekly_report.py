@@ -124,8 +124,33 @@ def _regeln(trades: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
         return {"fehler": f"{type(exc).__name__}: {exc}"[:120]}
 
 
+STOP_SHADOW_NAMES = {"STOP_ENG": "engerer Stop", "STOP_WEIT": "weiterer Stop"}
+STOP_SHADOW_RESULTS = {"BESSER": "besser", "SCHLECHTER": "schlechter", "NICHT_BELEGT": "kein belegter Unterschied",
+                       "ZU_WENIG_TAGE": "zu wenige Tage für ein Urteil"}
+
+
+def _stop_shadow_line(stops: Mapping[str, Any]) -> str:
+    """R3 (07.12.2026): progress only until the frozen verdict exists, then the verdict with band and stress test."""
+    verdicts = stops.get("verdicts") or {}
+    ran = f" Letzter Lauf {_date(stops['checked_at'])}." if stops.get("checked_at") else " Noch kein Lauf."
+    left_out = ran + f" Nicht gewertet: {stops.get('data_gaps', 0)} mit Datenlücke, {stops.get('excluded', 0)} ausgeschlossen, {stops.get('skipped', 0)} unvollständig."
+    if not verdicts:
+        return (f"Schatten Stop-Varianten (15m): {stops['complete']} von {stops['target']} Trades, Urteil bei {stops['target']}. "
+                "Bis dahin keine Zwischenzahlen." + left_out)
+    trades = max(verdicts, key=int)
+    parts = []
+    for name, label in STOP_SHADOW_NAMES.items():
+        got = verdicts[trades][name]
+        parts.append(f"{label} {STOP_SHADOW_RESULTS.get(got['result'], got['result'])} ({_r(got['mean_diff_r'])} je Trade"
+                     + (f", Band {_r(got['band_low'])} bis {_r(got['band_high'])}, doppelte Kosten {_r(got['stress_mean_diff_r'])}, "
+                        f"{got['days']} Tage" if "band_low" in got else "") + ")")
+    return (f"Schatten Stop-Varianten (15m): Urteil nach {trades} Trades: " + "; ".join(parts) + "." + left_out
+            + " Eine Übernahme bleibt Uzis Entscheidung.")
+
+
 def build(journals: Mapping[str, Mapping[str, Any]], learning: Mapping[str, Any], events: Sequence[Mapping[str, Any]],
-          now: datetime, exit_shadow: Mapping[str, Any] | None = None) -> dict[str, Any]:
+          now: datetime, exit_shadow: Mapping[str, Any] | None = None,
+          stop_shadow: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """The week in numbers. ``learning`` is the report of ``self_improve.step`` from the same round."""
     since = now - timedelta(days=7)
     trades = si.closed(journals)
@@ -156,7 +181,8 @@ def build(journals: Mapping[str, Mapping[str, Any]], learning: Mapping[str, Any]
             "trades": len(trades), "week_trades": sum(r["week_closed"] for r in rows),
             "week_net_r": round(sum(r["week_net_r"] for r in rows), 3), "filters": filters,
             "proposal": proposal(events), "changes_tim": False,
-            "exit_shadow": (exit_shadow or {}).get("summary"), "gedaechtnis": _gedaechtnis(trades),
+            "exit_shadow": (exit_shadow or {}).get("summary"), "stop_shadow": (stop_shadow or {}).get("summary"),
+            "gedaechtnis": _gedaechtnis(trades),
             "regeln": _regeln(trades)}
 
 
@@ -199,6 +225,10 @@ def render(report: Mapping[str, Any]) -> str:
         lines.append(f"Schatten-Journal Läufer (MID 1h): {shadow['trades']} von {shadow['target']} Trades mit TP2. "
                      f"Läufer gegen festen TP3 {_r(shadow['LAEUFER']['vs_fest'])}, mit Orderflow-Filter "
                      f"{_r(shadow['OF_LAEUFER']['vs_fest'])}, weiter Stop {_r(shadow['LAEUFER_WEIT']['vs_fest'])}.")
+    stops = report.get("stop_shadow")
+    if stops:
+        lines.append("")
+        lines.append(_stop_shadow_line(stops))
     fehler = report.get("gedaechtnis")
     if fehler and fehler.get("fehler"):
         lines.append("")

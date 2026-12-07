@@ -1179,7 +1179,7 @@
               const right = mediaSize.width;
               const walls = new Set((book.walls || []).map(w => w.side + ':' + w.price));
               const named = important
-                ? new Set(seen.slice().sort((a, b) => b.qty - a.qty).slice(0, 2 * DEPTH.labels).map(r => (r.ask ? 'ask:' : 'bid:') + r.price))
+                ? new Set([true, false].flatMap(ask => seen.filter(r => r.ask === ask).sort((a, b) => b.qty - a.qty).slice(0, DEPTH.labels)).map(r => (r.ask ? 'ask:' : 'bid:') + r.price))  // the strongest per side (Codex P30)
                 : walls;
               ctx.font = '600 10px ui-sans-serif, system-ui, sans-serif';
               ctx.textBaseline = 'middle';
