@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 
 ZIELE = 3
 MIN_GRUPPE = 20  # darunter wird eine Gruppe nicht verglichen
+MIN_TAGE = 5  # Volltreffer an weniger Tagen sind ein Tagesereignis, kein Muster
 ZUEGE = 4000  # Mindestzahl; bei vielen Vergleichen mehr, damit am Bandrand mind. RAND_MIN Züge liegen
 RAND_MIN = 20
 SEED = 707
@@ -166,7 +167,7 @@ def vergleich(trades: Sequence[Mapping[str, Any]], *, seed: int = SEED,
         voll_mit = sum(1 for z in mit if z[2] == "VOLL")
         voll_ohne = sum(1 for z in ohne if z[2] == "VOLL")
         quote_mit, quote_ohne = voll_mit / len(mit), voll_ohne / len(ohne)
-        band = _band(tage, stufe, seed + i)
+        band = _band(tage, stufe, seed + i) if len({z[3] for z in mit}) >= MIN_TAGE else None
         zeilen.append({
             "merkmal": schluessel, "wert": wert, "trades": len(mit), "volltreffer": voll_mit,
             "tage_mit_volltreffer": len({z[3] for z in mit if z[2] == "VOLL"}),

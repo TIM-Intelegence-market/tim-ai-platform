@@ -133,6 +133,17 @@ def _volltreffer(trades: Sequence[Mapping[str, Any]], since: datetime) -> dict[s
         return {"fehler": f"{type(exc).__name__}: {exc}"[:120]}
 
 
+def _zonen(level_watch: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Zonen und Orderflow (07.12.2026): Haltequote je Druck der ersten Minuten. Darf den Bericht nie stoppen."""
+    if not level_watch:
+        return None
+    try:
+        from src.research_lab import zonen_reaktion
+        return zonen_reaktion.auswerten(level_watch.get("visits") or [])
+    except Exception as exc:  # sichtbar machen statt still verschwinden
+        return {"fehler": f"{type(exc).__name__}: {exc}"[:120]}
+
+
 STOP_SHADOW_NAMES = {"STOP_ENG": "engerer Stop", "STOP_WEIT": "weiterer Stop"}
 STOP_SHADOW_RESULTS = {"BESSER": "besser", "SCHLECHTER": "schlechter", "NICHT_BELEGT": "kein belegter Unterschied",
                        "ZU_WENIG_TAGE": "zu wenige Tage für ein Urteil"}
@@ -159,7 +170,7 @@ def _stop_shadow_line(stops: Mapping[str, Any]) -> str:
 
 def build(journals: Mapping[str, Mapping[str, Any]], learning: Mapping[str, Any], events: Sequence[Mapping[str, Any]],
           now: datetime, exit_shadow: Mapping[str, Any] | None = None,
-          stop_shadow: Mapping[str, Any] | None = None) -> dict[str, Any]:
+          stop_shadow: Mapping[str, Any] | None = None, level_watch: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """The week in numbers. ``learning`` is the report of ``self_improve.step`` from the same round."""
     since = now - timedelta(days=7)
     trades = si.closed(journals)
@@ -193,7 +204,8 @@ def build(journals: Mapping[str, Mapping[str, Any]], learning: Mapping[str, Any]
             "exit_shadow": (exit_shadow or {}).get("summary"), "stop_shadow": (stop_shadow or {}).get("summary"),
             "gedaechtnis": _gedaechtnis(trades),
             "regeln": _regeln(trades),
-            "volltreffer": _volltreffer(trades, since)}
+            "volltreffer": _volltreffer(trades, since),
+            "zonen": _zonen(level_watch)}
 
 
 def render(report: Mapping[str, Any]) -> str:
@@ -276,6 +288,19 @@ def render(report: Mapping[str, Any]) -> str:
             block = volltreffer.render(voll)
         except Exception as exc:  # der Bericht darf an diesem Block nie scheitern
             block = [f"Volltreffer-Akte: nicht gelaufen ({type(exc).__name__})."]
+        if block:
+            lines.append("")
+            lines.extend(block)
+    zonen = report.get("zonen")
+    if zonen and zonen.get("fehler"):
+        lines.append("")
+        lines.append(f"Zonen und Orderflow: nicht gelaufen ({zonen['fehler']}).")
+    elif zonen:
+        try:
+            from src.research_lab import zonen_reaktion
+            block = zonen_reaktion.render(zonen)
+        except Exception as exc:  # der Bericht darf an diesem Block nie scheitern
+            block = [f"Zonen und Orderflow: nicht gelaufen ({type(exc).__name__})."]
         if block:
             lines.append("")
             lines.extend(block)
