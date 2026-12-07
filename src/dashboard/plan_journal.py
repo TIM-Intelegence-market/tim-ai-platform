@@ -1074,6 +1074,15 @@ def with_vol_4h(plans: Sequence[Mapping[str, Any]], candles_4h: Sequence[Mapping
     return out
 
 
+def with_entry_context(plans: Sequence[Mapping[str, Any]], series: Mapping[str, Sequence[Mapping[str, Any]]], at: datetime,
+                       gamma: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Volltreffer-Akte (07.12.2026): where the entry sits against the day levels and option walls, fixed on the plan.
+
+    Only adds the field ``einstieg_kontext`` (src.dashboard.einstieg_kontext); nothing is decided by it."""
+    from src.dashboard.einstieg_kontext import mit_kontext
+    return mit_kontext(plans, series, at, gamma)
+
+
 def with_evidence(plans: Sequence[Mapping[str, Any]], timeframe: str = PLAN_TIMEFRAME, register_path: Path | str = DEFAULT_REGISTER_PATH) -> list[dict[str, Any]]:
     """Plans with their evidence fields from the hypothesis register (fail closed).
 
@@ -1314,6 +1323,7 @@ def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], now: d
             if market_type:
                 plans = [{**plan, "market_type": market_type} for plan in plans]
             plans = with_vol_4h(plans, series.get("4h") or [], latest)
+            plans = with_entry_context(plans, series, latest, gamma)
             record_plans(journal, with_evidence(plans, timeframe, register_path), latest, timeframe)
             judge_trades(journal, model, closed_30m)
             journal["last_plan_candle"] = _iso(latest)

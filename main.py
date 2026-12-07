@@ -849,11 +849,11 @@ class TIMApplication:
             def positioning_fn(at):
                 return positioning_at(settings.symbol, at)
 
-            for name, step, path in (("plan journal", partial(update_plan_journal, moves_path=moves_path, trades_fn=trades_fn, positioning_fn=positioning_fn), self.dashboard_state.plan_journal_path),
+            for name, step, path in (("plan journal", partial(update_plan_journal, moves_path=moves_path, trades_fn=trades_fn, positioning_fn=positioning_fn, gamma=gamma), self.dashboard_state.plan_journal_path),
                                      ("plan journal struct", partial(update_plan_journal, moves_path=moves_path, rule=RULE_STRUCT), self.dashboard_state.plan_journal_struct_path),
                                      ("plan journal vp", partial(update_plan_journal, moves_path=moves_path, rule=RULE_VP, footprint=footprint, gamma=gamma), self.dashboard_state.plan_journal_vp_path),
-                                     ("plan journal short", partial(update_plan_journal, moves_path=moves_path, timeframe=HORIZONS["SHORT"], trades_fn=trades_fn, positioning_fn=positioning_fn), self.dashboard_state.plan_journal_short_path),
-                                     ("plan journal mid", partial(update_plan_journal, moves_path=moves_path, timeframe=HORIZONS["MID"], trades_fn=trades_fn, positioning_fn=positioning_fn), self.dashboard_state.plan_journal_mid_path),
+                                     ("plan journal short", partial(update_plan_journal, moves_path=moves_path, timeframe=HORIZONS["SHORT"], trades_fn=trades_fn, positioning_fn=positioning_fn, gamma=gamma), self.dashboard_state.plan_journal_short_path),
+                                     ("plan journal mid", partial(update_plan_journal, moves_path=moves_path, timeframe=HORIZONS["MID"], trades_fn=trades_fn, positioning_fn=positioning_fn, gamma=gamma), self.dashboard_state.plan_journal_mid_path),
                                      ("plan journal long", partial(update_plan_journal, moves_path=moves_path, timeframe=HORIZONS["LONG"]), self.dashboard_state.plan_journal_long_path),
                                      ("trader journal", update_trader_journal, self.dashboard_state.trader_journal_path)):
                 try:
