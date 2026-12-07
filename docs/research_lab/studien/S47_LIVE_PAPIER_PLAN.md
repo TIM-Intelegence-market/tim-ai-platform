@@ -33,7 +33,7 @@ Dieser Plan wurde eingefroren, bevor ein Live-Signal vorlag.
   - Profit-Faktor ≥ 1,3.
 - **Abbruch nach 75 Trades:** Netto < −0,2 R und obere 95-%-Grenze < 0 bedeutet Setup verworfen. Gemeldet wird das im
   Wochenbericht.
-- **Notbremse:** Liegt der Sammler mehr als 10 Minuten zurück, gibt es keine neuen Signale. Id-Lücken stehen im
+- **Notbremse:** Liegt der Sammler mehr als 10 Minuten zurück, gibt es keine neuen Signale. Was in der Pause passiert ist, wird auch später nicht nachträglich bewertet. Id-Lücken stehen im
   Sammlerstand.
 
 ## Grenzen

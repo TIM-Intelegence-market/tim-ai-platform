@@ -78,7 +78,11 @@ class LiveFootprint:
             for key in st.get("open_days") or []:
                 f = self.root / "fp" / SYMBOL / f"{key}.json.gz"
                 if f.exists():
-                    self.days[key] = self._from_file(json.loads(gzip.decompress(f.read_bytes())))
+                    fp = json.loads(gzip.decompress(f.read_bytes()))
+                    self.days[key] = self._from_file(fp)
+                    # a crash between day file and state: the file already holds trades past the state's id
+                    if fp.get("next_id") and (self.next_id is None or fp["next_id"] > self.next_id):
+                        self.next_id = int(fp["next_id"])
 
     @staticmethod
     def _from_file(fp: dict[str, Any]) -> dict[str, Any]:
@@ -145,6 +149,7 @@ class LiveFootprint:
                 r = d["b30"][k]
                 rows30.append(r[:7] + [{str(i): [round(v[0], 6), round(v[1], 6)] for i, v in sorted(r[7].items())}])
             body = {"version": VERSION, "day": key, "symbol": SYMBOL, "w": d["w"], "trades": d["n"], "outside_day": 0,
+                    "next_id": self.next_id,
                     "m1": [d["m1"][k] for k in sorted(d["m1"])], "b30": rows30}
             tmp = out / f"{key}.json.gz.tmp"
             tmp.write_bytes(gzip.compress(json.dumps(body).encode()))
@@ -156,7 +161,9 @@ class LiveFootprint:
                 del self.days[key]
         st = {"next_id": self.next_id, "last_ms": self.last_ms, "gaps": self.gaps[-200:], "open_days": keep,
               "updated_ms": int(self.clock() * 1000)}
-        (self.root / "state.json").write_text(json.dumps(st))
+        tmp = self.root / "state.json.tmp"
+        tmp.write_text(json.dumps(st))
+        tmp.replace(self.root / "state.json")
 
 
 def _final(t: dict[str, Any], data_end_ms: int) -> bool:
@@ -187,6 +194,8 @@ def step(root: Path | str, now_ms: int, log: Path | str | None = None) -> dict[s
     today = datetime.fromtimestamp(now_ms / 1000, tz=timezone.utc).date()
     first = max(today - timedelta(days=WARMUP_DAYS + 1), s47.LIVE_FIRST)
     m = s47.Market(root, first, today, pause="zurueck", reader=read_live_day)
+    for i in range(max(0, m.minute(data_end)), m.n):
+        m.mvalid[i] = 0   # the running minute and later: not closed, never used for a fill or an exit
     open_ = [r for r in records if r["kind"] == "signal" and not any(
         x["kind"] == "ergebnis" and x["signal_hash"] == r["hash"] for x in records)]
     settled = 0
@@ -213,14 +222,22 @@ def step(root: Path | str, now_ms: int, log: Path | str | None = None) -> dict[s
     if not last_done:
         last_done = data_end   # first start: no signals from the warm-up days
     signals = 0
-    if lag <= MAX_LAG_MS:
+    seen: set[tuple[str, int]] = {(r["setup"], r["sig"]["end"]) for r in records if r["kind"] == "signal"}
+    if lag > MAX_LAG_MS:
+        last_done = data_end   # kill switch: what happened during the pause is never judged afterwards
+    else:
+        # C needs the 30m stack bar that closes up to 1 h after the divergence bar: look back that far again
+        look_back = s47.C_WAIT_MS + M30_MS
         for k, b in enumerate(m.bars):
-            if b["end"] <= last_done or b["end"] > data_end:
+            if b["end"] <= last_done - look_back or b["end"] > data_end:
                 continue
             for setup in SETUPS:
-                sig = s47.detect(m, setup, k)
-                if sig is None or sig["end"] > data_end:
+                if setup != "C" and b["end"] <= last_done:
                     continue
+                sig = s47.detect(m, setup, k)
+                if sig is None or sig["end"] > data_end or sig["end"] <= last_done or (setup, sig["end"]) in seen:
+                    continue
+                seen.add((setup, sig["end"]))
                 for variant in VARIANTS:
                     if busy_until.get((setup, variant), 0) > sig["end"]:
                         continue
@@ -228,7 +245,7 @@ def step(root: Path | str, now_ms: int, log: Path | str | None = None) -> dict[s
                                      "sig": sig, "bar_end_ms": b["end"], "at_ms": now_ms}, records)
                     busy_until[(setup, variant)] = s47.FOREVER
                     signals += 1
-            last_done = b["end"]
+        last_done = max(last_done, data_end // s47.M5_MS * s47.M5_MS)
     st.update(last_done_end=last_done, last_step_ms=now_ms, lag_ms=lag, paused=lag > MAX_LAG_MS)
     st_path.write_text(json.dumps(st))
     return {"settled": settled, "signals": signals, "lag_s": lag // 1000, "paused": lag > MAX_LAG_MS}
@@ -257,6 +274,7 @@ def report(log: Path | str) -> dict[str, Any]:
 
 
 def run(root: Path | str, fetch: Fetch, stop_file: Path | str) -> None:  # pragma: no cover - long-running loop
+    from src.dashboard.perp_flow import RateLimited
     rec = LiveFootprint(root, fetch)
     last_save = last_step = 0.0
     while not Path(stop_file).exists():
@@ -269,7 +287,10 @@ def run(root: Path | str, fetch: Fetch, stop_file: Path | str) -> None:  # pragm
             if n < 1000 and now - last_step >= 300:
                 print(json.dumps({"t": datetime.now(timezone.utc).isoformat(), **step(root, int(now * 1000))}), flush=True)
                 last_step = now
-            time.sleep(0.3 if n >= 1000 else 5)
+            time.sleep(1.0 if n >= 1000 else 5)   # <= 60 calls/min (weight 20 each), shares the IP with PerpFlow
+        except RateLimited as exc:
+            print(datetime.now(timezone.utc).isoformat(), "RateLimited", exc, flush=True)
+            time.sleep(180)
         except Exception as exc:  # noqa: BLE001 - keep running; the log shows it, the lag guard stops new signals
             print(datetime.now(timezone.utc).isoformat(), type(exc).__name__, str(exc)[:300], flush=True)
             time.sleep(30)

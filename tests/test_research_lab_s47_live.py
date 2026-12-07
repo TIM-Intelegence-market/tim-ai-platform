@@ -99,3 +99,18 @@ def test_step_logs_signal_then_result(tmp_path, monkeypatch):
     assert len({r["signal_hash"] for r in done}) == len(done)
     rep = s47_live.report(tmp_path / "journal.jsonl")
     assert "A/HAUPT" in rep
+
+
+def test_restart_after_crash_between_day_file_and_state(tmp_path):
+    rec = s47_live.LiveFootprint(tmp_path, fetch=lambda *_: [])
+    t0 = _day_ms(date(2026, 12, 7))
+    for i in range(1, 11):
+        rec.add(i, t0 + i * 1000, 100.0, 1.0, False)
+    rec.save()
+    st = json.loads((tmp_path / "state.json").read_text())
+    st["next_id"] = 4                       # state older than the day file (crash in between)
+    (tmp_path / "state.json").write_text(json.dumps(st))
+    again = s47_live.LiveFootprint(tmp_path, fetch=lambda *_: [])
+    assert again.next_id == 11
+    again.add(5, t0 + 5000, 100.0, 1.0, False)   # an old id is not counted twice
+    assert again.days["2026-12-07"]["n"] == 10
