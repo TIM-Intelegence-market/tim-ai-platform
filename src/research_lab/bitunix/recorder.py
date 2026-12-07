@@ -222,15 +222,18 @@ async def record(
     root.mkdir(parents=True, exist_ok=True)
     status = Status(root)
     writer = DayWriter(root, symbols, run_id=int(clock() * 1000))
-    counts = {c: 0 for c in channels} | {"rejected": 0, "gaps": 0, "reconnects": 0}
+    counts = {c: 0 for c in channels} | {"rejected": 0, "gaps": 0, "gaps_by_symbol": {s: 0 for s in symbols}, "reconnects": 0}
     started = clock()
     backoff = 1.0
     last_ok_ms = status.load_last_recv_ms()  # restart gap from the previous run
 
     def heartbeat(state: str) -> None:
         free = disk_free(root)
+        counts_out = dict(counts)
+        if counts["gaps"] == 0:
+            counts_out.pop("gaps_by_symbol", None)
         status.write({"state": state, "pid": os.getpid(), "symbols": symbols, "channels": list(channels), "updated_ms": int(clock() * 1000),
-                      "last_recv_ms": last_ok_ms, "free_bytes": free, "counts": counts})
+                      "last_recv_ms": last_ok_ms, "free_bytes": free, "counts": counts_out})
         if free < min_free_bytes:
             raise StorageError(f"free space {free} below {min_free_bytes}")
 
@@ -242,9 +245,10 @@ async def record(
                     await ws.send(json.dumps(subscribe_message(symbols, channels)))
                     now_ms = int(clock() * 1000)
                     if last_ok_ms is not None:
+                        counts["gaps"] += 1
                         for s in symbols:
                             writer.write(s, {"kind": "gap", "from_ms": last_ok_ms, "to_ms": now_ms}, now_ms)
-                        counts["gaps"] += 1
+                            counts["gaps_by_symbol"][s] += 1
                     backoff = 1.0
                     next_ping = clock() + PING_SECONDS
                     while stop_after is None or clock() - started < stop_after:
@@ -278,8 +282,11 @@ async def record(
         heartbeat("stopped")
     except StorageError as exc:
         try:
+            counts_out = dict(counts)
+            if counts["gaps"] == 0:
+                counts_out.pop("gaps_by_symbol", None)
             status.write({"state": "failed", "error": str(exc), "updated_ms": int(clock() * 1000),
-                          "last_recv_ms": last_ok_ms, "counts": counts})
+                          "last_recv_ms": last_ok_ms, "counts": counts_out})
         except StorageError:
             pass
         raise
@@ -288,4 +295,7 @@ async def record(
             writer.close()
         except StorageError:
             pass
+    if counts["gaps"] == 0:
+        counts = dict(counts)
+        counts.pop("gaps_by_symbol", None)
     return counts
