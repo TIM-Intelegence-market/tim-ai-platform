@@ -35,12 +35,16 @@ def test_mindest_stop():
     assert t["risiko"] == round(47950.0 * zu.MIN_STOP, 2)
 
 
-def kerze(minuten, hoch, tief):
-    return {"open_time": T0 + timedelta(minutes=minuten), "high": hoch, "low": tief}
+def kerze(minuten, hoch, tief, schluss=None):
+    return {"open_time": T0 + timedelta(minutes=minuten), "high": hoch, "low": tief,
+            "close": schluss if schluss is not None else (hoch + tief) / 2}
+
+
+EINSTIEG = [kerze(-1, 47955.0, 47945.0, 47950.0)]  # letzte geschlossene Minute vor dem Schritt
 
 
 def offen(b=None):
-    return zu.schritt(zu.laden("/nicht/da"), [b or besuch()], 47950.0, None, T0)
+    return zu.schritt(zu.laden("/nicht/da"), [b or besuch()], 47950.0, EINSTIEG, T0)
 
 
 def test_ziele_einstand_und_kosten():
@@ -69,7 +73,8 @@ def test_zeitablauf_nach_ziel_1():
     stand = offen()
     t = stand["trades"][0]
     zu.schritt(stand, [], t["ziele"][0], [kerze(1, 47950.0, t["ziele"][0])], T0 + timedelta(minutes=3))
-    zu.schritt(stand, [], t["ziele"][0] - 1, None, T0 + timedelta(hours=24))
+    spaet = kerze(24 * 60, t["ziele"][0], t["ziele"][0] - 2, t["ziele"][0] - 1)
+    zu.schritt(stand, [], 0.0, [spaet], T0 + timedelta(hours=24, minutes=1))
     assert t["grund"] == "ZEIT" and t["brutto_r"] > 1.5
 
 
@@ -102,7 +107,7 @@ def test_luecke_zwischen_schritten_wird_nachgeholt():
 
 
 def test_docht_im_besuch_setzt_den_stop():
-    lst = zu._kerzen([{"open_time": "2026-12-07T14:40:00Z", "high": 48300.0, "low": 47990.0}])
+    lst = zu._kerzen([{"open_time": "2026-12-07T14:40:00Z", "high": 48300.0, "low": 47990.0, "close": 48000.0}])
     t = zu.eroeffnen(zu.mit_dochten(besuch(), lst))
     assert t["stop"] == round(48300.0 * 1.001, 2)
 
@@ -110,7 +115,7 @@ def test_docht_im_besuch_setzt_den_stop():
 def test_stop_vor_ziel_und_nur_ein_trade_je_richtung():
     stand = offen()
     zweiter = {**besuch(), "closed_at": "2026-12-07T15:01:00Z"}
-    zu.schritt(stand, [zweiter], 47950.0, None, T0 + timedelta(minutes=1))
+    zu.schritt(stand, [zweiter], 47950.0, [kerze(0, 47955.0, 47945.0, 47950.0)], T0 + timedelta(minutes=1))
     assert stand["trades"][1]["status"] == "UEBERSPRUNGEN"
     t = stand["trades"][0]
     zu.schritt(stand, [], 47950.0, [kerze(1, t["stop"] + 1, t["ziele"][0] - 1)], T0 + timedelta(minutes=2))
@@ -119,7 +124,7 @@ def test_stop_vor_ziel_und_nur_ein_trade_je_richtung():
 
 def test_derselbe_besuch_zaehlt_nur_einmal():
     stand = offen()
-    zu.schritt(stand, [besuch()], 47950.0, None, T0 + timedelta(minutes=1))
+    zu.schritt(stand, [besuch()], 47950.0, EINSTIEG, T0 + timedelta(minutes=1))
     assert stand["urteile"] == {"gescheitert": 1} and len(stand["trades"]) == 1
 
 
@@ -130,8 +135,30 @@ def test_ohne_orderflow_kein_trade():
 
 def test_zeitablauf():
     stand = offen()
+    zu.schritt(stand, [], 47900.0, [kerze(24 * 60, 47960.0, 47890.0, 47900.0)], T0 + timedelta(hours=24, minutes=1))
+    assert stand["trades"][0]["grund"] == "ZEIT" and stand["trades"][0]["ausstieg"] == 47900.0
+
+
+def test_ohne_kerzen_schliesst_erst_nach_der_frist():
+    stand = offen()
     zu.schritt(stand, [], 47900.0, None, T0 + timedelta(hours=24))
+    assert stand["trades"][0]["status"] == "OFFEN"
+    zu.schritt(stand, [], 47900.0, None, T0 + timedelta(hours=25))
     assert stand["trades"][0]["grund"] == "ZEIT"
+
+
+def test_einstieg_zum_frischen_minutenkurs_nicht_zum_alten_30m_schluss():
+    # 30m-Kerze schloss bei 47 950, bis zum Schritt lief der Kurs auf 47 990: gebucht wird 47 990
+    kerzen = [kerze(-2, 47960.0, 47940.0, 47950.0), kerze(-1, 47995.0, 47950.0, 47990.0)]
+    stand = zu.schritt(zu.laden("/nicht/da"), [besuch()], 47950.0, kerzen, T0)
+    t = stand["trades"][0]
+    assert t["einstieg"] == 47990.0 and t["eroeffnet"] == "2026-12-07T15:00:00Z" and t["signal_kurs"] == 47950.0
+
+
+def test_ohne_frischen_minutenkurs_kein_trade():
+    alt = [kerze(-10, 47955.0, 47945.0, 47950.0)]
+    stand = zu.schritt(zu.laden("/nicht/da"), [besuch()], 47950.0, alt, T0)
+    assert stand["trades"][0]["status"] == "UEBERSPRUNGEN" and zu.bilanz(stand)["offen"] == 0
 
 
 def test_kaputte_datei_wird_gesichert(tmp_path):
@@ -160,7 +187,7 @@ def _update(tmp_path, monkeypatch, as_of, visits, fail=False):
     monkeypatch.setattr(lo, "track", lambda before, view, trades=None: {"visits": visits, "open": []})
     if fail:
         monkeypatch.setattr(zu, "schritt", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("kaputt")))
-    lo.update(watch, {"1m": [{"open_time": "2026-12-07T15:00:00Z", "high": 47960.0, "low": 47940.0}]})
+    lo.update(watch, {"1m": [{"open_time": "2026-12-07T14:58:00Z", "high": 47960.0, "low": 47940.0, "close": 47950.0}]})
     return zu.laden(tmp_path / "tim_zonen_urteil.json")
 
 

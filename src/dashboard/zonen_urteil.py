@@ -18,7 +18,10 @@ Regel ``zonen-urteil/1`` (vorab festgelegt, nicht nachstellen):
 - Urteil über die Regel erst nach 30 geschlossenen Trades; nichts wird vorher verändert.
 - Ohne Orderflow-Daten am Besuch heißt das Urteil ``ohne_daten`` (kein Trade). Gezählt werden nur Besuche, die nach dem
   Start der Datei endeten; jeder Besuch genau einmal (Kennung in ``verarbeitet``), auch wenn ein Schritt ausfiel.
-- Hoch/Tief für Stop und Ziele kommen aus geschlossenen 1-Minuten-Kerzen, die nach dem Einstieg begannen (kein Blick
+- Einstieg (1.1, Hinweis Zeitprüfung 07.12.): Schlusskurs der letzten geschlossenen 1-Minuten-Kerze beim Schritt, der den
+  Besuch beendet (höchstens 3 Minuten alt), Einstiegszeit = Schluss dieser Kerze. Nicht der Schluss der 30m-Kerze, der
+  bis zu 30 Minuten alt sein kann. Ohne frische 1-Minuten-Kerze kein Trade (``UEBERSPRUNGEN``).
+- Hoch/Tief für Stop und Ziele kommen nur aus geschlossenen 1-Minuten-Kerzen, die nach dem Einstieg begannen (kein Blick
   zurück vor den Einstieg); der weiteste Punkt des Besuchs nimmt die Dochte der Kerzen während des Besuchs mit.
 """
 from __future__ import annotations
@@ -31,7 +34,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-RULESET = "zonen-urteil/1"
+RULESET = "zonen-urteil/1.1"
 SCHEMA = "tim_zonen_urteil/1"
 DEFAULT_PATH = Path("data/journal/tim_zonen_urteil.json")
 UEBERGEWICHT = 2.0
@@ -44,6 +47,7 @@ URTEIL_AB = 30
 MAX_TRADES = 1000
 MAX_VERARBEITET = 5000
 MINUTE = timedelta(minutes=1)
+MAX_KURS_ALTER = timedelta(minutes=3)
 HTF = ("1D", "1W", "1M", "Daily", "Weekly", "Monthly", "Vortag", "Woche", "Monat")
 
 
@@ -76,15 +80,23 @@ def kennung(besuch: Mapping[str, Any]) -> str:
     return f"{besuch.get('opened_at')}|{besuch.get('closed_at')}|{besuch.get('low')}|{besuch.get('high')}"
 
 
-def _kerzen(kerzen: Sequence[Mapping[str, Any]] | None) -> list[tuple[datetime, float, float]]:
-    """(Beginn, Hoch, Tief) je 1-Minuten-Kerze; Kaputtes wird übersprungen."""
+def _kerzen(kerzen: Sequence[Mapping[str, Any]] | None) -> list[tuple[datetime, float, float, float]]:
+    """(Beginn, Hoch, Tief, Schluss) je 1-Minuten-Kerze, nach Zeit sortiert; Kaputtes wird übersprungen."""
     out = []
     for k in kerzen or []:
         try:
-            out.append((_zeit(k["open_time"]), float(k["high"]), float(k["low"])))
+            out.append((_zeit(k["open_time"]), float(k["high"]), float(k["low"]), float(k["close"])))
         except (KeyError, TypeError, ValueError):
             continue
-    return out
+    return sorted(out, key=lambda k: k[0])
+
+
+def letzter_kurs(kerzen: Sequence[tuple[datetime, float, float, float]], at: datetime) -> tuple[datetime, float] | None:
+    """(Schlusszeit, Schluss) der letzten geschlossenen 1-Minuten-Kerze bis ``at``, wenn sie frisch genug ist."""
+    fertig = [(b + MINUTE, c) for b, _, _, c in kerzen if b + MINUTE <= at]
+    if not fertig or at - fertig[-1][0] > MAX_KURS_ALTER:
+        return None
+    return fertig[-1]
 
 
 def mit_dochten(besuch: Mapping[str, Any], kerzen: Sequence[tuple[datetime, float, float]]) -> dict[str, Any]:
@@ -94,7 +106,7 @@ def mit_dochten(besuch: Mapping[str, Any], kerzen: Sequence[tuple[datetime, floa
         auf, zu = _zeit(besuch["opened_at"]), _zeit(besuch["closed_at"])
     except (KeyError, TypeError, ValueError):
         return out
-    drin = [(h, t) for beginn, h, t in kerzen if beginn + MINUTE > auf and beginn < zu]
+    drin = [(h, t) for beginn, h, t, _ in kerzen if beginn + MINUTE > auf and beginn < zu]
     if drin:
         if "hoch" in out:
             out["hoch"] = max([float(out["hoch"])] + [h for h, _ in drin])
@@ -223,12 +235,14 @@ def schritt(stand: dict[str, Any], geschlossen: Sequence[Mapping[str, Any]], pre
         if trade["status"] != "OFFEN":
             continue
         ab = _zeit(trade.get("geprueft_bis") or trade["eroeffnet"])
-        fenster = [(b, h, t) for b, h, t in liste if b >= ab and b + MINUTE <= at]  # nur geschlossene, nach dem Einstieg
-        hoch = max([preis] + [h for _, h, _ in fenster])
-        tief = min([preis] + [t for _, _, t in fenster])
-        folgen(trade, hoch, tief, preis, at)
+        fenster = [k for k in liste if k[0] >= ab and k[0] + MINUTE <= at]  # nur geschlossene, nach dem Einstieg
         if fenster:
-            trade["geprueft_bis"] = _iso(max(b for b, _, _ in fenster) + MINUTE)
+            for beginn, hoch, tief, schluss in fenster:  # Minute für Minute, damit Ziel 1 vor einem späteren Stop zählt
+                folgen(trade, hoch, tief, schluss, beginn + MINUTE)
+            trade["geprueft_bis"] = _iso(fenster[-1][0] + MINUTE)
+        elif at - _zeit(trade["eroeffnet"]) >= timedelta(hours=MAX_STUNDEN + 1):
+            # keine 1-Minuten-Kerzen mehr: nach der Frist zum letzten bekannten Kurs schließen
+            folgen(trade, preis, preis, preis, at)
     fertig = list(stand.get("verarbeitet") or [])
     for besuch in geschlossen:
         schluessel = kennung(besuch)
@@ -238,9 +252,20 @@ def schritt(stand: dict[str, Any], geschlossen: Sequence[Mapping[str, Any]], pre
         wort = urteil(besuch)
         if wort:
             stand["urteile"][wort] = stand["urteile"].get(wort, 0) + 1
-        neu = eroeffnen(mit_dochten(besuch, liste))
+        if wort != "gescheitert":
+            continue
+        kurs = letzter_kurs(liste, at)
+        if kurs is None:
+            neu = eroeffnen(mit_dochten(besuch, liste))
+            if neu:
+                neu.update(status="UEBERSPRUNGEN", grund="kein frischer 1-Minuten-Kurs zum Einstieg")
+                stand["trades"].append(neu)
+            continue
+        neu = eroeffnen({**mit_dochten(besuch, liste), "exit_price": kurs[1]})
         if not neu:
             continue
+        neu.update(eroeffnet=_iso(kurs[0]), geprueft_bis=_iso(kurs[0]), signal_zeit=besuch.get("closed_at"),
+                   signal_kurs=besuch.get("exit_price"))
         if any(t["status"] == "OFFEN" and t["richtung"] == neu["richtung"] for t in stand["trades"]):
             neu.update(status="UEBERSPRUNGEN", grund="schon ein offener Trade in dieser Richtung")
         stand["trades"].append(neu)
