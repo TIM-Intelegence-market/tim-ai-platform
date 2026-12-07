@@ -148,3 +148,9 @@ def test_only_transient_database_errors_count_as_transient_quarantine() -> None:
     from src.data_ingestion.durable import recovery_replays
     assert recovery_replays("TimeoutError: ") == 0
     assert recovery_replays("recovery_error=TimeoutError: ; previous_error=recovery_error=TimeoutError: ; previous_error=x") == 2
+
+
+def test_active_statuses_match_the_indexed_capacity_count() -> None:
+    """_active_depth hard-codes the claim-index statuses plus QUARANTINED; keep both in step."""
+    from src.data_ingestion.durable import ACTIVE_OUTBOX_STATUSES
+    assert set(ACTIVE_OUTBOX_STATUSES) == {"PENDING", "RETRY", "PROCESSING", "QUARANTINED"}
