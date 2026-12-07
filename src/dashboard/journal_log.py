@@ -88,6 +88,7 @@ def read(path: Path) -> LogState:
         else:
             previous = known[3]
     offset = trusted
+    first_line = raw[:trusted].count(b"\n")  # line numbers in errors stay file line numbers
     dropped = None
     lines = raw[trusted:].split(b"\n")
     for index, line in enumerate(lines):
@@ -100,9 +101,9 @@ def read(path: Path) -> LogState:
             if index == len(lines) - 1 or (index == len(lines) - 2 and lines[-1] == b""):
                 dropped = line[:120].decode("utf-8", "replace")
                 break
-            raise LogError(f"line {index + 1} after byte {trusted} is not JSON; the log was edited")
+            raise LogError(f"line {first_line + index + 1} is not JSON; the log was edited")
         if not isinstance(event, dict) or "hash" not in event:
-            raise LogError(f"line {index + 1} after byte {trusted} is not an event")
+            raise LogError(f"line {first_line + index + 1} is not an event")
         body = {k: v for k, v in event.items() if k != "hash"}
         if body.get("previous") != previous or body.get("seq") != len(events) or event["hash"] != _digest(previous, body):
             raise LogError(f"hash chain broken at seq {body.get('seq')}; the log was edited or reordered")

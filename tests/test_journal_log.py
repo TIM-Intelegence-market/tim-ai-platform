@@ -120,3 +120,19 @@ def test_a_crash_tail_is_not_cached_as_verified(tmp_path: Path) -> None:
     assert state.dropped_tail is not None and len(state.events) == 1
     jl.append(path, _events("b"), state)  # overwrites the tail
     assert [e["event_id"] for e in jl.read(path).events] == ["a", "b"]
+
+
+def test_a_crash_tail_after_a_known_prefix_is_dropped_and_errors_name_the_file_line(tmp_path: Path) -> None:
+    path = tmp_path / "log.jsonl"
+    jl.append(path, _events("a", "b"))
+    known = jl.read(path)
+    with path.open("ab") as handle:
+        handle.write(b'{"event_id": "half')
+    state = jl.read(path)
+    assert state.dropped_tail is not None and state.valid_bytes == known.total_bytes and len(state.events) == 2
+    jl.append(path, _events("c"), state)
+    assert [e["event_id"] for e in jl.read(path).events] == ["a", "b", "c"]
+    with path.open("ab") as handle:
+        handle.write(b"not json\n" + path.read_bytes().splitlines()[0] + b"\n")
+    with pytest.raises(jl.LogError, match="line 4 "):
+        jl.read(path)
