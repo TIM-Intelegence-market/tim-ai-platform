@@ -132,7 +132,8 @@ STOP_SHADOW_RESULTS = {"BESSER": "besser", "SCHLECHTER": "schlechter", "NICHT_BE
 def _stop_shadow_line(stops: Mapping[str, Any]) -> str:
     """R3 (07.12.2026): progress only until the frozen verdict exists, then the verdict with band and stress test."""
     verdicts = stops.get("verdicts") or {}
-    left_out = f" Nicht gewertet: {stops.get('data_gaps', 0)} mit Datenlücke, {stops.get('excluded', 0)} ausgeschlossen, {stops.get('skipped', 0)} unvollständig."
+    ran = f" Letzter Lauf {_date(stops['checked_at'])}." if stops.get("checked_at") else " Noch kein Lauf."
+    left_out = ran + f" Nicht gewertet: {stops.get('data_gaps', 0)} mit Datenlücke, {stops.get('excluded', 0)} ausgeschlossen, {stops.get('skipped', 0)} unvollständig."
     if not verdicts:
         return (f"Schatten Stop-Varianten (15m): {stops['complete']} von {stops['target']} Trades, Urteil bei {stops['target']}. "
                 "Bis dahin keine Zwischenzahlen." + left_out)

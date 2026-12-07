@@ -47,6 +47,7 @@ BAND = 0.9875  # two-sided; Bonferroni for 2 variants x 2 looks at 5 %
 DRAWS = 10_000
 SEED = 20261207
 MIN_DAYS = 10  # fewer UTC days of fills in the sample: no verdict from a bootstrap over days
+BAR = timedelta(minutes=15)
 MAX_TRADES = 160  # journal trades followed at most: the state file and the work per run stay bounded
 _RUNNING = threading.Lock()  # one run at a time: a slow run is skipped by the next one, never doubled
 NEEDED = ("id", "direction", "entry", "stop", "targets", "filled_at")
@@ -207,7 +208,12 @@ def summary(state: Mapping[str, Any]) -> dict[str, Any]:
             "ended": str(LOOKS[-1]) in (state.get("verdicts") or {}) or len(groups) >= MAX_TRADES,
             # Replay check: BASIS against the journal's own booking of the same trades.
             "basis_minus_journal_r": round(sum(float(line["net_r"]) - float(journal[line["base_id"]]["net_r"]) for line in checked), 3),
-            "basis_checked": len(checked), "verdicts": state.get("verdicts") or {}}
+            "basis_checked": len(checked), "verdicts": state.get("verdicts") or {}, "checked_at": state.get("checked_at")}
+
+
+def _bar_open(moment: datetime) -> datetime:
+    """Open time of the 15m bar that ``moment`` lies in."""
+    return moment.replace(minute=moment.minute // 15 * 15, second=0, microsecond=0)
 
 
 def _mark_gaps(state: dict[str, Any], cursors: Mapping[str, str], minutes: Sequence[Mapping[str, Any]]) -> None:
@@ -295,13 +301,27 @@ def _update(path: Path, journal_path: Path, series: Mapping[str, Sequence[Mappin
     # Close by close: follow the minutes up to a 15m close, then judge at that close (safety net, break-even,
     # swing trail; no chart model). After an outage every missed close is judged in order, none is skipped.
     last = _time(state.get("last_close") or state["started_at"])
+    expected = _bar_open(last + timedelta(seconds=1))  # open of the next 15m bar that has to be judged
+    missing: list[datetime] = []
     for index, close in enumerate(closes):
         if close["close_time"] <= last or close["close_time"] > now:
             continue
+        while expected < close["open_time"]:
+            missing.append(expected + BAR)  # a 15m close that never came: no judgement happened there
+            expected += BAR
         evaluate(state, [m for m in minutes if m["close_time"] <= close["close_time"]], closes, now)
         judge_trades(state, {}, closes[:index + 1])
         state["last_close"] = _iso(close["close_time"])
-    evaluate(state, minutes, closes, now)
+        expected = close["open_time"] + BAR
+    # Never past a 15m close that is not there yet: the minutes of the running bar only, the rest waits.
+    evaluate(state, [m for m in minutes if m["open_time"] < expected + BAR], closes, now)
+    for line in state["entries"]:
+        if line["id"] not in cursors or line.get("data_gap"):
+            continue
+        end = _time(line["closed_at"]) if line.get("status") == "CLOSED" else None
+        skipped = [moment for moment in missing if moment >= _time(cursors[line["id"]]) and (end is None or moment <= end)]
+        if skipped:
+            line["data_gap"] = f"15m-Schluss {_iso(skipped[0])} fehlt"
     _mark_gaps(state, cursors, minutes)
     for trades in LOOKS:  # written once, never recomputed
         if str(trades) not in state["verdicts"]:

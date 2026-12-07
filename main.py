@@ -878,8 +878,10 @@ class TIMApplication:
 
                 # Time budget: the loop never waits longer. A run that is still going finishes in its thread and
                 # the next call is skipped meanwhile (stop_shadow.update returns busy), so runs never overlap.
-                await asyncio.wait_for(asyncio.to_thread(update_stop_shadow, stop_shadow_path,
-                                                         self.dashboard_state.plan_journal_short_path, series), timeout=20)
+                stop_shadow = await asyncio.wait_for(asyncio.to_thread(update_stop_shadow, stop_shadow_path,
+                                                                       self.dashboard_state.plan_journal_short_path, series), timeout=20)
+                if stop_shadow.get("busy"):
+                    log.warning("stop shadow update skipped: the previous run is still going")
             except asyncio.CancelledError:
                 raise
             except asyncio.TimeoutError:

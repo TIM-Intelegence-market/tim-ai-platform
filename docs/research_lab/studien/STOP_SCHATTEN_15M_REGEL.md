@@ -1,6 +1,6 @@
 # Stop-Schatten 15m: Varianten und Auswertungsregel (eingefroren vor dem ersten Trade)
 
-Version 1.2, 07.12.2026 (nach Prüfung durch studien-pruefer und Codex nachgebessert). Gilt ab Merge. Paket R3 des Plans "TIM bessert seine Regeln selbst nach"
+Version 1.3, 07.12.2026 (nach Prüfung durch studien-pruefer und Codex nachgebessert). Gilt ab Merge. Paket R3 des Plans "TIM bessert seine Regeln selbst nach"
 (Uzi, 07.12.2026: "Go r3").
 
 Der Stop-Schatten (`src/dashboard/stop_shadow.py`, Datei `data/journal/tim_stop_shadow_short.json`) lässt
@@ -70,6 +70,10 @@ denselben Zielpreisen wie im Journal:
   Schluss, dann das Urteil an diesem Schluss).
 - Datenlücke: Jede Minute, auf der eine Linie verfolgt wurde (vom letzten Stand bis zu ihrem Schluss),
   muss vorhanden sein. Fehlt eine einzige, am Anfang oder mittendrin, trägt die Linie `data_gap`.
+  Dasselbe gilt für die 15m-Schlüsse: Fehlt im Leben einer Linie ein 15m-Schluss, während spätere da
+  sind, trägt sie `data_gap`. Über einen 15m-Schluss, der noch nicht da ist, läuft keine Linie hinaus;
+  die Minuten danach warten, bis er kommt.
+- Der Sonntagsbericht nennt den Tag des letzten Laufs, damit ein stehender Schatten auffällt.
 - Grenzen für den Betrieb: Der Schatten folgt höchstens 160 Journal-Trades (danach beginnt er keine
   neuen, auch ohne Nachauswertung), läuft nie doppelt und hat in der Hauptschleife ein Zeitlimit von 20 s.
 - Kein Blick in die Zukunft: nur geschlossene Kerzen; ein am 15m-Schluss versetzter Stop gilt ab der

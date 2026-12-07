@@ -274,3 +274,34 @@ def test_no_new_trades_beyond_the_cap_and_no_overlapping_runs(tmp_path, monkeypa
     finally:
         shadow._RUNNING.release()
     assert out.read_text() == before
+
+
+def test_a_missing_15m_close_is_a_data_gap_and_a_late_one_holds_the_minutes_back(tmp_path) -> None:
+    candles = minutes_through(DIP_THEN_UP, per_leg=15)
+    journal, out = tmp_path / "short.json", tmp_path / "shadow.json"
+    write_journal(journal)
+    shadow.update(out, journal, series_until(candles, T0), now=T0)
+    write_journal(journal, entry())
+    late = candles[74]["close_time"]  # five 15m bars are over, the fifth has not arrived yet
+    series = series_until(candles, late)
+    series["15m"] = series["15m"][:4]
+    state = shadow.update(out, journal, series, now=late)
+    open_lines = [line for line in state["entries"] if line["status"] == "FILLED"]
+    assert open_lines and all(line["evaluated_through"] == shadow._iso(candles[74]["close_time"]) for line in open_lines)
+    later = candles[89]["close_time"]
+    series = series_until(candles, later)
+    series["15m"] = series["15m"][:4]  # still missing: no line may run past the unjudged close
+    state = shadow.update(out, journal, series, now=later)
+    assert all(line["evaluated_through"] == shadow._iso(candles[74]["close_time"]) for line in state["entries"] if line["status"] == "FILLED")
+    end = candles[-1]["close_time"]
+    series = series_until(candles, end)
+    del series["15m"][4]  # it never comes, later closes do
+    got = lines(shadow.update(out, journal, series, now=end))
+    assert "data_gap" not in got["STOP_ENG"]  # closed before the hole
+    assert "15m-Schluss" in got["BASIS"]["data_gap"] and "15m-Schluss" in got["STOP_WEIT"]["data_gap"]
+
+
+def test_report_line_names_the_last_run(tmp_path) -> None:
+    summary = run(tmp_path, DIP_THEN_UP)["summary"]
+    assert summary["checked_at"] and "Letzter Lauf 04.11." in weekly_report._stop_shadow_line(summary)
+    assert "Noch kein Lauf" in weekly_report._stop_shadow_line({**summary, "checked_at": None})
