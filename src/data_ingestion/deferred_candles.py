@@ -562,7 +562,6 @@ async def rebuild_deferred_candles(
     simply continues with what is still DEFERRED.
     """
     checked_at = now or datetime.now(UTC)
-    started = _monotonic()
     try:
         plans = await inventory(
             connection, symbol, now=checked_at, safety_seconds=safety_seconds, max_minutes=max_minutes,
@@ -580,7 +579,9 @@ async def rebuild_deferred_candles(
         planned_minutes=len(plans),
         deferred_by_worker=await deferred_counts(connection, symbol) if count_deferred else {},
     )
-    deadline = None if time_budget_seconds is None else started + time_budget_seconds
+    # The clock starts after the inventory: a slow inventory must not eat the budget
+    # and leave a run that rebuilds nothing (the next run would start at the same place).
+    deadline = None if time_budget_seconds is None else _monotonic() + time_budget_seconds
     await _execute_plans(connection, plans, report, apply=apply, scope=SCOPE_DEFERRED, deadline=deadline)
     if apply:
         closed_through = closed_before(checked_at, safety_seconds)
@@ -664,8 +665,9 @@ async def _execute_plans(
     deadline: float | None = None,
 ) -> None:
     for plan in plans:
-        if apply and deadline is not None and _monotonic() >= deadline:
-            break  # budget spent: the minutes left are not REBUILT, so next_start resumes before them
+        attempted = report.rebuilt_minutes + report.conflict_minutes
+        if apply and deadline is not None and attempted > 0 and _monotonic() >= deadline:
+            break  # budget spent (at least one minute tried): the minutes left are not REBUILT, so next_start resumes before them
         if plan.blocker is not None:
             report.blocked_minutes += 1
             report.minutes.append(MinuteResult(

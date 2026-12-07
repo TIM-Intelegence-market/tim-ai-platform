@@ -374,14 +374,20 @@ async def test_max_minutes_bounds_one_run_oldest_first(database) -> None:
 async def test_spent_time_budget_stops_early_and_the_next_run_resumes(database, monkeypatch) -> None:
     """A run stops starting minutes once its budget is spent and still says where to go on."""
     await seed(database)
-    ticks = iter([0.0, 0.0, 999.0, 999.0, 999.0])
-    monkeypatch.setattr(module, "_monotonic", lambda: next(ticks, 999.0))
+    calls: list[int] = []
+
+    def clock() -> float:  # the budget starts at 0, every later reading is long past it
+        calls.append(1)
+        return 0.0 if len(calls) == 1 else 999.0
+
+    monkeypatch.setattr(module, "_monotonic", clock)
     async with database.acquire() as connection:
         first = await rebuild_deferred_candles(
             connection, SYMBOL, apply=True, count_deferred=False, time_budget_seconds=60.0,
         )
     assert first.planned_minutes == 2 and first.rebuilt_minutes == 1
     assert first.next_min_trade_id == 103  # minute 1 was not started
+    # Even a budget spent before the first minute still rebuilds one minute, so a run always progresses.
     monkeypatch.setattr(module, "_monotonic", lambda: 0.0)
     async with database.acquire() as connection:
         second = await rebuild_deferred_candles(
