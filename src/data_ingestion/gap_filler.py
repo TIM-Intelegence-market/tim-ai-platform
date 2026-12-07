@@ -369,6 +369,7 @@ class _LongQueries:
 
 REBUILD_MIN_MINUTES = 5
 REBUILD_MIN_ROWS = 2_000
+REBUILD_GROW_AFTER = 4  # successful runs in a row before the planned step doubles again
 
 
 def deferred_candle_rebuilder(
@@ -382,25 +383,36 @@ def deferred_candle_rebuilder(
     is worked off in small steps. A run rebuilds far fewer minutes than 500 within its time budget,
     so planning 500 only made the inventory slow.
 
-    07.12.2026: the inventory itself timed out on the Mac (5 min, every run, no progress). When the
-    inventory times out, the next call plans half as much (down to a small floor); every successful
-    call doubles the size again up to the configured maximum.
+    07.12.2026: the inventory itself timed out on the Mac (5 min, every run, no progress). After an
+    inventory timeout the next call plans half as much (down to a small floor, never above the
+    configured maximum); only after several successful calls in a row does the step double again,
+    so a size that just timed out is not retried right away.
     """
-    from src.data_ingestion.deferred_candles import rebuild_deferred_candles
+    from src.data_ingestion.deferred_candles import (
+        InventoryTimeout,
+        rebuild_deferred_candles,
+    )
 
-    size = {"minutes": max_minutes, "rows": max_rows}
+    floor_minutes = min(max_minutes, REBUILD_MIN_MINUTES)
+    floor_rows = min(max_rows, REBUILD_MIN_ROWS)
+    size = {"minutes": max_minutes, "rows": max_rows, "successes": 0}
 
     async def rebuild(min_trade_id: int) -> RebuildProgress:
         try:
             progress = await _rebuild_once(min_trade_id, size["minutes"], size["rows"])
-        except TimeoutError as error:
-            if str(error).startswith("inventory"):
-                size["minutes"] = max(REBUILD_MIN_MINUTES, size["minutes"] // 2)
-                size["rows"] = max(REBUILD_MIN_ROWS, size["rows"] // 2)
-                raise TimeoutError(f"{error} (next run plans {size['minutes']} minutes, {size['rows']} rows)") from error
+        except InventoryTimeout as error:
+            size["minutes"] = max(floor_minutes, size["minutes"] // 2)
+            size["rows"] = max(floor_rows, size["rows"] // 2)
+            size["successes"] = 0
+            raise InventoryTimeout(f"{error} (next run plans {size['minutes']} minutes, {size['rows']} rows)") from error
+        except Exception:
+            size["successes"] = 0
             raise
-        size["minutes"] = min(max_minutes, size["minutes"] * 2)
-        size["rows"] = min(max_rows, size["rows"] * 2)
+        size["successes"] += 1
+        if size["successes"] >= REBUILD_GROW_AFTER:
+            size["minutes"] = min(max_minutes, size["minutes"] * 2)
+            size["rows"] = min(max_rows, size["rows"] * 2)
+            size["successes"] = 0
         return progress
 
     async def _rebuild_once(min_trade_id: int, minutes: int, rows: int) -> RebuildProgress:
