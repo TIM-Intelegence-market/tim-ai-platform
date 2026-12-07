@@ -186,3 +186,20 @@ def test_years_rule_needs_two_positive_years():
     one_of_two = {"je_jahr": {2020: {"net_mean_r": 0.2}, 2021: {"net_mean_r": -0.1}}}
     two_of_three = {"je_jahr": {2020: {"net_mean_r": 0.2}, 2021: {"net_mean_r": -0.1}, 2022: {"net_mean_r": 0.1}}}
     assert not s47._years_positive(one_of_two) and s47._years_positive(two_of_three)
+
+
+def test_s47b_break_ends_when_price_is_back_inside(tmp_path):
+    first = date(2021, 3, 1)
+
+    def excursion(d, k, ts, px, q, side):
+        if d == first + timedelta(days=2) and 2000 <= k < 2300:
+            return 53_000.0, q * 3, 1          # 100 minutes far above, aggressive buying: a break
+        return px, q, side
+    _range_days(tmp_path, first, 3, override=excursion)
+    ma = s47.Market(tmp_path, first, first + timedelta(days=2))
+    mb = s47.Market(tmp_path, first, first + timedelta(days=2), pause="zurueck")
+    back = _day_ms(first + timedelta(days=2)) + 2300 * 20_000
+    late = [i for i, x in enumerate(mb.bars) if x["t"] >= back + 3 * 3_600_000]
+    assert any(ma.bars[i]["broken"] for i in late)            # S47: still paused hours later
+    assert any(mb.bars[i]["broken"] for i, x in enumerate(mb.bars) if x["t"] < back)
+    assert not all(mb.bars[i]["broken"] for i in late)        # S47b: the pause ended after the return

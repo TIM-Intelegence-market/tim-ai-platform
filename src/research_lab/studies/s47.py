@@ -38,6 +38,11 @@ from src.research_lab.studies.s36 import (
 from src.research_lab.studies.s42_daten import read_day
 
 VERSION = "S47/1.0"
+# S47b (Uzi 07.12.2026 Karte "nochmal"): the only change is the end of a range break. S47 paused 24 h; S47b ends the
+# pause at the first 15m close back inside the value area. Same years, so Holm counts both studies (3 + 3 setups).
+VARIANTS = {"a": {"studie": "S47", "version": "S47/1.0", "pause": "24h", "holm_m": 3},
+            "b": {"studie": "S47b", "version": "S47b/1.0", "pause": "zurueck", "holm_m": 6}}
+FOREVER = 2 ** 62
 TRAIN = (date(2020, 1, 1), date(2022, 12, 31))
 VALID = (date(2023, 1, 1), date(2024, 12, 31))
 SETUPS = ("A", "B", "C")
@@ -175,9 +180,12 @@ class _Rolling:
 class Market:
     """Minute grid, 5m bars with range state, 30m footprint flags. Built once per run from the S42 data."""
 
-    def __init__(self, root: str | Path, first: date, last: date) -> None:
+    def __init__(self, root: str | Path, first: date, last: date, pause: str = "24h") -> None:
         if last >= date(2025, 1, 1):
             raise ValueError("S47 never reads 2025 (holdout)")
+        if pause not in ("24h", "zurueck"):
+            raise ValueError(pause)
+        self.pause = pause
         self.t0 = _ms(first)
         n = ((last - first).days + 1) * 1440
         self.mo, self.mh, self.ml, self.mc, self.mb, self.ms = (array("d", [0.0]) * n for _ in range(6))
@@ -302,11 +310,13 @@ class Market:
                 if va:  # outside = beyond the outer edge of the edge zone (a sweep inside the zone is no break)
                     w = va["VAH"] - va["VAL"]
                     side = 1 if b["c"] > va["VAH"] + EDGE_SHARE * w else -1 if b["c"] < va["VAL"] - EDGE_SHARE * w else 0
+                if self.pause == "zurueck" and end < broken_until and va and va["VAL"] <= b["c"] <= va["VAH"]:
+                    broken_until = end   # S47b: back inside the value area ends the break
                 closes15.append((side, acc15_delta))
                 acc15_delta = 0.0
                 sides = {x[0] for x in closes15}
                 if len(closes15) == BREAK_CLOSES and len(sides) == 1 and side != 0 and side * sum(x[1] for x in closes15) > 0:
-                    broken_until = end + BREAK_PAUSE_MS
+                    broken_until = end + BREAK_PAUSE_MS if self.pause == "24h" else FOREVER
                     closes15.clear()
             b["range_ok"] = False
             if va and atr1h and end >= broken_until:
@@ -581,11 +591,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--funding", required=True, help="folder with BTCUSDT/BTCUSDT-fundingRate-YYYY-MM.zip")
     ap.add_argument("--out", required=True)
     ap.add_argument("--train-result")
+    ap.add_argument("--variante", choices=sorted(VARIANTS), default="a", help="a = S47 (24 h Pause), b = S47b")
     a = ap.parse_args(argv)
     window = TRAIN if a.phase in ("count", "train") else VALID
     warm = max(window[0] - timedelta(days=2), date(2020, 1, 1))   # warm-up for profile, ATR and z (data start 2020)
-    m = Market(a.daten, warm, window[1])
-    res: dict[str, Any] = {"studie": "S47", "version": VERSION, "phase": a.phase, "fenster": [str(window[0]), str(window[1])],
+    var = VARIANTS[a.variante]
+    m = Market(a.daten, warm, window[1], pause=var["pause"])
+    res: dict[str, Any] = {"studie": var["studie"], "version": var["version"], "phase": a.phase, "fenster": [str(window[0]), str(window[1])],
                            "fehlende_tage": m.missing_days, "minuten_vorhanden": m.valid_minute_share,
                            "range_aktiv_anteil": sum(b["range_ok"] for b in m.bars) / max(1, len(m.bars)),
                            "stack_anteil_30m": {"kauf": sum(x["stack_up"] for x in m.b30) / max(1, len(m.b30)),
@@ -608,6 +620,8 @@ def main(argv: list[str] | None = None) -> int:
     allowed = list(SETUPS)
     if a.phase == "valid":
         tr = json.loads(Path(a.train_result).read_text())
+        if tr.get("studie") != var["studie"] or tr.get("phase") != "train":
+            raise SystemExit("Trainingsergebnis passt nicht zu dieser Variante")
         allowed = [s for s in SETUPS if tr["setups"].get(s, {}).get("training_passed")]
         if not allowed:
             print("Validierung gesperrt: kein Setup hat das Training bestanden.")
@@ -631,7 +645,7 @@ def main(argv: list[str] | None = None) -> int:
         v["vorteil_gegen_basis_r"] = (statistics.fmean(mine) - statistics.fmean(base)) if mine and base else None
         pv[s] = permutation_p(mine, base)
         v["permutation_p"] = pv[s]
-    adj = holm_adjusted(pv, len(SETUPS)) if pv else {}
+    adj = holm_adjusted(pv, var["holm_m"]) if pv else {}
     for s in allowed:
         v = res["setups"][s]["TAKER"]
         v["holm_adjustiert"] = adj.get(s)
