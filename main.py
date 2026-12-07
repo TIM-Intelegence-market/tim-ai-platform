@@ -16,7 +16,15 @@ from src.data_ingestion.aggregator import CandleAggregator
 from src.data_ingestion.aggregator import bucket_start, startup_replay_start
 from src.data_ingestion.binance_ws import BinanceTradeStream
 from src.data_ingestion.catchup import CatchUpCoordinator, PublicBinanceAggTradeClient
-from src.data_ingestion.durable import DurableIngestionStore, DurableOutboxWorker, OutboxItem
+from src.data_ingestion.durable import (
+    TRANSIENT_RECOVERY_COOLDOWN,
+    TRANSIENT_RECOVERY_MAX_REPLAYS,
+    DurableIngestionStore,
+    DurableOutboxWorker,
+    OutboxItem,
+    is_transient_quarantine,
+    recovery_replays,
+)
 from src.data_ingestion.ingress import DurableIngress
 from src.data_ingestion.recovery import PersistedTradeReplayService
 from src.dashboard.app import DashboardServer, DashboardState
@@ -545,6 +553,8 @@ class TIMApplication:
                         if terminal_blocked else "OUTBOX_WORKER_IDLE"
                     ) if not result["claimed"] else None,
                 )
+                if terminal_blocked:
+                    await self._recover_transient_blocker(result["terminal_blocker"])
                 if result["claimed"]:
                     continue
             except asyncio.CancelledError:
@@ -574,6 +584,72 @@ class TIMApplication:
         """SIGTERM/SIGINT: end the stream (even mid-catch-up) and the worker."""
         self.stream.stop()
         self.worker_stop.set()
+
+    async def _recover_transient_blocker(self, blocker: dict) -> dict | None:
+        """Replay a strict-order head that is quarantined only by a database timeout.
+
+        A head quarantined by a transient error (the database was overloaded)
+        blocks every later candle forever. It is replayed exactly once per
+        cool-down through the same explicit recovery path; a real data error,
+        or a recovery that fails with one, stays quarantined for a human.
+        The cool-down is measured from the row's last update, so a failed
+        recovery (which rewrites the row) waits again.
+        """
+        last_error = blocker.get("last_error")
+        if not is_transient_quarantine(last_error) or recovery_replays(last_error) >= TRANSIENT_RECOVERY_MAX_REPLAYS:
+            return None
+        try:
+            updated_at = datetime.fromisoformat(str(blocker["updated_at"]))
+        except (KeyError, ValueError):
+            return None
+        if updated_at.tzinfo is None:
+            updated_at = updated_at.replace(tzinfo=timezone.utc)
+        now = datetime.now(timezone.utc)
+        if now - updated_at < TRANSIENT_RECOVERY_COOLDOWN:
+            return None
+        # A recovery that fails before it rewrites the row (database still down)
+        # must not repeat on every 0.25 s worker cycle.
+        attempts = self.__dict__.setdefault("_transient_recovery_attempts", {})
+        last_attempt = attempts.get(blocker["outbox_id"])
+        if last_attempt is not None and now - last_attempt < TRANSIENT_RECOVERY_COOLDOWN:
+            return None
+        attempts[blocker["outbox_id"]] = now
+        restore_error = None
+        try:
+            result = await self.enrichment_worker.recover_one(blocker["outbox_id"])
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # noqa: BLE001 - the worker loop must keep running
+            result = {"status": "ERROR", "error_type": type(error).__name__}
+        recovered = result.get("status") == "COMPLETED"
+        if recovered:
+            # The row is COMPLETED now; a failing state rebuild is reported on
+            # its own and does not turn the replay into a failure.
+            try:
+                await self.restore_persisted_state(reset=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # noqa: BLE001
+                restore_error = type(error).__name__
+        if recovered:
+            with self.dashboard_state.lock:
+                self.dashboard_state.system_health.pop("terminal_blocker", None)
+                self.dashboard_state.system_health["worker"] = "RECOVERED"
+        self.queue_log.write(
+            "OUTBOX_TRANSIENT_RECOVERY",
+            severity="WARNING" if recovered else "ERROR",
+            mode="OBSERVE",
+            trading_actions=0,
+            worker="CANDLE_V1",
+            outbox_id=blocker["outbox_id"],
+            trade_id=blocker.get("trade_id"),
+            previous_error=blocker.get("last_error"),
+            result_status=result.get("status"),
+            error=result.get("error") or result.get("error_type"),
+            restore_error=restore_error,
+            automatic_replay=recovery_replays(last_error) + 1,
+        )
+        return result
 
     async def recover_quarantined(self, outbox_id: str) -> dict:
         """Explicit single-record recovery entrypoint; never scans other quarantines."""
