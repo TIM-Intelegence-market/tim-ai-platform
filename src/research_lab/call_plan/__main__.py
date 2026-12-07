@@ -21,6 +21,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from src.market_data.providers.openmarket.errors import OpenMarketError
 from src.research_lab.call_plan import engine
 from src.research_lab.ki_filter.decide import append_log, read_log
 
@@ -95,6 +96,9 @@ def plan_one(call: dict[str, Any], log: Path, *, dry_run: bool = False) -> dict[
         market = fetch.market(call["coin"])
     except fetch.UnknownSymbol as exc:
         print(f"{call['coin']}: OpenMarket kennt {exc} nicht, übersprungen", file=sys.stderr)
+        return None
+    except OpenMarketError as exc:
+        print(f"{call['coin']}: OpenMarket-Fehler {exc.kind.value}, übersprungen", file=sys.stderr)
         return None
     record = engine.make_record(_sane_levels(call, market), market)
     if call.get("author"):
