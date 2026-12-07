@@ -102,3 +102,12 @@ def test_hypothese_bestaetigt_und_nicht(monkeypatch):
     assert vt.hypothesen(gleich)[0]["stand"] == "NICHT_BESTAETIGT"
     zeilen = vt.render(vt.bericht(trades))
     assert any(z.startswith("- Sitzung USA 15-22: weniger Volltreffer") for z in zeilen)
+
+
+def test_merkmale_aus_kontext_und_schatten_score():
+    t = trade(0, 3, score_schatten={"parts": {"aggressor": -0.06}},
+              einstieg_kontext={"vortag_lage": "im_vortag", "naechste_tagesmarke_pct": 0.1,
+                                "gamma": {"usable": True, "wall_at_level": False}})
+    m = vt.merkmale(t)
+    assert m["orderflow"] == "dagegen" and m["vortag"] == "in der Vortagesspanne"
+    assert m["tagesmarke"] == "nah (unter 0,3 %)" and m["optionen"] == "keine Wand nah"

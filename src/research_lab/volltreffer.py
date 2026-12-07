@@ -83,6 +83,20 @@ def merkmale(trade: Mapping[str, Any]) -> dict[str, str]:
     sigma = (trade.get("vol_4h") or {}).get("stop_sigma") if isinstance(trade.get("vol_4h"), Mapping) else None
     if _zahl(sigma):
         out["stopweite"] = "unter 0,5 Sigma" if sigma < 0.5 else ("0,5-1 Sigma" if sigma < 1 else "ab 1 Sigma")
+    parts = (trade.get("score_schatten") or {}).get("parts") if isinstance(trade.get("score_schatten"), Mapping) else None
+    aggressor = (parts or {}).get("aggressor") if isinstance(parts, Mapping) else None
+    if _zahl(aggressor):  # Orderflow der letzten Stunden beim Planen, aus Sicht des Plans
+        out["orderflow"] = "dafür" if aggressor > 0 else ("dagegen" if aggressor < 0 else "neutral")
+    kontext = trade.get("einstieg_kontext") if isinstance(trade.get("einstieg_kontext"), Mapping) else {}
+    if kontext.get("vortag_lage"):
+        out["vortag"] = {"ueber_vortageshoch": "über Vortageshoch", "unter_vortagestief": "unter Vortagestief",
+                         "im_vortag": "in der Vortagesspanne"}.get(kontext["vortag_lage"], str(kontext["vortag_lage"]))
+    marke = kontext.get("naechste_tagesmarke_pct")
+    if _zahl(marke):
+        out["tagesmarke"] = "nah (unter 0,3 %)" if marke < 0.3 else "weiter weg"
+    gamma = kontext.get("gamma") if isinstance(kontext.get("gamma"), Mapping) else {}
+    if gamma.get("usable"):
+        out["optionen"] = "Optionen-Wand nah" if gamma.get("wall_at_level") else "keine Wand nah"
     if trade.get("_journal"):
         name = str(trade["_journal"])
         out["markt"] = "Perp" if "perp" in name else ("Monero" if "xmr" in name else "Spot")
@@ -208,7 +222,8 @@ def bericht(trades: Sequence[Mapping[str, Any]], *, seit: datetime | None = None
 
 
 WORTE = {"richtung": "Richtung", "szenario": "Szenario", "einstieg": "Einstieg", "zeitfenster": "Zeitfenster",
-         "marktlage": "Marktlage", "sitzung": "Sitzung", "wochentag": "Tag", "stopweite": "Stopweite", "markt": "Markt"}
+         "marktlage": "Marktlage", "sitzung": "Sitzung", "wochentag": "Tag", "stopweite": "Stopweite", "markt": "Markt",
+         "orderflow": "Orderflow", "vortag": "Lage", "tagesmarke": "Tagesmarke", "optionen": "Optionen"}
 
 
 def _prozent(wert: float) -> str:
