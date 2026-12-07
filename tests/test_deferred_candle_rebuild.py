@@ -24,6 +24,8 @@ from src.data_ingestion.deferred_candles import (
     METRIC_REBUILT_ITEMS,
     METRIC_UNCANDLED_CANDLES,
     SCOPE_UNCANDLED,
+    MinutePlan,
+    MinuteResult,
     candle_output_hash,
     classify_minute,
     closed_before,
@@ -358,6 +360,77 @@ async def test_min_trade_id_skips_older_deferred_rows(database) -> None:
     with pytest.raises(ValueError):
         async with database.acquire() as connection:
             await rebuild_deferred_candles(connection, SYMBOL, apply=False, min_trade_id=-1)
+
+
+@database_only
+@pytest.mark.asyncio
+async def test_max_rows_reads_a_small_window_and_reports_where_the_next_run_starts(database) -> None:
+    """07.12.2026: one run reads a bounded window of DEFERRED rows and says where the next one starts.
+
+    Before, every run joined all DEFERRED rows above the start (millions on the Mac) before picking the
+    oldest minutes: 4 to 8 minutes per query and a TimeoutError while the live candles fell behind.
+    """
+    await seed(database)
+    async with database.acquire() as connection:
+        # Two rows of minute 0 only: the minute is still planned and rebuilt whole (all three of its trades).
+        first = await rebuild_deferred_candles(connection, SYMBOL, apply=True, max_rows=2, count_deferred=False)
+    assert first.rebuilt_minutes == 1 and first.rebuilt_items == 3
+    assert first.next_min_trade_id == 103 and first.gap_blocked_min_trade_id is None
+    rows = await outbox_rows(database)
+    assert all(rows[i]["status"] == "COMPLETED" for i in (100, 101, 102)) and rows[103]["status"] == "DEFERRED"
+    async with database.acquire() as connection:
+        second = await rebuild_deferred_candles(connection, SYMBOL, apply=True, max_rows=2, count_deferred=False,
+                                                min_trade_id=first.next_min_trade_id)
+        third = await rebuild_deferred_candles(connection, SYMBOL, apply=True, max_rows=2, count_deferred=False,
+                                               min_trade_id=second.next_min_trade_id)
+    assert second.rebuilt_minutes == 1 and second.next_min_trade_id == 105
+    assert third.planned_minutes == 0 and third.next_min_trade_id is None  # nothing left: the caller keeps its start
+    assert [c["open_time"] for c in await candles(database)] == [BASE, BASE + timedelta(minutes=1)]
+    with pytest.raises(ValueError):
+        async with database.acquire() as connection:
+            await rebuild_deferred_candles(connection, SYMBOL, apply=False, max_rows=0)
+
+
+@database_only
+@pytest.mark.asyncio
+async def test_open_minute_keeps_the_start_but_a_gap_blocked_minute_does_not(database) -> None:
+    await seed(database)
+    async with database.acquire() as connection:
+        await connection.execute(
+            """INSERT INTO ingestion_gap_incidents(gap_id,source,market,symbol,data_type,missing_from_id,missing_to_id,reason,status)
+               VALUES($1,'BINANCE','SPOT',$2,'AGG_TRADE',90,99,'TRADE_ID_GAP','OPEN')""", "a" * 64, SYMBOL)
+        report = await rebuild_deferred_candles(connection, SYMBOL, apply=True, count_deferred=False)
+    assert report.blocked_minutes == 1 and report.rebuilt_minutes == 1  # minute 0 touches the gap 90..99
+    assert report.gap_blocked_min_trade_id == 100  # kept aside for the next fill
+    assert report.next_min_trade_id == 105  # not pinned to the gap-blocked minute
+    async with database.acquire() as connection:
+        dry = await rebuild_deferred_candles(connection, SYMBOL, apply=False, count_deferred=False)
+    assert dry.next_min_trade_id is None  # a dry run never moves anything
+
+
+def test_next_start_waits_for_a_minute_that_is_not_closed_yet() -> None:
+    from src.data_ingestion.deferred_candles import RebuildReport, held_aside_from, next_start
+
+
+    def plan(minute: int, low: int, high: int, blocker=None):
+        return MinutePlan(symbol=SYMBOL, open_time=BASE + timedelta(minutes=minute), deferred_items=1, active_items=0,
+                          completed_items=0, raw_trades=high - low + 1, min_trade_id=low, max_trade_id=high,
+                          open_gaps=0, blocker=blocker)
+
+    plans = [plan(0, 10, 12), plan(1, 13, 15, "MINUTE_NOT_CLOSED")]
+    report = RebuildReport(symbol=SYMBOL, mode="OBSERVE", scope="DEFERRED", applied=True, checked_at_utc="",
+                           closed_through_utc="", planned_minutes=2)
+    report.minutes.append(MinuteResult(open_time=plans[0].open_time.isoformat(), status="REBUILT", deferred_items=1, raw_trades=3))
+    report.minutes.append(MinuteResult(open_time=plans[1].open_time.isoformat(), status="BLOCKED", deferred_items=1, raw_trades=3,
+                                       blocker="MINUTE_NOT_CLOSED"))
+    assert next_start(plans, report, BASE) == 13
+    assert next_start([], report, BASE) is None
+    stuck = [plan(0, 10, 12, "ACTIVE_LIVE_WORK_IN_MINUTE"), plan(1, 13, 15)]
+    report.minutes[1] = MinuteResult(open_time=stuck[1].open_time.isoformat(), status="REBUILT", deferred_items=1, raw_trades=3)
+    report.minutes[0] = MinuteResult(open_time=stuck[0].open_time.isoformat(), status="BLOCKED", deferred_items=1, raw_trades=3)
+    assert next_start(stuck, report, BASE + timedelta(minutes=30)) == 10  # live work on its way: wait for it
+    assert next_start(stuck, report, BASE + timedelta(hours=2)) == 16  # stuck for hours: held aside, not pinned
+    assert held_aside_from(stuck, BASE + timedelta(hours=2)) == 10
 
 
 # --- second scope: raw trades without any outbox work ----------------------

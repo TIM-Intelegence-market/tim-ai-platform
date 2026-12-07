@@ -43,11 +43,11 @@ def test_refresh_stores_large_orders_per_day_sorted_by_time() -> None:
     # A finished day is not read again within the hour; a store from before the bubbles existed is filled once.
     repo.bubble_calls.clear()
     asyncio.run(refresh(repo, state, "BTCUSDT", NOW + timedelta(minutes=2), days=1))
-    assert [call[0] for call in repo.bubble_calls] == [DAY]
+    assert [call[0] for call in repo.bubble_calls] == [NOW.replace(minute=0)]  # running day: only its last minutes again
     del state.footprint["bubbles"]["2026-10-25"]
     repo.bubble_calls.clear()
     asyncio.run(refresh(repo, state, "BTCUSDT", NOW + timedelta(minutes=4), days=1))
-    assert sorted(call[0] for call in repo.bubble_calls) == [DAY - timedelta(days=1), DAY]
+    assert sorted(call[0] for call in repo.bubble_calls) == [DAY - timedelta(days=1), NOW.replace(minute=0)]
 
 
 def _store(rows: list[list[float]]) -> dict:

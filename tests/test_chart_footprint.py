@@ -67,6 +67,39 @@ def test_refresh_reads_today_every_time_and_finished_days_once() -> None:
     assert [call[1].date().isoformat() for call in repo.calls] == ["2026-10-26", "2026-10-27"]  # 26.10. is an hour old
 
 
+def test_running_day_is_read_again_only_from_its_last_minutes() -> None:
+    """07.12.2026: the whole running day was aggregated again every 2 minutes (TimeoutError under load)."""
+    state, repo = DashboardState(), FakeRepository()
+    asyncio.run(refresh(repo, state, "BTCUSDT", NOW, days=0))
+    first = [row for row in state.footprint["days"]["2026-10-26"]]
+    assert state.footprint["read_to"] == {"2026-10-26": int(NOW.timestamp())}
+    repo.calls.clear()
+    later = NOW + timedelta(minutes=7)  # 21:17
+    asyncio.run(refresh(repo, state, "BTCUSDT", later, days=0))
+    assert [(call[1], call[2]) for call in repo.calls] == [(NOW.replace(minute=0), later)]  # 21:10 - 10 min, whole bucket
+    rows = state.footprint["days"]["2026-10-26"]
+    edge = int(NOW.replace(minute=0).timestamp())
+    assert [row for row in rows if row[0] < edge] == [row for row in first if row[0] < edge]  # older buckets kept as read
+    assert sorted({row[0] for row in rows if row[0] >= edge}) == [edge, edge + 300, edge + 600, edge + 900]
+    assert len(rows) == len({(row[0], row[1]) for row in rows})  # no bucket twice
+    # The day ends: it is read once more in full and counts as complete.
+    repo.calls.clear()
+    asyncio.run(refresh(repo, state, "BTCUSDT", NOW + timedelta(hours=3), days=1))
+    assert (DAY, DAY + timedelta(days=1)) in [(call[1], call[2]) for call in repo.calls]
+    assert "2026-10-26" in state.footprint["complete"] and "2026-10-26" not in state.footprint["read_to"]
+
+
+def test_older_finished_days_are_checked_again_less_often() -> None:
+    state, repo = DashboardState(), FakeRepository()
+    asyncio.run(refresh(repo, state, "BTCUSDT", NOW, days=4))
+    repo.calls.clear()
+    asyncio.run(refresh(repo, state, "BTCUSDT", NOW + timedelta(hours=2), days=4))
+    asyncio.run(refresh(repo, state, "BTCUSDT", NOW + timedelta(hours=2, minutes=2), days=4))
+    asyncio.run(refresh(repo, state, "BTCUSDT", NOW + timedelta(hours=2, minutes=4), days=4))
+    rechecked = sorted({call[1].date().isoformat() for call in repo.calls if call[2] - call[1] == timedelta(days=1)})
+    assert rechecked == ["2026-10-24", "2026-10-25"]  # the last two finished days hourly; 22./23.10. wait 12 h
+
+
 def test_refresh_keeps_finished_days_when_a_query_fails() -> None:
     state, repo = DashboardState(), FakeRepository()
     asyncio.run(refresh(repo, state, "BTCUSDT", NOW, days=1))
