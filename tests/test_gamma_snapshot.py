@@ -380,3 +380,47 @@ def test_level_log_ignores_a_json_non_object_at_the_end(tmp_path, last) -> None:
     path.write_text(last + "\n" + lines[1] + "\n" + last + "\n", encoding="utf-8")
     later = _snapshot(AS_OF + timedelta(minutes=5))
     assert isinstance(gamma_data.since_from_log(later, "BTCUSDT", path), dict)
+
+
+# P31-K2 (critique of B10): the end of the level log after an interrupted write, and a last line longer than the
+# 4096-byte tail. Records are ~490 bytes today (fixed fields, oi_walls capped at 3 per side); the long line is a
+# guard, the cut line is what a crash during a write leaves behind.
+def _line(snapshot: dict, **extra) -> str:
+    return json.dumps({**gamma_data.level_record(snapshot, "BTCUSDT"), **extra}, sort_keys=True)
+
+
+def test_level_log_append_after_a_line_without_line_end_keeps_both_records(tmp_path) -> None:
+    path = tmp_path / "gamma_levels.jsonl"
+    earlier, later = _snapshot(), _snapshot(AS_OF + timedelta(minutes=5))
+    path.write_text(_line(earlier), encoding="utf-8")                    # complete record, but no line end
+    assert gamma_data.append_level_log(later, "BTCUSDT", path) is True
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert [r["as_of"] for r in records] == [earlier["as_of"], later["as_of"]]
+
+
+def test_level_log_append_after_a_cut_last_line(tmp_path) -> None:
+    path = tmp_path / "gamma_levels.jsonl"
+    earlier, later = _snapshot(), _snapshot(AS_OF + timedelta(minutes=5))
+    path.write_text(_line(earlier) + "\n" + _line(later)[:120], encoding="utf-8")   # crash in the middle of a write
+    assert gamma_data.append_level_log(later, "BTCUSDT", path) is True
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 3 and json.loads(lines[-1])["as_of"] == later["as_of"]    # new record on its own line
+    assert gamma_data.append_level_log(later, "BTCUSDT", path) is False             # and not written twice
+    assert gamma_data.append_level_log(earlier, "BTCUSDT", path) is True            # older as_of: not the last one
+
+
+def test_level_log_cut_line_after_the_same_record_is_no_reason_to_duplicate(tmp_path) -> None:
+    path = tmp_path / "gamma_levels.jsonl"
+    snap = _snapshot()
+    path.write_text(_line(snap) + "\n" + '{"as_of": "20', encoding="utf-8")
+    assert gamma_data.append_level_log(snap, "BTCUSDT", path) is False             # last valid record is this one
+
+
+def test_level_log_long_last_line_with_the_same_as_of_is_not_duplicated(tmp_path) -> None:
+    path = tmp_path / "gamma_levels.jsonl"
+    snap = _snapshot()
+    path.write_text(_line(_snapshot(AS_OF - timedelta(minutes=5))) + "\n" + _line(snap, note="x" * 10_000) + "\n",
+                    encoding="utf-8")
+    assert len(path.read_bytes().splitlines()[-1]) > 4096
+    assert gamma_data.append_level_log(snap, "BTCUSDT", path) is False
+    assert len(path.read_text(encoding="utf-8").splitlines()) == 2
