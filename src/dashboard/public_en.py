@@ -28,6 +28,9 @@ from src.dashboard.plan_journal import FILLED, OPEN, RULE_LEVEL, RULE_STRUCT, RU
 LOCAL = ZoneInfo("Europe/Berlin")
 DISCLAIMER = ("Research, not financial advice. Observation and paper tracking only: no orders, no recommendations. "
               "Data: public Binance candles and TIM's own analysis; the view can be delayed or incomplete.")
+# Uzi 07.12.2026 ("die seite rausnehmen"): the chart reading page is switched off, not deleted. True brings back
+# its menu entry and the page; the AI overlay layout, its data and the analysis log (/analyses) stay as they are.
+READING_PAGE_ON = False
 NAV = (("/chart", "Chart"), ("/guide", "Layout guide"), ("/reading", "Chart reading"), ("/analyses", "Analysis log"), ("/journal", "Paper journal"), ("/live", "Live account"))
 REPO = "https://github.com/TIM-Intelegence-market/tim-ai-platform"
 
@@ -258,7 +261,8 @@ def shell(title: str, active: str, body: str, extra_css: str = "", disclaimer: s
     """English page frame: same styles as the Control Center (so its CSP hash fits), no live script.
 
     A page with ``extra_css`` must be served with a CSP that hashes the longer style (``journal_csp``)."""
-    nav = "".join(f"<a href='{href}'" + (" aria-current='page'" if href == active else "") + f">{label}</a>" for href, label in NAV)
+    nav = "".join(f"<a href='{href}'" + (" aria-current='page'" if href == active else "") + f">{label}</a>" for href, label in NAV
+                  if href != "/reading" or READING_PAGE_ON)
     # Design 05.12.2026: slim top bar with the pages as tabs (as in the Control Center), the disclaimer as one
     # quiet line under it, so the content (above all the chart) starts high up, also on a phone.
     return (
@@ -1011,8 +1015,8 @@ def archive_page(entries: Mapping[str, list[Mapping[str, Any]]], timeframe: str,
     if not rows:
         rows = f"<p class='pj-empty'>{'Noch keine Einträge.' if de else 'No entries yet.'}</p>"
     log_title = f"Protokoll BTC {timeframe}" if de else f"Log BTC {timeframe}"
-    note = (f"Die neuesten {ARCHIVE_LIMIT} Einträge; Zeiten in deutscher Zeit. Regeln wie auf der Seite Chart-Deutung."
-            if de else f"The newest {ARCHIVE_LIMIT} entries; times in Central European time. Same rules as the chart reading page.")
+    note = (f"Die neuesten {ARCHIVE_LIMIT} Einträge; Zeiten in deutscher Zeit. Regeln wie beim Layout TIM AI overlay im Chart."
+            if de else f"The newest {ARCHIVE_LIMIT} entries; times in Central European time. Same rules as the TIM AI overlay layout on the chart.")
     body = (_hero(title, intro) + f"<section class='cc-section'>{bar}<h2>{newest_title}</h2><div class='ar-grid'>{''.join(cards)}</div></section>"
             f"<section class='cc-section ar-log'><h2>{_safe(log_title)}</h2>{tabs}{rows}<p class='rd-stamp'>{note}</p></section>")
     return shell(title, "/analyses", body, extra_css=ARCHIVE_CSS, disclaimer=READING_DISCLAIMER)
