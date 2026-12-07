@@ -185,7 +185,9 @@ def _blocked_app(monkeypatch, blocker, cycles=1):
         return {'status': 'TERMINAL_BLOCKED', 'claimed': 0, 'completed': 0,
                 'retried': 0, 'quarantined': 0, 'terminal_blocker': blocker}
     app.enrichment_worker = SimpleNamespace(run_once=blocked)
-    app.recover_quarantined = AsyncMock(return_value={'status': 'COMPLETED', 'outbox_id': blocker['outbox_id']})
+    app.enrichment_worker.recover_one = AsyncMock(return_value={'status': 'COMPLETED', 'outbox_id': blocker['outbox_id']})
+    app.restore_persisted_state = AsyncMock()
+    app.recover_quarantined = app.enrichment_worker.recover_one
     return app
 
 
@@ -194,6 +196,7 @@ def test_timeout_quarantined_head_is_replayed_once_after_the_cooldown(monkeypatc
         app = _blocked_app(monkeypatch, _blocker('TimeoutError: ', 30))
         await app._worker_loop()
         app.recover_quarantined.assert_awaited_once_with('b' * 64)
+        app.restore_persisted_state.assert_awaited_once_with(reset=True)
         recovery = [row for row in app.queue_events if row['event'] == 'OUTBOX_TRANSIENT_RECOVERY']
         assert len(recovery) == 1 and recovery[0]['result_status'] == 'COMPLETED'
         assert recovery[0]['trading_actions'] == 0
@@ -209,7 +212,7 @@ def test_timeout_quarantined_head_is_replayed_once_after_the_cooldown(monkeypatc
                 app.worker_stop.set()
             return {'status': 'TERMINAL_BLOCKED', 'claimed': 0, 'completed': 0, 'retried': 0,
                     'quarantined': 0, 'terminal_blocker': _blocker('TimeoutError: ', 30)}
-        app.enrichment_worker = SimpleNamespace(run_once=still_blocked)
+        app.enrichment_worker.run_once = still_blocked
         await app._worker_loop()
         assert app.recover_quarantined.await_count == 1
     asyncio.run(exercise())
@@ -219,6 +222,9 @@ def test_timeout_quarantined_head_is_replayed_once_after_the_cooldown(monkeypatc
     ('TimeoutError: ', 2),                                   # inside the cool-down
     ('ValueError: price is not finite', 30),                 # a real data defect
     ('recovery_error=ValueError: bad; previous_error=TimeoutError: ', 30),
+    ('recovery_error=TimeoutError: ; previous_error=recovery_error=TimeoutError: ; '
+     'previous_error=recovery_error=TimeoutError: ; previous_error=TimeoutError: ', 30),  # cap reached
+    ('RuntimeError: recovery cancelled', 30),                # shutdown mid-replay: fail closed
     (None, 30),
 ])
 def test_data_errors_and_fresh_quarantines_are_left_for_a_human(monkeypatch, last_error, minutes_ago):
@@ -233,9 +239,21 @@ def test_data_errors_and_fresh_quarantines_are_left_for_a_human(monkeypatch, las
 def test_a_recovery_that_raises_is_not_repeated_every_cycle(monkeypatch):
     async def exercise():
         app = _blocked_app(monkeypatch, _blocker('recovery_error=TimeoutError: ; previous_error=TimeoutError: ', 30), cycles=4)
-        app.recover_quarantined = AsyncMock(side_effect=OSError('database down'))
+        app.enrichment_worker.recover_one = AsyncMock(side_effect=OSError('database down'))
+        app.recover_quarantined = app.enrichment_worker.recover_one
         await app._worker_loop()
         assert app.recover_quarantined.await_count == 1
         recovery = [row for row in app.queue_events if row['event'] == 'OUTBOX_TRANSIENT_RECOVERY']
         assert len(recovery) == 1 and recovery[0]['result_status'] == 'ERROR' and recovery[0]['severity'] == 'ERROR'
+    asyncio.run(exercise())
+
+
+def test_a_failing_state_rebuild_after_a_completed_replay_is_reported_separately(monkeypatch):
+    async def exercise():
+        app = _blocked_app(monkeypatch, _blocker('TimeoutError: ', 30))
+        app.restore_persisted_state = AsyncMock(side_effect=TimeoutError())
+        await app._worker_loop()
+        recovery = [row for row in app.queue_events if row['event'] == 'OUTBOX_TRANSIENT_RECOVERY']
+        assert recovery[0]['result_status'] == 'COMPLETED' and recovery[0]['restore_error'] == 'TimeoutError'
+        assert 'terminal_blocker' not in app.dashboard_state.system_health
     asyncio.run(exercise())

@@ -18,10 +18,12 @@ from src.data_ingestion.binance_ws import BinanceTradeStream
 from src.data_ingestion.catchup import CatchUpCoordinator, PublicBinanceAggTradeClient
 from src.data_ingestion.durable import (
     TRANSIENT_RECOVERY_COOLDOWN,
+    TRANSIENT_RECOVERY_MAX_REPLAYS,
     DurableIngestionStore,
     DurableOutboxWorker,
     OutboxItem,
     is_transient_quarantine,
+    recovery_replays,
 )
 from src.data_ingestion.ingress import DurableIngress
 from src.data_ingestion.recovery import PersistedTradeReplayService
@@ -593,7 +595,8 @@ class TIMApplication:
         The cool-down is measured from the row's last update, so a failed
         recovery (which rewrites the row) waits again.
         """
-        if not is_transient_quarantine(blocker.get("last_error")):
+        last_error = blocker.get("last_error")
+        if not is_transient_quarantine(last_error) or recovery_replays(last_error) >= TRANSIENT_RECOVERY_MAX_REPLAYS:
             return None
         try:
             updated_at = datetime.fromisoformat(str(blocker["updated_at"]))
@@ -611,13 +614,23 @@ class TIMApplication:
         if last_attempt is not None and now - last_attempt < TRANSIENT_RECOVERY_COOLDOWN:
             return None
         attempts[blocker["outbox_id"]] = now
+        restore_error = None
         try:
-            result = await self.recover_quarantined(blocker["outbox_id"])
+            result = await self.enrichment_worker.recover_one(blocker["outbox_id"])
         except asyncio.CancelledError:
             raise
         except Exception as error:  # noqa: BLE001 - the worker loop must keep running
             result = {"status": "ERROR", "error_type": type(error).__name__}
         recovered = result.get("status") == "COMPLETED"
+        if recovered:
+            # The row is COMPLETED now; a failing state rebuild is reported on
+            # its own and does not turn the replay into a failure.
+            try:
+                await self.restore_persisted_state(reset=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # noqa: BLE001
+                restore_error = type(error).__name__
         if recovered:
             with self.dashboard_state.lock:
                 self.dashboard_state.system_health.pop("terminal_blocker", None)
@@ -633,6 +646,8 @@ class TIMApplication:
             previous_error=blocker.get("last_error"),
             result_status=result.get("status"),
             error=result.get("error") or result.get("error_type"),
+            restore_error=restore_error,
+            automatic_replay=recovery_replays(last_error) + 1,
         )
         return result
 

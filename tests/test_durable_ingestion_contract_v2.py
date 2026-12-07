@@ -144,3 +144,7 @@ def test_only_transient_database_errors_count_as_transient_quarantine() -> None:
     assert not is_transient_quarantine("recovery_error=ValueError: x; previous_error=TimeoutError: ")
     assert not is_transient_quarantine("DurableIngestionError: out-of-order")
     assert not is_transient_quarantine(None) and not is_transient_quarantine("")
+    assert not is_transient_quarantine("InterfaceError: another operation is in progress")
+    from src.data_ingestion.durable import recovery_replays
+    assert recovery_replays("TimeoutError: ") == 0
+    assert recovery_replays("recovery_error=TimeoutError: ; previous_error=recovery_error=TimeoutError: ; previous_error=x") == 2

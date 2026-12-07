@@ -115,11 +115,13 @@ TRANSIENT_QUARANTINE_ERRORS = frozenset({
     "QueryCanceledError",
     "ConnectionDoesNotExistError",
     "ConnectionResetError",
-    "InterfaceError",
     "CannotConnectNowError",
     "TooManyConnectionsError",
 })
 TRANSIENT_RECOVERY_COOLDOWN = timedelta(minutes=10)
+# Automatic replays per item, counted from the recovery history that
+# ``requarantine`` keeps in last_error, so the cap survives restarts.
+TRANSIENT_RECOVERY_MAX_REPLAYS = 3
 
 
 def is_transient_quarantine(last_error: str | None) -> bool:
@@ -127,11 +129,18 @@ def is_transient_quarantine(last_error: str | None) -> bool:
 
     ``fail`` stores ``"<Type>: <message>"``; a failed recovery stores
     ``"recovery_error=<Type>: ...; previous_error=..."``. Only the latest type counts.
+    A cancelled recovery (shutdown) is stored as ``RuntimeError`` and is left
+    for a human on purpose: fail closed.
     """
     if not last_error:
         return False
     text = last_error.strip().removeprefix("recovery_error=")
     return text.split(":", 1)[0].strip() in TRANSIENT_QUARANTINE_ERRORS
+
+
+def recovery_replays(last_error: str | None) -> int:
+    """How many recoveries already failed for this item (from its kept history)."""
+    return (last_error or "").count("recovery_error=")
 
 
 @dataclass(frozen=True, slots=True)
