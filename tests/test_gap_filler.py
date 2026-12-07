@@ -548,3 +548,51 @@ async def test_held_aside_minute_is_revisited_without_a_fill_and_moving_past_it_
     now[0] = 3601.0
     await filler.run_once()
     assert seen == [100, 200, 120] and filler.status.rebuild_gap_blocked_from is None
+
+
+@pytest.mark.asyncio
+async def test_rebuilder_plans_less_after_an_inventory_timeout_and_grows_back(monkeypatch) -> None:
+    """07.12.2026: the inventory timed out on every run; the next run must plan less, not the same again."""
+    import contextlib
+    from types import SimpleNamespace
+
+    from src.data_ingestion import deferred_candles
+    from src.data_ingestion.gap_filler import REBUILD_MIN_MINUTES, deferred_candle_rebuilder
+
+    executed: list[str] = []
+
+    class Connection:
+        async def execute(self, sql: str, *_args: object) -> str:
+            executed.append(sql)
+            return "SET"
+
+    class Database:
+        @contextlib.asynccontextmanager
+        async def acquire(self):
+            yield Connection()
+
+    sizes: list[tuple[int, int]] = []
+    outcomes = iter(["timeout", "timeout", "ok", "minute", "ok"])
+
+    async def fake(_connection, _symbol, *, max_minutes, max_rows, **_kwargs):
+        sizes.append((max_minutes, max_rows))
+        outcome = next(outcomes)
+        if outcome == "timeout":
+            raise TimeoutError("inventory from trade 7")
+        if outcome == "minute":
+            raise TimeoutError("minute 2026-11-15T00:00:00+00:00 after 0 rebuilt")
+        return SimpleNamespace(rebuilt_minutes=1, next_min_trade_id=8, gap_blocked_min_trade_id=None)
+
+    monkeypatch.setattr(deferred_candles, "rebuild_deferred_candles", fake)
+    rebuild = deferred_candle_rebuilder(Database(), SYMBOL, max_minutes=40, max_rows=8_000)
+    with pytest.raises(TimeoutError, match=r"inventory from trade 7 \(next run plans 20 minutes, 4000 rows\)"):
+        await rebuild(7)
+    with pytest.raises(TimeoutError, match="next run plans 10 minutes"):
+        await rebuild(7)
+    assert (await rebuild(7)).next_floor == 8
+    with pytest.raises(TimeoutError, match=r"^minute "):  # a slow minute is not an inventory problem: size kept
+        await rebuild(8)
+    await rebuild(8)
+    assert sizes == [(40, 8_000), (20, 4_000), (10, 2_000), (20, 4_000), (20, 4_000)]
+    assert REBUILD_MIN_MINUTES <= min(minutes for minutes, _ in sizes)
+    assert executed.count("RESET plan_cache_mode") == 5  # reset after every run, failed ones included

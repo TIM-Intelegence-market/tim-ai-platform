@@ -367,26 +367,51 @@ class _LongQueries:
         return self._connection.transaction(*args, **kwargs)
 
 
+REBUILD_MIN_MINUTES = 5
+REBUILD_MIN_ROWS = 2_000
+
+
 def deferred_candle_rebuilder(
-    database: Any, symbol: str, *, max_minutes: int = 500, query_timeout_seconds: float = 300.0,
+    database: Any, symbol: str, *, max_minutes: int = 60, query_timeout_seconds: float = 300.0,
     max_rows: int = 50_000, time_budget_seconds: float = 120.0,
 ) -> Callable[[int], Any]:
     """Callable for ``GapFiller``: rebuild closed DEFERRED minutes from a trade ID on.
 
-    One call reads at most ``max_rows`` DEFERRED rows (about half an hour of BTC trades) and reports
-    where the next call starts, so a long DEFERRED backlog is worked off in small steps.
+    One call reads at most ``max_rows`` DEFERRED rows (about half an hour of BTC trades) and plans at
+    most ``max_minutes`` minutes, then reports where the next call starts, so a long DEFERRED backlog
+    is worked off in small steps. A run rebuilds far fewer minutes than 500 within its time budget,
+    so planning 500 only made the inventory slow.
+
+    07.12.2026: the inventory itself timed out on the Mac (5 min, every run, no progress). When the
+    inventory times out, the next call plans half as much (down to a small floor); every successful
+    call doubles the size again up to the configured maximum.
     """
     from src.data_ingestion.deferred_candles import rebuild_deferred_candles
 
+    size = {"minutes": max_minutes, "rows": max_rows}
+
     async def rebuild(min_trade_id: int) -> RebuildProgress:
+        try:
+            progress = await _rebuild_once(min_trade_id, size["minutes"], size["rows"])
+        except TimeoutError as error:
+            if str(error).startswith("inventory"):
+                size["minutes"] = max(REBUILD_MIN_MINUTES, size["minutes"] // 2)
+                size["rows"] = max(REBUILD_MIN_ROWS, size["rows"] // 2)
+                raise TimeoutError(f"{error} (next run plans {size['minutes']} minutes, {size['rows']} rows)") from error
+            raise
+        size["minutes"] = min(max_minutes, size["minutes"] * 2)
+        size["rows"] = min(max_rows, size["rows"] * 2)
+        return progress
+
+    async def _rebuild_once(min_trade_id: int, minutes: int, rows: int) -> RebuildProgress:
         async with database.acquire() as connection:
             # 07.12.2026: after several runs a cached generic plan may drop the per-minute index
             # range and scan millions of DEFERRED rows; plan every query with its real values.
             await connection.execute("SET plan_cache_mode = force_custom_plan")
             try:
                 report = await rebuild_deferred_candles(
-                    _LongQueries(connection, query_timeout_seconds), symbol, apply=True, max_minutes=max_minutes,
-                    min_trade_id=min_trade_id, count_deferred=False, max_rows=max_rows,
+                    _LongQueries(connection, query_timeout_seconds), symbol, apply=True, max_minutes=minutes,
+                    min_trade_id=min_trade_id, count_deferred=False, max_rows=rows,
                     time_budget_seconds=time_budget_seconds,
                 )
             finally:
