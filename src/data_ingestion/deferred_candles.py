@@ -95,6 +95,8 @@ class MinutePlan:
     open_time: datetime
     deferred_items: int
     active_items: int
+    # Always 0 from the inventories: COMPLETED rows have no index that the
+    # count could use, and reading them scanned the whole outbox (timeouts).
     completed_items: int
     raw_trades: int
     min_trade_id: int
@@ -181,17 +183,23 @@ WITH deferred AS (
     JOIN agg_trades t ON t.symbol=$1 AND t.trade_time >= m.open_time AND t.trade_time < m.open_time + interval '1 minute'
     GROUP BY m.open_time
 ), work AS (
-    SELECT m.open_time,
-           count(*) FILTER (WHERE o.status = ANY($3::text[])) AS active_items,
-           count(*) FILTER (WHERE o.status='COMPLETED') AS completed_items,
-           count(*) FILTER (WHERE o.status='DEFERRED') AS deferred_items
-    FROM minutes m
-    JOIN agg_trades t ON t.symbol=$1 AND t.trade_time >= m.open_time AND t.trade_time < m.open_time + interval '1 minute'
-    JOIN ingestion_outbox o ON o.symbol=t.symbol AND o.aggregate_trade_id=t.aggregate_trade_id AND o.worker_name=$2
-    GROUP BY m.open_time
+    -- Per minute through its trade-ID range: only the partial active index
+    -- covers (worker, trade id), so COMPLETED rows are never read. A join on
+    -- trade_time alone let the planner scan the whole outbox.
+    SELECT r.open_time, w.active_items, w.deferred_items
+    FROM raw r
+    CROSS JOIN LATERAL (
+        SELECT count(*) FILTER (WHERE o.status = ANY($3::text[])) AS active_items,
+               count(*) FILTER (WHERE o.status='DEFERRED') AS deferred_items
+        FROM ingestion_outbox o
+        JOIN agg_trades t ON t.symbol=o.symbol AND t.aggregate_trade_id=o.aggregate_trade_id
+        WHERE o.worker_name=$2 AND o.status <> 'COMPLETED' AND o.symbol=$1
+          AND o.aggregate_trade_id BETWEEN r.min_trade_id AND r.max_trade_id
+          AND t.trade_time >= r.open_time AND t.trade_time < r.open_time + interval '1 minute'
+    ) w
 )
 SELECT m.open_time, COALESCE(w.deferred_items, 0) AS deferred_items, r.raw_trades, r.min_trade_id, r.max_trade_id,
-       COALESCE(w.active_items, 0) AS active_items, COALESCE(w.completed_items, 0) AS completed_items,
+       COALESCE(w.active_items, 0) AS active_items, 0 AS completed_items,
        (SELECT count(*) FROM ingestion_gap_incidents g
          WHERE g.symbol=$1 AND g.status IN ('OPEN','CATCHING_UP')
            AND ((g.missing_from_id IS NOT NULL AND g.missing_from_id <= r.max_trade_id + 1 AND g.missing_to_id >= r.min_trade_id - 1)
@@ -219,18 +227,21 @@ WITH minutes AS (
     WHERE c.open_time IS NULL OR c.closed = false
     ORDER BY m.open_time LIMIT $6
 ), work AS (
-    SELECT ms.open_time,
-           count(*) FILTER (WHERE o.status = ANY($5::text[])) AS active_items,
-           count(*) FILTER (WHERE o.status='DEFERRED') AS deferred_items,
-           count(*) FILTER (WHERE o.status='COMPLETED') AS completed_items
+    SELECT ms.open_time, w.active_items, w.deferred_items
     FROM missing ms
-    JOIN agg_trades t ON t.symbol=$1 AND t.trade_time >= ms.open_time AND t.trade_time < ms.open_time + interval '1 minute'
-    JOIN ingestion_outbox o ON o.symbol=t.symbol AND o.aggregate_trade_id=t.aggregate_trade_id AND o.worker_name=$4
-    GROUP BY ms.open_time
+    CROSS JOIN LATERAL (
+        SELECT count(*) FILTER (WHERE o.status = ANY($5::text[])) AS active_items,
+               count(*) FILTER (WHERE o.status='DEFERRED') AS deferred_items
+        FROM ingestion_outbox o
+        JOIN agg_trades t ON t.symbol=o.symbol AND t.aggregate_trade_id=o.aggregate_trade_id
+        WHERE o.worker_name=$4 AND o.status <> 'COMPLETED' AND o.symbol=$1
+          AND o.aggregate_trade_id BETWEEN ms.min_trade_id AND ms.max_trade_id
+          AND t.trade_time >= ms.open_time AND t.trade_time < ms.open_time + interval '1 minute'
+    ) w
 )
 SELECT ms.open_time, ms.raw_trades, ms.min_trade_id, ms.max_trade_id,
        COALESCE(w.active_items, 0) AS active_items, COALESCE(w.deferred_items, 0) AS deferred_items,
-       COALESCE(w.completed_items, 0) AS completed_items,
+       0 AS completed_items,
        (SELECT count(*) FROM ingestion_gap_incidents g
          WHERE g.symbol=$1 AND g.status IN ('OPEN','CATCHING_UP')
            AND ((g.missing_from_id IS NOT NULL AND g.missing_from_id <= ms.max_trade_id + 1 AND g.missing_to_id >= ms.min_trade_id - 1)
@@ -458,6 +469,7 @@ async def _rebuild_minute(connection: Any, plan: MinutePlan, scope: str = SCOPE_
             """SELECT count(*) FROM ingestion_outbox o
                JOIN agg_trades t ON t.symbol=o.symbol AND t.aggregate_trade_id=o.aggregate_trade_id
                WHERE o.symbol=$1 AND o.worker_name=$2 AND o.status = ANY($4::text[])
+                 AND o.status <> 'COMPLETED'  -- a generic plan cannot prove this from $4; keeps the active index
                  AND t.trade_time >= $3 AND t.trade_time < $3 + interval '1 minute'""",
             plan.symbol, FIRST_WORKER, plan.open_time, list(ACTIVE_OUTBOX_STATUSES),
         )

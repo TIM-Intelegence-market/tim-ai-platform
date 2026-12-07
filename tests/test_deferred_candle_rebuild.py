@@ -259,6 +259,31 @@ async def test_minute_with_live_work_is_blocked_and_untouched(database) -> None:
 
 @database_only
 @pytest.mark.asyncio
+async def test_inventory_counts_only_unfinished_rows_and_ignores_completed_ones(database) -> None:
+    """The per-minute counts read the trade-ID range through the partial active
+    index; COMPLETED rows are not counted (completed_items is always 0), so a
+    huge finished outbox cannot slow the inventory down."""
+    await seed(database)
+    async with database.acquire() as connection:
+        await connection.execute(
+            """UPDATE ingestion_outbox SET status='COMPLETED',completed_at=clock_timestamp(),output_hash=repeat('a',64)
+               WHERE symbol=$1 AND worker_name='CANDLE_V1' AND aggregate_trade_id=101""",
+            SYMBOL,
+        )
+        await connection.execute(
+            "UPDATE ingestion_outbox SET status='QUARANTINED' WHERE symbol=$1 AND worker_name='CANDLE_V1' AND aggregate_trade_id=104",
+            SYMBOL,
+        )
+        plans = await module.inventory(connection, SYMBOL)
+        uncandled = await module.inventory_uncandled(connection, SYMBOL, window_start=BASE)
+    assert [(p.deferred_items, p.active_items, p.completed_items, p.raw_trades) for p in plans] == [(2, 0, 0, 3), (1, 1, 0, 2)]
+    assert plans[1].blocker == BLOCKER_LIVE_WORK
+    by_minute = {p.open_time: (p.deferred_items, p.active_items, p.completed_items) for p in uncandled}
+    assert by_minute[BASE] == (2, 0, 0) and by_minute[BASE + timedelta(minutes=1)] == (1, 1, 0)
+
+
+@database_only
+@pytest.mark.asyncio
 async def test_open_gap_next_to_the_minute_blocks_it_until_the_gap_is_resolved(database) -> None:
     store = await seed(database)
     # IDs 103..104 exist; a missing trade right before 103 could still belong to minute 1.
