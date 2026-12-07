@@ -99,3 +99,59 @@ def test_log_well_past_its_rotation_size_is_a_warning() -> None:
     assert WatchdogThresholds().log_warning_bytes > RotationPolicy().max_bytes
     assert _log_growth(WatchdogThresholds().log_warning_bytes + 1) == "YELLOW"
     assert _log_growth(99_000_000) == "YELLOW"
+
+
+# P32-F "Wächter blind": under load the database probe timed out and every database check showed value null with
+# its normal reason; the error type was collected but never reached a check (and so never watchdog.jsonl), and an
+# empty queue_age even stayed GREEN. A failed probe must name itself in the database checks and fail closed.
+DATABASE_CHECKS = ("collector_freshness", "postgres_listener", "data_age", "queue_age", "cursor_age",
+                   "gap_incidents", "trading_action_count")
+
+
+def blind_observation() -> dict:
+    observed = healthy_observation()
+    for key in ("collector_age_seconds", "postgres_listen_addresses", "data_age_seconds", "queue_oldest_age_seconds",
+                "cursor_age_seconds", "open_gap_count", "oldest_gap_age_seconds"):
+        observed.pop(key)
+    observed.update(database_healthy=False, database_error_type="TimeoutError", database_seconds=30.04,
+                    postgres_loopback_only=False, trading_action_count=None)
+    return observed
+
+
+def test_a_failed_database_probe_names_itself_in_every_database_check() -> None:
+    checks = evaluate_watchdog(blind_observation(), WatchdogThresholds())["checks"]
+    for name in DATABASE_CHECKS:
+        assert checks[name]["status"] == "RED", name
+        assert "database probe failed (TimeoutError after 30.0 s)" in checks[name]["reason"], name
+    assert "database probe" not in checks["disk_space"]["reason"]
+
+
+def test_an_unknown_queue_is_not_an_empty_queue() -> None:
+    assert evaluate_watchdog(blind_observation(), WatchdogThresholds())["checks"]["queue_age"]["status"] == "RED"
+    assert evaluate_watchdog(healthy_observation(), WatchdogThresholds())["checks"]["queue_age"]["status"] == "GREEN"
+
+
+def test_healthy_database_checks_keep_their_reason() -> None:
+    checks = evaluate_watchdog(healthy_observation(), WatchdogThresholds())["checks"]
+    assert all("database probe failed" not in checks[name]["reason"] for name in DATABASE_CHECKS)
+
+
+def test_the_database_probe_reports_its_error_and_duration(monkeypatch, tmp_path) -> None:
+    import asyncio
+
+    from src.operational import watchdog as module
+
+    class Hanging:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def connect(self) -> None:
+            raise asyncio.TimeoutError()
+
+        async def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(module, "Database", Hanging)
+    observed = asyncio.run(module.IndependentWatchdog(tmp_path, "postgresql:///x")._database())
+    assert observed["database_healthy"] is False and observed["database_error_type"] == "TimeoutError"
+    assert isinstance(observed["database_seconds"], float) and observed["database_seconds"] >= 0
