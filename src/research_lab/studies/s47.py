@@ -92,6 +92,18 @@ def lprice(b: float) -> float:
     return math.exp(b * LOG_BIN)
 
 
+def spread_cell(prof: dict[int, float], lo: float, hi: float, vol: float) -> None:
+    """Add the volume of one linear footprint cell [lo, hi) to the log grid, shared by overlap (no grid shift)."""
+    k = lbin(lo)
+    while True:
+        a, b = max(lo, lprice(k)), min(hi, lprice(k + 1))
+        if b > a:
+            prof[k] = prof.get(k, 0.0) + vol * (b - a) / (hi - lo)
+        if lprice(k + 1) >= hi:
+            break
+        k += 1
+
+
 def value_area(vol: dict[int, float]) -> dict[str, float] | None:
     """POC and the 70 % value area on the common log grid (two-sided expansion from the POC, as S42)."""
     if not vol:
@@ -189,8 +201,7 @@ class Market:
                 cells = {int(k): (v[0], v[1]) for k, v in row[7].items()}
                 prof: dict[int, float] = {}
                 for b, (bv, sv) in cells.items():
-                    k = lbin((b + 0.5) * w)
-                    prof[k] = prof.get(k, 0.0) + bv + sv
+                    spread_cell(prof, b * w, (b + 1) * w, bv + sv)
                 self.b30.append({"t": row[0], "end": row[0] + M30_MS, "prof": prof,
                                  "stack_up": stacked(cells, 1), "stack_dn": stacked(cells, -1)})
             d += timedelta(days=1)
@@ -426,11 +437,14 @@ def simulate(m: Market, sig: dict[str, Any], model: str) -> dict[str, Any]:
         filled = (m.ml[i] < limit) if d == 1 else (m.mh[i] > limit)
         if not filled:
             return {"skip": "maker_verpasst"}
-        entry = min(limit, m.mo[i]) if d == 1 else max(limit, m.mo[i])
+        if (m.mo[i] <= limit) if d == 1 else (m.mo[i] >= limit):
+            return {"skip": "maker_sofort_ausfuehrbar"}   # price already at or through the limit: no maker fill
+        entry = limit
     stop = sig["stop"]
     if d * (entry - stop) <= 0:
         return {"skip": "jenseits_stop"}
-    if d * (entry - stop) < MIN_STOP_FRAC * entry:
+    widened = d * (entry - stop) < MIN_STOP_FRAC * entry
+    if widened:
         stop = entry - d * MIN_STOP_FRAC * entry
     t1 = sig["va"]["POC"]
     t2 = sig["va"]["VAH"] if d == 1 else sig["va"]["VAL"]
@@ -469,7 +483,7 @@ def simulate(m: Market, sig: dict[str, Any], model: str) -> dict[str, Any]:
     return {"setup": sig["setup"], "model": model, "dir": d, "entry_ms": m.t0 + i * M1_MS,
             "exit_ms": m.t0 + last_q * M1_MS + M1_MS, "entry": entry, "stop": stop, "t1": t1, "t2": t2,
             "legs": legs, "gross_r": gross, "risk_frac": risk / entry, "cost_frac": cost_frac,
-            "mae_r": max(0.0, d * (entry - worst) / risk)}
+            "mae_r": max(0.0, d * (entry - worst) / risk), "stop_verbreitert": widened}
 
 
 def with_costs(t: dict[str, Any], funding: Funding | None) -> dict[str, Any]:
@@ -547,7 +561,7 @@ def summary(ts: list[dict[str, Any]]) -> dict[str, Any]:
              median_mae_r=statistics.median(t["mae_r"] for t in ts),
              t1_quote=sum(t["legs"][0][0] == "ZIEL" for t in ts) / len(ts),
              stop_quote=sum(t["legs"][0][0] == "STOP" for t in ts) / len(ts),
-             long_n=sum(t["dir"] == 1 for t in ts), median_risk_pct=100 * statistics.median(t["risk_frac"] for t in ts),
+             long_n=sum(t["dir"] == 1 for t in ts), stop_verbreitert_anteil=sum(t["stop_verbreitert"] for t in ts) / len(ts), median_risk_pct=100 * statistics.median(t["risk_frac"] for t in ts),
              bootstrap_untergrenze_95=cluster_bootstrap_lower(ts, level=0.95),
              leave_one_year_out=leave_one_year_out_ok(ts),
              je_jahr={y: {"n": len(x), "net_mean_r": statistics.fmean(x)} for y, x in sorted(years.items())})
@@ -556,7 +570,8 @@ def summary(ts: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _years_positive(v: dict[str, Any]) -> bool:
     rows = v.get("je_jahr", {})
-    return len(rows) >= 2 and sum(r["net_mean_r"] > 0 for r in rows.values()) >= len(rows) - 1
+    pos = sum(r["net_mean_r"] > 0 for r in rows.values())
+    return len(rows) >= 2 and pos >= 2 and pos >= len(rows) - 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -568,10 +583,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--train-result")
     a = ap.parse_args(argv)
     window = TRAIN if a.phase in ("count", "train") else VALID
-    m = Market(a.daten, window[0] - timedelta(days=2), window[1])  # two warm-up days for profile, ATR and z-scores
+    warm = max(window[0] - timedelta(days=2), date(2020, 1, 1))   # warm-up for profile, ATR and z (data start 2020)
+    m = Market(a.daten, warm, window[1])
     res: dict[str, Any] = {"studie": "S47", "version": VERSION, "phase": a.phase, "fenster": [str(window[0]), str(window[1])],
                            "fehlende_tage": m.missing_days, "minuten_vorhanden": m.valid_minute_share,
-                           "range_aktiv_anteil": sum(b["range_ok"] for b in m.bars) / max(1, len(m.bars)), "setups": {}}
+                           "range_aktiv_anteil": sum(b["range_ok"] for b in m.bars) / max(1, len(m.bars)),
+                           "stack_anteil_30m": {"kauf": sum(x["stack_up"] for x in m.b30) / max(1, len(m.b30)),
+                                                "verkauf": sum(x["stack_dn"] for x in m.b30) / max(1, len(m.b30))},
+                           "setups": {}}
     if m.valid_minute_share < 0.99:
         res["ungueltig"] = "Datenluecken ueber 1 %"
     if a.phase == "count":
@@ -585,7 +604,7 @@ def main(argv: list[str] | None = None) -> int:
         Path(a.out).write_text(json.dumps(res, indent=1, default=str))
         print(json.dumps(res["setups"]))
         return 0
-    funding = Funding(a.funding, "BTCUSDT", window[0] - timedelta(days=2), window[1])
+    funding = Funding(a.funding, "BTCUSDT", warm, window[1])
     allowed = list(SETUPS)
     if a.phase == "valid":
         tr = json.loads(Path(a.train_result).read_text())

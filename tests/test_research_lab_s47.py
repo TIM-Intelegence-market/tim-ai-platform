@@ -138,7 +138,7 @@ def test_sweep_and_reclaim_detected(tmp_path, monkeypatch):
             j = k - 600
             if j < 9:
                 return 49_300.0 - j, 40.0, -1        # aggressive sellers through the value-area low
-            return 49_900.0, 60.0, 1                 # buyers take it back
+            return 49_900.0, 80.0, 1                 # buyers take it back (delta > 0)
         return px, q, side
     _range_days(tmp_path, first, 3, override=sweep)
     m = s47.Market(tmp_path, first, target_day)
@@ -154,3 +154,35 @@ def test_permutation_and_drawdown():
     assert s47.permutation_p([0.0] * 30, [0.0] * 30, draws=200) > 0.5
     assert s47.max_drawdown([1, -2, -1, 3, -1]) == pytest.approx(3.0)
     assert s47.profit_factor([2.0, -1.0]) == pytest.approx(2.0)
+
+
+def test_spread_cell_keeps_volume_and_splits_by_overlap():
+    prof: dict[int, float] = {}
+    lo = s47.lprice(500.5)            # a linear cell that starts in the middle of log bin 500
+    s47.spread_cell(prof, lo, lo * 1.0002, 10.0)
+    assert sum(prof.values()) == pytest.approx(10.0)
+    assert set(prof) == {500, 501} and prof[500] == pytest.approx(5.0, rel=1e-3)
+
+
+def test_maker_not_filled_when_open_already_through_limit():
+    va = {"VAL": 100.0, "POC": 101.0, "VAH": 102.0}
+    m = _toy_market([(99.9, 100.1, 99.8, 100.0)] * 2, va)
+    sig = {"setup": "BASE", "dir": 1, "end": 0, "stop": 99.0, "limit": 100.0, "va": va}
+    assert s47.simulate(m, sig, "MAKER") == {"skip": "maker_sofort_ausfuehrbar"}
+
+
+def test_count_starts_on_first_data_day(tmp_path, monkeypatch):
+    """The warm-up must not ask for 2019 (the archive and the S42 loader start 2020-01-01)."""
+    first = date(2020, 1, 1)
+    _range_days(tmp_path / "d", first, 3)
+    monkeypatch.setattr(s47, "TRAIN", (first, first + timedelta(days=2)))
+    out = tmp_path / "count.json"
+    assert s47.main(["count", "--daten", str(tmp_path / "d"), "--funding", str(tmp_path), "--out", str(out)]) == 0
+    res = json.loads(out.read_text())
+    assert set(res["setups"]) == {"A", "B", "C", "BASE"} and "stack_anteil_30m" in res
+
+
+def test_years_rule_needs_two_positive_years():
+    one_of_two = {"je_jahr": {2020: {"net_mean_r": 0.2}, 2021: {"net_mean_r": -0.1}}}
+    two_of_three = {"je_jahr": {2020: {"net_mean_r": 0.2}, 2021: {"net_mean_r": -0.1}, 2022: {"net_mean_r": 0.1}}}
+    assert not s47._years_positive(one_of_two) and s47._years_positive(two_of_three)
