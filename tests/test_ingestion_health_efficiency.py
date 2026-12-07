@@ -164,3 +164,78 @@ def test_terminal_strict_order_blocker_is_logged_without_any_telemetry_dependenc
         assert evidence['health_snapshot_observed_at'] is None
         assert evidence['result']['claimed'] == 0
     asyncio.run(exercise())
+
+
+def _blocker(last_error, minutes_ago):
+    from datetime import datetime, timedelta, timezone
+    updated = datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)
+    return {'outbox_id': 'b' * 64, 'trade_id': 4157090441, 'status': 'QUARANTINED', 'attempts': 5,
+            'last_error': last_error, 'updated_at': updated.isoformat()}
+
+
+def _blocked_app(monkeypatch, blocker, cycles=1):
+    clock = [100.0]
+    app = application(monkeypatch, clock)
+    calls = 0
+    async def blocked():
+        nonlocal calls
+        calls += 1
+        if calls >= cycles:
+            app.worker_stop.set()
+        return {'status': 'TERMINAL_BLOCKED', 'claimed': 0, 'completed': 0,
+                'retried': 0, 'quarantined': 0, 'terminal_blocker': blocker}
+    app.enrichment_worker = SimpleNamespace(run_once=blocked)
+    app.recover_quarantined = AsyncMock(return_value={'status': 'COMPLETED', 'outbox_id': blocker['outbox_id']})
+    return app
+
+
+def test_timeout_quarantined_head_is_replayed_once_after_the_cooldown(monkeypatch):
+    async def exercise():
+        app = _blocked_app(monkeypatch, _blocker('TimeoutError: ', 30))
+        await app._worker_loop()
+        app.recover_quarantined.assert_awaited_once_with('b' * 64)
+        recovery = [row for row in app.queue_events if row['event'] == 'OUTBOX_TRANSIENT_RECOVERY']
+        assert len(recovery) == 1 and recovery[0]['result_status'] == 'COMPLETED'
+        assert recovery[0]['trading_actions'] == 0
+        assert app.dashboard_state.system_health['worker'] == 'RECOVERED'
+        assert 'terminal_blocker' not in app.dashboard_state.system_health
+        # Still reported blocked on later cycles: no second replay inside the cool-down.
+        app.worker_stop.clear()
+        calls = 0
+        async def still_blocked():
+            nonlocal calls
+            calls += 1
+            if calls >= 3:
+                app.worker_stop.set()
+            return {'status': 'TERMINAL_BLOCKED', 'claimed': 0, 'completed': 0, 'retried': 0,
+                    'quarantined': 0, 'terminal_blocker': _blocker('TimeoutError: ', 30)}
+        app.enrichment_worker = SimpleNamespace(run_once=still_blocked)
+        await app._worker_loop()
+        assert app.recover_quarantined.await_count == 1
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize('last_error,minutes_ago', [
+    ('TimeoutError: ', 2),                                   # inside the cool-down
+    ('ValueError: price is not finite', 30),                 # a real data defect
+    ('recovery_error=ValueError: bad; previous_error=TimeoutError: ', 30),
+    (None, 30),
+])
+def test_data_errors_and_fresh_quarantines_are_left_for_a_human(monkeypatch, last_error, minutes_ago):
+    async def exercise():
+        app = _blocked_app(monkeypatch, _blocker(last_error, minutes_ago))
+        await app._worker_loop()
+        app.recover_quarantined.assert_not_awaited()
+        assert app.dashboard_state.system_health['worker'] == 'TERMINAL_BLOCKED'
+    asyncio.run(exercise())
+
+
+def test_a_recovery_that_raises_is_not_repeated_every_cycle(monkeypatch):
+    async def exercise():
+        app = _blocked_app(monkeypatch, _blocker('recovery_error=TimeoutError: ; previous_error=TimeoutError: ', 30), cycles=4)
+        app.recover_quarantined = AsyncMock(side_effect=OSError('database down'))
+        await app._worker_loop()
+        assert app.recover_quarantined.await_count == 1
+        recovery = [row for row in app.queue_events if row['event'] == 'OUTBOX_TRANSIENT_RECOVERY']
+        assert len(recovery) == 1 and recovery[0]['result_status'] == 'ERROR' and recovery[0]['severity'] == 'ERROR'
+    asyncio.run(exercise())

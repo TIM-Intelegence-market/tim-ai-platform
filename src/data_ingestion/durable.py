@@ -7,7 +7,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Any
 
 from src.database.connection import Database
@@ -105,6 +105,33 @@ class OutboxItem:
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> OutboxItem:
         return cls(**{field: row[field] for field in cls.__dataclass_fields__})
+
+
+# Errors that say the database was briefly unreachable or too slow, not that
+# the trade is defective. A strict-order head quarantined only by these may be
+# replayed again by the runtime after a cool-down (see is_transient_quarantine).
+TRANSIENT_QUARANTINE_ERRORS = frozenset({
+    "TimeoutError",
+    "QueryCanceledError",
+    "ConnectionDoesNotExistError",
+    "ConnectionResetError",
+    "InterfaceError",
+    "CannotConnectNowError",
+    "TooManyConnectionsError",
+})
+TRANSIENT_RECOVERY_COOLDOWN = timedelta(minutes=10)
+
+
+def is_transient_quarantine(last_error: str | None) -> bool:
+    """True when the latest failure of a quarantined item is a transient database error.
+
+    ``fail`` stores ``"<Type>: <message>"``; a failed recovery stores
+    ``"recovery_error=<Type>: ...; previous_error=..."``. Only the latest type counts.
+    """
+    if not last_error:
+        return False
+    text = last_error.strip().removeprefix("recovery_error=")
+    return text.split(":", 1)[0].strip() in TRANSIENT_QUARANTINE_ERRORS
 
 
 @dataclass(frozen=True, slots=True)

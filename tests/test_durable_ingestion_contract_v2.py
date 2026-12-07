@@ -135,3 +135,12 @@ async def test_worker_crash_is_retryable_then_quarantined_at_attempt_limit() -> 
     quarantine_store = WorkerStore(max_attempts=1)
     quarantine = await DurableOutboxWorker(quarantine_store, "CANDLE_V1", crash).run_once()
     assert quarantine["quarantined"] == 1 and quarantine_store.failures == 1
+
+
+def test_only_transient_database_errors_count_as_transient_quarantine() -> None:
+    from src.data_ingestion.durable import is_transient_quarantine
+    assert is_transient_quarantine("TimeoutError: ")
+    assert is_transient_quarantine("recovery_error=ConnectionDoesNotExistError: closed; previous_error=TimeoutError: ")
+    assert not is_transient_quarantine("recovery_error=ValueError: x; previous_error=TimeoutError: ")
+    assert not is_transient_quarantine("DurableIngestionError: out-of-order")
+    assert not is_transient_quarantine(None) and not is_transient_quarantine("")
