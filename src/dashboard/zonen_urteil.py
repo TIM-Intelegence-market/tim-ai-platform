@@ -1,0 +1,212 @@
+"""Zonen-Urteil (Uzi 07.12.2026): Zonen lesen und daraus eine Papier-Entscheidung treffen. Nur Papier, kein Echtgeld.
+
+Uzis Beispiel vom 07.12.: Der Kurs lief zweimal von unten an 48.000 (Tageshoch, viele große Käufe), kam nicht durch
+und schloss zurück darunter. Die Käufer waren gescheitert, darauf folgte ein Short bis 47.300.
+
+Regel ``zonen-urteil/1`` (vorab festgelegt, nicht nachstellen):
+
+- Am Ende jedes Zonenbesuchs (Besuchs-Protokoll der Level-Übersicht) gibt es ein Urteil:
+  ``gescheitert`` = die Seite, die in die Zone drückte, kam mit großen Orders (mindestens doppelt so viel wie die
+  Gegenseite) und die Zone hielt trotzdem; ``gehalten`` = die Zone hielt ohne diesen Druck; ``durchbrochen`` = der Kurs
+  ging durch.
+- Nur ``gescheitert`` eröffnet einen Papier-Trade gegen die gescheiterte Seite: von unten gescheitert = SHORT,
+  von oben gescheitert = LONG. Einstieg zum Kurs beim Verlassen der Zone (Taker), Stop hinter dem weitesten Punkt
+  des Besuchs plus 0,1 % (mindestens 0,25 % vom Einstieg), Ziel 1 bei 1,5 R (halbe Position, danach Stop auf
+  Einstieg), Ziel 2 bei 3 R, höchstens 24 Stunden. Kosten 0,05 % je Seite plus 0,02 % Schlupf je Seite.
+- Höchstens ein offener Trade je Richtung. Mitgeschrieben werden die Linien der Zone (z. B. 1D High) und ob eine
+  Tages-, Wochen- oder Monatslinie darin liegt; ausgewertet wird das erst mit genug Trades.
+- Urteil über die Regel erst nach 30 geschlossenen Trades; nichts wird vorher verändert.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+RULESET = "zonen-urteil/1"
+SCHEMA = "tim_zonen_urteil/1"
+DEFAULT_PATH = Path("data/journal/tim_zonen_urteil.json")
+UEBERGEWICHT = 2.0
+STOP_PUFFER = 0.001
+MIN_STOP = 0.0025
+ZIEL_1_R, ZIEL_2_R = 1.5, 3.0
+MAX_STUNDEN = 24
+KOSTEN_JE_SEITE = 0.0005 + 0.0002
+URTEIL_AB = 30
+MAX_TRADES = 1000
+HTF = ("1D", "1W", "1M", "Daily", "Weekly", "Monthly", "Vortag", "Woche", "Monat")
+
+
+def _zeit(wert: Any) -> datetime:
+    moment = wert if isinstance(wert, datetime) else datetime.fromisoformat(str(wert).replace("Z", "+00:00"))
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def _iso(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def urteil(besuch: Mapping[str, Any]) -> str | None:
+    """gescheitert / gehalten / durchbrochen aus Ausgang und den großen Orders des ganzen Besuchs."""
+    ausgang = besuch.get("outcome")
+    if ausgang == "akzeptiert":
+        return "durchbrochen"
+    if ausgang != "abgelehnt":
+        return None
+    flow = besuch.get("orderflow") if isinstance(besuch.get("orderflow"), Mapping) else {}
+    oben = besuch.get("from") == "oben"  # von oben drücken Verkäufer, von unten Käufer
+    eigen = float(flow.get("verkaeufe_gross_btc" if oben else "kaeufe_gross_btc") or 0)
+    gegen = float(flow.get("kaeufe_gross_btc" if oben else "verkaeufe_gross_btc") or 0)
+    return "gescheitert" if eigen > 0 and eigen >= UEBERGEWICHT * gegen else "gehalten"
+
+
+def eroeffnen(besuch: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Papier-Trade aus einem gescheiterten Besuch, oder None."""
+    if urteil(besuch) != "gescheitert":
+        return None
+    try:
+        einstieg = float(besuch["exit_price"])
+        short = besuch.get("from") == "unten"
+        extrem = float(besuch.get("hoch" if short else "tief", besuch["high" if short else "low"]))
+    except (KeyError, TypeError, ValueError):
+        return None
+    stop = extrem * (1 + STOP_PUFFER) if short else extrem * (1 - STOP_PUFFER)
+    abstand = max(abs(stop - einstieg), einstieg * MIN_STOP)
+    stop = einstieg + abstand if short else einstieg - abstand
+    richtung = -1 if short else 1
+    labels = [str(x) for x in besuch.get("labels") or []]
+    schluessel = f"{besuch.get('opened_at')}|{besuch.get('closed_at')}|{besuch.get('low')}|{besuch.get('high')}"
+    flow = besuch.get("orderflow") or {}
+    return {
+        "id": hashlib.sha256(schluessel.encode()).hexdigest()[:12], "ruleset": RULESET,
+        "richtung": "SHORT" if short else "LONG", "eroeffnet": besuch.get("closed_at"),
+        "einstieg": round(einstieg, 2), "stop": round(stop, 2), "risiko": round(abstand, 2),
+        "ziele": [round(einstieg + richtung * ZIEL_1_R * abstand, 2), round(einstieg + richtung * ZIEL_2_R * abstand, 2)],
+        "zone": {"low": besuch.get("low"), "high": besuch.get("high"), "labels": labels, "staerke": besuch.get("strength"),
+                 "gewicht": besuch.get("weight"), "htf": any(any(t in label for t in HTF) for label in labels)},
+        "gescheitert": "Käufer" if short else "Verkäufer",
+        "grosse_orders_btc": {"kaeufe": flow.get("kaeufe_gross_btc"), "verkaeufe": flow.get("verkaeufe_gross_btc")},
+        "status": "OFFEN", "ziel_1": None, "stop_aktiv": round(stop, 2),
+    }
+
+
+def _r(trade: Mapping[str, Any], preis: float) -> float:
+    richtung = 1 if trade["richtung"] == "LONG" else -1
+    return richtung * (preis - trade["einstieg"]) / trade["risiko"]
+
+
+def _kosten_r(trade: Mapping[str, Any]) -> float:
+    return 2 * KOSTEN_JE_SEITE * trade["einstieg"] / trade["risiko"]
+
+
+def _schliessen(trade: dict[str, Any], preis: float, grund: str, at: datetime) -> None:
+    rest = _r(trade, preis)
+    brutto = 0.5 * ZIEL_1_R + 0.5 * rest if trade.get("ziel_1") else rest
+    trade.update(status="GESCHLOSSEN", geschlossen=_iso(at), ausstieg=round(preis, 2), grund=grund,
+                 brutto_r=round(brutto, 3), netto_r=round(brutto - _kosten_r(trade), 3))
+
+
+def folgen(trade: dict[str, Any], hoch: float, tief: float, schluss: float, at: datetime) -> None:
+    """Ein Schritt mit dem Hoch/Tief seit dem letzten Schritt. Stop vor Ziel, wenn beides im selben Schritt liegt."""
+    if trade["status"] != "OFFEN":
+        return
+    long = trade["richtung"] == "LONG"
+    stop = trade["stop_aktiv"]
+    if (tief <= stop) if long else (hoch >= stop):
+        _schliessen(trade, stop, "STOP" if not trade.get("ziel_1") else "EINSTAND", at)
+        return
+    erreicht = (lambda z: hoch >= z) if long else (lambda z: tief <= z)
+    if not trade.get("ziel_1") and erreicht(trade["ziele"][0]):
+        trade["ziel_1"] = _iso(at)
+        trade["stop_aktiv"] = trade["einstieg"]
+    if trade.get("ziel_1") and erreicht(trade["ziele"][1]):
+        _schliessen(trade, trade["ziele"][1], "ZIEL_2", at)
+        return
+    if at - _zeit(trade["eroeffnet"]) >= timedelta(hours=MAX_STUNDEN):
+        _schliessen(trade, schluss, "ZEIT", at)
+
+
+def laden(path: Path | str = DEFAULT_PATH) -> dict[str, Any]:
+    ziel = Path(path)
+    if ziel.is_file():
+        try:
+            return json.loads(ziel.read_text(encoding="utf-8"))
+        except ValueError:
+            pass
+    return {"schema": SCHEMA, "ruleset": RULESET, "trades": [], "urteile": {}}
+
+
+def _speichern(stand: Mapping[str, Any], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(stand, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def schritt(stand: dict[str, Any], geschlossen: Sequence[Mapping[str, Any]], preis: float,
+            kerze: Mapping[str, Any] | None, at: datetime) -> dict[str, Any]:
+    """Rein: offene Trades weiterführen, dann neue Urteile zählen und Trades eröffnen."""
+    hoch = tief = preis
+    if kerze:
+        try:
+            hoch, tief = max(preis, float(kerze["high"])), min(preis, float(kerze["low"]))
+        except (KeyError, TypeError, ValueError):
+            pass
+    for trade in stand["trades"]:
+        folgen(trade, hoch, tief, preis, at)
+    for besuch in geschlossen:
+        wort = urteil(besuch)
+        if wort:
+            stand["urteile"][wort] = stand["urteile"].get(wort, 0) + 1
+        neu = eroeffnen(besuch)
+        if not neu or any(t["id"] == neu["id"] for t in stand["trades"]):
+            continue
+        if any(t["status"] == "OFFEN" and t["richtung"] == neu["richtung"] for t in stand["trades"]):
+            neu.update(status="UEBERSPRUNGEN", grund="schon ein offener Trade in dieser Richtung")
+        stand["trades"].append(neu)
+    stand["trades"] = stand["trades"][-MAX_TRADES:]
+    stand["updated_at"] = _iso(at)
+    return stand
+
+
+def update(path: Path | str, geschlossen: Sequence[Mapping[str, Any]], view: Mapping[str, Any],
+           kerze: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    preis = view.get("price")
+    if not isinstance(preis, (int, float)) or isinstance(preis, bool):
+        return None
+    stand = laden(path)
+    if not geschlossen and not any(t["status"] == "OFFEN" for t in stand["trades"]):
+        return stand  # nichts zu tun, keine Schreibarbeit
+    stand = schritt(stand, geschlossen, float(preis), kerze, _zeit(view["as_of"]))
+    _speichern(stand, Path(path))
+    return stand
+
+
+def bilanz(stand: Mapping[str, Any] | None) -> dict[str, Any]:
+    trades = [t for t in (stand or {}).get("trades") or [] if t.get("status") == "GESCHLOSSEN"]
+    netto = [float(t["netto_r"]) for t in trades]
+    return {"geschlossen": len(trades), "offen": sum(1 for t in (stand or {}).get("trades") or [] if t.get("status") == "OFFEN"),
+            "summe_r": round(sum(netto), 2), "mittel_r": round(sum(netto) / len(netto), 3) if netto else None,
+            "gewinner": sum(1 for x in netto if x > 0), "urteile": dict((stand or {}).get("urteile") or {}),
+            "urteil_ab": URTEIL_AB}
+
+
+def render(b: Mapping[str, Any]) -> list[str]:
+    if not b.get("geschlossen") and not b.get("offen") and not b.get("urteile"):
+        return []
+    u = b.get("urteile") or {}
+    out = [(f"Zonen-Urteil (Papier): Zonen gescheitert {u.get('gescheitert', 0)}, gehalten {u.get('gehalten', 0)}, "
+            f"durchbrochen {u.get('durchbrochen', 0)}.")]
+    if b["geschlossen"]:
+        summe = f"{b['summe_r']:+.2f}".replace(".", ",")
+        out.append(f"- Papier-Trades: {b['geschlossen']} geschlossen, {b['gewinner']} im Plus, Summe {summe} R "
+                   f"nach Kosten (offen {b['offen']}).")
+    elif b.get("offen"):
+        out.append(f"- Papier-Trades: {b['offen']} offen, noch keiner geschlossen.")
+    if b["geschlossen"] < b["urteil_ab"]:
+        out.append(f"- Ein Urteil über die Regel gibt es erst ab {b['urteil_ab']} Trades.")
+    return out

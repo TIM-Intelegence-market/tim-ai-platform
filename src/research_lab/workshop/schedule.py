@@ -198,6 +198,15 @@ def _level_watch(root: Path) -> Mapping[str, Any] | None:
         return None
 
 
+def _zonen_urteil(root: Path) -> Mapping[str, Any] | None:
+    """Papier-Trades des Zonen-Urteils, nur gelesen; fehlt die Datei = kein Block."""
+    try:
+        from src.dashboard.zonen_urteil import DEFAULT_PATH, laden
+        return laden(root / DEFAULT_PATH) if (root / DEFAULT_PATH).is_file() else None
+    except Exception:  # noqa: BLE001 - der Wochenbericht läuft auch ohne
+        return None
+
+
 @dataclass
 class Workshop:
     """IO side. ``root`` is the checkout the LaunchAgent runs from (on the Mac ~/TIM-live)."""
@@ -324,7 +333,8 @@ class Workshop:
             from src.dashboard.exit_shadow import DEFAULT_PATH as shadow_path, load as load_shadow
             from src.dashboard.stop_shadow import DEFAULT_PATH as stop_shadow_path, load_or_none as load_stop_shadow
             week = weekly_report.build(journals, report, log.events(), now, load_shadow(self.root / shadow_path),
-                                       load_stop_shadow(self.root / stop_shadow_path), level_watch=_level_watch(self.root))
+                                       load_stop_shadow(self.root / stop_shadow_path), level_watch=_level_watch(self.root),
+                                       zonen_urteil=_zonen_urteil(self.root))
             folder = self.research / "reports"
             folder.mkdir(parents=True, exist_ok=True)
             (folder / f"woche_{week['week']}.json").write_text(json.dumps(week, ensure_ascii=False, indent=2) + "\n",

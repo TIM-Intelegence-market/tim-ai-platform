@@ -22,6 +22,7 @@ Only values known at ``at`` are used (closed candles with close_time <= at), as 
 from __future__ import annotations
 
 import json
+import logging
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -434,15 +435,16 @@ def track(state: Mapping[str, Any] | None, view: Mapping[str, Any], previous_pri
             if start and _time(view["as_of"]) >= cut + timedelta(minutes=START_MARGIN_MINUTES):
                 closed["orderflow_start"] = {**start, "minuten": START_MINUTES}
             out["visits"].append(closed)
-        else:
-            out["open"].append(visit)
+        else:  # still in or near the zone: remember how far the price got (for the zone verdict's stop)
+            out["open"].append({**visit, "hoch": max(float(visit.get("hoch", price)), price),
+                                "tief": min(float(visit.get("tief", price)), price)})
     here = view.get("here")
     if here and last is not None and not any(v["low"] <= here["high"] and here["low"] <= v["high"] for v in out["open"]):
         if last < here["low"] or last > here["high"]:  # the side it came from must be known
             out["open"].append({"opened_at": view["as_of"], "low": here["low"], "high": here["high"], "labels": list(here["labels"]),
                                 "weight": here["weight"], "strength": here["strength"], "pad": view["pad"], "entry_price": price,
                                 "from": "unten" if last < here["low"] else "oben", "absorption": bool(here.get("absorption")),
-                                "bias": view["bias"]})
+                                "bias": view["bias"], "hoch": price, "tief": price})
     out["visits"] = out["visits"][-MAX_VISITS:]
     return out
 
@@ -453,6 +455,15 @@ def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], lage: 
     view = build(series, now, trades, lage)
     if not view:
         return None
-    state = track(load(path), view, trades=trades)
+    before = load(path)
+    state = track(before, view, trades=trades)
     _save(state, Path(path))
+    try:  # Zonen-Urteil (Uzi 07.12.2026): paper decisions from the visits closed in this step; never stops the log
+        from src.dashboard import zonen_urteil
+        known = {(v.get("opened_at"), v.get("closed_at")) for v in (before or {}).get("visits") or []}
+        closed = [v for v in state["visits"] if (v.get("opened_at"), v.get("closed_at")) not in known]
+        minute = list(series.get("1m") or [])[-1:]
+        zonen_urteil.update(Path(path).parent / zonen_urteil.DEFAULT_PATH.name, closed, view, minute[0] if minute else None)
+    except Exception:  # noqa: BLE001 - a paper shadow must not stop the level watch
+        logging.getLogger(__name__).warning("zone verdict update failed", exc_info=True)
     return state
