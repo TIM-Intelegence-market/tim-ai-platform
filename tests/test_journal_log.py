@@ -74,3 +74,49 @@ def test_events_need_identity_and_kind(tmp_path: Path) -> None:
         jl.append(tmp_path / "log.jsonl", [{"kind": "X"}])
     assert jl.event_id("a", {"b": 1}) == jl.event_id("a", {"b": 1}) != jl.event_id("a", {"b": 2})
     assert jl.content_hash([1, 2]) != jl.content_hash([2, 1])
+
+
+def test_a_known_prefix_is_not_verified_again_but_the_new_tail_is(tmp_path: Path, monkeypatch) -> None:
+    """07.12.2026: about 17 journal steps a minute re-verified whole logs of up to 8 MB; only the tail is new."""
+    path = tmp_path / "log.jsonl"
+    jl.append(path, _events("a", "b", "c"))
+    first = jl.read(path)
+    jl.append(path, _events("d"), first)
+    digests = []
+    real = jl._digest
+    monkeypatch.setattr(jl, "_digest", lambda previous, body: digests.append(body["seq"]) or real(previous, body))
+    second = jl.read(path)
+    assert digests == [3]  # only the appended event was checked
+    monkeypatch.setattr(jl, "_digest", real)
+    jl._VERIFIED.clear()
+    fresh = jl.read(path)
+    assert second.events == fresh.events and second.head == fresh.head and second.ids == fresh.ids
+    assert (second.valid_bytes, second.total_bytes) == (fresh.valid_bytes, fresh.total_bytes)
+
+
+@pytest.mark.parametrize("damage", ["edit", "truncate", "same_length_edit"])
+def test_damage_after_a_cached_read_is_still_refused(tmp_path: Path, damage: str) -> None:
+    path = tmp_path / "log.jsonl"
+    jl.append(path, _events("a", "b", "c"))
+    jl.read(path)  # prefix now known
+    lines = path.read_text().splitlines()
+    if damage == "edit":
+        lines[0] = lines[0].replace('"n": "a"', '"n": "AAA"')
+    elif damage == "same_length_edit":
+        lines[1] = lines[1].replace('"n": "b"', '"n": "B"')
+    else:
+        del lines[1]
+    path.write_text("\n".join(lines) + "\n")
+    with pytest.raises(jl.LogError):
+        jl.read(path)
+
+
+def test_a_crash_tail_is_not_cached_as_verified(tmp_path: Path) -> None:
+    path = tmp_path / "log.jsonl"
+    jl.append(path, _events("a"))
+    with path.open("ab") as handle:
+        handle.write(b'{"event_id": "half')
+    state = jl.read(path)
+    assert state.dropped_tail is not None and len(state.events) == 1
+    jl.append(path, _events("b"), state)  # overwrites the tail
+    assert [e["event_id"] for e in jl.read(path).events] == ["a", "b"]
