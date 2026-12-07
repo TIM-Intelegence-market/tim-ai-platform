@@ -2,7 +2,7 @@
 
 Ein Volltreffer ist ein geschlossener Papier-Trade mit drei Zieltreffern (``tp_hits``). Wer nur die Gewinner
 ansieht, findet Muster, die es bei den Verlierern genauso gibt. Darum legt dieses Modul jeden Volltreffer neben
-die Trades mit nur Teilziel und die Verlierer und meldet ein Merkmal nur, wenn es bei Volltreffern deutlich
+die Trades mit nur Teilziel und die ohne Ziel und meldet ein Merkmal nur, wenn es bei Volltreffern deutlich
 häufiger ist:
 
 - nur Merkmale, die beim Einstieg schon feststehen (keine Werte aus dem Trade-Verlauf),
@@ -18,13 +18,14 @@ from __future__ import annotations
 import math
 import random
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
 ZIELE = 3
 MIN_GRUPPE = 20  # darunter wird eine Gruppe nicht verglichen
-ZUEGE = 4000
+ZUEGE = 4000  # Mindestzahl; bei vielen Vergleichen mehr, damit am Bandrand mind. RAND_MIN Züge liegen
+RAND_MIN = 20
 SEED = 707
 ORT = ZoneInfo("Europe/Berlin")
 
@@ -41,9 +42,10 @@ def _zeit(wert: Any) -> datetime | None:
     if not wert:
         return None
     try:
-        return datetime.fromisoformat(str(wert).replace("Z", "+00:00"))
+        moment = datetime.fromisoformat(str(wert).replace("Z", "+00:00"))
     except ValueError:
         return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)  # ohne Zone: UTC wie im Journal
 
 
 def _zahl(wert: Any) -> bool:
@@ -100,8 +102,10 @@ def _band(tage: dict[str, list[int]], stufe: float, seed: int) -> tuple[float, f
     """Tages-Bootstrap für Quote(mit) - Quote(ohne). ``tage``: Tag -> [n_mit, voll_mit, n_ohne, voll_ohne]."""
     schluessel = sorted(tage)
     zufall = random.Random(seed)
+    rand = (1 - stufe) / 2
+    zuege = max(ZUEGE, math.ceil(RAND_MIN / rand))
     werte = []
-    for _ in range(ZUEGE):
+    for _ in range(zuege):
         s = [0, 0, 0, 0]
         for _ in schluessel:
             z = tage[schluessel[zufall.randrange(len(schluessel))]]
@@ -109,10 +113,9 @@ def _band(tage: dict[str, list[int]], stufe: float, seed: int) -> tuple[float, f
                 s[i] += z[i]
         if s[0] and s[2]:
             werte.append(s[1] / s[0] - s[3] / s[2])
-    if len(werte) < ZUEGE // 2:
+    if len(werte) < zuege // 2:
         return None
     werte.sort()
-    rand = (1 - stufe) / 2
     unten = werte[max(0, int(rand * len(werte)))]
     oben = werte[min(len(werte) - 1, int((1 - rand) * len(werte)) - 1)]
     return round(unten, 4), round(oben, 4)
@@ -187,8 +190,10 @@ def hypothesen(trades: Sequence[Mapping[str, Any]], *, seed: int = SEED) -> list
     out = []
     for merkmal, wert, erwartet in HYPOTHESEN:
         zeile = next((z for z in ergebnis["zeilen"] if z["merkmal"] == merkmal and z["wert"] == wert), None)
-        if tage < MIN_FRISCH_TAGE or zeile is None:
+        if tage < MIN_FRISCH_TAGE:
             stand = "SAMMELT"
+        elif zeile is None:
+            stand = "ZU_WENIG_TRADES"  # genug Tage, aber eine Seite des Vergleichs unter MIN_GRUPPE
         elif zeile["richtung"] == erwartet:
             stand = "BESTAETIGT"
         else:
@@ -200,6 +205,10 @@ def hypothesen(trades: Sequence[Mapping[str, Any]], *, seed: int = SEED) -> list
 
 def bericht(trades: Sequence[Mapping[str, Any]], *, seit: datetime | None = None) -> dict[str, Any]:
     return {"vergleich": vergleich(trades), "akte": akte(trades, seit=seit), "hypothesen": hypothesen(trades)}
+
+
+WORTE = {"richtung": "Richtung", "szenario": "Szenario", "einstieg": "Einstieg", "zeitfenster": "Zeitfenster",
+         "marktlage": "Marktlage", "sitzung": "Sitzung", "wochentag": "Tag", "stopweite": "Stopweite", "markt": "Markt"}
 
 
 def _prozent(wert: float) -> str:
@@ -216,7 +225,7 @@ def render(ergebnis: Mapping[str, Any]) -> list[str]:
     deutlich = [z for z in v["zeilen"] if z["richtung"]]
     if deutlich:
         for z in deutlich[:3]:
-            out.append(f"- {z['wert']}: {z['richtung']} Volltreffer ({_prozent(z['quote'])} statt "
+            out.append(f"- {WORTE.get(z['merkmal'], z['merkmal'])} {z['wert']}: {z['richtung']} Volltreffer ({_prozent(z['quote'])} statt "
                        f"{_prozent(z['quote_rest'])}, {z['trades']} Trades).")
         out.append(f"- Das ist ein Hinweis aus {v['vergleiche']} Vergleichen, kein Urteil.")
     else:
@@ -226,10 +235,13 @@ def render(ergebnis: Mapping[str, Any]) -> list[str]:
     if neu:
         out.append(f"- Neue Volltreffer diese Woche: {len(neu)}.")
     for h in ergebnis.get("hypothesen") or []:
+        name = f"- Prüfung '{h['wert']} (Ortszeit) = {h['erwartet']} Volltreffer'"
         if h["stand"] == "SAMMELT":
-            out.append(f"- Prüfung '{h['wert']} = {h['erwartet']} Volltreffer': sammelt "
-                       f"({h['frische_tage']} von {h['min_tage']} neuen Tagen).")
+            out.append(f"{name}: sammelt ({h['frische_tage']} von {h['min_tage']} neuen Tagen).")
+        elif h["stand"] == "ZU_WENIG_TRADES":
+            out.append(f"{name}: genug Tage, aber noch zu wenige Trades in einer Gruppe.")
+        elif h["stand"] == "BESTAETIGT":
+            out.append(f"{name}: auf neuen Trades sichtbar (Stand dieser Woche, kann sich noch ändern).")
         else:
-            wort = "bestätigt" if h["stand"] == "BESTAETIGT" else "nicht bestätigt"
-            out.append(f"- Prüfung '{h['wert']} = {h['erwartet']} Volltreffer': {wort} auf neuen Trades.")
+            out.append(f"{name}: auf neuen Trades nicht klar sichtbar (heißt nicht widerlegt).")
     return out

@@ -72,8 +72,33 @@ def test_hypothese_nur_auf_frischen_trades():
 
 
 def test_render_kurz_und_ehrlich():
-    trades = [trade(t, 3 if t % 3 == 0 else 0, stunde=8 + (t % 2) * 8) for t in range(60)]
-    zeilen = vt.render(vt.bericht(trades, seit=START + timedelta(days=55)))
-    assert zeilen[0].startswith("Volltreffer (alle drei Ziele): 20 von 60 Trades")
+    trades = [trade(t, 3 if t % 3 == 0 else 0, stunde=8 + (t % 2) * 8) for t in range(30)]  # alles vor FRISCH_AB
+    zeilen = vt.render(vt.bericht(trades, seit=START + timedelta(days=25)))
+    assert zeilen[0].startswith("Volltreffer (alle drei Ziele): 10 von 30 Trades")
     assert any("sammelt" in z for z in zeilen)
     assert vt.render({"vergleich": {"trades": 0}}) == []
+
+
+def test_zeit_ohne_zone_gilt_als_utc():
+    t = trade(0, 3)
+    t["filled_at"] = t["created_at"] = t["closed_at"] = "2026-11-02T08:00:00"
+    assert vt.akte([t], seit=START)[0]["merkmale"]["sitzung"] == "Europa 09-15"
+
+
+def test_band_hat_genug_zuege_am_rand():
+    tage = {str(i): [3, 2, 3, 0] for i in range(20)}
+    band = vt._band(tage, 1 - 0.05 / 40, seed=1)
+    assert band is not None and band[0] > 0
+
+
+def test_hypothese_bestaetigt_und_nicht(monkeypatch):
+    monkeypatch.setattr(vt, "FRISCH_AB", "2026-11-01T00:00:00Z")
+    trades = []
+    for tag in range(25):
+        trades += [trade(tag, 3, stunde=8), trade(tag, 3, stunde=9), trade(tag, 0, stunde=10),
+                   trade(tag, 0, stunde=15), trade(tag, 0, stunde=16)]
+    assert vt.hypothesen(trades)[0]["stand"] == "BESTAETIGT"
+    gleich = [trade(tag, 3 if s in (9, 15) else 0, stunde=s) for tag in range(25) for s in (8, 9, 15, 16)]
+    assert vt.hypothesen(gleich)[0]["stand"] == "NICHT_BESTAETIGT"
+    zeilen = vt.render(vt.bericht(trades))
+    assert any(z.startswith("- Sitzung USA 15-22: weniger Volltreffer") for z in zeilen)
