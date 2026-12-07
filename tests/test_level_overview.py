@@ -105,7 +105,8 @@ def test_update_writes_its_own_file_only(tmp_path):
     path = tmp_path / "watch.json"
     state = lo.update(path, _trending_series(), None, NOW)
     assert state["schema"] == lo.SCHEMA and lo.load(path)["ruleset"] == lo.RULESET
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["watch.json"]
+    # its own file plus the zone verdict next to it (paper only)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["tim_zonen_urteil.json", "watch.json"]
     assert lo.update(tmp_path / "none.json", {}, None, NOW) is None
 
 

@@ -18,7 +18,6 @@ def test_urteil():
     assert zu.urteil(besuch(kauf=5, verkauf=5)) == "gehalten"
     assert zu.urteil(besuch(outcome="akzeptiert")) == "durchbrochen"
     assert zu.urteil(besuch(von="oben", kauf=1, verkauf=20)) == "gescheitert"
-    assert zu.urteil({**besuch(), "orderflow": None}) == "gehalten"
 
 
 def test_short_nach_gescheiterten_kaeufern_wie_uzis_beispiel():
@@ -36,13 +35,21 @@ def test_mindest_stop():
     assert t["risiko"] == round(47950.0 * zu.MIN_STOP, 2)
 
 
+def kerze(minuten, hoch, tief):
+    return {"open_time": T0 + timedelta(minutes=minuten), "high": hoch, "low": tief}
+
+
+def offen(b=None):
+    return zu.schritt(zu.laden("/nicht/da"), [b or besuch()], 47950.0, None, T0)
+
+
 def test_ziele_einstand_und_kosten():
-    stand = zu.schritt(zu.laden("/nicht/da"), [besuch()], 47950.0, None, T0)
+    stand = offen()
     t = stand["trades"][0]
     z1, z2 = t["ziele"]
-    zu.schritt(stand, [], z1, {"high": 47950.0, "low": z1}, T0 + timedelta(minutes=5))
+    zu.schritt(stand, [], z1, [kerze(1, 47950.0, z1)], T0 + timedelta(minutes=5))
     assert t["ziel_1"] and t["stop_aktiv"] == t["einstieg"]
-    zu.schritt(stand, [], z2, {"high": z1, "low": z2}, T0 + timedelta(minutes=9))
+    zu.schritt(stand, [], z2, [kerze(1, 47950.0, z1), kerze(5, z1, z2)], T0 + timedelta(minutes=9))
     assert t["status"] == "GESCHLOSSEN" and t["grund"] == "ZIEL_2" and t["brutto_r"] == 2.25
     assert t["netto_r"] < 2.25
     b = zu.bilanz(stand)
@@ -50,20 +57,90 @@ def test_ziele_einstand_und_kosten():
     assert any("erst ab 30" in z for z in zu.render(b))
 
 
+def test_einstand_nach_ziel_1():
+    stand = offen()
+    t = stand["trades"][0]
+    zu.schritt(stand, [], t["ziele"][0], [kerze(1, 47950.0, t["ziele"][0])], T0 + timedelta(minutes=3))
+    zu.schritt(stand, [], 47960.0, [kerze(3, 47960.0, 47900.0)], T0 + timedelta(minutes=5))
+    assert t["grund"] == "EINSTAND" and t["brutto_r"] == 0.75
+
+
+def test_zeitablauf_nach_ziel_1():
+    stand = offen()
+    t = stand["trades"][0]
+    zu.schritt(stand, [], t["ziele"][0], [kerze(1, 47950.0, t["ziele"][0])], T0 + timedelta(minutes=3))
+    zu.schritt(stand, [], t["ziele"][0] - 1, None, T0 + timedelta(hours=24))
+    assert t["grund"] == "ZEIT" and t["brutto_r"] > 1.5
+
+
+def test_long_von_oben():
+    t = zu.eroeffnen(besuch(von="oben", kauf=1, verkauf=20, exit_price=48050.0, tief=47900.0))
+    assert t["richtung"] == "LONG" and t["stop"] == round(47900.0 * 0.999, 2)
+    assert t["ziele"][0] > 48050.0 and t["gescheitert"] == "Verkäufer"
+
+
+def test_kerze_vor_dem_einstieg_zaehlt_nicht():
+    stand = offen()
+    t = stand["trades"][0]
+    # Docht über dem Stop, aber die Kerze begann vor dem Einstieg: kein Blick zurück
+    zu.schritt(stand, [], 47950.0, [kerze(-1, t["stop"] + 50, 47940.0)], T0 + timedelta(minutes=2))
+    assert t["status"] == "OFFEN"
+    # noch laufende Kerze zählt erst, wenn sie geschlossen ist
+    zu.schritt(stand, [], 47950.0, [kerze(2, t["stop"] + 50, 47940.0)], T0 + timedelta(minutes=2, seconds=30))
+    assert t["status"] == "OFFEN"
+    zu.schritt(stand, [], 47950.0, [kerze(2, t["stop"] + 50, 47940.0)], T0 + timedelta(minutes=3, seconds=5))
+    assert t["grund"] == "STOP"
+
+
+def test_luecke_zwischen_schritten_wird_nachgeholt():
+    stand = offen()
+    t = stand["trades"][0]
+    kerzen = [kerze(m, 47960.0, 47940.0) for m in range(1, 10)]
+    kerzen[4] = kerze(5, t["stop"] + 1, 47940.0)  # Stop nur zwischen zwei Schritten berührt
+    zu.schritt(stand, [], 47950.0, kerzen, T0 + timedelta(minutes=10))
+    assert t["grund"] == "STOP"
+
+
+def test_docht_im_besuch_setzt_den_stop():
+    lst = zu._kerzen([{"open_time": "2026-12-07T14:40:00Z", "high": 48300.0, "low": 47990.0}])
+    t = zu.eroeffnen(zu.mit_dochten(besuch(), lst))
+    assert t["stop"] == round(48300.0 * 1.001, 2)
+
+
 def test_stop_vor_ziel_und_nur_ein_trade_je_richtung():
-    stand = zu.schritt(zu.laden("/nicht/da"), [besuch()], 47950.0, None, T0)
+    stand = offen()
     zweiter = {**besuch(), "closed_at": "2026-12-07T15:01:00Z"}
     zu.schritt(stand, [zweiter], 47950.0, None, T0 + timedelta(minutes=1))
     assert stand["trades"][1]["status"] == "UEBERSPRUNGEN"
     t = stand["trades"][0]
-    zu.schritt(stand, [], 47950.0, {"high": t["stop"] + 1, "low": t["ziele"][0] - 1}, T0 + timedelta(minutes=2))
+    zu.schritt(stand, [], 47950.0, [kerze(1, t["stop"] + 1, t["ziele"][0] - 1)], T0 + timedelta(minutes=2))
     assert t["grund"] == "STOP" and t["netto_r"] < -1
 
 
+def test_derselbe_besuch_zaehlt_nur_einmal():
+    stand = offen()
+    zu.schritt(stand, [besuch()], 47950.0, None, T0 + timedelta(minutes=1))
+    assert stand["urteile"] == {"gescheitert": 1} and len(stand["trades"]) == 1
+
+
+def test_ohne_orderflow_kein_trade():
+    assert zu.urteil({**besuch(), "orderflow": None}) == "ohne_daten"
+    assert zu.eroeffnen({**besuch(), "orderflow": None}) is None
+
+
 def test_zeitablauf():
-    stand = zu.schritt(zu.laden("/nicht/da"), [besuch()], 47950.0, None, T0)
+    stand = offen()
     zu.schritt(stand, [], 47900.0, None, T0 + timedelta(hours=24))
     assert stand["trades"][0]["grund"] == "ZEIT"
+
+
+def test_kaputte_datei_wird_gesichert(tmp_path):
+    ziel = tmp_path / "tim_zonen_urteil.json"
+    ziel.write_text("{kaputt", encoding="utf-8")
+    assert zu.laden(ziel)["trades"] == []
+    assert list(tmp_path.glob("tim_zonen_urteil.json.*.bak"))
+    ziel.write_text('{"schema": "x"}', encoding="utf-8")
+    assert zu.laden(ziel)["verarbeitet"] == []
 
 
 def test_track_merkt_hoch_und_tief_des_besuchs():
@@ -76,11 +153,31 @@ def test_track_merkt_hoch_und_tief_des_besuchs():
     assert state["open"][0]["hoch"] == 101.3 and state["open"][0]["tief"] == 100.1
 
 
-def test_update_schreibt_neben_das_besuchsprotokoll(tmp_path, monkeypatch):
+def _update(tmp_path, monkeypatch, as_of, visits, fail=False):
     watch = tmp_path / "tim_level_watch.json"
-    monkeypatch.setattr(lo, "build", lambda *a, **k: {"price": 47950.0, "as_of": "2026-12-07T15:00:00+00:00",
-                                                      "here": None, "pad": 10.0, "bias": "gemischt"})
-    monkeypatch.setattr(lo, "track", lambda before, view, trades=None: {"visits": [besuch()], "open": []})
-    lo.update(watch, {"1m": [{"high": 47960.0, "low": 47940.0}]})
-    stand = zu.laden(tmp_path / "tim_zonen_urteil.json")
-    assert stand["trades"][0]["richtung"] == "SHORT"
+    monkeypatch.setattr(lo, "build", lambda *a, **k: {"price": 47950.0, "as_of": as_of, "here": None, "pad": 10.0,
+                                                      "bias": "gemischt"})
+    monkeypatch.setattr(lo, "track", lambda before, view, trades=None: {"visits": visits, "open": []})
+    if fail:
+        monkeypatch.setattr(zu, "schritt", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("kaputt")))
+    lo.update(watch, {"1m": [{"open_time": "2026-12-07T15:00:00Z", "high": 47960.0, "low": 47940.0}]})
+    return zu.laden(tmp_path / "tim_zonen_urteil.json")
+
+
+def test_update_schreibt_neben_das_besuchsprotokoll(tmp_path, monkeypatch):
+    alt = {**besuch(), "opened_at": "2026-12-07T10:00:00Z", "closed_at": "2026-12-07T10:30:00Z"}
+    stand = _update(tmp_path, monkeypatch, "2026-12-07T14:59:00+00:00", [alt])
+    assert stand["seit"] and stand["trades"] == []  # erster Lauf: alte Besuche zählen nicht
+    stand = _update(tmp_path, monkeypatch, "2026-12-07T15:00:00+00:00", [alt, besuch()])
+    assert [t["richtung"] for t in stand["trades"]] == ["SHORT"]
+    stand = _update(tmp_path, monkeypatch, "2026-12-07T15:01:00+00:00", [alt, besuch()])
+    assert stand["urteile"] == {"gescheitert": 1}  # derselbe Besuch nicht doppelt
+
+
+def test_ausgefallener_schritt_wird_nachgeholt(tmp_path, monkeypatch):
+    _update(tmp_path, monkeypatch, "2026-12-07T14:59:00+00:00", [])
+    with monkeypatch.context() as m:
+        _update(tmp_path, m, "2026-12-07T15:00:00+00:00", [besuch()], fail=True)
+    assert (tmp_path / "tim_level_watch.json").is_file()  # Besuchsprotokoll trotzdem gespeichert
+    stand = _update(tmp_path, monkeypatch, "2026-12-07T15:01:00+00:00", [besuch()])
+    assert len(stand["trades"]) == 1

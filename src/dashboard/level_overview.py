@@ -460,10 +460,9 @@ def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], lage: 
     _save(state, Path(path))
     try:  # Zonen-Urteil (Uzi 07.12.2026): paper decisions from the visits closed in this step; never stops the log
         from src.dashboard import zonen_urteil
-        known = {(v.get("opened_at"), v.get("closed_at")) for v in (before or {}).get("visits") or []}
-        closed = [v for v in state["visits"] if (v.get("opened_at"), v.get("closed_at")) not in known]
-        minute = list(series.get("1m") or [])[-1:]
-        zonen_urteil.update(Path(path).parent / zonen_urteil.DEFAULT_PATH.name, closed, view, minute[0] if minute else None)
+        # all visits go in; the verdict file remembers which it has seen, so a failed step is caught up later
+        zonen_urteil.update(Path(path).parent / zonen_urteil.DEFAULT_PATH.name, state["visits"], view,
+                            list(series.get("1m") or []))
     except Exception:  # noqa: BLE001 - a paper shadow must not stop the level watch
         logging.getLogger(__name__).warning("zone verdict update failed", exc_info=True)
     return state
