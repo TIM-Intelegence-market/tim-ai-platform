@@ -77,3 +77,25 @@ def test_only_runtime_failures_are_restart_eligible() -> None:
     assert restartable_failures(report) == ()
     observed["cursor_age_seconds"] = 1_000
     assert restartable_failures(evaluate_watchdog(observed, WatchdogThresholds())) == ("cursor_age",)
+
+
+# P33: queue.jsonl and the other managed logs rotate at RotationPolicy.max_bytes (10 MiB, in the writer and in
+# tim_log_maintenance). The watchdog warned from 8 MiB on, so every healthy log was YELLOW for part of each cycle
+# (9.0 MB queue.jsonl). log_growth must warn only when a log is past its rotation size, i.e. rotation is overdue.
+def _log_growth(size: int) -> str:
+    observed = healthy_observation()
+    observed.update({"largest_log_bytes": size, "largest_log_path": "data/operational/queue.jsonl"})
+    return evaluate_watchdog(observed, WatchdogThresholds())["checks"]["log_growth"]["status"]
+
+
+def test_log_below_its_rotation_size_is_not_a_warning() -> None:
+    from src.operational.logging import RotationPolicy
+    assert _log_growth(9_000_000) == "GREEN"                         # the 9.0 MB queue.jsonl of the finding
+    assert _log_growth(RotationPolicy().max_bytes) == "GREEN"        # at the rotation size itself
+
+
+def test_log_well_past_its_rotation_size_is_a_warning() -> None:
+    from src.operational.logging import RotationPolicy
+    assert WatchdogThresholds().log_warning_bytes > RotationPolicy().max_bytes
+    assert _log_growth(WatchdogThresholds().log_warning_bytes + 1) == "YELLOW"
+    assert _log_growth(99_000_000) == "YELLOW"
