@@ -23,6 +23,15 @@ Prüfbefunden) und zählt nicht.
 - Referenzfall 08.12. (getrennt, zählt nicht): die Regel hat dort **keinen** Früh-Trade ausgelöst; der späte Short
   brachte +2,09 R.
 
+## Warum der Referenzfall nicht auslöste
+
+Diagnose am Mac (nur lesend), Besuch 08.12. 12:16:34–12:31:45 UTC: An allen Prüfpunkten (12:20, 12:25, 12:30)
+scheitert die Erschöpfung. In TIMs eigenen Daten (Binance **Spot**) kamen die größten Käufe (10,5 / 8,8 / 7,4 BTC)
+erst 12:15–12:16, also im Fenster "jetzt", und das Spot-Delta blieb positiv (+91 / +43 / +20 BTC). Die Zeichen aus der
+Short-Nachanalyse (238 BTC beim Ausbruch, dann 6 BTC, Delta kippt 13:20 Ortszeit) stammen sehr wahrscheinlich aus dem
+Perp-Markt (Kreise im Chart). Vermutung, nicht nachgeprüft: Für Uzis Art zu lesen ist der Perp-Orderflow die
+richtige Quelle; das Zonen-Urteil und dieser Schatten lesen bisher nur Spot.
+
 ## Grenzen
 
 - Nur Live-Daten Nov./Dez. 2026, fast nur Abwärtsmarkt; dieselben Besuche wurden schon für frühere Varianten
