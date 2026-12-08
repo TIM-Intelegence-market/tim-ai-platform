@@ -69,3 +69,54 @@ def test_index_has_its_own_failure_pause() -> None:
 def test_public_chart_page_lists_nasdaq_tab() -> None:
     html = chart_page("NDX", "1h")
     assert ">NASDAQ</a>" in html and "symbol=NDX" in html
+
+
+def test_nasdaq_layout_uses_only_real_nasdaq_layers() -> None:
+    """Uzi 07.12.2026: a Nasdaq layout. Only layers with Nasdaq data; no gamma, bubbles or order book (BTC sources)."""
+    import re
+    from pathlib import Path
+
+    script = (Path(__file__).resolve().parents[1] / "src/dashboard/assets/tim_chart.js").read_text(encoding="utf-8")
+    line = next(row for row in script.splitlines() if "id: 'tim:nasdaq'" in row)
+    assert "symbol: 'NDX'" in line and "clean: true" in line
+    groups = re.findall(r"'([a-z_]+)'", line.split("groups: [")[1])
+    assert set(groups) <= set(chart_live.GROUP_NAMES)
+    assert not set(groups) & {"gamma", "gamma_ob", "bubbles", "tape", "depth", "oi", "funding", "liqev", "plans_short"}
+    assert "Gamma fehlt noch" in script and "no gamma yet" in script
+
+
+def _session_rows(tf: str, now: datetime, weeks: int = 3) -> list[dict]:
+    """Nasdaq-like candles: only 9:30-16:00 New York (14:30-21:00 UTC in winter), Monday to Friday."""
+    from datetime import timedelta
+
+    step = 1800 if tf == "30m" else 3600
+    count = 13 if tf == "30m" else 7
+    rows, day = [], (now - timedelta(days=7 * weeks)).replace(hour=14, minute=30, second=0, microsecond=0)
+    while day < now:
+        if day.weekday() < 5:
+            for i in range(count):
+                opened = day + timedelta(seconds=i * step)
+                end = min(opened + timedelta(seconds=step), day.replace(hour=21, minute=0))
+                if end > now:
+                    break
+                base = 25_000.0 + day.day * 10 + i
+                rows.append({"symbol": "NDX", "timeframe": tf, "open_time": opened.isoformat(), "close_time": end.isoformat(),
+                             "open": base, "high": base + 6, "low": base - 6, "close": base + 2, "volume": 1000.0, "closed": True})
+        day += timedelta(days=1)
+    return rows
+
+
+@pytest.mark.parametrize("now", [datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc),    # Sunday: prior session Friday
+                                 datetime(2026, 12, 8, 13, 0, tzinfo=timezone.utc)])   # Tuesday before the open
+def test_nasdaq_gets_day_and_week_levels_from_sessions(now: datetime) -> None:
+    """07.12.2026: the Nasdaq had no day/week lines, a US session never had the 48 bars of a 24 h crypto day."""
+    from src.dashboard.chart_live import level_drawings
+
+    series = {"30m": _session_rows("30m", now), "1h": _session_rows("1h", now)}
+    assert not any(d["group"] in ("day", "week") for d in level_drawings(series, now))  # crypto rules: nothing complete
+    drawings = level_drawings(series, now, index_session=True)
+    day = [d for d in drawings if d["group"] == "day"]
+    week = [d for d in drawings if d["group"] == "week"]
+    assert {d["name"] for d in day} >= {"High", "Low", "POC"} and {d["name"] for d in week} >= {"POC"}
+    prior = "2026-12-04" if now.weekday() == 6 else "2026-12-07"
+    assert all(d["start"].startswith(prior) for d in day if d["name"] in ("VAH", "POC", "VAL"))
