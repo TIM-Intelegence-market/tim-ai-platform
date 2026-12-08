@@ -135,3 +135,22 @@ async def test_worker_crash_is_retryable_then_quarantined_at_attempt_limit() -> 
     quarantine_store = WorkerStore(max_attempts=1)
     quarantine = await DurableOutboxWorker(quarantine_store, "CANDLE_V1", crash).run_once()
     assert quarantine["quarantined"] == 1 and quarantine_store.failures == 1
+
+
+def test_only_transient_database_errors_count_as_transient_quarantine() -> None:
+    from src.data_ingestion.durable import is_transient_quarantine
+    assert is_transient_quarantine("TimeoutError: ")
+    assert is_transient_quarantine("recovery_error=ConnectionDoesNotExistError: closed; previous_error=TimeoutError: ")
+    assert not is_transient_quarantine("recovery_error=ValueError: x; previous_error=TimeoutError: ")
+    assert not is_transient_quarantine("DurableIngestionError: out-of-order")
+    assert not is_transient_quarantine(None) and not is_transient_quarantine("")
+    assert not is_transient_quarantine("InterfaceError: another operation is in progress")
+    from src.data_ingestion.durable import recovery_replays
+    assert recovery_replays("TimeoutError: ") == 0
+    assert recovery_replays("recovery_error=TimeoutError: ; previous_error=recovery_error=TimeoutError: ; previous_error=x") == 2
+
+
+def test_active_statuses_match_the_indexed_capacity_count() -> None:
+    """_active_depth hard-codes the claim-index statuses plus QUARANTINED; keep both in step."""
+    from src.data_ingestion.durable import ACTIVE_OUTBOX_STATUSES
+    assert set(ACTIVE_OUTBOX_STATUSES) == {"PENDING", "RETRY", "PROCESSING", "QUARANTINED"}

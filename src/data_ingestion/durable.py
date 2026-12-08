@@ -7,7 +7,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from typing import Any
 
 from src.database.connection import Database
@@ -30,6 +30,7 @@ WORKER_VERSION = "1.0.0"
 # recovery completes them.  Counting QUARANTINED also makes a successful
 # QUARANTINED -> COMPLETED recovery reduce queue_depth by exactly one.
 ACTIVE_OUTBOX_STATUSES = ("PENDING", "PROCESSING", "RETRY", "QUARANTINED")
+QUARANTINE_COUNT_TTL_SECONDS = 30.0
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -105,6 +106,42 @@ class OutboxItem:
     @classmethod
     def from_row(cls, row: Mapping[str, Any]) -> OutboxItem:
         return cls(**{field: row[field] for field in cls.__dataclass_fields__})
+
+
+# Errors that say the database was briefly unreachable or too slow, not that
+# the trade is defective. A strict-order head quarantined only by these may be
+# replayed again by the runtime after a cool-down (see is_transient_quarantine).
+TRANSIENT_QUARANTINE_ERRORS = frozenset({
+    "TimeoutError",
+    "QueryCanceledError",
+    "ConnectionDoesNotExistError",
+    "ConnectionResetError",
+    "CannotConnectNowError",
+    "TooManyConnectionsError",
+})
+TRANSIENT_RECOVERY_COOLDOWN = timedelta(minutes=10)
+# Automatic replays per item, counted from the recovery history that
+# ``requarantine`` keeps in last_error, so the cap survives restarts.
+TRANSIENT_RECOVERY_MAX_REPLAYS = 3
+
+
+def is_transient_quarantine(last_error: str | None) -> bool:
+    """True when the latest failure of a quarantined item is a transient database error.
+
+    ``fail`` stores ``"<Type>: <message>"``; a failed recovery stores
+    ``"recovery_error=<Type>: ...; previous_error=..."``. Only the latest type counts.
+    A cancelled recovery (shutdown) is stored as ``RuntimeError`` and is left
+    for a human on purpose: fail closed.
+    """
+    if not last_error:
+        return False
+    text = last_error.strip().removeprefix("recovery_error=")
+    return text.split(":", 1)[0].strip() in TRANSIENT_QUARANTINE_ERRORS
+
+
+def recovery_replays(last_error: str | None) -> int:
+    """How many recoveries already failed for this item (from its kept history)."""
+    return (last_error or "").count("recovery_error=")
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,6 +264,8 @@ class DurableIngestionStore:
         self.max_attempts = max_attempts
         self.worker_version = worker_version
         self.resolve_verify_limit = resolve_verify_limit
+        # (monotonic time, count) of QUARANTINED rows; see _active_depth.
+        self._quarantined_cache: tuple[float, int] | None = None
 
     @staticmethod
     async def _increment(
@@ -369,6 +408,34 @@ class DurableIngestionStore:
         )
         return gap_id
 
+    async def _active_depth(self, connection: Any) -> int:
+        """Active outbox rows (PENDING, PROCESSING, RETRY, QUARANTINED) for the capacity check.
+
+        Runs for every ingested trade and every acknowledgement under the global
+        queue lock. One count over all active statuses cannot use a small index:
+        QUARANTINED is only in the partial index that also holds every DEFERRED
+        row (millions after a cutover), so each trade scanned them all. The
+        claimable statuses are counted through ``ingestion_outbox_claim_idx``
+        (bounded by the capacity); QUARANTINED changes rarely and is cached for
+        QUARANTINE_COUNT_TTL_SECONDS, invalidated by this store's own quarantine
+        writes.
+        """
+        claimable = int(
+            await connection.fetchval(
+                "SELECT count(*) FROM ingestion_outbox WHERE status IN ('PENDING','RETRY','PROCESSING')"
+            )
+        )
+        now = time.monotonic()
+        cached = self._quarantined_cache
+        if cached is None or now - cached[0] >= QUARANTINE_COUNT_TTL_SECONDS:
+            quarantined = int(
+                await connection.fetchval("SELECT count(*) FROM ingestion_outbox WHERE status='QUARANTINED'")
+            )
+            self._quarantined_cache = (now, quarantined)
+        else:
+            quarantined = cached[1]
+        return claimable + quarantined
+
     async def ingest_trade(self, trade: Trade, *, first_worker: str = FIRST_WORKER) -> IngestResult:
         if first_worker not in PIPELINE_WORKERS:
             raise ValueError("first_worker is not an approved OBSERVE pipeline stage")
@@ -386,12 +453,7 @@ class DurableIngestionStore:
                     first_worker,
                     idempotency_key,
                 )
-                queue_depth = int(
-                    await connection.fetchval(
-                        "SELECT count(*) FROM ingestion_outbox WHERE status=ANY($1::text[])",
-                        list(ACTIVE_OUTBOX_STATUSES),
-                    )
-                )
+                queue_depth = await self._active_depth(connection)
                 cursor_row = await self._cursor_row(connection, trade.symbol, lock=True)
                 if cursor_row is None:
                     legacy_high_water = await connection.fetchrow(
@@ -933,12 +995,16 @@ class DurableIngestionStore:
         if strict_order:
             async with self.database.acquire() as connection:
                 row = await connection.fetchrow(
+                    # Same head as the strict claim: DEFERRED rows are outside
+                    # the strict order, so an older DEFERRED row must not hide a
+                    # QUARANTINED head (the worker then idled and reported IDLE).
                     """SELECT outbox_id,worker_name,aggregate_trade_id,status,last_error,
                               attempts,max_attempts,created_at,updated_at
                        FROM ingestion_outbox
-                       WHERE worker_name=$1 AND status<>'COMPLETED'
+                       WHERE worker_name=$1 AND status=ANY($2::text[]) AND status<>'COMPLETED'
                        ORDER BY aggregate_trade_id,created_at,outbox_id LIMIT 1""",
                     worker_name,
+                    list(ACTIVE_OUTBOX_STATUSES),
                 )
             if row is not None and row["status"] == "QUARANTINED":
                 return ClaimResult(
@@ -959,6 +1025,7 @@ class DurableIngestionStore:
                 outbox_id,
                 lease_seconds,
             )
+        self._quarantined_cache = None
         return OutboxItem.from_row(row) if row else None
 
     async def inspect_recovery_target(self, outbox_id: str) -> dict[str, Any]:
@@ -995,10 +1062,11 @@ class DurableIngestionStore:
         async with self.database.acquire() as connection:
             rows = await connection.fetch(
                 """SELECT * FROM ingestion_outbox
-                   WHERE worker_name=$1 AND status<>'COMPLETED'
+                   WHERE worker_name=$1 AND status=ANY($3::text[]) AND status<>'COMPLETED'
                    ORDER BY aggregate_trade_id,created_at,outbox_id LIMIT $2""",
                 worker_name,
                 limit,
+                list(ACTIVE_OUTBOX_STATUSES),
             )
         selected: list[OutboxItem] = []
         for row in rows:
@@ -1177,6 +1245,7 @@ class DurableIngestionStore:
                 outbox_id,
                 history,
             )
+        self._quarantined_cache = None
         return status == "UPDATE 1"
 
     async def replay_input(self, item: OutboxItem, since: datetime) -> list[Trade]:
@@ -1279,12 +1348,7 @@ class DurableIngestionStore:
                     int(charge_attempt),
                 )
                 if status == "INSERT 0 1":
-                    depth = int(
-                        await connection.fetchval(
-                            "SELECT count(*) FROM ingestion_outbox WHERE status=ANY($1::text[])",
-                            list(ACTIVE_OUTBOX_STATUSES),
-                        )
-                    )
+                    depth = await self._active_depth(connection)
                     await self._gauge(connection, "queue_depth", depth)
                     await self._maximum(connection, "queue_high_water", depth)
         return True
@@ -1314,6 +1378,8 @@ class DurableIngestionStore:
             await self._increment(connection, "worker_failure_total", metadata={"outbox_id": outbox_id})
         if row is None:
             raise DurableIngestionError("outbox item was not in PROCESSING state")
+        if row["status"] == "QUARANTINED":
+            self._quarantined_cache = None
         return str(row["status"])
 
     async def defer(
