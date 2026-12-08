@@ -158,3 +158,33 @@ def test_reaction_counts_only_whole_footprint_buckets_inside_the_window():
     trades = {"bucket_seconds": 300, "bubbles": {}, "days": {"2026-12-07": [[t, 100.5, 1.0, 0.0], [t + 600, 100.5, 7.0, 0.0]]}}
     r = lo.reaction(trades, 100.0, 101.0, "2026-12-07T16:00:00+01:00", "2026-12-07T15:12:00Z")  # offset start = 15:00 UTC
     assert r["verkaeufe_btc"] == 1.0  # the bucket from 15:10 runs past 15:12 and stays out
+
+
+def _minute(at: datetime, close: float) -> dict:
+    return {"open_time": (at - timedelta(minutes=1)).isoformat(), "high": close, "low": close, "close": close}
+
+
+def test_the_price_is_the_newest_closed_minute_not_the_half_hour_close():
+    series = dict(_trending_series())
+    old = lo.build(series, NOW)
+    fresh = old["price"] * 0.99
+    series["1m"] = [_minute(NOW - timedelta(minutes=2), old["price"]), _minute(NOW, fresh),
+                    _minute(NOW + timedelta(minutes=1), 1.0),  # closes after NOW: the future is not read
+                    {"open_time": "kaputt", "close": 5}]
+    v = lo.build(series, NOW)
+    assert v["price"] == fresh and v["price_tf"] == "1m" and not v["price_stale"]
+    assert datetime.fromisoformat(v["price_as_of"]) == NOW
+
+
+def test_a_stale_price_is_named_and_neither_opens_nor_closes_a_visit():
+    series = _trending_series()
+    late = NOW + timedelta(minutes=20)  # no candle closed since: the last close is 20 minutes old
+    v = lo.build(series, late)
+    assert v["price_stale"] and v["price_tf"] != "1m"
+    zone = {"low": 100.0, "high": 101.0, "labels": ["1D VAL"], "weight": 3, "strength": "mittel"}
+    state = lo.track(lo.track(None, view(105.0)), view(100.5, zone))
+    stale = lo.track(state, {**view(160.0), "price_stale": True, "price_as_of": "2026-11-12T11:30:00+00:00"})
+    assert stale["open"] == state["open"] and not stale["visits"] and stale["last_price"] == 100.5 and stale["price_stale"]
+    opened = lo.track(lo.track(None, view(105.0)), {**view(100.5, zone), "price_stale": True})
+    assert opened["open"] == [] and opened["last_price"] == 105.0
+    assert lo.track(stale, view(160.0))["visits"][-1]["outcome"] == "abgelehnt"  # fresh again: the watch goes on
