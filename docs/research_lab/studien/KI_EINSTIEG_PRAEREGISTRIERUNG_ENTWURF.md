@@ -66,3 +66,53 @@ Mac-Agent `com.tim.ki-entry` (Vorlage `ops/launchd/com.tim.ki-entry.plist`, alle
 - **Bitunix-Papierkonto**: jeder beendete KI-Papier-Trade wird auf 1.000 USDT gebucht: 1 % Risiko, Maker 0,02 % rein,
   Taker 0,06 % raus (Uzis VIP0-Angaben, nicht amtlich bestätigt), 0,05 % Schlupf am Stop, Marge höchstens 5 % des
   Kontos (Hebel daraus), Prüfung gegen die Bitunix-Hebelstufen. Kein Auftrag, der Bitunix-Schlüssel wird nicht benutzt.
+
+
+## Änderung 0.2 (24.11.2026, Entwurf)
+
+Anlass: Uzi 24.11.2026 10:14 „so jetzt sollte die KI smart money und das london sell off sehen sollen. short einstieg
+waere reasonable und moeglich gewesen". Die KI wurde um 08:00 an der Zone gefragt (NICHTS); den Abverkauf zur
+London-Eröffnung ab 09:00 hat sie nicht mehr gesehen, weil die Zone noch 6 Stunden gesperrt war.
+
+- Neues Bild für die KI (`ki-einstieg/2`): `sitzung` (jetzige Sitzung, Asia-Hoch/-Tief 00:00–08:00 UTC, London-
+  und New-York-Eröffnung, Änderung seit Eröffnung, Hoch/Tief seither, ob Asia-Hoch oder -Tief genommen wurde) und
+  `smart_money` (Spot- und Perp-CVD über 1 h und 4 h, OI 1 h und 4 h, Liquidationen der letzten 3 h nach Seite,
+  die zwei größten Liquidations-Cluster je Seite innerhalb 3 %, große Orders je Seite, Premium). Alles nur aus
+  Werten vor dem Schluss der Entscheidungskerze; der laufende Balken wird nicht gezeigt.
+- `zone.schluss`: Schluss der Kerze in, unter oder über der Zone (Bruch sichtbar).
+- Antwortfeld `lesart` (HAELT / BRICHT / UNKLAR) vor der Aktion; NICHTS nur bei UNKLAR oder ohne sinnvollen
+  Stop/Ziel. Grund: Nachspielen des Morgens 24.11. (09:15, 09:30, 09:45) mit dem neuen Bild ergab dreimal NICHTS,
+  zweimal mit dem eigenen Grund „klarer Bruch nach unten“. Das ist ein Nachspielen, kein Beleg.
+- Anweisung ergänzt um Sitzung (Stops über Asia-Hoch/unter Asia-Tief, Fortsetzung oder falscher Bruch) und Smart
+  Money (Spot vs. Perp, OI mit Preis, Liquidationen, Cluster als Ziel); ein klarer Bruch in Trendrichtung zählt
+  wie ein Abpraller.
+- Sperre je Zone: weiter 6 h, aber eine neue Sitzung (Asia, London, London+New York, New York, nach New York)
+  darf dieselbe Zone wieder fragen.
+- Entscheidungen 0.1 und 0.2 stehen im selben Protokoll und werden über `prompt_version` getrennt gezählt
+  (`by_prompt` im Bericht). Bisher (24.11. 10:00) nur drei Entscheidungen 0.1, alle NICHTS, kein Trade.
+- Nicht eingefroren. Ein Urteil gibt es erst mit genügend 0.2-Trades; die Grenze steht noch aus.
+
+## R-KI-2 0.1 (24.11.2026, Entwurf): DeepSeek entscheidet selbst
+
+Anlass: Uzi 24.11.2026 11:03 „go deepseek“. Beim Nachspielen des Morgens (09:15, 09:30, 09:45, Zonen von heute,
+also kein Beleg) antwortete DeepSeek SHORT, SHORT, LONG; das lokale Modell dreimal NICHTS.
+
+- Gleiche Auslöser, gleiches Bild und gleiche Anweisung wie R-KI-1 0.2 (`ki-einstieg/2`), Entscheider ist DeepSeek
+  über Hermes (`deepseek.py`). Eigenes Protokoll `ki_entry_decisions_deepseek.jsonl`, eigenes Bitunix-Papierkonto
+  (1.000 USDT, 1 % Risiko). DeepSeek ist ein Cloud-Dienst: im Auftrag stehen nur öffentliche Marktzahlen.
+- Zweimal gefragt; Trade nur, wenn beide Antworten dieselbe Aktion nennen, sonst NICHTS („Antworten uneinig“).
+  Plan (Einstieg, Stop, Ziel) aus der ersten Antwort.
+- Feste Schutzregeln (`decide.DEEPSEEK_PROFILE`), von der KI nicht änderbar: Stop mindestens 0,5 %, Ziel mindestens
+  2 × Stop, höchstens 3 Trades je Tag (Ortszeit), nach 2 Verlusten in Folge am selben Tag keine Frage mehr.
+- Papier-Abwicklung, Kosten und Protokoll wie R-KI-1. Keine Orders, kein Schlüssel.
+- R-KI-1 und R-KI-2 sind zwei Tests nebeneinander (Mehrfachtest, so berichten). Urteil je Lauf frühestens ab
+  30 gefüllten Trades; Grenze (Entwurf): Mittel ≥ +0,10 R und untere Grenze > 0. Nicht eingefroren.
+
+## Zusatz 24.11.2026: Summen-Blasen als Zonenmarke
+
+Uzi 24.11.2026 12:25 „go summe“ (Bild der Signalgruppe: dort sind Orders am selben Preis zusammengezählt, Absorption klar
+sichtbar). `src/dashboard/bubble_sum.py`: Binance-Perp-Orders ab 100.000 $ einer Seite, binnen 5 min und 0,10 %
+um den Durchschnittspreis, zusammen mindestens 400 BTC aus mindestens 3 Orders = Summen-Blase; die 8 größten der
+letzten 48 h als Linie im Chart (Gruppe `absorb`). Schwellen am Bild vom 23./24.11. nach Augenmaß gesetzt, nicht
+getestet. Für R-KI-1 und R-KI-2 zählt eine solche Linie ab diesem Stand als Zonenmarke mit Gewicht 2
+(`zones.GROUP_WEIGHT`, steht je Entscheidung in `rules`). Entscheidungen davor hatten diese Marke nicht.

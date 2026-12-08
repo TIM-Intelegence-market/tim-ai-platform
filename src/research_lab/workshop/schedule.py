@@ -27,6 +27,7 @@ the step wrote new events or failed.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from dataclasses import dataclass, field
@@ -34,6 +35,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 from zoneinfo import ZoneInfo
+
+# S7b-Vorwärtsjournal beendet (Uzis Karte "aufräumen ja", 08.12.2026): beide Kandidatinnen sind am Holdout gescheitert
+# (docs/research_lab/studien/S7B_EINE_POSITION_PRAEREGISTRIERUNG.md, Abschnitt 16). Das Journal bleibt liegen, wird aber
+# nicht mehr fortgeschrieben; der Status zeigt den Grund. None schaltet es wieder ein.
+S7B_FORWARD_ENDED: str | None = "beendet 08.12.2026: S7b-D20-T3/T4 failed_holdout"
 
 from src.research_lab.workshop import charter
 from src.research_lab.workshop.check import DATA_CATALOGUE, check_ideas, load_logbook, record
@@ -189,6 +195,45 @@ def _of_live_pull(root: Path) -> Mapping[str, Any]:
     return of_live_mirror.pull(root)
 
 
+def _zonen_orderbuch(root: Path) -> Mapping[str, Any]:
+    """Orderbuch-Belege für neue Zonen-Urteil-Trades (Issue #482, ``zonen-liquiditaet/2``): nur wo das Orderbuch-Archiv
+    (``TIM_ORDERBOOK_ROOT`` oder ~/Documents/TIM/orderbook/binance) und das Tagebuch liegen; sonst nichts."""
+    from src.research_lab.orderbook import zonen_liquiditaet
+
+    archiv = Path(os.environ.get("TIM_ORDERBOOK_ROOT") or Path.home() / "Documents/TIM/orderbook/binance")
+    journal = Path(root) / "data/journal"
+    if not archiv.is_dir() or not (journal / "tim_zonen_urteil.json").is_file():
+        return {"neu": 0, "aktiv": False}
+    return zonen_liquiditaet.nachtragen(journal, archiv)
+
+
+def _level_watch(root: Path) -> Mapping[str, Any] | None:
+    """Besuchs-Protokoll der Level-Übersicht, nur gelesen; fehlt oder kaputt = kein Block."""
+    try:
+        from src.dashboard.level_overview import DEFAULT_PATH, load
+        return load(root / DEFAULT_PATH)
+    except Exception:  # noqa: BLE001 - der Wochenbericht läuft auch ohne
+        return None
+
+
+def _zonen_urteil(root: Path) -> Mapping[str, Any] | None:
+    """Papier-Trades des Zonen-Urteils, nur gelesen; fehlt die Datei = kein Block."""
+    try:
+        from src.dashboard.zonen_urteil import DEFAULT_PATH, laden
+        return laden(root / DEFAULT_PATH) if (root / DEFAULT_PATH).is_file() else None
+    except Exception:  # noqa: BLE001 - der Wochenbericht läuft auch ohne
+        return None
+
+
+def _zonen_frueh(root: Path) -> Mapping[str, Any] | None:
+    """S49-Schatten (Früh-Einstieg bei Erschöpfung), nur gelesen; fehlt die Datei = kein Block."""
+    try:
+        from src.dashboard.zonen_frueh import DEFAULT_PATH, laden
+        return laden(root / DEFAULT_PATH) if (root / DEFAULT_PATH).is_file() else None
+    except Exception:  # noqa: BLE001 - der Wochenbericht läuft auch ohne
+        return None
+
+
 @dataclass
 class Workshop:
     """IO side. ``root`` is the checkout the LaunchAgent runs from (on the Mac ~/TIM-live)."""
@@ -201,6 +246,7 @@ class Workshop:
     of_paper: Callable[[Path], Mapping[str, Any]] = _of_paper_step
     of_m8: Callable[[Path], Mapping[str, Any]] = _of_m8_step
     of_live_pull: Callable[[Path], Mapping[str, Any]] = _of_live_pull
+    zonen_orderbuch: Callable[[Path], Mapping[str, Any]] = _zonen_orderbuch
 
     @property
     def research(self) -> Path:
@@ -313,7 +359,10 @@ class Workshop:
         result: dict[str, Any] = {key: value["status"] for key, value in report["filters"].items()}
         try:
             from src.dashboard.exit_shadow import DEFAULT_PATH as shadow_path, load as load_shadow
-            week = weekly_report.build(journals, report, log.events(), now, load_shadow(self.root / shadow_path))
+            from src.dashboard.stop_shadow import DEFAULT_PATH as stop_shadow_path, load_or_none as load_stop_shadow
+            week = weekly_report.build(journals, report, log.events(), now, load_shadow(self.root / shadow_path),
+                                       load_stop_shadow(self.root / stop_shadow_path), level_watch=_level_watch(self.root),
+                                       zonen_urteil=_zonen_urteil(self.root), zonen_frueh=_zonen_frueh(self.root))
             folder = self.research / "reports"
             folder.mkdir(parents=True, exist_ok=True)
             (folder / f"woche_{week['week']}.json").write_text(json.dumps(week, ensure_ascii=False, indent=2) + "\n",
@@ -403,8 +452,11 @@ class Workshop:
         if self.forward is not None and not only and not dry_run:
             started = datetime.now(timezone.utc)
             try:
-                status = self.forward(self.root)
-                result = {"ok": True, "new_events": status.get("new_events", 0)}
+                if S7B_FORWARD_ENDED:
+                    result = {"ok": True, "new_events": 0, "beendet": S7B_FORWARD_ENDED}
+                else:
+                    status = self.forward(self.root)
+                    result = {"ok": True, "new_events": status.get("new_events", 0)}
             except Exception as exc:  # network or data problem: shown in the status, retried next wake-up
                 result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:500]}
             result["seconds"] = round((datetime.now(timezone.utc) - started).total_seconds(), 2)
@@ -439,11 +491,18 @@ class Workshop:
             state["of_live"] = {"last_run": _iso(now), "last_result": live}
             if live["ok"] is False or live.get("abgleich") is False:
                 summary["of_live"] = live
+            try:  # Orderbuch-Belege der Zonen-Urteile (Issue #482): nur neue Trades, Ergebnis in eigener Datei
+                ob = {"ok": True, "neu": dict(self.zonen_orderbuch(self.root)).get("neu", 0)}
+            except Exception as exc:  # shown in the status, retried next wake-up
+                ob = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:500]}
+            state["zonen_orderbuch"] = {"last_run": _iso(now), "last_result": ob}
+            if ob["ok"] is False or ob.get("neu"):
+                summary["zonen_orderbuch"] = ob
         if not dry_run:
             state["schema"], state["checked_at"] = SCHEMA, _iso(now)
             self.write_state(state)
             forward = summary.get("forward") or {}
             if summary["ran"] or forward.get("new_events") or forward.get("ok") is False or "of_paper" in summary or "of_m8" in summary \
-                    or "of_live" in summary:
+                    or "of_live" in summary or "zonen_orderbuch" in summary:
                 self.log(summary)
         return summary

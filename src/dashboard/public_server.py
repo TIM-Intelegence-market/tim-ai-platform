@@ -31,9 +31,9 @@ from src.dashboard.security import _require_loopback_host
 
 DEFAULT_PORT = 8780
 PLAN_PATHS = frozenset({"/chart", "/api/chart/live"})  # open, but TIM's plans on them need the login
-PAGES = ("/chart", "/journal", "/journal/trade", "/live", "/reading")
+PAGES = ("/chart", "/guide", "/journal", "/journal/trade", "/live", "/reading", "/analyses")
 # Query keys a public page or API may pass on; everything else is dropped before rendering.
-QUERY_KEYS = {"/chart": ("symbol", "tf"), "/journal": ("rule",), "/journal/trade": ("rule", "id"), "/live": (), "/reading": ("tf", "lang"), "/api/chart/live": ("symbol", "tf", "market"), "/api/plan-journal": ("rule",)}
+QUERY_KEYS = {"/chart": ("symbol", "tf"), "/guide": ("lang",), "/journal": ("rule",), "/journal/trade": ("rule", "id"), "/live": (), "/reading": ("tf", "lang"), "/analyses": ("tf", "lang"), "/api/chart/live": ("symbol", "tf", "market"), "/api/chart/depth": ("symbol", "market", "tf"), "/api/plan-journal": ("rule",)}
 PAGE_TTL = 10.0        # seconds a rendered public page is reused
 API_TTL = 5.0          # seconds a data answer is reused
 RATE_PER_MINUTE = 120  # requests per client and minute
@@ -108,6 +108,10 @@ class PublicDashboardServer:
         self.known_logins = public_auth.KnownLogins()
         self.check_slot = threading.Lock()  # one slow password check at a time
         self.busy = threading.BoundedSemaphore(MAX_BUSY)
+        from src.dashboard.reading_archive import ReadingArchive
+
+        self.archive = ReadingArchive()  # TIM's readings per closed candle (Uzi 07.12.2026), shown on /analyses
+        self.recorder = None
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -168,7 +172,9 @@ class PublicDashboardServer:
 
                 if path in CHART_SCRIPTS:
                     return self.respond(200, CHART_SCRIPTS[path], "text/javascript; charset=utf-8", head=head)
-                if path not in QUERY_KEYS:
+                from src.dashboard import public_en as pages_en
+
+                if path not in QUERY_KEYS or (path == "/reading" and not pages_en.READING_PAGE_ON):
                     return self.respond(404, b'{"error":"not found"}', "application/json", head=head)
                 if path in public_auth.PROTECTED:
                     denied = outer.login_gate(self.client(), self.headers.get("Authorization"))
@@ -188,10 +194,11 @@ class PublicDashboardServer:
                         page = outer.cache.get(key, PAGE_TTL, lambda: outer.render_page(path, query, member))
                         if page is None:
                             return self.respond(404, b'{"error":"not found"}', "application/json", head=head)
-                        from src.dashboard.public_en import journal_csp, reading_csp
+                        from src.dashboard.public_en import archive_csp, journal_csp, reading_csp
 
-                        return self.respond(200, page.encode(), "text/html; charset=utf-8",
-                                            csp=CHART_CSP if path == "/chart" else reading_csp() if path == "/reading" else journal_csp(), head=head, private=member)
+                        csp = CHART_CSP if path == "/chart" else reading_csp() if path == "/reading" else \
+                            archive_csp() if path == "/analyses" else journal_csp()
+                        return self.respond(200, page.encode(), "text/html; charset=utf-8", csp=csp, head=head, private=member)
                     payload = outer.cache.get(key, API_TTL, lambda: outer.render_api(path, query, member))
                     return self.respond(200, payload, "application/json", head=head, private=member)
                 except Exception as exc:  # noqa: BLE001 - a visitor gets a short error, never a trace
@@ -284,10 +291,18 @@ class PublicDashboardServer:
 
         if path == "/chart":
             return public_en.chart_page(query.get("symbol"), query.get("tf"), self.summary_html(member))
+        if path == "/guide":
+            return public_en.guide_page(query.get("lang"))
         if path == "/live":
             return public_en.live_page(self.live_status())
         if path == "/reading":
             return self.reading_page(query)
+        if path == "/analyses":
+            from src.dashboard.reading_archive import TIMEFRAMES, load
+
+            lang = query.get("lang") if query.get("lang") in ("en", "de") else "en"
+            entries = {tf: load(self.archive.directory, tf, limit=public_en.ARCHIVE_LIMIT) for tf in TIMEFRAMES}
+            return public_en.archive_page(entries, query.get("tf", TIMEFRAMES[0]), lang)
         if path == "/journal/trade":
             return public_en.trade_page(self.journals(), query.get("rule", ""), query.get("id", ""))
         return public_en.journal_page(self.journals(), query.get("rule", public_en.DEFAULT_JOURNAL))
@@ -318,16 +333,36 @@ class PublicDashboardServer:
                                  context=chart_context(query.get("symbol")))
         return model
 
+    def english_model(self, symbol: str | None, tf: str, market: str | None, member: bool) -> dict[str, Any]:
+        """One timeframe of the chart as the visitor sees it, cached briefly (the reading needs 30m and 4h on every view)."""
+        from src.dashboard.public_en import english_chart_model
+
+        key = f"reading-model|{symbol}|{tf}|{market}|{member}"
+        return self.cache.get(key, API_TTL, lambda: english_chart_model(
+            self.chart_model({"symbol": symbol, "tf": tf, "market": market}, member)))
+
+    def reading_overlay(self, query: dict[str, str], shown: dict[str, Any], member: bool) -> dict[str, Any] | None:
+        """Uzi 24.11.2026: one reading for every timeframe (details 30m, big picture 4h), drawn on the shown candles."""
+        from src.dashboard.chart_reading import unified_overlay
+
+        return unified_overlay(shown, lambda tf: self.english_model(query.get("symbol"), tf, query.get("market"), member))
+
     def reading_page(self, query: dict[str, str]) -> str:
         """TIM chart reading for logged-in traders (Uzi 23.11.2026): BTC, plain sentences in English or German."""
         from src.dashboard import chart_reading, public_en
 
-        tf = query.get("tf") if query.get("tf") in chart_reading.TIMEFRAMES else chart_reading.DEFAULT_TF
+        # One reading, one chart (Uzi 24.11.2026): details from 30m, the big picture from 4h, whatever "tf" says.
         lang = query.get("lang") if query.get("lang") in chart_reading.LANGS else "en"
-        model = public_en.english_chart_model(self.chart_model({"symbol": "BTCUSDT", "tf": tf}))
-        return public_en.reading_page(chart_reading.render(chart_reading.build_reading(model, lang=lang), drawing=False), tf, lang)
+        model = self.english_model("BTCUSDT", chart_reading.BASE_TF, None, True)
+        big = self.english_model("BTCUSDT", chart_reading.BIG_TF, None, True)
+        reading = chart_reading.build_unified(model, big, lang=lang)
+        return public_en.reading_page(chart_reading.render(reading, drawing=False), chart_reading.BASE_TF, lang)
 
     def render_api(self, path: str, query: dict[str, str], member: bool = False) -> bytes:
+        if path == "/api/chart/depth":  # public Binance order book in rows (depth_profile.py), no plans, no login needed
+            from src.dashboard.depth_profile import CACHE as DEPTH_CACHE
+
+            return json.dumps(DEPTH_CACHE.get(query.get("symbol"), query.get("market"), query.get("tf")), default=str).encode()
         if path == "/api/chart/live":
             model = self.chart_model(query, member)
             from src.dashboard.pages.chart import APP_VERSION
@@ -335,9 +370,7 @@ class PublicDashboardServer:
 
             out = english_chart_model(model)
             if member:  # TIM's reading as boxes on the chart, for logged-in traders only (Uzi 23.11.2026)
-                from src.dashboard.chart_reading import overlay
-
-                out["reading"] = overlay(out)
+                out["reading"] = self.reading_overlay(query, out, member)
             return json.dumps({**out, "app_version": APP_VERSION}, default=str).encode()
         from src.dashboard.plan_cost_check import with_cost_check
         from src.dashboard.plan_journal import load_view
@@ -348,6 +381,16 @@ class PublicDashboardServer:
     def start(self) -> None:
         self.thread.start()
 
+    def start_archive(self) -> None:
+        """Uzi 07.12.2026: write TIM's reading after every closed 30m/1h/4h/1d/1w candle (BTC), for /analyses."""
+        from src.dashboard.reading_archive import SYMBOL, ReadingRecorder
+
+        if self.recorder is None:
+            self.recorder = ReadingRecorder(lambda tf: self.english_model(SYMBOL, tf, None, False), self.archive)
+            self.recorder.start()
+
     def stop(self) -> None:
+        if self.recorder is not None:
+            self.recorder.stop()
         self.httpd.shutdown()
         self.httpd.server_close()

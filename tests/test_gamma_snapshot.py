@@ -93,6 +93,9 @@ def test_snapshot_from_real_deribit_excerpt() -> None:
     assert [item["key"] for item in snap["levels"]] == ["flip", "call_wall", "put_wall", "max_pain", "em_high", "em_low", "oi_call", "oi_put"]
     assert snap["analysis_input"]["gamma_flip"] == overall["gamma_flip"]
     assert snap["skipped"]["no_open_interest"] == 4
+    # Max pain over all expiries mixes expiries and is not tradeable: it is labelled as such (P21-2-05).
+    assert "max_pain" not in overall and overall["max_pain_mixed"] is not None
+    assert snap["analysis_input"]["max_pain"] == main["max_pain"]
     assert len(snap["input_hash"]) == 64 and _snapshot()["input_hash"] == snap["input_hash"]
 
 
@@ -346,3 +349,81 @@ def test_chart_note_names_gamma_state():
     assert note and note.startswith("Gamma-Zustand: ") and "Schätzung" in note
     assert any(n == note for n in gamma_data.chart_drawings(snap, AS_OF)[1])
     assert gamma_data.level_record(snap, "BTCUSDT")["price_vs_flip"] == snap["all_expiries"]["price_vs_flip"]
+
+
+def test_chart_model_carries_the_gamma_snapshot_time() -> None:
+    """P18: the chart model names the as_of of the gamma snapshot behind its lines (P14 rows 16-18)."""
+    snap = _snapshot(as_of=CHART_NOW - timedelta(minutes=3))
+    model = build_live_chart("BTCUSDT", "30m", None, cache=KlineCache(fake_fetch()), now=CHART_NOW, gamma={"BTCUSDT": snap})
+    assert model["gamma_as_of"] == snap["as_of"] == (CHART_NOW - timedelta(minutes=3)).isoformat()
+    assert english_chart_model(model)["gamma_as_of"] == snap["as_of"]  # the public view keeps it
+    # Stale: no lines, but the time stays visible, so the age can still be checked.
+    old = build_live_chart("BTCUSDT", "30m", None, cache=KlineCache(fake_fetch()), now=CHART_NOW,
+                           gamma={"BTCUSDT": _snapshot(as_of=CHART_NOW - timedelta(hours=1))})
+    assert not any(d["group"] == "gamma" for d in old["drawings"])
+    assert old["gamma_as_of"] == (CHART_NOW - timedelta(hours=1)).isoformat()
+    # No snapshot (or none for this symbol): honest None, nothing invented.
+    for gamma in (None, {}, {"BTCUSDT": None}):
+        assert build_live_chart("BTCUSDT", "30m", None, cache=KlineCache(fake_fetch()), now=CHART_NOW, gamma=gamma)["gamma_as_of"] is None
+    eth = build_live_chart("ETHUSDT", "30m", None, cache=KlineCache(fake_fetch()), now=CHART_NOW, gamma={"BTCUSDT": snap})
+    assert eth["gamma_as_of"] is None
+
+
+# P21-2-04: a valid JSON line that is not an object (null, array, number, string) at the end of the level log
+# is ignored: the append still writes, and the restart read skips such lines.
+@pytest.mark.parametrize("last", ["null", "[1, 2]", "42", '"text"'])
+def test_level_log_ignores_a_json_non_object_at_the_end(tmp_path, last) -> None:
+    path = tmp_path / "gamma_levels.jsonl"
+    snap = _snapshot()
+    path.write_text(last + "\n", encoding="utf-8")
+    assert gamma_data.append_level_log(snap, "BTCUSDT", path) is True
+    assert gamma_data.append_level_log(snap, "BTCUSDT", path) is False  # same as_of: written once
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == last and json.loads(lines[1])["as_of"] == snap["as_of"] and len(lines) == 2
+    path.write_text(last + "\n" + lines[1] + "\n" + last + "\n", encoding="utf-8")
+    later = _snapshot(AS_OF + timedelta(minutes=5))
+    assert isinstance(gamma_data.since_from_log(later, "BTCUSDT", path), dict)
+
+
+# P31-K2 (critique of B10): the end of the level log after an interrupted write, and a last line longer than the
+# 4096-byte tail. Records are ~490 bytes today (fixed fields, oi_walls capped at 3 per side); the long line is a
+# guard, the cut line is what a crash during a write leaves behind.
+def _line(snapshot: dict, **extra) -> str:
+    return json.dumps({**gamma_data.level_record(snapshot, "BTCUSDT"), **extra}, sort_keys=True)
+
+
+def test_level_log_append_after_a_line_without_line_end_keeps_both_records(tmp_path) -> None:
+    path = tmp_path / "gamma_levels.jsonl"
+    earlier, later = _snapshot(), _snapshot(AS_OF + timedelta(minutes=5))
+    path.write_text(_line(earlier), encoding="utf-8")                    # complete record, but no line end
+    assert gamma_data.append_level_log(later, "BTCUSDT", path) is True
+    records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert [r["as_of"] for r in records] == [earlier["as_of"], later["as_of"]]
+
+
+def test_level_log_append_after_a_cut_last_line(tmp_path) -> None:
+    path = tmp_path / "gamma_levels.jsonl"
+    earlier, later = _snapshot(), _snapshot(AS_OF + timedelta(minutes=5))
+    path.write_text(_line(earlier) + "\n" + _line(later)[:120], encoding="utf-8")   # crash in the middle of a write
+    assert gamma_data.append_level_log(later, "BTCUSDT", path) is True
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 3 and json.loads(lines[-1])["as_of"] == later["as_of"]    # new record on its own line
+    assert gamma_data.append_level_log(later, "BTCUSDT", path) is False             # and not written twice
+    assert gamma_data.append_level_log(earlier, "BTCUSDT", path) is True            # older as_of: not the last one
+
+
+def test_level_log_cut_line_after_the_same_record_is_no_reason_to_duplicate(tmp_path) -> None:
+    path = tmp_path / "gamma_levels.jsonl"
+    snap = _snapshot()
+    path.write_text(_line(snap) + "\n" + '{"as_of": "20', encoding="utf-8")
+    assert gamma_data.append_level_log(snap, "BTCUSDT", path) is False             # last valid record is this one
+
+
+def test_level_log_long_last_line_with_the_same_as_of_is_not_duplicated(tmp_path) -> None:
+    path = tmp_path / "gamma_levels.jsonl"
+    snap = _snapshot()
+    path.write_text(_line(_snapshot(AS_OF - timedelta(minutes=5))) + "\n" + _line(snap, note="x" * 10_000) + "\n",
+                    encoding="utf-8")
+    assert len(path.read_bytes().splitlines()[-1]) > 4096
+    assert gamma_data.append_level_log(snap, "BTCUSDT", path) is False
+    assert len(path.read_text(encoding="utf-8").splitlines()) == 2

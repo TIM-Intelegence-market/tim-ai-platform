@@ -389,7 +389,7 @@ def test_live_page_names_the_traded_timeframes():
 
 def test_private_pages_need_login_and_chart_stays_open(server, tmp_path):
     public, base = server
-    for path in ("/live", "/reading", "/reading?lang=de", "/journal", "/journal?rule=mid", "/journal/trade?rule=mid&id=abc", "/api/plan-journal"):
+    for path in ("/live", "/journal", "/journal?rule=mid", "/journal/trade?rule=mid&id=abc", "/api/plan-journal"):
         status, headers, body = _get(base + path, headers={"Authorization": ""})
         assert status == 401 and "WWW-Authenticate" in headers and "Basic" in headers["WWW-Authenticate"], path
         assert "No live data" not in body and "Paper" not in body
@@ -499,10 +499,24 @@ def test_known_login_is_bound_to_the_login_file(tmp_path):
     assert not known.has("Basic abc", public_auth.load_credentials(tmp_path / "a.json"))
 
 
-def test_chart_reading_needs_login_and_comes_in_two_languages(server):
+def test_chart_reading_page_is_switched_off(server):
+    """Uzi 07.12.2026 ("die seite rausnehmen"): /reading is gone from the site and its menu; the analysis log stays."""
+    public, base = server
+    for headers in ({"Authorization": ""}, _login()):
+        assert _get(base + "/reading", headers=headers)[0] == 404
+        assert _get(base + "/reading?lang=de", headers=headers)[0] == 404
+    chart = _get(base + "/chart")[2]
+    assert "href='/reading'" not in chart and "href='/analyses'" in chart
+    assert _get(base + "/analyses", headers=_login())[0] == 200
+
+
+def test_chart_reading_needs_login_and_comes_in_two_languages(server, monkeypatch):
     import base64
     import hashlib
 
+    from src.dashboard import public_en
+
+    monkeypatch.setattr(public_en, "READING_PAGE_ON", True)  # switched off since 07.12.2026, kept to switch back on
     public, base = server
     assert _get(base + "/reading", headers={"Authorization": ""})[0] == 401
     status, headers, body = _get(base + "/reading?tf=1h&lang=de", headers=_login())
@@ -512,11 +526,12 @@ def test_chart_reading_needs_login_and_comes_in_two_languages(server):
     assert "data-layout='tim:ai'" in body and "data-space='reading'" in body and "data-lang='de'" in body
     assert "tim_chart.js" in body and "script-src 'self'" in headers["Content-Security-Policy"]
     assert "class='rd-list'" in body
-    assert "aria-current='page'>BTC 1h" in body and "aria-current='page'>Deutsch" in body
+    assert "aria-current='page'>Deutsch" in body and "data-tf='30m'" in body and "BTC 1h" not in body  # one chart, one reading
+    assert "Das große Bild" in body
     style = re.search(r"<style>(.*?)</style>", body, re.S).group(1)
     assert base64.b64encode(hashlib.sha256(style.encode()).digest()).decode() in headers["Content-Security-Policy"]
     status, _, body = _get(base + "/reading?tf=evil&lang=xx", headers=_login())
-    assert status == 200 and "TIM chart reading" in body and "aria-current='page'>BTC 30m" in body
+    assert status == 200 and "TIM chart reading" in body and "The big picture" in body
     assert "href='/reading'" in _get(base + "/chart")[2]
 
 
@@ -527,3 +542,17 @@ def test_chart_overlay_is_sent_only_after_login(server):
     assert "reading" not in anonymous
     assert member["reading"] and {"en", "de"} <= set(member["reading"])
     assert {"reading", "reading_de"} <= set(member["groups"]) and "reading" not in member["default_groups"]
+
+
+def test_analysis_log_needs_login_and_reads_the_archive(server, tmp_path):
+    public, base = server
+    from tests.test_chart_reading import NOW, _model, _pump_then_sell
+    from src.dashboard.reading_archive import ReadingArchive
+
+    public.archive = ReadingArchive(tmp_path / "archive")
+    public.archive.record(_model(*_pump_then_sell()), "4h", NOW)
+    assert _get(base + "/analyses", headers={"Authorization": ""})[0] == 401
+    status, headers, body = _get(base + "/analyses?tf=4h&lang=de")
+    assert status == 200 and "TIM-Analyse-Protokoll" in body and "Protokoll BTC 4h" in body
+    assert "script-src 'none'" in headers["Content-Security-Policy"] and headers["Cache-Control"] == "no-store"
+    assert "href='/analyses'" in _get(base + "/chart")[2]
