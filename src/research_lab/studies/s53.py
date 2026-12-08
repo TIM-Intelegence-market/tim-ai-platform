@@ -1,8 +1,8 @@
-"""S43: the S32 / S42 setup with a limit (maker) entry instead of a market entry. Follow-up to S32, own question.
+"""S53: the S32 / S52 setup with a limit (maker) entry instead of a market entry. Follow-up to S32, own question.
 
-Rules: docs/research_lab/studien/S42_S43_ORDERBUCH_GROSSE_RANGES_MAKER_PRAEREGISTRIERUNG_ENTWURF.md (1.0, frozen 25.11.2026).
+Rules: docs/research_lab/studien/S52_S53_ORDERBUCH_GROSSE_RANGES_MAKER_PRAEREGISTRIERUNG_ENTWURF.md (1.0, frozen 25.11.2026).
 
-Same events as S32 (15-minute window, S32 widths) and S42 (1 h, 2 h, 4 h windows, S42 widths). Instead of buying at
+Same events as S32 (15-minute window, S32 widths) and S52 (1 h, 2 h, 4 h windows, S52 widths). Instead of buying at
 the mid one second after the event, a limit order rests at that mid:
 
 - placed 1 s after the event (latency); only trades in later seconds count;
@@ -38,14 +38,14 @@ from pathlib import Path
 
 from src.research_lab.depth import tardis
 from src.research_lab.protocol import BASE_COSTS, MAKER_FEE, STRESS_COSTS, CostModel
-from src.research_lab.studies import s32, s42
+from src.research_lab.studies import s32, s52
 from src.research_lab.studies.s32 import Event, Outcome, Second
 
 VERSION = "1.0"
 SEED = 43
 CANCEL_S = (30, 60, 300)
 TICK = 0.1  # price grid for limit orders (see module docstring)
-WINDOWS = {"15m": 900, **s42.WINDOWS}
+WINDOWS = {"15m": 900, **s52.WINDOWS}
 
 
 @dataclass(frozen=True)
@@ -152,16 +152,16 @@ def net_r_stress(o: Outcome) -> float:
 
 
 def window_setup(name: str) -> tuple[s32.Config, tuple[str, ...], object]:
-    """Chain, groups and membership test of one window: 15 min as S32, the others as S42."""
+    """Chain, groups and membership test of one window: 15 min as S32, the others as S52."""
     if name == "15m":
         return s32.CONFIG, s32.GROUPS, s32.in_group
-    return s42.CONFIG.chain(WINDOWS[name]), s42.GROUPS, s42.in_group
+    return s52.CONFIG.chain(WINDOWS[name]), s52.GROUPS, s52.in_group
 
 
 def day_events(secs: Sequence[Second | None], day: str) -> dict[str, list[Event]]:
     out = {"15m": s32.find_events(secs, day)}
-    for k, w in s42.WINDOWS.items():
-        out[k] = s42.find_events(secs, day, s42.CONFIG.chain(w))
+    for k, w in s52.WINDOWS.items():
+        out[k] = s52.find_events(secs, day, s52.CONFIG.chain(w))
     return out
 
 
@@ -184,12 +184,12 @@ def fills(results: dict[date, list[tuple[Event, Outcome]]], market: dict[date, l
 
 
 def digest() -> str:
-    base = {"cancel_s": CANCEL_S, "tick": TICK, "maker_fee": MAKER_FEE, "s42": s42.CONFIG.digest(), "s32": s32.CONFIG.digest()}
+    base = {"cancel_s": CANCEL_S, "tick": TICK, "maker_fee": MAKER_FEE, "s42": s52.CONFIG.digest(), "s32": s32.CONFIG.digest()}
     return hashlib.sha256(json.dumps(base, sort_keys=True).encode()).hexdigest()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="python -m src.research_lab.studies.s43")
+    p = argparse.ArgumentParser(prog="python -m src.research_lab.studies.s53")
     p.add_argument("step", choices=("count", "evaluate"))
     p.add_argument("--dir", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
@@ -198,7 +198,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     folder, out_dir = a.dir.expanduser(), a.out.expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
     if a.step == "evaluate" and not VERSION.startswith("1."):
-        raise SystemExit("evaluate is locked while S43 is a draft")
+        raise SystemExit("evaluate is locked while S53 is a draft")
     events: dict[str, dict[date, list[Event]]] = {k: {} for k in WINDOWS}
     res: dict = {k: {c: {t: {} for t in s32.TARGETS} for c in CANCEL_S} for k in WINDOWS}
     mkt: dict = {k: {t: {} for t in s32.TARGETS} for k in WINDOWS}
@@ -214,9 +214,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     for c in CANCEL_S:
                         res[k][c][t][day] = [(e, maker_outcome(secs, trades, e, chain, c, t)) for e in evs]
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H%MZ")
-    report = {"studie": "S43", "version": VERSION, "config_sha256": digest(), "tage": len(s32.study_days())}
+    report = {"studie": "S53", "version": VERSION, "config_sha256": digest(), "tage": len(s32.study_days())}
     if a.step == "count":
-        report["zaehlung"] = {k: s42.count(events[k], window_setup(k)[1], window_setup(k)[2]) for k in WINDOWS}
+        report["zaehlung"] = {k: s52.count(events[k], window_setup(k)[1], window_setup(k)[2]) for k in WINDOWS}
     else:
         ausw: dict = {}
         for k in WINDOWS:
@@ -224,11 +224,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             for c in CANCEL_S:
                 for t in s32.TARGETS:
                     ausw[f"{k}|loeschen_{c}s|ziel_{t}"] = {
-                        "h": s42.evaluate(res[k][c][t], groups=groups, member=member, net=net_r,
+                        "h": s52.evaluate(res[k][c][t], groups=groups, member=member, net=net_r,
                                           net_stress=net_r_stress, version=VERSION, seed=SEED),
                         "fuellung": fills(res[k][c][t], mkt[k][t], groups, member)}
         report["auswertung"] = ausw
-    path = out_dir / f"s43_{a.step}_{stamp}.json"
+    path = out_dir / f"s53_{a.step}_{stamp}.json"
     path.write_text(json.dumps(report, indent=1, ensure_ascii=False, default=str) + "\n")
     print(path)
     return 0

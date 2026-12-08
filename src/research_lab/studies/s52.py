@@ -1,9 +1,9 @@
-"""S42: the S32 setup on larger ranges (1 h, 2 h, 4 h windows). Follow-up to S32, own question, own data run.
+"""S52: the S32 setup on larger ranges (1 h, 2 h, 4 h windows). Follow-up to S32, own question, own data run.
 
-Rules: docs/research_lab/studien/S42_S43_ORDERBUCH_GROSSE_RANGES_MAKER_PRAEREGISTRIERUNG_ENTWURF.md (1.0, frozen 25.11.2026).
+Rules: docs/research_lab/studien/S52_S53_ORDERBUCH_GROSSE_RANGES_MAKER_PRAEREGISTRIERUNG_ENTWURF.md (1.0, frozen 25.11.2026).
 
 S32 found no edge on 15-minute ranges; costs (13-18 bp) were larger than the whole stop on narrow ranges. The setup
-in the video comes from a market where costs are tiny against the stop, so S42 asks the same chain on ranges that are
+in the video comes from a market where costs are tiny against the stop, so S52 asks the same chain on ranges that are
 wide enough for costs to matter less. Everything is as in S32 (book ±5 bp, imbalance held 3 s, defended range,
 lower/upper quarter, stop 5 bp beyond the edge, entry 1 s later, both targets, H1 trend over all ratios, H2 net R per
 ratio bin, every group its own question, below 30 cases no verdict) except:
@@ -15,8 +15,8 @@ ratio bin, every group its own question, below 30 cases no verdict) except:
 
 ``count`` is results-blind. ``evaluate`` refuses to run while ``VERSION`` is a draft.
 
-    python -m src.research_lab.studies.s42 count    --dir ~/TIM-research/tardis --out DIR [--fetch]
-    python -m src.research_lab.studies.s42 evaluate --dir ~/TIM-research/tardis --out DIR
+    python -m src.research_lab.studies.s52 count    --dir ~/TIM-research/tardis --out DIR [--fetch]
+    python -m src.research_lab.studies.s52 evaluate --dir ~/TIM-research/tardis --out DIR
 """
 from __future__ import annotations
 
@@ -46,11 +46,11 @@ WINDOWS = {"1h": 3600, "2h": 7200, "4h": 14400}
 WIDTH_GROUPS = ((60.0, 100.0), (100.0, 150.0), (150.0, 250.0), (250.0, 400.0))
 WIDTH_LABELS = tuple(f"{lo:g}-{hi:g}" for lo, hi in WIDTH_GROUPS)
 GROUPS = WIDTH_LABELS + tuple(f"{w}|{name}" for w in WIDTH_LABELS for name, _ in s32.SESSIONS)
-# Multiple testing (pre-registration section 5): every H2 field of S32 1.0, S42 and S43, the trial count for the
+# Multiple testing (pre-registration section 5): every H2 field of S32 1.0, S52 and S53, the trial count for the
 # deflated Sharpe that is reported (descriptive, not a pass condition) for every passed H2 field.
 H2_FIELDS_TOTAL = (len(s32.GROUPS) * 2 * s32.H2_BINS  # S32: groups x 2 targets x bins
-                   + len(WINDOWS) * len(GROUPS) * 2 * s32.H2_BINS  # S42
-                   + (len(WINDOWS) + 1) * 3 * len(GROUPS) * 2 * s32.H2_BINS)  # S43: 4 windows x 3 cancel times
+                   + len(WINDOWS) * len(GROUPS) * 2 * s32.H2_BINS  # S52
+                   + (len(WINDOWS) + 1) * 3 * len(GROUPS) * 2 * s32.H2_BINS)  # S53: 4 windows x 3 cancel times
 
 
 @dataclass(frozen=True)
@@ -62,6 +62,7 @@ class Config:
         return replace(s32.CONFIG, window_s=window_s, horizon_s=window_s // 3, cooldown_s=window_s // 3)
 
     def digest(self) -> str:
+        # key stays "s42" (frozen 25.11. under that number) so the registered config SHA-256 does not change
         base = {"s42": asdict(self), "windows": WINDOWS, "widths": WIDTH_GROUPS,
                 "chains": {k: asdict(self.chain(v)) for k, v in WINDOWS.items()}}
         return hashlib.sha256(json.dumps(base, sort_keys=True).encode()).hexdigest()
@@ -136,7 +137,7 @@ def find_events(secs: Sequence[Second | None], day: str, chain: s32.Config, chec
     return events
 
 
-# -- count and evaluate (shared with S43) -------------------------------------------------------------------
+# -- count and evaluate (shared with S53) -------------------------------------------------------------------
 
 
 def count(events_by_day: dict[date, list[Event]], groups: Sequence[str] = GROUPS,
@@ -229,7 +230,7 @@ def evaluate(results: dict[date, list[tuple[Event, Outcome]]], *, groups: Sequen
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="python -m src.research_lab.studies.s42")
+    p = argparse.ArgumentParser(prog="python -m src.research_lab.studies.s52")
     p.add_argument("step", choices=("count", "evaluate"))
     p.add_argument("--dir", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
@@ -238,7 +239,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     folder, out_dir = a.dir.expanduser(), a.out.expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
     if a.step == "evaluate" and not VERSION.startswith("1."):
-        raise SystemExit("evaluate is locked while S42 is a draft")
+        raise SystemExit("evaluate is locked while S52 is a draft")
     events: dict[str, dict[date, list[Event]]] = {k: {} for k in WINDOWS}
     results: dict[str, dict[str, dict]] = {k: {t: {} for t in s32.TARGETS} for k in WINDOWS}
     for day in s32.study_days():
@@ -251,12 +252,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 for t in s32.TARGETS:
                     results[k][t][day] = [(e, s32.outcome(secs, e, chain, target_kind=t)) for e in evs]
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H%MZ")
-    report = {"studie": "S42", "version": VERSION, "config_sha256": CONFIG.digest(), "tage": len(s32.study_days())}
+    report = {"studie": "S52", "version": VERSION, "config_sha256": CONFIG.digest(), "tage": len(s32.study_days())}
     if a.step == "count":
         report["zaehlung"] = {k: count(events[k]) for k in WINDOWS}
     else:
         report["auswertung"] = {k: {f"ziel_{t}": evaluate(results[k][t]) for t in s32.TARGETS} for k in WINDOWS}
-    path = out_dir / f"s42_{a.step}_{stamp}.json"
+    path = out_dir / f"s52_{a.step}_{stamp}.json"
     path.write_text(json.dumps(report, indent=1, ensure_ascii=False) + "\n")
     print(path)
     return 0

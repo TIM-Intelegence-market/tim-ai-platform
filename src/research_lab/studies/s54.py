@@ -1,6 +1,6 @@
-"""S44: follow the breakout of a defended range (stage A: Binance 1m candles, days outside the 55 Tardis days).
+"""S54: follow the breakout of a defended range (stage A: Binance 1m candles, days outside the 55 Tardis days).
 
-Rules: docs/research_lab/studien/S44_AUSBRUCH_FOLGEN_PRAEREGISTRIERUNG_ENTWURF.md (draft 0.1).
+Rules: docs/research_lab/studien/S54_AUSBRUCH_FOLGEN_PRAEREGISTRIERUNG_ENTWURF.md (draft 0.1).
 
 The idea comes from S32-R (narrow defended ranges almost always break out within 60 minutes, direction a coin flip),
 so it is never tested on the 55 Tardis days S32-R saw. Stage A uses Binance USD-M BTCUSDT 1-minute candles on all
@@ -23,8 +23,8 @@ Per UTC day, on 1-minute closes (the candle close stands in for the mid of S32):
 Test per group and target: mean net R; lower bound by block bootstrap over days (alpha 0.05 per group, one-sided);
 passed if above 0 in training and validation. Below 30 trades in a section: shown, no verdict.
 
-    python -m src.research_lab.studies.s44 count    --root data/research_lab --out DIR [--fetch]
-    python -m src.research_lab.studies.s44 evaluate --root data/research_lab --out DIR
+    python -m src.research_lab.studies.s54 count    --root data/research_lab --out DIR [--fetch]
+    python -m src.research_lab.studies.s54 evaluate --root data/research_lab --out DIR
 """
 from __future__ import annotations
 
@@ -62,7 +62,7 @@ class Config:
     breakout: float = 0.25  # share of the width beyond the edge (S32-R)
 
     def digest(self) -> str:
-        base = {"s44": asdict(self), "s32": asdict(s32.CONFIG), "targets_k": TARGETS_K, "groups": GROUPS,
+        base = {"s54": asdict(self), "s32": asdict(s32.CONFIG), "targets_k": TARGETS_K, "groups": GROUPS,
                 "first_day": FIRST_DAY.isoformat(), "last_day": LAST_DAY.isoformat()}
         return hashlib.sha256(json.dumps(base, sort_keys=True).encode()).hexdigest()
 
@@ -285,14 +285,14 @@ def refs():
 def main(argv: Sequence[str] | None = None) -> int:
     from src.research_lab.data.store import ArchiveStore
     from src.research_lab.protocol import HOLDOUT_START_MS
-    p = argparse.ArgumentParser(prog="python -m src.research_lab.studies.s44")
+    p = argparse.ArgumentParser(prog="python -m src.research_lab.studies.s54")
     p.add_argument("step", choices=("count", "evaluate"))
     p.add_argument("--root", type=Path, default=Path("data/research_lab"))
     p.add_argument("--out", type=Path, required=True)
     p.add_argument("--fetch", action="store_true", help="fehlende Monatsdateien von data.binance.vision laden (bis 2024-12)")
     a = p.parse_args(argv)
     if a.step == "evaluate" and not VERSION.startswith("1."):
-        raise SystemExit("evaluate is locked while S44 is a draft")
+        raise SystemExit("evaluate is locked while S54 is a draft")
     store, rs = ArchiveStore(a.root), refs()
     if a.fetch:
         for ref in rs:
@@ -309,11 +309,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if a.step == "evaluate":
             for k in TARGETS_K:
                 results[k][day] = [(b, follow(bars, b, k)) for b in breakouts[day]]
-    report = {"studie": "S44", "stufe": "A", "version": VERSION, "config_sha256": CONFIG.digest(),
+    report = {"studie": "S54", "stufe": "A", "version": VERSION, "config_sha256": CONFIG.digest(),
               "datensatz_sha256": store.dataset_hash(rs), "tage": len(study_days())}
     report["zaehlung" if a.step == "count" else "auswertung"] = count(breakouts) if a.step == "count" else evaluate(results)
     a.out.mkdir(parents=True, exist_ok=True)
-    path = a.out / f"s44_{a.step}_{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H%MZ')}.json"
+    path = a.out / f"s54_{a.step}_{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H%MZ')}.json"
     path.write_text(json.dumps(report, indent=1, ensure_ascii=False, default=str) + "\n")
     print(path)
     return 0

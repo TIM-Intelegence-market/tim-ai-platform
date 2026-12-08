@@ -1,9 +1,9 @@
-# S44: Dem Ausbruch aus einer verteidigten Range folgen (Präregistrierung, Entwurf 0.1)
+# S54: Dem Ausbruch aus einer verteidigten Range folgen (Präregistrierung, Entwurf 0.1)
 
 | Feld | Wert |
 |---|---|
-| Studie | S44, Folgestudie zu S32-R (nächste freie Nummer nach S43, 25.11.2026; im Konzept vom 23.11. noch S42) |
-| Version | **0.1, Entwurf.** Regeln als Code: `src/research_lab/studies/s44.py` (Config-SHA-256 in jeder Ergebnisdatei), Tests `tests/test_research_lab_s44.py`. `evaluate` gesperrt bis 1.x |
+| Studie | S54, Folgestudie zu S32-R (am 25.11.2026 als S44 angelegt, im Konzept vom 23.11. noch S42; am 09.12.2026 nur umnummeriert auf S54, weil S44 inzwischen an eine andere Studie vergeben ist; Inhalt unverändert) |
+| Version | **0.1, Entwurf.** Regeln als Code: `src/research_lab/studies/s54.py` (Config-SHA-256 in jeder Ergebnisdatei), Tests `tests/test_research_lab_s54.py`. `evaluate` gesperrt bis 1.x |
 | Anlass | S32-R 1.0 (23.11.2026): Schmale verteidigte Ranges brechen fast immer binnen 60 Min aus, oben und unten etwa gleich oft; ein Ausbruch steht 60 Min später in etwa 55–60 % der Fälle noch. Barti 23.11.: Folgestudien „1, 2 und 3 machen“; 24.11.: Daten „beides“ (erst Stufe A, dann Stufe B) |
 | Protokoll | `../PROTOKOLL.md` Version 1.3, Kosten aus `src/research_lab/protocol.py` (Taker) |
 | Einordnung | Beobachtungsstudie mit gedachten Trades, ohne Registerplatz. Auch bei Bestehen kein Filter für S7b oder Engine |
@@ -46,16 +46,16 @@ Je Gruppe und Ziel eine Frage: **Ist das mittlere Netto-R größer als 0?** Unte
 Validierung. Unter 30 Trades in einem Abschnitt wird die Gruppe gezeigt, bekommt aber kein Urteil. Alle Gruppen
 werden immer berichtet, dazu Anteile von Ziel, Stop und Zeitausstieg und das Netto-R unter Stresskosten.
 
-Mehrfachtests: 3 Ziele × 20 Gruppen = 60 Felder. Wie bei S42/S43 hat jede Gruppe ihr eigenes α (Barti 16.11.), und
-der Bericht nennt die Gesamtzahl der Felder aus S32, S42, S43 und S44 und für jedes bestandene Feld den Deflated
+Mehrfachtests: 3 Ziele × 20 Gruppen = 60 Felder. Wie bei S52/S53 hat jede Gruppe ihr eigenes α (Barti 16.11.), und
+der Bericht nennt die Gesamtzahl der Felder aus S32, S52, S53 und S54 und für jedes bestandene Feld den Deflated
 Sharpe mit dieser Zahl. Ein bestandenes Feld wird nur in Stufe B an neuen Daten bestätigt.
 
 ## 3. Ablauf
 
 1. Barti und Uzi lesen den Entwurf. Änderungen nur jetzt.
-2. `pytest tests/test_research_lab_s44.py` grün.
+2. `pytest tests/test_research_lab_s54.py` grün.
 3. Zähllauf (ergebnisblind: Ranges, Ausbrüche, „unklar“ je Gruppe, ohne Ausgänge und ohne Netto-R):
-   `python -m src.research_lab.studies.s44 count --root data/research_lab --out DIR --fetch`.
+   `python -m src.research_lab.studies.s54 count --root data/research_lab --out DIR --fetch`.
 4. Einfrieren als 1.0 nur mit Uzis Wort **und** Bartis Go.
 5. Genau ein Auswertungslauf (`evaluate`). Kein Nachbessern.
 
@@ -65,7 +65,7 @@ Dieselben Regeln auf Sekunden mit Mittelkurs und Orderbuch aus dem Recorder, daz
 Steigt der Anteil „Ziel zuerst“, je dünner das Buch in Ausbruchsrichtung ist (log-Verhältnis Buch ±5 bp, Minimum der
 letzten 3 s vor dem Einstieg)? Frühestens nach dem Recorder-Probelauf (#253) einfrieren.
 
-## 5. Nicht Teil von S44
+## 5. Nicht Teil von S54
 
 Andere Breiten, Stops, Ziele oder Haltedauern als oben, Spot, andere Börsen, die 55 Tardis-Tage, der Holdout,
 Echtgeld, Live-Orders.
