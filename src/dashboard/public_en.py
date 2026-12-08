@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import re
+from datetime import datetime
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
@@ -27,7 +28,10 @@ from src.dashboard.plan_journal import FILLED, OPEN, RULE_LEVEL, RULE_STRUCT, RU
 LOCAL = ZoneInfo("Europe/Berlin")
 DISCLAIMER = ("Research, not financial advice. Observation and paper tracking only: no orders, no recommendations. "
               "Data: public Binance candles and TIM's own analysis; the view can be delayed or incomplete.")
-NAV = (("/chart", "Chart"), ("/reading", "Chart reading"), ("/journal", "Paper journal"), ("/live", "Live account"))
+# Uzi 07.12.2026 ("die seite rausnehmen"): the chart reading page is switched off, not deleted. True brings back
+# its menu entry and the page; the AI overlay layout, its data and the analysis log (/analyses) stay as they are.
+READING_PAGE_ON = False
+NAV = (("/chart", "Chart"), ("/guide", "Layout guide"), ("/reading", "Chart reading"), ("/analyses", "Analysis log"), ("/journal", "Paper journal"), ("/live", "Live account"))
 REPO = "https://github.com/TIM-Intelegence-market/tim-ai-platform"
 
 GROUPS_EN = {
@@ -38,9 +42,12 @@ GROUPS_EN = {
     "absorb": "Summed bubbles (orders at one price added up, as a line)",
     "running": "running POCs", "session": "Sessions", "ib": "Initial Balance",
     "structure": "BOS / MSS", "trend": "Trend lines", "fib": "Fibonacci (last swing)", "tpo": "TPO (day profile)",
+    "tpo_month": "TPO month (time, 4h blocks, 50 $ rows)",
     "vp": "Volume Profile (day, real trades)", "fp": "Footprint (bid × ask)",
     "bubbles": "Volume bubbles (large market orders; perp: Binance + Bybit)",
     "bubbles_exo": "Market order bubbles, Exo style (medium ×3, large ×4.5)",
+    "tape": "Big order zones (several large market orders at one price: count | buy share)",
+    "depth": "Live order book at the right edge (limit orders: red sell, green buy)",
     "vp_range": "Volume profile range (240 candles, 130 rows, VA 70 %, nodes)",
     "vpoc": "VPOC per candle (delta side, 50 % threshold, trapped)",
     "plans_short": "TIM plans SHORT 15m", "plans_mid": "TIM plans MID 1h", "plans_long": "TIM plans LONG 1D",
@@ -153,7 +160,7 @@ NOTES_EN: tuple[tuple[str, str], ...] = (
     (r"^Nasdaq-100: Zeitrahmen (\w+) gibt es nicht", r"Nasdaq-100: timeframe \1 is not available (the source offers 1m, 5m, 15m, 30m, 1h, 2h, 4h, 1d, 1w, 1M)."),
     (r"^Gamma: Deribit-Stand ist (\d+) min alt", r"Gamma: Deribit data is \1 min old, levels hidden."),
     (r"^Liquidations-Heatmap: Binance-Stand ist (\d+) min alt", r"Liquidation heatmap: Binance data is \1 min old, hidden."),
-    (r"^Liquidations-Heatmap: Modell aus Open Interest", "Liquidation heatmap: a model from open interest and price, not real liquidations (real events: issue #162)."),
+    (r"^Liquidations-Heatmap: Modell aus Open Interest", "Liquidation heatmap: a model from open interest and price, not real liquidations; calibrated 07.12. on 5 weeks of real Binance liquidations: bright bands hit 1.3 to 2 times as often as chance (weak)."),
     (r"^Keine großen Market Orders", "No large market orders in the shown window."),
     (r"^Noch keine Trades", "No trades from the TIM database yet (the runtime delivers them every 2 minutes)."),
     (r"^(Level \S+: )?Börse nicht erreichbar", r"\1Exchange not reachable, retrying shortly."),
@@ -254,17 +261,20 @@ def shell(title: str, active: str, body: str, extra_css: str = "", disclaimer: s
     """English page frame: same styles as the Control Center (so its CSP hash fits), no live script.
 
     A page with ``extra_css`` must be served with a CSP that hashes the longer style (``journal_csp``)."""
-    nav = "".join(f"<a href='{href}'" + (" aria-current='page'" if href == active else "") + f">{label}</a>" for href, label in NAV)
+    nav = "".join(f"<a href='{href}'" + (" aria-current='page'" if href == active else "") + f">{label}</a>" for href, label in NAV
+                  if href != "/reading" or READING_PAGE_ON)
+    # Design 05.12.2026: slim top bar with the pages as tabs (as in the Control Center), the disclaimer as one
+    # quiet line under it, so the content (above all the chart) starts high up, also on a phone.
     return (
         "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
         "<meta name='color-scheme' content='dark'><meta name='robots' content='noindex,nofollow'>"
         f"{PWA_HEAD_TAGS}"
-        f"<title>{_safe(title)} · TIM</title><style>{CSS}{EXTRA_CSS}{extra_css}</style></head><body>"
+        f"<title>{_safe(title)} · TIM</title><style>{CSS}{EXTRA_CSS}{extra_css}</style></head><body class='pub'>"
         "<a class='skip-link' href='#main-content'>Skip to content</a>"
         "<header class='topbar'><div class='topbar__inner'><a class='brand' href='/chart' aria-label='TIM home'>TIM"
-        "<small>TRADING INTELLIGENCE MACHINE · PUBLIC READ-ONLY VIEW</small></a>"
-        f"<nav class='nav' aria-label='Main navigation'><div class='nav__group'>{nav}</div></nav></div></header>"
-        f"<main id='main-content' class='shell' tabindex='-1'><section class='cc-section'><p class='cc-note'><b>{_safe(disclaimer)}</b></p></section>{body}</main>"
+        "<small>TRADING INTELLIGENCE MACHINE</small></a>"
+        f"<nav class='nav' aria-label='Main navigation'>{nav}</nav><span class='pub-badge'>Read-only</span></div></header>"
+        f"<main id='main-content' class='shell' tabindex='-1'><p class='pub-disclaimer'>{_safe(disclaimer)}</p>{body}</main>"
         f"<footer class='footer'>TIM · public read-only view · research, not financial advice · <a href='{REPO}' rel='noopener noreferrer'>source code</a></footer>"
         "</body></html>"
     )
@@ -308,13 +318,15 @@ def chart_page(symbol: str | None, timeframe: str | None, summary: str = "") -> 
             f"<p id='tc-live-status{suffix}' class='cc-note tc-live__status'>Chart loading… (needs JavaScript)</p></div>"
         )
 
-    body = _hero("TIM chart", "BTC, ETH, SOL, XMR and gold on every timeframe: zoom, pan, crosshair. "
-                 "Levels are drawn as labelled segments from the moment they formed.")
-    body += summary
+    # Design 05.12.2026: the chart comes first (it sat 2000 px down on a laptop and further on a phone);
+    # TIM's reading follows as a card, the move explanations and the long help text are folded.
+    body = ("<div class='pub-title'><h1>TIM chart</h1><p>BTC, ETH, SOL, XMR, gold, Nasdaq and USDT.D on every timeframe. "
+            "Zoom, pan, crosshair; every level is drawn from the moment it formed.</p></div>")
     body += (
         f"<section class='cc-section tc-live' id='tc-live' data-lang='en' data-symbol='{_safe(symbol)}' data-tf='{_safe(view)}'>"
         "<div class='tc-split' id='tc-split'>" + pane("", view) + pane("-2", second) + "</div>"
-        + chart_legend("en") +
+        + chart_legend("en")
+        + "<details class='pub-fold pub-help'><summary>How to read and use this chart</summary>"
         "<p class='cc-note'>Mouse wheel = zoom, drag = pan, drag the price axis = change height, double-click the axis = reset. Phone: two fingers = zoom, one finger = move, drag the price axis = change height, double-tap the axis = reset. "
         "<b>BOS / MSS</b> count only on a close (a wick through the level is a sweep): BOS = break of the last swing in trend direction, "
         "MSS = close beyond the <b>Strong Low</b> (uptrend) or <b>Strong High</b> (downtrend), the low/high the last push came from. "
@@ -330,10 +342,17 @@ def chart_page(symbol: str | None, timeframe: str | None, summary: str = "") -> 
         "dotted orange, Δ and volume (V) below the candle. <b>Volume bubbles</b> (timeframes up to 4h) = large market orders from TIM's trades "
         "(all aggTrades of one taker order, same millisecond and side, from 100,000 USD): green = aggressive buyer, red = aggressive seller, "
         "circle area = order size against the largest in view, the largest carry their size in BTC; only the largest in view are shown, zooming in adds smaller ones. <b>Fibonacci</b> as in TradingView on the last big swing (wick to wick; a swing counts after a move of 3 average candle ranges against it, "
-        "and while price only pulls back the fib stays on the impulse): 1 = start, 0 = end, zones 0.236 to 1 plus 0.886/0.941 and 1.618. Times in Central European time. Display only, no orders. "
-        "Chart: <a href='https://www.tradingview.com/' rel='noopener noreferrer'>TradingView Lightweight Charts</a> (Apache 2.0).</p>"
+        "and while price only pulls back the fib stays on the impulse): 1 = start, 0 = end, zones 0.236 to 1 plus 0.886/0.941 and 1.618. Times in Central European time. Display only, no orders.</p>"
+        "</details>"
+        "<p class='tc-attrib'>Chart: <a href='https://www.tradingview.com/' rel='noopener noreferrer'>TradingView Lightweight Charts</a> (Apache 2.0).</p>"
         f"<script src='{LIB_PATH}'></script><script src='{APP_SRC}'></script></section>"
     )
+    if summary:
+        lead, cut, moves = summary.partition("<section class='cc-section tc-moves'")
+        body += lead
+        if cut:
+            body += ("<details class='pub-fold pub-moves'><summary>Why did the price move? Recent large moves explained</summary>"
+                     + cut + moves + "</details>")
     return shell("Chart", "/chart", body)
 
 
@@ -913,6 +932,102 @@ def reading_page(card: str, timeframe: str, lang: str) -> str:
     bar = "<div class='rd-bar'>" + link("en", "English", not de) + link("de", "Deutsch", de) + "</div>"
     body = _hero(title, intro) + f"<section class='cc-section'>{bar}</section>" + chart + f"<section class='cc-section'>{card}</section>"
     return shell(title, "/reading", body, extra_css=READING_CSS, disclaimer=READING_DISCLAIMER)
+
+
+ARCHIVE_CSS = READING_CSS + (
+    ".ar-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}"
+    ".ar-card{padding:14px 16px;border:1px solid var(--line);border-radius:10px;background:var(--surface)}"
+    ".ar-card h3{margin:0 0 4px;font-size:1.05rem}.ar-meta{margin:0 0 10px;color:var(--text-soft);font-size:.9rem}"
+    ".ar-card .rd-list{margin:0;padding:0;list-style:none;display:grid;gap:6px}.ar-card .rd-item{font-size:.92rem}"
+    ".ar-log details{border-bottom:1px solid var(--line);padding:8px 0}.ar-log summary{cursor:pointer;font-family:var(--font-mono)}"
+    ".ar-log .rd-list{margin:8px 0 0;padding:0;list-style:none;display:grid;gap:6px}"
+)
+ARCHIVE_STYLE = CSS + EXTRA_CSS + ARCHIVE_CSS
+ARCHIVE_LIMIT = 200  # entries listed per timeframe on the page (the file keeps more)
+
+
+def archive_csp() -> str:
+    """The analysis log is plain HTML (no script), with its own style block."""
+    style_hash = base64.b64encode(hashlib.sha256(ARCHIVE_STYLE.encode()).digest()).decode()
+    return (f"default-src 'none'; style-src 'sha256-{style_hash}'; script-src 'none'; connect-src 'none'; img-src 'self' data:; "
+            "font-src 'none'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+
+
+def _archive_items(entry: Mapping[str, Any], lang: str) -> str:
+    text = (entry.get("text") or {}).get(lang) or {}
+    items = "".join(
+        f"<li class='rd-item rd-{_safe(s.get('tone'))}'>"
+        + ("" if str(s.get("text", "")).startswith(str(s.get("title", ""))) else f"<b>{_safe(s.get('title'))}:</b> ")
+        + f"{_safe(s.get('text'))}</li>" for s in text.get("sentences") or [])
+    now = f"<li class='rd-item rd-level'><b>{_safe(text.get('now'))}</b></li>" if text.get("now") else ""
+    return f"<ol class='rd-list'>{items}{now}</ol>"
+
+
+def _px(value: Any) -> str:
+    return f"{float(value):,.0f}" if isinstance(value, (int, float)) else "–"
+
+
+def _pct_text(value: Any) -> str:
+    return f"{float(value):+.2f} %" if isinstance(value, (int, float)) else "–"
+
+
+def _archive_stamp(entry: Mapping[str, Any]) -> str:
+    try:
+        return _safe(datetime.fromisoformat(str(entry["closed_at"])).astimezone(ZoneInfo("Europe/Berlin")).strftime("%d.%m.%Y %H:%M"))
+    except (KeyError, ValueError):
+        return "–"
+
+
+def archive_page(entries: Mapping[str, list[Mapping[str, Any]]], timeframe: str, lang: str) -> str:
+    """TIM's analysis log (Uzi 07.12.2026): the newest reading per timeframe on top, the log of one timeframe below."""
+    de = lang == "de"
+    tfs = list(entries)
+    timeframe = timeframe if timeframe in tfs else (tfs[0] if tfs else "30m")
+    title = "TIM-Analyse-Protokoll" if de else "TIM analysis log"
+    intro = ("Nach jeder geschlossenen Kerze (30m, 1h, 4h, 1d, 1w) schreibt TIM seine Chart-Deutung für BTC hier fest. "
+             "Oben die neueste je Zeitrahmen, darunter das Protokoll." if de else
+             "After every closed candle (30m, 1h, 4h, 1d, 1w) TIM writes its BTC chart reading down here. "
+             "The newest per timeframe on top, the log below.")
+    closed, price_word = ("Kerze geschlossen", "Preis") if de else ("Candle closed", "Price")
+
+    def link(tf: str, lg: str, label: str, current: bool) -> str:
+        return f"<a href='/analyses?tf={_safe(tf)}&amp;lang={lg}'" + (" aria-current='page'" if current else "") + f">{_safe(label)}</a>"
+
+    bar = "<div class='rd-bar'>" + link(timeframe, "en", "English", not de) + link(timeframe, "de", "Deutsch", de) + "</div>"
+    cards = []
+    for tf in tfs:
+        newest = entries[tf][0] if entries[tf] else None
+        if newest is None:
+            body = f"<p class='pj-empty'>{'Noch keine Analyse.' if de else 'No reading yet.'}</p>"
+            meta = ""
+        else:
+            meta = (f"<p class='ar-meta'>{closed} {_archive_stamp(newest)} · {price_word} "
+                    f"{_px(newest.get('price'))}</p>")
+            body = _archive_items(newest, lang)
+        cards.append(f"<article class='ar-card'><h3>BTC {_safe(tf)}</h3>{meta}{body}</article>")
+    newest_title = "Neueste Analyse je Zeitrahmen" if de else "Newest reading per timeframe"
+    tabs = "<div class='rd-bar'>" + "".join(link(tf, lang, tf, tf == timeframe) for tf in tfs) + "</div>"
+    log = entries.get(timeframe) or []
+    rows = "".join(
+        f"<details><summary>{_archive_stamp(e)} · {_px(e.get('price'))} · "
+        f"{_pct_text(e.get('change_pct'))}</summary>{_archive_items(e, lang)}</details>"
+        for e in log[:ARCHIVE_LIMIT])
+    if not rows:
+        rows = f"<p class='pj-empty'>{'Noch keine Einträge.' if de else 'No entries yet.'}</p>"
+    log_title = f"Protokoll BTC {timeframe}" if de else f"Log BTC {timeframe}"
+    note = (f"Die neuesten {ARCHIVE_LIMIT} Einträge; Zeiten in deutscher Zeit. Regeln wie beim Layout TIM AI overlay im Chart."
+            if de else f"The newest {ARCHIVE_LIMIT} entries; times in Central European time. Same rules as the TIM AI overlay layout on the chart.")
+    body = (_hero(title, intro) + f"<section class='cc-section'>{bar}<h2>{newest_title}</h2><div class='ar-grid'>{''.join(cards)}</div></section>"
+            f"<section class='cc-section ar-log'><h2>{_safe(log_title)}</h2>{tabs}{rows}<p class='rd-stamp'>{note}</p></section>")
+    return shell(title, "/analyses", body, extra_css=ARCHIVE_CSS, disclaimer=READING_DISCLAIMER)
+
+
+def guide_page(lang: str | None) -> str:
+    """Guide to the chart layouts in English or German (Uzi 28.11.2026); open like the chart, no script."""
+    from src.dashboard.layout_guide import guide_body
+
+    de = lang == "de"
+    return shell("Layout-Anleitung" if de else "Layout guide", "/guide", guide_body("de" if de else "en"), extra_css=JOURNAL_CSS)
 
 
 def live_page(status: Mapping[str, Any] | None, now: Any = None) -> str:

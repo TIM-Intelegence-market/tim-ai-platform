@@ -633,10 +633,54 @@ def _css() -> str:
 """
 
 
+class _LoginThrottle:
+    """At most ``limit`` login attempts per source within ``window`` seconds, safe under parallel requests (B8-10).
+
+    An attempt is reserved under the lock *before* the slow password check, so parallel requests cannot all read the
+    same count below the limit. A finished check is marked with :meth:`fail` or :meth:`succeed`. A success clears the
+    source's finished failures (leadership decision P31-N2, item 0m: behind a proxy one source is many users) and its
+    own slot, but never a reservation whose check is still running (review P31-N2): that one still counts, and so
+    does its failure later.
+    """
+
+    def __init__(self, limit: int = 8, window: float = 900.0) -> None:
+        self.limit, self.window = limit, window
+        self._attempts: dict[str, list[list[Any]]] = {}  # [time, token, running]
+        self._lock = threading.Lock()
+
+    def reserve(self, source: str, now: float) -> object | None:
+        """Count one running attempt for ``source`` and return its token; None (nothing counted) at the limit."""
+        with self._lock:
+            attempts = [item for item in self._attempts.get(source, []) if now - item[0] < self.window]
+            if len(attempts) >= self.limit:
+                self._attempts[source] = attempts
+                return None
+            token = object()
+            attempts.append([now, token, True])
+            self._attempts[source] = attempts
+            return token
+
+    def fail(self, source: str, token: object) -> None:
+        """The check of ``token`` failed: it keeps counting until the window ends."""
+        with self._lock:
+            for item in self._attempts.get(source, []):
+                if item[1] is token:
+                    item[2] = False
+
+    def succeed(self, source: str, token: object) -> None:
+        """The check of ``token`` succeeded: drop it and every finished failure; running checks stay counted."""
+        with self._lock:
+            attempts = [item for item in self._attempts.get(source, []) if item[2] and item[1] is not token]
+            if attempts:
+                self._attempts[source] = attempts
+            else:
+                self._attempts.pop(source, None)
+
+
 def _handler(config: PortalConfig, store: PortalStore) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         server_version = "TIMControl/1.0"
-        login_attempts: dict[str, list[float]] = {}
+        login_throttle = _LoginThrottle()
 
         def log_message(self, format: str, *args: Any) -> None:
             print(f"{self.address_string()} {redact_text(format % args, 1000)}", flush=True)
@@ -857,18 +901,20 @@ def _handler(config: PortalConfig, store: PortalStore) -> type[BaseHTTPRequestHa
                     return
                 if parsed.path == "/login":
                     source = self.client_address[0]
-                    now = time.monotonic()
-                    attempts = [item for item in self.login_attempts.get(source, []) if now - item < 900]
-                    if len(attempts) >= 8:
+                    slot = self.login_throttle.reserve(source, time.monotonic())
+                    if slot is None:
                         self._send(_login_page("Zu viele Versuche. Bitte später erneut versuchen."), 429)
                         return
-                    user = store.authenticate(values.get("username", ""), values.get("password", ""))
+                    try:
+                        user = store.authenticate(values.get("username", ""), values.get("password", ""))
+                    except BaseException:
+                        self.login_throttle.fail(source, slot)
+                        raise
                     if not user:
-                        attempts.append(now)
-                        self.login_attempts[source] = attempts
+                        self.login_throttle.fail(source, slot)
                         self._send(_login_page("Anmeldung fehlgeschlagen."), 401)
                         return
-                    self.login_attempts.pop(source, None)
+                    self.login_throttle.succeed(source, slot)
                     raw, _ = store.create_session(int(user["id"]), config.session_hours)
                     self._redirect("/", cookie=self._session_cookie(raw))
                     return
