@@ -1,4 +1,4 @@
-"""Orderbuch-Belege für Zonen-Urteile (Uzi 08.12.2026, Issue #482 FOCUS-03/04, Regel ``zonen-liquiditaet/1``).
+"""Orderbuch-Belege für Zonen-Urteile (Uzi 08.12.2026, Issue #482 FOCUS-03/04, Regel ``zonen-liquiditaet/2``).
 
 Frage aus dem Referenzfall 08.12. 00:33 (LONG "Verkäufer gescheitert"): Wurde die Bid-Liquidität in der Zone
 *ausgeführt*, *entfernt* oder *wieder aufgefüllt*? Nur lesen, nur Papier, kein Einfluss auf einen Trade.

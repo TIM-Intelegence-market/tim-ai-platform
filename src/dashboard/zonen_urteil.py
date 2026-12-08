@@ -369,7 +369,7 @@ def schritt(stand: dict[str, Any], geschlossen: Sequence[Mapping[str, Any]], pre
 
 
 def _orderbuch_uebernehmen(stand: Mapping[str, Any], ordner: Path) -> int:
-    """Orderbuch-Messungen (eigene Datei der Werkstatt, ``zonen-liquiditaet/1``) in offene Akten übernehmen."""
+    """Orderbuch-Messungen (eigene Datei der Werkstatt, ``zonen-liquiditaet/2``) in offene Akten übernehmen."""
     datei = ordner / "tim_zonen_orderbuch.json"
     if not datei.is_file():
         return 0

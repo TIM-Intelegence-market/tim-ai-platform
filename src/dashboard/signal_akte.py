@@ -445,7 +445,7 @@ def auswertung(stand: Mapping[str, Any] | None) -> dict[str, Any]:
 
 
 def mit_orderbuch(akte: dict[str, Any], messung: Mapping[str, Any] | None) -> dict[str, Any]:
-    """Orderbuch-Messung (``zonen-liquiditaet/1``, eigene Datei) in die Akte übernehmen; Daten-Status nachziehen."""
+    """Orderbuch-Messung (``zonen-liquiditaet/2``, eigene Datei) in die Akte übernehmen; Daten-Status nachziehen."""
     if not isinstance(messung, Mapping):
         return akte
     akte["orderbuch"] = dict(messung)
