@@ -147,3 +147,17 @@ def test_fenster_mit_buchluecke_zaehlt_nicht():
     out = zl.messen(rows, 47300, 47575, "bids", T0, ende, voll)
     assert out["status"] == "GEMESSEN" and out["fenster_mit_luecke"] == 1 and out["fenster"] == 4
     assert out["wort"] == "nachgelegt"
+
+
+def test_luecke_vor_dem_besuch_kostet_kein_fenster():
+    # P41-R2 N1: eine gap-Zeile früher am Tag (Buch danach wieder synchron) darf kein Fenster des Besuchs hinauswerfen
+    rows, ende = pfad(nachlegen=True)
+    rows.insert(0, {"kind": "gap", "from_ms": T0 - 5 * 3_600_000, "to_ms": T0 - 5 * 3_600_000 + 1_000, "reason": "stall"})
+    out = zl.messen(rows, 47300, 47575, "bids", T0, ende, aus(6.0))
+    assert out["status"] == "GEMESSEN" and out["fenster"] == 5 and out["fenster_mit_luecke"] == 0
+    # steht das Buch bei Besuchsbeginn noch nicht, fehlt das erste Fenster wirklich
+    spaet = [r for r in rows if r["kind"] != "snapshot"]
+    spaet.insert(4, {"kind": "snapshot", "recv_ms": T0 + 60_000, "msg": {"lastUpdateId": 104,
+                     "bids": [["47450.0", "10"], ["47400.0", "10"]], "asks": [["47700.0", "5"]]}})
+    out2 = zl.messen(spaet, 47300, 47575, "bids", T0, ende, aus(6.0))
+    assert out2["fenster_mit_luecke"] == 1

@@ -15,6 +15,9 @@ Je 5-Minuten-Fenster im Besuch und je Preisstufe im Band der Zone:
   ist ein anderer Markt und ließ zu viel als "entfernt" erscheinen). Fehlt der Perp-Speicher für ein Fenster, bleibt
   Ausgeführtes offen und es gibt kein Wort. Das Band ist die Zone ohne Verschiebung (Buch und Handel vom selben Markt).
 - ``entfernt`` = Abnahme minus Ausgeführtes (nicht unter 0): weggezogene Orders. ``nachgelegt`` = Zunahme.
+Offen (Prüfung P41-R2): Die Zone stammt aus dem BTC-Spot-Chart, das Band liegt am Perp also um den Abstand Spot/Perp
+daneben (ungemessen; bei schmalen Zonen kann das zählen). Die Schwelle "dünn" der Akte (Footprint im Band) und die von
+Zonen-Urteil 1.3 (Orderflow des Besuchs) sind zwei verschiedene Messgrößen.
 Nur ganze 5-Minuten-Fenster im Besuch zählen, und nur solche ohne Buch-Lücke; Start- und Endmenge gelten für dieselben
 Fenster. Ohne ganzes Fenster heißt es ``ZU_KURZ`` ohne Wort.
 
@@ -98,6 +101,7 @@ def messen(rows: Iterable[dict], low: float, high: float, seite: str, von_ms: in
     gestoert: set[int] = set()
     start_menge = end_menge = None
     synchron_ms, letzte_t, zuletzt_gesehen, bruch_ab = 0, None, None, None
+    vorher_bruch = False  # Buch vor dem Besuch gerissen und noch nicht wieder synchron
     laufend: float | None = None  # ruhende Menge im Band, mitgeführt; None = nach Reset neu zählen
 
     def fenster_von(t_ms: int) -> int:
@@ -111,9 +115,11 @@ def messen(rows: Iterable[dict], low: float, high: float, seite: str, von_ms: in
         return float(sum(q for p, q in stufen.items() if band[0] <= float(p) <= band[1]))
 
     def bruch() -> None:
-        nonlocal letzte_t, laufend, bruch_ab
-        if bruch_ab is None:
-            bruch_ab = zuletzt_gesehen if zuletzt_gesehen is not None else von_ms
+        nonlocal letzte_t, laufend, bruch_ab, vorher_bruch
+        if zuletzt_gesehen is None:
+            vorher_bruch = True  # eine Lücke vor dem Besuch zählt nur, wenn das Buch bei Besuchsbeginn noch nicht steht
+        elif bruch_ab is None:
+            bruch_ab = zuletzt_gesehen
         letzte_t = laufend = None
 
     for row in rows:
@@ -133,11 +139,16 @@ def messen(rows: Iterable[dict], low: float, high: float, seite: str, von_ms: in
         t = int(msg.get("E", row.get("recv_ms", 0)))
         alt = {p: (book.bids if seite == "bids" else book.asks).get(p) for p, _ in (msg.get("b" if seite == "bids" else "a") or [])}
         if book.apply(msg) != "applied":
-            if von_ms <= t <= bis_ms:
+            if t <= bis_ms:
                 bruch()
             continue
-        if not von_ms <= t <= bis_ms:
+        if t < von_ms:
+            vorher_bruch = False  # vor dem Besuch wieder synchron
+            continue
+        if t > bis_ms:
             continue  # nach P39 nicht sortiert: nach dem Besuch kann noch Besuchszeit folgen
+        if vorher_bruch and zuletzt_gesehen is None:
+            bruch_ab, vorher_bruch = von_ms, False
         if bruch_ab is not None:
             # alle Fenster zwischen letzter guter Meldung und Wiederaufnahme zählen nicht (Loch im Buch)
             k = fenster_von(max(bruch_ab, von_ms))
@@ -187,7 +198,9 @@ def messen(rows: Iterable[dict], low: float, high: float, seite: str, von_ms: in
         out.update(status="ZU_KURZ", grund="Besuch enthält kein ganzes 5-Minuten-Fenster")
         return out
     if start_menge is None or sync < SYNC_MIN or not gut:
-        out.update(status="LUECKENHAFT", grund=f"Buch nur {int(sync * 100)} % der Besuchszeit synchron")
+        grund = (f"Buch nur {int(sync * 100)} % der Besuchszeit synchron" if sync < SYNC_MIN or start_menge is None
+                 else "jedes ganze Fenster hat eine Buch-Lücke")
+        out.update(status="LUECKENHAFT", grund=grund)
         return out
     abnahme = sum(f["abnahme"] for f in gut.values())
     zunahme = sum(f["zunahme"] for f in gut.values())
