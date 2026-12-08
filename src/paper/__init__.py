@@ -1,3 +1,3 @@
-from .automation import PaperAutomation, PaperJournalEntry, PaperPolicy
+from .automation import PaperAutomation, PaperDirection, PaperJournalEntry, PaperPolicy
 
-__all__ = ["PaperAutomation", "PaperJournalEntry", "PaperPolicy"]
+__all__ = ["PaperAutomation", "PaperDirection", "PaperJournalEntry", "PaperPolicy"]
