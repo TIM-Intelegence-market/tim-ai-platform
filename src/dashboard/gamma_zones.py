@@ -204,6 +204,15 @@ def chart_drawings(view: Mapping[str, Any] | None, watch: Mapping[str, Any] | No
     now = now or datetime.now(timezone.utc)
     if now - datetime.fromisoformat(str(view["as_of"])) > STALE_AFTER:
         return [], []
+    if view.get("status") == "OK":
+        # P21-2-01: a gamma snapshot that expires between build and draw draws nothing; the age counts from the
+        # source time (1.2), not from the receipt. Views that are not OK carry no zones, only their note.
+        try:
+            gamma_at = view.get("gamma_source_as_of") or view["gamma_as_of"]
+            if now - datetime.fromisoformat(str(gamma_at)) > GAMMA_STALE_AFTER:
+                return [], []
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return [], []
     drawings = []
     for zone in view.get("zones") or []:
         since = datetime.fromtimestamp(zone["wall_since_ms"] / 1000, timezone.utc)

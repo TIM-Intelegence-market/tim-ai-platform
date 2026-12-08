@@ -6,9 +6,12 @@ import gzip
 import pytest
 import json
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from threading import RLock
 from types import SimpleNamespace
+
+import pytest
 
 from src.dashboard import gamma_zones
 from src.research_lab.orderbook import walls
@@ -259,6 +262,68 @@ def test_zone_uses_every_standing_wall_not_only_the_five_largest() -> None:
     (zone,) = view["zones"]
     assert zone["wall_low"] == 99_000.0 and "Put Wall" in zone["name"]
     assert _view(now, walls=shown)["zones"] == []               # an old reader without walls_all keeps the old answer
+
+
+def test_old_gamma_snapshot_with_fresh_walls_marked_stale_no_gamma_ob_zone() -> None:
+    """P21-2-01: an old gamma snapshot (older than STALE_AFTER) with fresh walls must be marked
+    STALE/NO_GAMMA and must not draw a confirmed gamma-ob zone.
+
+    The gamma snapshot age (Deribit fetch time) is separate from the order book walls age.
+    Even if walls are fresh, an old gamma snapshot means the gamma levels are not current,
+    so no confirmed zones should be drawn.
+    """
+    from datetime import timedelta
+
+    now = datetime(2027, 1, 15, 12, tzinfo=timezone.utc)
+    fresh_walls_view = {"last_event_ms": int(now.timestamp() * 1000) - 5_000, "caught_up": True, "synced": True,
+                        "mid": 99_500.0, "walls": [WALL]}
+    # Gamma snapshot is old: 25 minutes, beyond gamma_data.STALE_AFTER (20 minutes, the plain gamma layer's rule).
+    # (The red baseline used exactly 20 minutes; at the boundary the gamma layer itself still shows the snapshot.)
+    old_gamma_as_of = now - timedelta(minutes=25)
+    gamma_with_old_as_of = {"levels": LEVELS, "as_of": old_gamma_as_of.isoformat(),
+                            "source_as_of": old_gamma_as_of.isoformat()}
+
+    view = gamma_zones.build(gamma_with_old_as_of, fresh_walls_view, now)
+
+    # Expectation: status should indicate stale/no-gamma, and no zones should be confirmed
+    # The current implementation does NOT check gamma age, only walls age.
+    # This test captures the red baseline - it will fail until the implementation checks gamma age.
+    assert view["status"] in ("STALE_GAMMA", "NO_GAMMA"), f"Expected STALE_GAMMA or NO_GAMMA, got {view['status']}"
+    assert view["zones"] == [], f"Expected no zones with old gamma, got {view['zones']}"
+
+    # Chart drawings must not produce gamma_ob drawings for an old gamma snapshot
+    drawings, _ = gamma_zones.chart_drawings(view, None, now)
+    assert drawings == [], f"Expected no gamma_ob drawings with old gamma, got {drawings}"
+
+
+def test_gamma_age_uses_the_gamma_layer_rule_and_fails_closed_without_time() -> None:
+    """P21-2-01: zones follow gamma_data.STALE_AFTER exactly; a snapshot without a readable as_of draws nothing."""
+    from src.dashboard import gamma_data
+
+    now = datetime(2027, 1, 15, 12, tzinfo=timezone.utc)
+    walls_view = {"last_event_ms": int(now.timestamp() * 1000) - 5_000, "caught_up": True, "synced": True,
+                  "mid": 99_500.0, "walls": [WALL]}
+    limit_at = (now - gamma_data.STALE_AFTER).isoformat()
+    at_limit = gamma_zones.build({"levels": LEVELS, "as_of": limit_at, "source_as_of": limit_at}, walls_view, now)
+    assert at_limit["status"] == "OK" and at_limit["zones"]          # the plain gamma layer still shows this snapshot
+    assert gamma_data.with_age({"as_of": at_limit["gamma_as_of"]}, now)["stale"] is False
+    for broken in ({"levels": LEVELS}, {"levels": LEVELS, "as_of": None}, {"levels": LEVELS, "as_of": "gestern"}):
+        view = gamma_zones.build(broken, walls_view, now)
+        assert view["status"] == "NO_GAMMA" and view["zones"] == []   # Paket C 1.2: no valid time is NO_GAMMA
+        assert gamma_zones.chart_drawings(view, None, now)[0] == []
+
+
+def test_gamma_expires_between_build_and_draw() -> None:
+    from src.dashboard import gamma_data
+
+    now = datetime(2027, 1, 15, 12, tzinfo=timezone.utc)
+    walls_view = {"last_event_ms": int(now.timestamp() * 1000), "caught_up": True, "synced": True,
+                  "mid": 99_500.0, "walls": [WALL]}
+    almost = (now - gamma_data.STALE_AFTER + timedelta(seconds=1)).isoformat()
+    gamma = {"levels": LEVELS, "as_of": almost, "source_as_of": almost}
+    view = gamma_zones.build(gamma, walls_view, now)
+    assert view["zones"]
+    assert gamma_zones.chart_drawings(view, None, now + timedelta(seconds=2)) == ([], [])
 
 
 def test_public_page_gets_the_zones_in_english() -> None:
@@ -555,3 +620,106 @@ def test_upgrade_rollback_restart_keeps_open_visits_with_their_version(tmp_path:
     restarted = gamma_zones.update(path, ok, 98_000.0, NOW + timedelta(hours=3))           # runtime down for 3 h
     assert restarted["visits"][-1]["outcome"] == "zensiert" and gamma_zones.summary(restarted)["closed"] == 0
     assert path.read_bytes() == before
+
+
+# P21-2-03: a bucket at exactly ENTER_FACTOR x the usual bucket is a wall; float sums made it 4.999...
+def test_wall_threshold_is_exact_for_decimal_quantities() -> None:
+    snap = {"lastUpdateId": 1,
+            "bids": [[f"{99_990 - 50 * i:.1f}", "0.04"] for i in range(40) if 99_990 - 50 * i != 99_040],
+            "asks": [[f"{100_010 + 50 * i:.1f}", "0.04"] for i in range(40)]}
+    snap["bids"] += [["99040.0", "0.01"], ["99030.0", "0.01"], ["99020.0", "0.18"]]  # bucket 99 000: 0.20 = 5 x 0.04
+    book = Book()
+    book.load_snapshot(snap)
+    bids, _asks, _mid = walls.buckets(book, 50.0)
+    assert str(bids[99_000.0]) == "0.20"
+    tracker = walls.Tracker(50.0)
+    tracker.scan(T0, book)
+    assert ("bid", 99_000.0) in tracker.walls
+    for minute in range(1, 31):                        # one scan per minute; a longer hole clears the walls
+        tracker.scan(T0 + minute * 60_000, book)
+    (wall,) = tracker.standing()
+    assert (wall["qty"], wall["ratio"], wall["notional_usd"]) == (0.2, 5.0, round(0.2 * 99_025))
+    assert all(isinstance(wall[k], (int, float)) for k in ("qty", "ratio", "notional_usd"))
+
+
+# P21-B9 review: Decimal's default 28-digit context rounded 4.9999999999999999999999999999 up to 5 (a wall).
+def _long_book(wall: str, parts: int = 1) -> Book:
+    snap = {"lastUpdateId": 1,
+            "bids": [[f"{99_990 - 50 * i:.1f}", "1"] for i in range(40) if 99_990 - 50 * i != 99_040],
+            "asks": [[f"{100_010 + 50 * i:.1f}", "1"] for i in range(40)]}
+    snap["bids"].append(["99040.0", wall])
+    for k in range(1, parts):
+        snap["bids"].append([f"{99_040 - k:.1f}", "0." + "0" * 28 + "1"])  # 1e-29 extra parts in the same bucket
+    book = Book()
+    book.load_snapshot(snap)
+    return book
+
+
+@pytest.mark.parametrize(("wall", "parts", "is_wall"), [
+    ("4.9999999999999999999999999999", 1, False),            # 29 significant digits, just under 5 x median 1
+    ("4." + "9" * 39, 1, False),                             # 40 significant digits (the accepted maximum)
+    ("4." + "9" * 29, 2, True),                              # 4.99..9 (29 nines) + 1e-29 = 5 exactly
+    ("5", 1, True),
+])
+def test_wall_threshold_does_not_round_long_quantities(wall, parts, is_wall) -> None:
+    tracker = walls.Tracker(50.0)
+    tracker.scan(T0, _long_book(wall, parts))
+    assert (("bid", 99_000.0) in tracker.walls) is is_wall
+    bids, _asks, _mid = walls.buckets(_long_book(wall, parts), 50.0)
+    if parts == 1:
+        assert str(bids[99_000.0]) == wall                    # the bucket sum is not rounded
+
+
+# P21-B9 review 2: a positive median of 1e-400 underflowed to float 0.0 and the display ratio divided by zero.
+def test_tiny_quantities_never_divide_by_a_float_zero() -> None:
+    def tiny(q: str) -> Book:
+        book = Book()
+        book.bids = {f"{99_990 - 50 * i:.1f}": Decimal(q) for i in range(40)}   # built directly, bypassing _qty
+        book.asks = {f"{100_010 + 50 * i:.1f}": Decimal(q) for i in range(40)}
+        return book
+    tracker = walls.Tracker(50.0)
+    tracker.scan(T0, tiny("1e-400"))                    # no wall (all buckets equal), and no ZeroDivisionError
+    assert tracker.mid is not None and not tracker.walls
+    book = tiny("1e-400")
+    book.bids["99040.0"] = Decimal("5e-400")
+    tracker.scan(T0 + 60_000, book)
+    assert tracker.walls[("bid", 99_000.0)]["ratio"] == 5.0
+
+
+def test_tail_view_reports_invalid_quantities(tmp_path) -> None:
+    assert walls.Tail(tmp_path, "BTCUSDT").view()["invalid_quantity"] == 0
+
+
+# P21-B9 rule 0b (review 4/5): a break for an invalid quantity also restarts the walls' standing time; after the next
+# snapshot a wall needs the full STAND_SECONDS again. Other breaks and gap rows are left to the tracker's own hole rule
+# (3 x SCAN_SECONDS): a re-sync within that time keeps the wall standing, as before.
+def _resync_rows(at_ms: int, last_id: int, bad_row: dict) -> list[dict]:
+    snap = _snapshot_row(at_ms + 20_000)
+    snap["msg"]["lastUpdateId"] = last_id
+    return [bad_row, snap] + _rows(at_ms + 30_000, 1, "9", first_u=last_id + 1)
+
+
+@pytest.mark.parametrize(("kind", "standing", "invalid"), [
+    ("invalid_quantity", False, 1),   # rule 0b: the wall starts again
+    ("chain_break", True, 0),         # pu does not fit: unchanged, re-synced within 180 s, the wall keeps its age
+    ("gap", True, 0),                 # gap row: unchanged as well
+])
+def test_only_an_invalid_quantity_break_restarts_the_standing_time(tmp_path: Path, kind, standing, invalid) -> None:
+    folder = tmp_path / "BTCUSDT"
+    folder.mkdir()
+    rows = [_snapshot_row(T0)] + _rows(T0, 35, "9")
+    at = T0 + 35 * 60_000
+    if kind == "gap":
+        bad = {"kind": "gap", "from_ms": at, "to_ms": at + 10_000}
+    elif kind == "chain_break":
+        bad = _rows(at, 1, "9", first_u=90)[0]          # pu 89 does not follow u 36
+    else:
+        bad = _rows(at, 1, "abc", first_u=37)[0]
+    rows += _resync_rows(at, 100, bad)
+    with gzip.open(folder / "2027-01-15.100.jsonl.gz", "xb") as fh:
+        fh.write(("\n".join(json.dumps(r) for r in rows) + "\n").encode())
+    tail = walls.Tail(tmp_path, "BTCUSDT")
+    tail.advance()
+    assert tail.book.synced                              # re-synced within a minute after the break
+    assert bool(tail.view()["walls"]) is standing
+    assert tail.view()["invalid_quantity"] == invalid

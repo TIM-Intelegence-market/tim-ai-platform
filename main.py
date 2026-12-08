@@ -16,7 +16,15 @@ from src.data_ingestion.aggregator import CandleAggregator
 from src.data_ingestion.aggregator import bucket_start, startup_replay_start
 from src.data_ingestion.binance_ws import BinanceTradeStream
 from src.data_ingestion.catchup import CatchUpCoordinator, PublicBinanceAggTradeClient
-from src.data_ingestion.durable import DurableIngestionStore, DurableOutboxWorker, OutboxItem
+from src.data_ingestion.durable import (
+    TRANSIENT_RECOVERY_COOLDOWN,
+    TRANSIENT_RECOVERY_MAX_REPLAYS,
+    DurableIngestionStore,
+    DurableOutboxWorker,
+    OutboxItem,
+    is_transient_quarantine,
+    recovery_replays,
+)
 from src.data_ingestion.ingress import DurableIngress
 from src.data_ingestion.recovery import PersistedTradeReplayService
 from src.dashboard.app import DashboardServer, DashboardState
@@ -545,6 +553,8 @@ class TIMApplication:
                         if terminal_blocked else "OUTBOX_WORKER_IDLE"
                     ) if not result["claimed"] else None,
                 )
+                if terminal_blocked:
+                    await self._recover_transient_blocker(result["terminal_blocker"])
                 if result["claimed"]:
                     continue
             except asyncio.CancelledError:
@@ -574,6 +584,72 @@ class TIMApplication:
         """SIGTERM/SIGINT: end the stream (even mid-catch-up) and the worker."""
         self.stream.stop()
         self.worker_stop.set()
+
+    async def _recover_transient_blocker(self, blocker: dict) -> dict | None:
+        """Replay a strict-order head that is quarantined only by a database timeout.
+
+        A head quarantined by a transient error (the database was overloaded)
+        blocks every later candle forever. It is replayed exactly once per
+        cool-down through the same explicit recovery path; a real data error,
+        or a recovery that fails with one, stays quarantined for a human.
+        The cool-down is measured from the row's last update, so a failed
+        recovery (which rewrites the row) waits again.
+        """
+        last_error = blocker.get("last_error")
+        if not is_transient_quarantine(last_error) or recovery_replays(last_error) >= TRANSIENT_RECOVERY_MAX_REPLAYS:
+            return None
+        try:
+            updated_at = datetime.fromisoformat(str(blocker["updated_at"]))
+        except (KeyError, ValueError):
+            return None
+        if updated_at.tzinfo is None:
+            updated_at = updated_at.replace(tzinfo=timezone.utc)
+        now = datetime.now(timezone.utc)
+        if now - updated_at < TRANSIENT_RECOVERY_COOLDOWN:
+            return None
+        # A recovery that fails before it rewrites the row (database still down)
+        # must not repeat on every 0.25 s worker cycle.
+        attempts = self.__dict__.setdefault("_transient_recovery_attempts", {})
+        last_attempt = attempts.get(blocker["outbox_id"])
+        if last_attempt is not None and now - last_attempt < TRANSIENT_RECOVERY_COOLDOWN:
+            return None
+        attempts[blocker["outbox_id"]] = now
+        restore_error = None
+        try:
+            result = await self.enrichment_worker.recover_one(blocker["outbox_id"])
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # noqa: BLE001 - the worker loop must keep running
+            result = {"status": "ERROR", "error_type": type(error).__name__}
+        recovered = result.get("status") == "COMPLETED"
+        if recovered:
+            # The row is COMPLETED now; a failing state rebuild is reported on
+            # its own and does not turn the replay into a failure.
+            try:
+                await self.restore_persisted_state(reset=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # noqa: BLE001
+                restore_error = type(error).__name__
+        if recovered:
+            with self.dashboard_state.lock:
+                self.dashboard_state.system_health.pop("terminal_blocker", None)
+                self.dashboard_state.system_health["worker"] = "RECOVERED"
+        self.queue_log.write(
+            "OUTBOX_TRANSIENT_RECOVERY",
+            severity="WARNING" if recovered else "ERROR",
+            mode="OBSERVE",
+            trading_actions=0,
+            worker="CANDLE_V1",
+            outbox_id=blocker["outbox_id"],
+            trade_id=blocker.get("trade_id"),
+            previous_error=blocker.get("last_error"),
+            result_status=result.get("status"),
+            error=result.get("error") or result.get("error_type"),
+            restore_error=restore_error,
+            automatic_replay=recovery_replays(last_error) + 1,
+        )
+        return result
 
     async def recover_quarantined(self, outbox_id: str) -> dict:
         """Explicit single-record recovery entrypoint; never scans other quarantines."""
@@ -808,7 +884,7 @@ class TIMApplication:
         from functools import partial
 
         from src.dashboard.move_context import DEFAULT_PATH as moves_path
-        from src.dashboard.plan_journal import HORIZONS, RULE_STRUCT, RULE_VP, update as update_plan_journal
+        from src.dashboard.plan_journal import HORIZONS, update as update_plan_journal
         from src.dashboard.trader_journal import update as update_trader_journal
         from src.dashboard.chart_history import JOURNAL_TIMEFRAMES, TIMEFRAMES, fetch_history
 
@@ -849,12 +925,11 @@ class TIMApplication:
             def positioning_fn(at):
                 return positioning_at(settings.symbol, at)
 
-            for name, step, path in (("plan journal", partial(update_plan_journal, moves_path=moves_path, trades_fn=trades_fn, positioning_fn=positioning_fn), self.dashboard_state.plan_journal_path),
-                                     ("plan journal struct", partial(update_plan_journal, moves_path=moves_path, rule=RULE_STRUCT), self.dashboard_state.plan_journal_struct_path),
-                                     ("plan journal vp", partial(update_plan_journal, moves_path=moves_path, rule=RULE_VP, footprint=footprint, gamma=gamma), self.dashboard_state.plan_journal_vp_path),
-                                     ("plan journal short", partial(update_plan_journal, moves_path=moves_path, timeframe=HORIZONS["SHORT"], trades_fn=trades_fn, positioning_fn=positioning_fn), self.dashboard_state.plan_journal_short_path),
-                                     ("plan journal mid", partial(update_plan_journal, moves_path=moves_path, timeframe=HORIZONS["MID"], trades_fn=trades_fn, positioning_fn=positioning_fn), self.dashboard_state.plan_journal_mid_path),
-                                     ("plan journal long", partial(update_plan_journal, moves_path=moves_path, timeframe=HORIZONS["LONG"]), self.dashboard_state.plan_journal_long_path),
+            # Aufgeräumt 08.12.2026 (Uzis Karte "aufräumen ja"): Struktur-, VP-, 1d- und XMR-Journale werden nicht mehr
+            # fortgeschrieben (zu wenige oder klar verlierende Papier-Trades, XMR kein BTC). Die Dateien bleiben liegen.
+            for name, step, path in (("plan journal", partial(update_plan_journal, moves_path=moves_path, trades_fn=trades_fn, positioning_fn=positioning_fn, gamma=gamma), self.dashboard_state.plan_journal_path),
+                                     ("plan journal short", partial(update_plan_journal, moves_path=moves_path, timeframe=HORIZONS["SHORT"], trades_fn=trades_fn, positioning_fn=positioning_fn, gamma=gamma), self.dashboard_state.plan_journal_short_path),
+                                     ("plan journal mid", partial(update_plan_journal, moves_path=moves_path, timeframe=HORIZONS["MID"], trades_fn=trades_fn, positioning_fn=positioning_fn, gamma=gamma), self.dashboard_state.plan_journal_mid_path),
                                      ("trader journal", update_trader_journal, self.dashboard_state.trader_journal_path)):
                 try:
                     await asyncio.to_thread(step, path, series)
@@ -873,6 +948,22 @@ class TIMApplication:
             except Exception as error:  # noqa: BLE001 - a shadow must not stop the runtime
                 log.warning("exit shadow update failed: %s", type(error).__name__)
             try:
+                # Shadow of the SHORT (15m) journal: tighter and wider stop (Uzi 07.12.2026, R3), reads the journal only.
+                from src.dashboard.stop_shadow import DEFAULT_PATH as stop_shadow_path, update as update_stop_shadow
+
+                # Time budget: the loop never waits longer. A run that is still going finishes in its thread and
+                # the next call is skipped meanwhile (stop_shadow.update returns busy), so runs never overlap.
+                stop_shadow = await asyncio.wait_for(asyncio.to_thread(update_stop_shadow, stop_shadow_path,
+                                                                       self.dashboard_state.plan_journal_short_path, series), timeout=20)
+                if stop_shadow.get("busy"):
+                    log.warning("stop shadow update skipped: the previous run is still going")
+            except asyncio.CancelledError:
+                raise
+            except asyncio.TimeoutError:
+                log.warning("stop shadow update over its 20 s budget; the loop goes on")
+            except Exception as error:  # noqa: BLE001 - a shadow must not stop the runtime
+                log.warning("stop shadow update failed: %s", type(error).__name__)
+            try:
                 # Perp-Schatten (Master-Analyse 09.11.2026, P1c/P5): 15m and 1h rule on perp candles with a trade-based
                 # profile, own files; the spot journals and the live trader stay untouched.
                 from src.dashboard.chart_live import PERP_CACHE
@@ -887,21 +978,6 @@ class TIMApplication:
                 raise
             except Exception as error:  # noqa: BLE001 - a shadow must not stop the runtime
                 log.warning("perp journal update failed: %s", type(error).__name__)
-            try:
-                # Monero (Barti 11.11.2026): the same 15m/1h rule on the XMR perp with the XMR perp trades, own files.
-                # Its own step: a failure here is logged and never reaches a BTC journal.
-                from src.dashboard.chart_live import PERP_CACHE
-                from src.dashboard.perp_journal import XMR, update as update_perp_journal
-
-                with self.dashboard_state.lock:
-                    xmr_store = (self.dashboard_state.perp_flows or {}).get(XMR)
-                await asyncio.to_thread(update_perp_journal, PERP_CACHE, xmr_store or None, None,
-                                        {"15m": self.dashboard_state.plan_journal_xmr_15m_path,
-                                         "1h": self.dashboard_state.plan_journal_xmr_1h_path}, XMR)
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:  # noqa: BLE001 - a journal must not stop the runtime
-                log.warning("xmr journal update failed: %s", type(error).__name__)
             try:
                 # Orderflow-Schatten (Paket 2, 08.11.2026): gate and orderflow exit for the 15m/1h plans, reads only.
                 from src.dashboard.orderflow_shadow import DEFAULT_PATH as of_shadow_path, update as update_of_shadow
@@ -936,7 +1012,14 @@ class TIMApplication:
                 with self.dashboard_state.lock:
                     lage = dict(self.dashboard_state.orderflow_live or {})
                     footprint = self.dashboard_state.footprint
-                await asyncio.to_thread(update_watch, watch_path, series, lage or None, trades=footprint or None)
+                try:  # Signal-Kontext (08.12.2026): Quellen für den Vermerk an neuen Zonen-Urteilen, nur lesen
+                    from src.dashboard.signal_kontext import quellen_aus_state
+
+                    kontext = quellen_aus_state(self.dashboard_state)
+                except Exception:  # noqa: BLE001 - only a note
+                    kontext = None
+                await asyncio.to_thread(update_watch, watch_path, series, lage or None, trades=footprint or None,
+                                        kontext=kontext)
             except asyncio.CancelledError:
                 raise
             except Exception as error:  # noqa: BLE001 - a shadow must not stop the runtime
@@ -950,6 +1033,15 @@ class TIMApplication:
                 raise
             except Exception as error:  # noqa: BLE001 - an explanation must not stop the runtime
                 log.warning("move context update failed: %s", type(error).__name__)
+            try:
+                # News-Filter im Schatten (Uzi 06.12.2026): notiert nur, ob der Filter bremsen würde, bremst nichts.
+                from src.dashboard.news_filter_shadow import DEFAULT_PATH as news_shadow_path, update as update_news_shadow
+
+                await asyncio.to_thread(update_news_shadow, news_shadow_path, series)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # noqa: BLE001 - a shadow must not stop the runtime
+                log.warning("news filter shadow update failed: %s", type(error).__name__)
             try:
                 # Muster-Schatten (Uzi 14.11.2026): QM, OB and SFP tracked on paper, reads only.
                 from src.dashboard.pattern_shadow import DEFAULT_PATH as pattern_path, update as update_patterns
@@ -993,6 +1085,8 @@ class TIMApplication:
         self.dashboard.start()
         if self.public_dashboard is not None:
             self.public_dashboard.start()
+            # Uzi 07.12.2026: TIM's chart reading per closed 30m/1h/4h/1d/1w candle, kept for the page /analyses.
+            self.public_dashboard.start_archive()
         # USDT.D recorder (daemon thread, one CoinGecko read every 5 minutes): from process start on, not only after the
         # first call of the USDT.D chart (gap 22:06-22:35 on 18.11.2026 after the Mac restart).
         from src.dashboard.usdt_dominance import RECORDER as usdt_dominance_recorder

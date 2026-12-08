@@ -194,3 +194,68 @@ def test_bitunix_default_channels_unchanged_and_depth15_opt_in(tmp_path):
     w.close()
     with pytest.raises(ValueError):
         bitunix.validate_channels(["depth_book999"])
+
+
+# P21-2-03: quantities are kept exactly as the feed sends them (the recorder format is unchanged: strings).
+def test_book_keeps_large_quantities_with_many_decimals_exactly():
+    b = book.Book()
+    b.load_snapshot({"lastUpdateId": 1, "bids": [["99.0", "12345678.12345678"]], "asks": [["101.0", "0.00000001"]]})
+    assert b.apply(ev(1, 2, 0, bids=[("98.0", "98765432.98765431")])) == "applied"
+    assert b.apply(ev(3, 4, 2, bids=[("97.0", "0.1"), ("96.0", "0.2")])) == "applied"
+    assert str(b.bids["97.0"] + b.bids["96.0"]) == "0.3"  # float gives 0.30000000000000004
+    assert str(b.bids["99.0"] + b.bids["98.0"]) == "111111111.11111109"
+    assert str(b.asks["101.0"]) == "1E-8"                  # float gives 1e-08
+    bids, asks = b.top(2)                                 # display stays float
+    assert bids[0] == (99.0, 12345678.12345678) and isinstance(asks[0][1], float)
+
+
+# P21-B9 critique: JSON numbers are read through their text form.
+def test_book_reads_json_numbers_exactly():
+    b = book.Book()
+    b.load_snapshot({"lastUpdateId": 1, "bids": [["99.0", 0.1], ["98.0", "0"]], "asks": [["101.0", 0.2], ["103.0", 1e-08]]})
+    assert set(b.bids) == {"99.0"} and set(b.asks) == {"101.0", "103.0"}   # "0" in a snapshot is no level
+    assert str(b.bids["99.0"] + b.asks["101.0"]) == "0.3" and str(b.asks["103.0"]) == "1E-8"
+    assert b.apply(ev(1, 2, 0, bids=[("99.0", 0), ("95.0", 7)])) == "applied"   # 0 removes the level
+    assert set(b.bids) == {"95.0"} and str(b.bids["95.0"]) == "7"
+
+
+# P21-B9 rule (review 3 + critique FIX2): an invalid quantity is a chain break, never a quantity and never a deletion.
+# Invalid: NaN, Infinity, empty, None, negative, garbage, magnitude outside 1e-30 .. <1e31, more than 40 digits.
+INVALID = ["NaN", "Infinity", "", None, "-1", "abc", "1e-400", "1E+40", "1." + "9" * 1001, "1." + "9" * 40]
+
+
+@pytest.mark.parametrize("bad", INVALID)
+def test_invalid_quantity_in_an_update_is_a_break_not_a_deletion(bad):
+    b = book.Book()
+    b.load_snapshot({"lastUpdateId": 1, "bids": [["100.0", "5"]], "asks": [["101.0", "1"]]})
+    assert b.apply(ev(1, 2, 0, bids=[("99.0", "2")])) == "applied"
+    assert b.apply(ev(3, 4, 2, bids=[("100.0", bad)])) == "break"     # the real level is not silently deleted ...
+    assert not b.synced and b.last_u is None and b.invalid == 1       # ... the book waits for the next snapshot
+    assert b.apply(ev(5, 6, 4, bids=[("100.0", "6")])) == "nobook"
+
+
+@pytest.mark.parametrize("bad", INVALID)
+def test_snapshot_with_an_invalid_quantity_is_refused(bad):
+    b = book.Book()
+    b.load_snapshot({"lastUpdateId": 1, "bids": [["100.0", "5"], ["99.0", bad]], "asks": [["101.0", "1"]]})
+    assert b.last_u is None and not b.bids and not b.asks and b.invalid == 1
+    assert b.apply(ev(1, 2, 0, bids=[("100.0", "6")])) == "nobook"
+
+
+def test_quantity_bounds_are_inclusive():
+    b = book.Book()
+    b.load_snapshot({"lastUpdateId": 1, "bids": [["99.0", "1e-30"], ["98.0", "9.99e30"], ["97.0", "1." + "9" * 39]],
+                     "asks": [["101.0", "1"]]})
+    assert set(b.bids) == {"99.0", "98.0", "97.0"} and b.invalid == 0
+
+
+def test_check_counts_invalid_quantities(tmp_path, capsys):
+    w = bitunix.DayWriter(tmp_path, ["BTCUSDT"], run_id=1)
+    w.write("BTCUSDT", {"kind": "snapshot", "recv_ms": 1_763_337_600_000, "msg": SNAP}, 1_763_337_600_000)
+    w.write("BTCUSDT", {"kind": "depth", "recv_ms": 1_763_337_601_000, "msg": ev(99, 101, 98)}, 1_763_337_601_000)
+    w.write("BTCUSDT", {"kind": "depth", "recv_ms": 1_763_337_602_000, "msg": ev(102, 103, 101, bids=[("99.0", "abc")])},
+            1_763_337_602_000)
+    w.close()
+    assert main(["check", "--root", str(tmp_path)]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["applied"] == 1 and out["breaks"] == 1 and out["invalid_quantity"] == 1

@@ -16,6 +16,12 @@ UTC = timezone.utc
 PARTS = {"host": "127.0.0.1", "port": "5432", "user": "tim", "password": "pw-not-in-argv", "database": "tim"}
 
 
+@pytest.fixture(autouse=True)
+def _recorder_report_in_tmp(tmp_path, monkeypatch):
+    """P34-I: main/run_files tests must never write the real data/operational/backup_recorders.json."""
+    monkeypatch.setattr(backup, "RECORDER_REPORT_PATH", tmp_path / "backup_recorders.json")
+
+
 def test_connection_parts_decodes_url() -> None:
     parts = backup.connection_parts("postgresql://tim:p%40ss@127.0.0.1:5433/tim?application_name=x")
     assert parts == {"host": "127.0.0.1", "port": "5433", "user": "tim", "password": "p@ss", "database": "tim"}
@@ -456,7 +462,9 @@ def test_files_backup_archives_own_data_without_temporaries_and_keeps_seven(tmp_
         old.write_bytes(b"old")
     result = backup.files_backup(target_dir, sources)
     archive = Path(result["archive"])
-    assert result["status"] == "PASS" and result["mirror"] is False and "options" not in result["sources"]
+    # P34: the missing options folder is named and turns the report to WARN (was a silent PASS)
+    assert result["status"] == "WARN" and result["mirror"] is False and "options" not in result["sources"]
+    assert result["missing_sources"] == {"options": [str(tmp_path / "data" / "options")]}
     assert (archive.with_name(archive.name + ".sha256")).read_text().split()[0] == hashlib.sha256(archive.read_bytes()).hexdigest()
     with tarfile.open(archive) as tar:
         names = sorted(tar.getnames())
@@ -468,7 +476,7 @@ def test_files_backup_archives_own_data_without_temporaries_and_keeps_seven(tmp_
 
 
 def test_files_backup_copies_to_a_mounted_mirror_volume(tmp_path: Path, monkeypatch) -> None:
-    sources = _own_data(tmp_path)
+    sources = {name: path for name, path in _own_data(tmp_path).items() if path.is_dir()}  # mirror only, no missing source
     volume = tmp_path / "Volumes" / "TIM-Backup"
     volume.mkdir(parents=True)
     fake_volume(monkeypatch, volume)
@@ -482,10 +490,352 @@ def test_files_backup_copies_to_a_mounted_mirror_volume(tmp_path: Path, monkeypa
 
 
 def test_main_files_needs_no_database_secret(tmp_path: Path, monkeypatch) -> None:
-    sources = _own_data(tmp_path)
+    sources = {name: path for name, path in _own_data(tmp_path).items() if path.is_dir()}  # secret question only
     monkeypatch.setattr(backup, "FILES_REPORT_PATH", tmp_path / "backup_files.json")
     monkeypatch.setattr(backup, "own_data_sources", lambda: sources)
     monkeypatch.setitem(sys.modules, "config.settings", None)
     code = backup.main(["files", "--dir", str(tmp_path / "b"), "--target", str(tmp_path / "gone"), "--no-diskutil"])
     report = __import__("json").loads((tmp_path / "backup_files.json").read_text())
     assert code == 0 and report["status"] == "PASS" and report["files"]["perp_flow"] == 2
+
+
+def test_pg_dump_timeout_is_reported_as_timeout(monkeypatch) -> None:
+    """05.12.2026: the nightly dump hit the 1 h limit and was reported as "could not run"."""
+    import subprocess
+
+    def slow(*args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=args[0], timeout=kwargs["timeout"])
+
+    monkeypatch.setattr(backup.subprocess, "run", slow)
+    parts = {"host": "127.0.0.1", "port": "5432", "user": "u", "password": "", "database": "d"}
+    with pytest.raises(backup.BackupError, match="timed out after 14400 s"):
+        backup.run_pg(["/x/pg_dump"], parts, timeout=backup.PG_DUMP_TIMEOUT_SECONDS)
+
+
+def test_backup_passes_long_timeout_and_cleans_up_after_timeout(tmp_path: Path, monkeypatch) -> None:
+    seen: list[float] = []
+
+    def timed_out(command, parts, *, timeout):
+        seen.append(timeout)
+        Path(command[command.index("--file") + 1]).write_bytes(b"partial")
+        raise backup.BackupError(f"pg_dump timed out after {timeout:.0f} s")
+
+    monkeypatch.setattr(backup, "run_pg", timed_out)
+    with pytest.raises(backup.BackupError, match="timed out"):
+        backup.backup(tmp_path / "backups", 14, PARTS)
+    assert seen == [backup.PG_DUMP_TIMEOUT_SECONDS]
+
+
+RECORDER_ROOTS = {"depth": "TIM-research/depth", "bitunix": "TIM-research/bitunix",
+                  "options_flow": "TIM-research/options-flow",
+                  "options_raw": "Library/Application Support/TIM/research-lab/options/raw"}
+
+
+def _recorder_roots(tmp_path: Path, monkeypatch) -> dict[str, Path]:
+    """Synthetic sources as ``own_data_sources`` builds them: a temporary home, one raw file per recorder root."""
+    home = tmp_path / "home"
+    monkeypatch.delenv("TIM_OPTIONS_DATA_DIR", raising=False)
+    monkeypatch.setenv("TIM_S12_DATA_DIR", str(tmp_path / "liq"))
+    every = backup.own_data_sources(root=tmp_path / "repo", home=home)
+    assert all(tmp_path in path.parents for path in every.values())   # nothing outside the temporary tree
+    sources = {name: every[name] for name in RECORDER_ROOTS}           # only the synthetic roots are archived
+    for name in RECORDER_ROOTS:
+        sources[name].mkdir(parents=True)
+        (sources[name] / f"{name}-2026-12-01.jsonl.gz").write_bytes(name.encode() * 10)
+    (sources["depth"] / "status.json.tmp").write_text("half")  # temporaries stay out, as for the other sources
+    return sources
+
+
+def test_own_data_sources_names_the_four_recorder_raw_roots(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("TIM_OPTIONS_DATA_DIR", raising=False)
+    monkeypatch.setenv("TIM_S12_DATA_DIR", str(tmp_path / "liq"))  # paths only; nothing is read here
+    home = tmp_path / "home"
+    sources = backup.own_data_sources(root=tmp_path, home=home)
+    assert {name: sources[name] for name in RECORDER_ROOTS} == {name: home / rel for name, rel in RECORDER_ROOTS.items()}
+    # the older sources keep their archive names; the new names do not collide with them
+    assert sources["perp_flow"] == tmp_path / "data/perp_flow" and sources["options"] == tmp_path / "data/options"
+    assert len(set(sources.values())) == len(sources)
+    monkeypatch.setenv("TIM_OPTIONS_DATA_DIR", str(tmp_path / "elsewhere"))
+    assert backup.own_data_sources(root=tmp_path, home=home)["options_raw"] == tmp_path / "elsewhere"
+
+
+def test_options_raw_root_follows_the_options_recorder_default(tmp_path: Path, monkeypatch) -> None:
+    from src.options_gamma import recorder
+
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("TIM_OPTIONS_DATA_DIR", raising=False)
+    assert backup.options_raw_root() == recorder.default_dir()
+    monkeypatch.setenv("TIM_OPTIONS_DATA_DIR", str(tmp_path / "custom"))
+    assert backup.options_raw_root() == recorder.default_dir() == tmp_path / "custom"
+
+
+def test_files_backup_archives_all_four_recorder_roots(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+
+    sources = _recorder_roots(tmp_path, monkeypatch)
+    result = backup.files_backup(tmp_path / "backups", sources)
+    assert result["status"] == "PASS"
+    assert set(result["sources"]) == set(RECORDER_ROOTS)
+    listing = subprocess.run(["tar", "-tzf", result["archive"]], check=True, capture_output=True, text=True).stdout.split()
+    assert sorted(listing) == sorted(f"{name}/{name}-2026-12-01.jsonl.gz" for name in RECORDER_ROOTS)
+    assert result["files"] == {name: 1 for name in RECORDER_ROOTS}
+    assert result["source_bytes"] == {name: len(name) * 10 for name in RECORDER_ROOTS}
+
+
+def test_files_backup_refuses_before_writing_when_the_disk_is_short(tmp_path: Path, monkeypatch) -> None:
+    sources = _recorder_roots(tmp_path, monkeypatch)
+    monkeypatch.setattr(backup, "free_bytes", lambda directory: 10)
+    with pytest.raises(backup.BackupError) as caught:
+        backup.files_backup(tmp_path / "backups", sources)
+    assert caught.value.evidence["space_free_bytes"] == 10 and caught.value.evidence["bytes"]["depth"] == 50
+    assert list((tmp_path / "backups").iterdir()) == []
+
+
+# P34 (P32-H): the running recorders write below ~/Documents/TIM/..., not below ~/TIM-research; the files backup
+# skipped the missing ~/TIM-research folders silently and so kept none of their data. Paths only, nothing real is read.
+DOCUMENTS_RECORDERS = {"depth@documents": "Documents/TIM/orderbook/binance",
+                       "bitunix@documents": "Documents/TIM/bitunix-check/rec",
+                       "options_flow@documents": "Documents/TIM/options-flow/rec"}
+
+
+def test_own_data_sources_also_names_the_recorder_folders_below_documents(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("TIM_RECORDER_ROOTS", raising=False)
+    monkeypatch.setenv("TIM_S12_DATA_DIR", str(tmp_path / "liq"))
+    home = tmp_path / "home"
+    sources = backup.own_data_sources(root=tmp_path, home=home)
+    assert {name: sources[name] for name in DOCUMENTS_RECORDERS} == {n: home / rel for n, rel in DOCUMENTS_RECORDERS.items()}
+    assert home / "Documents" not in sources.values()                   # never the whole Documents folder
+
+
+def test_recorder_roots_are_configurable_but_never_a_whole_home_or_documents(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("TIM_S12_DATA_DIR", str(tmp_path / "liq"))
+    home = tmp_path / "home"
+    monkeypatch.setenv("TIM_RECORDER_ROOTS", os.pathsep.join([f"depth={tmp_path / 'x'}", f"newrec={tmp_path / 'y'}"]))
+    sources = backup.own_data_sources(root=tmp_path, home=home)
+    assert sources["depth@env1"] == tmp_path / "x" and sources["newrec@env2"] == tmp_path / "y"
+    for bad in (f"depth={home / 'Documents'}", f"depth={home}", "depth=/", "depth=relative/path", "nameonly"):
+        monkeypatch.setenv("TIM_RECORDER_ROOTS", bad)
+        with pytest.raises(backup.BackupError):
+            backup.own_data_sources(root=tmp_path, home=home)
+
+
+def test_a_missing_recorder_is_a_warning_not_a_silent_pass(tmp_path: Path) -> None:
+    import tarfile
+
+    documents_depth = tmp_path / "home/Documents/TIM/orderbook/binance"
+    documents_depth.mkdir(parents=True)
+    (documents_depth / "BTCUSDT-2026-12-07.jsonl.gz").write_bytes(b"book")
+    sources = {"depth": tmp_path / "home/TIM-research/depth", "depth@documents": documents_depth,
+               "bitunix": tmp_path / "home/TIM-research/bitunix", "bitunix@documents": tmp_path / "nowhere"}
+    result = backup.files_backup(tmp_path / "backups", sources)
+    assert result["status"] == "WARN"
+    assert result["missing_sources"] == {"bitunix": sorted([str(tmp_path / "home/TIM-research/bitunix"), str(tmp_path / "nowhere")])}
+    assert "bitunix" in result["reason"] and "depth" not in result["missing_sources"]  # one candidate found is enough
+    with tarfile.open(result["archive"]) as tar:
+        assert tar.getnames() == ["depth@documents/BTCUSDT-2026-12-07.jsonl.gz"]
+
+
+def test_all_sources_found_stays_pass(tmp_path: Path) -> None:
+    folder = tmp_path / "rec"
+    folder.mkdir()
+    (folder / "day.jsonl.gz").write_bytes(b"x")
+    result = backup.files_backup(tmp_path / "backups", {"depth": tmp_path / "gone", "depth@documents": folder})
+    assert result["status"] == "PASS" and result["missing_sources"] == {}
+
+
+def test_secret_looking_files_never_enter_the_archive(tmp_path: Path) -> None:
+    import tarfile
+
+    folder = tmp_path / "rec"
+    folder.mkdir()
+    for name in ("day.jsonl.gz", ".env", ".env.local", "api.key", "cert.pem", "store.p12"):
+        (folder / name).write_bytes(b"x")
+    result = backup.files_backup(tmp_path / "backups", {"depth": folder})
+    with tarfile.open(result["archive"]) as tar:
+        assert tar.getnames() == ["depth/day.jsonl.gz"]
+    assert result["files"] == {"depth": 1}
+
+
+def test_main_files_with_a_missing_source_reports_warn_and_exits_zero(tmp_path: Path, monkeypatch) -> None:
+    folder = tmp_path / "rec"
+    folder.mkdir()
+    (folder / "day.jsonl.gz").write_bytes(b"x")
+    monkeypatch.setattr(backup, "FILES_REPORT_PATH", tmp_path / "backup_files.json")
+    # P34-I: recorder groups leave the archive, so an archive source stands in for the missing one here
+    monkeypatch.setattr(backup, "own_data_sources", lambda: {"perp_flow": folder, "options": tmp_path / "gone"})
+    monkeypatch.setitem(sys.modules, "config.settings", None)
+    code = backup.main(["files", "--dir", str(tmp_path / "b"), "--target", str(tmp_path / "none"), "--no-diskutil"])
+    report = __import__("json").loads((tmp_path / "backup_files.json").read_text())
+    assert code == 0 and report["status"] == "WARN" and list(report["missing_sources"]) == ["options"]
+
+
+# Critique P34-K: the block on whole folders compared the raw path; ".." and a symlink got Documents through. An empty
+# recorder folder (e.g. no macOS access to Documents for the backup job) passed with 0 files.
+def test_recorder_roots_block_dot_dot_symlinks_and_secret_folders(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("TIM_S12_DATA_DIR", str(tmp_path / "liq"))
+    home = tmp_path / "home"
+    (home / "Documents/TIM/orderbook/binance").mkdir(parents=True)
+    (home / ".ssh").mkdir()
+    (tmp_path / "link").symlink_to(home / "Documents")
+    bad = [home / "Documents/../Documents", tmp_path / "link", tmp_path / "link/TIM", home / "Documents/TIM",
+           home / "Documents/other", home / ".ssh", home / "Library", home / "Library/Keychains/x"]
+    for path in bad:
+        monkeypatch.setenv("TIM_RECORDER_ROOTS", f"depth={path}")
+        with pytest.raises(backup.BackupError):
+            backup.own_data_sources(root=tmp_path, home=home)
+    monkeypatch.setenv("TIM_RECORDER_ROOTS", f"depth={tmp_path / 'link/TIM/orderbook/binance'}")
+    assert backup.own_data_sources(root=tmp_path, home=home)["depth@env1"] == (home / "Documents/TIM/orderbook/binance").resolve()
+
+
+def test_an_empty_recorder_folder_is_a_warning(tmp_path: Path) -> None:
+    empty, full = tmp_path / "empty", tmp_path / "full"
+    empty.mkdir()
+    full.mkdir()
+    (full / "day.jsonl.gz").write_bytes(b"x")
+    result = backup.files_backup(tmp_path / "backups", {"depth": full, "bitunix@documents": empty})
+    assert result["status"] == "WARN" and result["missing_sources"] == {"bitunix": [str(empty)]}
+    assert "bitunix" in result["reason"]
+
+
+# P34-H (critique P34-2 point 5): below ~/Documents/TIM any subfolder was allowed (e.g. Documents/TIM/keys). Only the
+# recorder folders are allowed now, checked on the resolved path, so a symlink from outside does not get around it.
+def test_below_documents_tim_only_the_recorder_folders_are_allowed(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("TIM_S12_DATA_DIR", str(tmp_path / "liq"))
+    home = tmp_path / "home"
+    tim = home / "Documents/TIM"
+    for folder in ("keys", "live-trader/conf", "orderbook/binance", "options-flow/rec", "bitunix-check/rec"):
+        (tim / folder).mkdir(parents=True)
+    (tmp_path / "outside").symlink_to(tim / "keys")
+    for bad in (tim / "keys", tim / "live-trader", tim / "live-trader/conf", tmp_path / "outside",
+                tim / "orderbook-copy", tim / "bitunix-checkX"):
+        monkeypatch.setenv("TIM_RECORDER_ROOTS", f"depth={bad}")
+        with pytest.raises(backup.BackupError):
+            backup.own_data_sources(root=tmp_path, home=home)
+    for good in ("orderbook/binance", "options-flow/rec", "bitunix-check/rec", "orderbook"):
+        monkeypatch.setenv("TIM_RECORDER_ROOTS", f"depth={tim / good}")
+        assert backup.own_data_sources(root=tmp_path, home=home)["depth@env1"] == (tim / good).resolve()
+
+
+# P34-I (critique P34-3 point 7): the recorder folders (~14 GB, growing) must not go into the daily full archive
+# (7 copies would fill the disk). Closed day files are copied once into <backup dir>/recorder-days instead.
+TODAY = datetime(2026, 12, 7, 13, 0, tzinfo=timezone.utc)
+
+
+def _recorder(tmp_path: Path, name: str = "rec") -> Path:
+    folder = tmp_path / name
+    (folder / "BTCUSDT").mkdir(parents=True)
+    (folder / "BTCUSDT/2026-12-05.1796411373988.jsonl.gz").write_bytes(b"day five")
+    (folder / "BTCUSDT/2026-12-06.1796411373988.jsonl.gz").write_bytes(b"day six")
+    (folder / "BTCUSDT/2026-12-07.1796411373988.jsonl.gz").write_bytes(b"today, still written")
+    (folder / "status.json").write_text("{}")
+    return folder
+
+
+def test_recorder_groups_leave_the_full_archive(tmp_path: Path, monkeypatch) -> None:
+    import tarfile
+
+    perp = tmp_path / "perp"
+    perp.mkdir()
+    (perp / "day.json.gz").write_bytes(b"p")
+    sources = {"perp_flow": perp, "depth@documents": _recorder(tmp_path), "bitunix": tmp_path / "gone",
+               "newrec@env1": _recorder(tmp_path, "env")}
+    monkeypatch.setattr(backup, "FILES_REPORT_PATH", tmp_path / "files.json")
+    monkeypatch.setattr(backup, "RECORDER_REPORT_PATH", tmp_path / "recorders.json")
+    monkeypatch.setattr(backup, "own_data_sources", lambda: sources)
+    monkeypatch.setattr(backup, "utc_now", lambda: TODAY)
+    files = backup.run_files(tmp_path / "b", None, True)
+    with tarfile.open(files["archive"]) as tar:
+        assert {name.split("/")[0] for name in tar.getnames()} == {"perp_flow"}
+    assert files["status"] == "PASS"                                   # the recorders are reported elsewhere
+    copied = backup.run_recorder_copy(tmp_path / "b")
+    assert copied["status"] == "WARN" and list(copied["missing_sources"]) == ["bitunix"]
+    assert (tmp_path / "b/recorder-days/depth@documents/BTCUSDT/2026-12-06.1796411373988.jsonl.gz").read_bytes() == b"day six"
+
+
+def test_recorder_copy_takes_closed_day_files_once_and_never_overwrites(tmp_path: Path, monkeypatch) -> None:
+    source = _recorder(tmp_path)
+    target = tmp_path / "backups/recorder-days"
+    first = backup.recorder_copy(target, {"depth": source}, now=TODAY)
+    assert first["status"] == "PASS" and first["sources"]["depth"]["copied"] == 2
+    copied = sorted(p.relative_to(target).as_posix() for p in target.rglob("*.gz"))
+    assert copied == ["depth/BTCUSDT/2026-12-05.1796411373988.jsonl.gz", "depth/BTCUSDT/2026-12-06.1796411373988.jsonl.gz"]
+    assert first["sources"]["depth"]["open_or_undated"] == 2           # today's file and status.json stay out
+    second = backup.recorder_copy(target, {"depth": source}, now=TODAY)
+    assert second["sources"]["depth"]["copied"] == 0 and second["sources"]["depth"]["present"] == 2
+    # a backup copy that differs is never overwritten: reported as a conflict, the run warns
+    clash = target / "depth/BTCUSDT/2026-12-05.1796411373988.jsonl.gz"
+    clash.write_bytes(b"other content")
+    third = backup.recorder_copy(target, {"depth": source}, now=TODAY)
+    assert clash.read_bytes() == b"other content"
+    assert third["status"] == "WARN" and third["sources"]["depth"]["conflicts"] == ["BTCUSDT/2026-12-05.1796411373988.jsonl.gz"]
+    # the next day, yesterday's file is closed and copied; nothing is deleted
+    later = backup.recorder_copy(target, {"depth": source}, now=TODAY + timedelta(days=1))
+    assert later["sources"]["depth"]["copied"] == 1 and clash.exists()
+
+
+def test_recorder_copy_checks_the_space_before_copying(tmp_path: Path, monkeypatch) -> None:
+    source = _recorder(tmp_path)
+    monkeypatch.setattr(backup, "free_bytes", lambda directory: 3)
+    with pytest.raises(backup.BackupError) as caught:
+        backup.recorder_copy(tmp_path / "days", {"depth": source}, now=TODAY)
+    assert caught.value.evidence["space_free_bytes"] == 3
+    assert not list((tmp_path / "days").rglob("*.gz"))
+
+
+def test_main_files_also_writes_the_recorder_report(tmp_path: Path, monkeypatch) -> None:
+    perp = tmp_path / "perp"
+    perp.mkdir()
+    (perp / "day.json.gz").write_bytes(b"p")
+    monkeypatch.setattr(backup, "FILES_REPORT_PATH", tmp_path / "files.json")
+    monkeypatch.setattr(backup, "RECORDER_REPORT_PATH", tmp_path / "recorders.json")
+    sources = {"perp_flow": perp, "depth": _recorder(tmp_path)}
+    monkeypatch.setattr(backup, "own_data_sources", lambda: sources)
+    monkeypatch.setitem(sys.modules, "config.settings", None)
+    code = backup.main(["files", "--dir", str(tmp_path / "b"), "--target", str(tmp_path / "none"), "--no-diskutil"])
+    report = __import__("json").loads((tmp_path / "recorders.json").read_text())
+    assert code == 0 and report["status"] == "PASS", report
+    assert report["sources"]["depth"]["copied"] >= 1
+
+
+def test_main_files_fails_when_the_recorder_copy_fails(tmp_path: Path, monkeypatch) -> None:
+    """Critique P34-4 point 4: a failed recorder copy must not end in exit 0."""
+    perp = tmp_path / "perp"
+    perp.mkdir()
+    (perp / "day.json.gz").write_bytes(b"p")
+    sources = {"perp_flow": perp, "depth": _recorder(tmp_path)}
+    monkeypatch.setattr(backup, "own_data_sources", lambda: sources)
+    monkeypatch.setattr(backup, "FILES_REPORT_PATH", tmp_path / "files.json")
+    monkeypatch.setitem(sys.modules, "config.settings", None)
+    monkeypatch.setattr(backup, "recorder_copy", lambda *a, **k: (_ for _ in ()).throw(backup.BackupError("disk full")))
+    code = backup.main(["files", "--dir", str(tmp_path / "b"), "--target", str(tmp_path / "none"), "--no-diskutil"])
+    assert code == 2 and __import__("json").loads(backup.RECORDER_REPORT_PATH.read_text())["status"] == "FAIL"
+
+
+def test_sundays_the_copies_are_checked_against_their_checksums(tmp_path: Path) -> None:
+    """Critique P34-4 point 6: a damaged copy of the same size counted as present."""
+    source = _recorder(tmp_path)
+    target = tmp_path / "days"
+    backup.recorder_copy(target, {"depth": source}, now=TODAY)
+    damaged = target / "depth/BTCUSDT/2026-12-05.1796411373988.jsonl.gz"
+    damaged.write_bytes(b"day fivE")                                     # same size, other content
+    monday = backup.recorder_copy(target, {"depth": source}, now=TODAY + timedelta(days=1))
+    assert monday["status"] == "PASS"                                    # weekdays trust the index (cheap)
+    sunday = backup.recorder_copy(target, {"depth": source}, now=datetime(2026, 12, 13, 3, 0, tzinfo=timezone.utc))
+    assert sunday["status"] == "WARN" and sunday["sources"]["depth"]["damaged"] == ["BTCUSDT/2026-12-05.1796411373988.jsonl.gz"]
+    assert damaged.read_bytes() == b"day fivE"                           # reported, never touched
+
+
+def test_a_damaged_copy_stays_reported_after_sunday(tmp_path: Path) -> None:
+    """Critique P34-5: found on Sunday, the damage was PASS again on Monday. It is remembered until a check is clean."""
+    source = _recorder(tmp_path)
+    target = tmp_path / "days"
+    sunday = datetime(2026, 12, 13, 3, 0, tzinfo=timezone.utc)
+    backup.recorder_copy(target, {"depth": source}, now=TODAY)
+    damaged = target / "depth/BTCUSDT/2026-12-05.1796411373988.jsonl.gz"
+    damaged.write_bytes(b"day fivE")
+    assert backup.recorder_copy(target, {"depth": source}, now=sunday)["status"] == "WARN"
+    monday = backup.recorder_copy(target, {"depth": source}, now=sunday + timedelta(days=1))
+    assert monday["status"] == "WARN" and monday["sources"]["depth"]["damaged"] == ["BTCUSDT/2026-12-05.1796411373988.jsonl.gz"]
+    damaged.write_bytes(b"day five")                                     # repaired by hand
+    assert backup.recorder_copy(target, {"depth": source}, now=sunday + timedelta(days=7))["status"] == "PASS"
+    assert backup.recorder_copy(target, {"depth": source}, now=sunday + timedelta(days=8))["status"] == "PASS"
