@@ -884,7 +884,7 @@ class TIMApplication:
         from functools import partial
 
         from src.dashboard.move_context import DEFAULT_PATH as moves_path
-        from src.dashboard.plan_journal import HORIZONS, RULE_STRUCT, RULE_VP, update as update_plan_journal
+        from src.dashboard.plan_journal import HORIZONS, update as update_plan_journal
         from src.dashboard.trader_journal import update as update_trader_journal
         from src.dashboard.chart_history import JOURNAL_TIMEFRAMES, TIMEFRAMES, fetch_history
 
@@ -925,12 +925,11 @@ class TIMApplication:
             def positioning_fn(at):
                 return positioning_at(settings.symbol, at)
 
+            # Aufgeräumt 08.12.2026 (Uzis Karte "aufräumen ja"): Struktur-, VP-, 1d- und XMR-Journale werden nicht mehr
+            # fortgeschrieben (zu wenige oder klar verlierende Papier-Trades, XMR kein BTC). Die Dateien bleiben liegen.
             for name, step, path in (("plan journal", partial(update_plan_journal, moves_path=moves_path, trades_fn=trades_fn, positioning_fn=positioning_fn, gamma=gamma), self.dashboard_state.plan_journal_path),
-                                     ("plan journal struct", partial(update_plan_journal, moves_path=moves_path, rule=RULE_STRUCT), self.dashboard_state.plan_journal_struct_path),
-                                     ("plan journal vp", partial(update_plan_journal, moves_path=moves_path, rule=RULE_VP, footprint=footprint, gamma=gamma), self.dashboard_state.plan_journal_vp_path),
                                      ("plan journal short", partial(update_plan_journal, moves_path=moves_path, timeframe=HORIZONS["SHORT"], trades_fn=trades_fn, positioning_fn=positioning_fn, gamma=gamma), self.dashboard_state.plan_journal_short_path),
                                      ("plan journal mid", partial(update_plan_journal, moves_path=moves_path, timeframe=HORIZONS["MID"], trades_fn=trades_fn, positioning_fn=positioning_fn, gamma=gamma), self.dashboard_state.plan_journal_mid_path),
-                                     ("plan journal long", partial(update_plan_journal, moves_path=moves_path, timeframe=HORIZONS["LONG"]), self.dashboard_state.plan_journal_long_path),
                                      ("trader journal", update_trader_journal, self.dashboard_state.trader_journal_path)):
                 try:
                     await asyncio.to_thread(step, path, series)
@@ -979,21 +978,6 @@ class TIMApplication:
                 raise
             except Exception as error:  # noqa: BLE001 - a shadow must not stop the runtime
                 log.warning("perp journal update failed: %s", type(error).__name__)
-            try:
-                # Monero (Barti 11.11.2026): the same 15m/1h rule on the XMR perp with the XMR perp trades, own files.
-                # Its own step: a failure here is logged and never reaches a BTC journal.
-                from src.dashboard.chart_live import PERP_CACHE
-                from src.dashboard.perp_journal import XMR, update as update_perp_journal
-
-                with self.dashboard_state.lock:
-                    xmr_store = (self.dashboard_state.perp_flows or {}).get(XMR)
-                await asyncio.to_thread(update_perp_journal, PERP_CACHE, xmr_store or None, None,
-                                        {"15m": self.dashboard_state.plan_journal_xmr_15m_path,
-                                         "1h": self.dashboard_state.plan_journal_xmr_1h_path}, XMR)
-            except asyncio.CancelledError:
-                raise
-            except Exception as error:  # noqa: BLE001 - a journal must not stop the runtime
-                log.warning("xmr journal update failed: %s", type(error).__name__)
             try:
                 # Orderflow-Schatten (Paket 2, 08.11.2026): gate and orderflow exit for the 15m/1h plans, reads only.
                 from src.dashboard.orderflow_shadow import DEFAULT_PATH as of_shadow_path, update as update_of_shadow

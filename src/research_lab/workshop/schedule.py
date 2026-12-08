@@ -36,6 +36,11 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 from zoneinfo import ZoneInfo
 
+# S7b-Vorwärtsjournal beendet (Uzis Karte "aufräumen ja", 08.12.2026): beide Kandidatinnen sind am Holdout gescheitert
+# (docs/research_lab/studien/S7B_EINE_POSITION_PRAEREGISTRIERUNG.md, Abschnitt 16). Das Journal bleibt liegen, wird aber
+# nicht mehr fortgeschrieben; der Status zeigt den Grund. None schaltet es wieder ein.
+S7B_FORWARD_ENDED: str | None = "beendet 08.12.2026: S7b-D20-T3/T4 failed_holdout"
+
 from src.research_lab.workshop import charter
 from src.research_lab.workshop.check import DATA_CATALOGUE, check_ideas, load_logbook, record
 from src.research_lab.workshop.ideas import IdeaError, IdeaQueue
@@ -447,8 +452,11 @@ class Workshop:
         if self.forward is not None and not only and not dry_run:
             started = datetime.now(timezone.utc)
             try:
-                status = self.forward(self.root)
-                result = {"ok": True, "new_events": status.get("new_events", 0)}
+                if S7B_FORWARD_ENDED:
+                    result = {"ok": True, "new_events": 0, "beendet": S7B_FORWARD_ENDED}
+                else:
+                    status = self.forward(self.root)
+                    result = {"ok": True, "new_events": status.get("new_events", 0)}
             except Exception as exc:  # network or data problem: shown in the status, retried next wake-up
                 result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:500]}
             result["seconds"] = round((datetime.now(timezone.utc) - started).total_seconds(), 2)
