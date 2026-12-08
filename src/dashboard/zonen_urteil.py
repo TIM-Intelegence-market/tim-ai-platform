@@ -31,6 +31,9 @@ Regel ``zonen-urteil/1`` (vorab festgelegt, nicht nachstellen):
   oder 0,3 % jenseits der Zone) oder dünnem Volumen (große Orders der drückenden Seite unter 300 BTC) wird kein Trade,
   sondern ``BEOBACHTUNG``: gleiche Preise, gleich weiterverfolgt (Schatten), am Ende ``BEOBACHTET`` mit R, getrennt
   gezählt, nie in der Bilanz der Trades. So zeigt sich später, ob der Filter Verluste spart oder Gewinner kostet.
+  Die Schwellen sind NICHT vorab festgelegt: Startwerte, an einem echten Fall gewählt (LONG 08.12. 00:32, −1,1 R; Prüfung
+  P41). Je Richtung läuft höchstens eine Beobachtung (wie bei Trades), damit dieselbe Bewegung im Schatten nicht
+  mehrfach zählt; jeder Grund steht als Kennung in ``schwaechen`` (``SPAETER_EINSTIEG``, ``DUENNES_VOLUMEN``).
 - Signal-Akte (``signal_akte.py``): jeder Trade bekommt die gemessene Begründung und einen Verlauf (These wackelt / ungültig,
   Ziel, Ende). Die Akte beschreibt nur, sie ändert keinen Trade.
 """
@@ -257,8 +260,11 @@ def ende_bestaetigt(besuch: Mapping[str, Any], kurs: float) -> bool:
     return True
 
 
+SCHWAECHE_KENNUNG = {"später Einstieg": "SPAETER_EINSTIEG", "dünnes Volumen": "DUENNES_VOLUMEN"}
+
+
 def schwaechen(besuch: Mapping[str, Any], trade: Mapping[str, Any]) -> list[str]:
-    """Gründe, ein Urteil nur zu beobachten (1.3): später Einstieg, dünnes Volumen."""
+    """Gründe, ein Urteil nur zu beobachten (1.3): später Einstieg, dünnes Volumen (Text; Kennung über SCHWAECHE_KENNUNG)."""
     out = []
     long = trade["richtung"] == "LONG"
     try:
@@ -347,7 +353,13 @@ def schritt(stand: dict[str, Any], geschlossen: Sequence[Mapping[str, Any]], pre
         elif any(t["status"] == "OFFEN" and t["richtung"] == neu["richtung"] for t in stand["trades"]):
             neu.update(status="UEBERSPRUNGEN", grund="schon ein offener Trade in dieser Richtung")
         elif schwach := schwaechen(besuch, neu):
-            neu.update(status="BEOBACHTUNG", grund="nur Beobachtung: " + ", ".join(schwach))
+            codes = [SCHWAECHE_KENNUNG[k] for k in SCHWAECHE_KENNUNG if any(x.startswith(k) for x in schwach)]
+            neu["schwaechen"] = codes
+            if any(t["status"] == "BEOBACHTUNG" and t["richtung"] == neu["richtung"] for t in stand["trades"]):
+                # wie bei Trades: je Richtung nur eine laufende Beobachtung, sonst zählt dieselbe Bewegung mehrfach
+                neu.update(status="UEBERSPRUNGEN", grund="schon eine laufende Beobachtung in dieser Richtung")
+            else:
+                neu.update(status="BEOBACHTUNG", grund="nur Beobachtung: " + ", ".join(schwach))
         _akte(neu, mit_dochten(besuch, liste), kerzen, trades, stand, (at - kurs[0]).total_seconds())
         stand["trades"].append(neu)
     stand["verarbeitet"] = fertig[-MAX_VERARBEITET:]
@@ -405,7 +417,10 @@ def bilanz(stand: Mapping[str, Any] | None) -> dict[str, Any]:
     trades = [t for t in (stand or {}).get("trades") or [] if t.get("status") == "GESCHLOSSEN"]
     netto = [float(t["netto_r"]) for t in trades]
     beob = [t for t in (stand or {}).get("trades") or [] if t.get("status") == "BEOBACHTET"]
+    je_grund = {k: round(sum(float(t.get("netto_r") or 0) for t in beob if k in (t.get("schwaechen") or [])), 2)
+                for k in SCHWAECHE_KENNUNG.values()}
     return {"beobachtet": len(beob), "beobachtet_summe_r": round(sum(float(t.get("netto_r") or 0) for t in beob), 2),
+            "beobachtet_je_grund_r": je_grund,
             "geschlossen": len(trades), "offen": sum(1 for t in (stand or {}).get("trades") or [] if t.get("status") == "OFFEN"),
             "summe_r": round(sum(netto), 2), "mittel_r": round(sum(netto) / len(netto), 3) if netto else None,
             "gewinner": sum(1 for x in netto if x > 0), "urteile": dict((stand or {}).get("urteile") or {}),

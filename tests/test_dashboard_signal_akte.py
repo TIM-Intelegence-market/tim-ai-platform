@@ -157,10 +157,16 @@ def test_auswertung_zaehlt_nur():
     a["verlauf"].append({"zeit": "2026-12-07T23:56:00Z", "ereignis": "UNGUELTIG", "kurs": 47290, "schatten_r": -0.98})
     a["zustand"] = "UNGUELTIG"
     stand = {"trades": [{**TRADE, "status": "GESCHLOSSEN", "netto_r": -1.1, "akte": a},
-                        {**TRADE, "status": "UEBERSPRUNGEN", "akte": a}]}
+                        {**TRADE, "status": "UEBERSPRUNGEN", "akte": a},
+                        {**TRADE, "status": "BEOBACHTET", "netto_r": 0.5, "akte": a, "schwaechen": ["SPAETER_EINSTIEG"]}]}
     out = sa.auswertung(stand)
     assert out["alle"]["n"] == 1 and out["alle"]["auswertbar"] is False
     assert out["gruppen"]["warnung:SPAETER_EINSTIEG"]["n"] == 1
+    # Beobachtungen zählen mit, der Zustand nach dem Einstieg nicht (P41)
+    assert out["beobachtet"]["n"] == 1 and out["beobachtet"]["abstand_zu_alle_r"] == 1.6
+    assert out["gruppen"]["beobachtet:SPAETER_EINSTIEG"]["n"] == 1
+    assert not any(k.startswith("zustand:") for k in out["gruppen"])
+    assert out["mehrfachtest_schwelle"] < 0.05
     assert out["schatten"] == {"n": 1, "echt_r": -1.1, "bei_ungueltig_r": -0.98}
 
 

@@ -215,7 +215,12 @@ def test_spaeter_einstieg_oder_duennes_volumen_nur_beobachtung():
     schwach = besuch(kauf=120.0, verkauf=5.0)  # unter 300 BTC große Käufe
     s = zu.schritt(stand, [schwach], 47950.0, EINSTIEG, T0)
     t = s["trades"][-1]
-    assert t["status"] == "BEOBACHTUNG" and "dünnes Volumen" in t["grund"]
+    assert t["status"] == "BEOBACHTUNG" and "dünnes Volumen" in t["grund"] and t["schwaechen"] == ["DUENNES_VOLUMEN"]
+    # je Richtung nur eine laufende Beobachtung (P41: sonst zählt dieselbe Bewegung im Schatten mehrfach)
+    zweiter = {**schwach, "opened_at": "2026-12-07T15:01:00Z", "closed_at": "2026-12-07T15:00:30Z"}
+    s = zu.schritt(s, [zweiter], 47950.0, EINSTIEG, T0)
+    assert s["trades"][-1]["status"] == "UEBERSPRUNGEN" and "Beobachtung" in s["trades"][-1]["grund"]
+    s["trades"].pop()
     spaet = {**besuch(), "low": 48100.0, "high": 48200.0, "hoch": 48300.0}  # Einstieg 150 Punkte unter der Zone
     assert zu.schwaechen(spaet, zu.eroeffnen({**spaet, "exit_price": 47950.0}))[0].startswith("später Einstieg")
     # die Beobachtung läuft weiter wie ein Trade und endet als BEOBACHTET, getrennt von der Bilanz
@@ -224,6 +229,7 @@ def test_spaeter_einstieg_oder_duennes_volumen_nur_beobachtung():
     assert t["status"] == "BEOBACHTET" and t["grund"] == "STOP"
     b = zu.bilanz(s)
     assert b["geschlossen"] == 0 and b["beobachtet"] == 1 and b["beobachtet_summe_r"] == round(t["netto_r"], 2)
+    assert b["beobachtet_je_grund_r"]["DUENNES_VOLUMEN"] == round(t["netto_r"], 2)
     assert any("Nur beobachtet" in zeile for zeile in zu.render(b))
     # ein starker Fall bleibt ein Trade
     assert zu.schritt({**zu._leer(), "seit": "2026-12-07T00:00:00Z"}, [besuch()], 47950.0, EINSTIEG, T0)["trades"][-1]["status"] == "OFFEN"

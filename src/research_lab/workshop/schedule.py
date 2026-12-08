@@ -191,7 +191,7 @@ def _of_live_pull(root: Path) -> Mapping[str, Any]:
 
 
 def _zonen_orderbuch(root: Path) -> Mapping[str, Any]:
-    """Orderbuch-Belege für neue Zonen-Urteil-Trades (Issue #482, ``zonen-liquiditaet/1``): nur wo das Orderbuch-Archiv
+    """Orderbuch-Belege für neue Zonen-Urteil-Trades (Issue #482, ``zonen-liquiditaet/2``): nur wo das Orderbuch-Archiv
     (``TIM_ORDERBOOK_ROOT`` oder ~/Documents/TIM/orderbook/binance) und das Tagebuch liegen; sonst nichts."""
     from src.research_lab.orderbook import zonen_liquiditaet
 

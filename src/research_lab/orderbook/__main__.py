@@ -30,7 +30,7 @@ def main(argv: list[str] | None = None) -> int:
     ck.add_argument("--root", type=Path, required=True)
     ck.add_argument("--symbol", default="BTCUSDT")
     ck.add_argument("--day", help="YYYY-MM-DD, default all days")
-    zn = sub.add_parser("zonen", help="Orderbuch-Belege für Zonen-Urteile nachtragen (zonen-liquiditaet/1)")
+    zn = sub.add_parser("zonen", help="Orderbuch-Belege für Zonen-Urteile nachtragen (zonen-liquiditaet/2)")
     zn.add_argument("--root", type=Path, required=True)
     zn.add_argument("--journal", type=Path, required=True, help="Ordner mit tim_zonen_urteil.json")
     zn.add_argument("--symbol", default="BTCUSDT")

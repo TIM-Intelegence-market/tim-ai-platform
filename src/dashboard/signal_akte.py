@@ -36,6 +36,7 @@ Verlauf nach dem Einstieg (Minute für Minute, geschlossene 1-Minuten-Kerzen):
 """
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from itertools import pairwise
@@ -274,7 +275,7 @@ def anlegen(besuch: Mapping[str, Any], trade: Mapping[str, Any], kerzen: Sequenc
     return {"ruleset": RULESET, "these": f"{druck_seite} gescheitert", "richtung": trade.get("richtung"),
             "zone": {"low": low, "high": high, "labels": list(besuch.get("labels") or [])},
             "aggressiv": aggressiv, "reaktion": reaktion, "footprint": fp,
-            "orderbuch": {"status": "NICHT_GEMESSEN", "grund": "wird nachträglich aus dem Orderbuch-Archiv gemessen (zonen-liquiditaet/1)"},
+            "orderbuch": {"status": "NICHT_GEMESSEN", "grund": "wird nachträglich aus dem Orderbuch-Archiv gemessen (zonen-liquiditaet/2)"},
             "fenster_zone": [[int(k), round(v[0], 3), round(v[1], 3)] for k, v in sorted(je_fenster.items())],
             "zeit": zeit, "einstieg": einstieg_info, "daten": daten, "historie": historie, "warnungen": warnungen,
             "zustand": "AKTIV", "in_zone": False, "geprueft_bis": _iso(eingestiegen),
@@ -396,30 +397,51 @@ def text_de(akte: Mapping[str, Any]) -> list[str]:
 
 
 def auswertung(stand: Mapping[str, Any] | None) -> dict[str, Any]:
-    """FOCUS-05-Vorlage: geschlossene Trades mit Akte nach Merkmal gruppiert, nur zählen, kein Urteil unter 30 je Gruppe.
+    """FOCUS-05-Vorlage: abgeschlossene Trades und Beobachtungen mit Akte nach Merkmal gruppiert, nur zählen.
 
+    Nur Merkmale, die zum Einstieg feststehen (Warnungen, Footprint, bei Beobachtungen der Grund); der Zustand nach dem
+    Einstieg ist Teil des Ergebnisses und wird nicht als Merkmal gezählt (Prüfung P41). Kein Test: Mittelwert,
+    Streuung, Abstand zu "alle"; ``auswertbar`` heißt nur "mindestens 30". Für einen späteren Test gilt eine
+    Mehrfachtest-Schwelle 0,05 / Anzahl Gruppen, Besuche derselben Zone am selben Tag zählen als eine Gruppe
+    (``unabhaengig``), und Schwellen, die an diesen Daten gewählt wurden, brauchen neue Fälle zum Prüfen.
     ``schatten`` vergleicht das echte Ergebnis mit dem Ausstieg bei "These ungültig" (beschreibend, nachträglich)."""
-    fertig = [t for t in (stand or {}).get("trades") or []
-              if t.get("status") == "GESCHLOSSEN" and isinstance(t.get("akte"), Mapping) and isinstance(t.get("netto_r"), (int, float))]
+    def fertig_mit(status: str) -> list[Mapping[str, Any]]:
+        return [t for t in (stand or {}).get("trades") or []
+                if t.get("status") == status and isinstance(t.get("akte"), Mapping) and isinstance(t.get("netto_r"), (int, float))]
 
-    def gruppe(trades: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    fertig, beob = fertig_mit("GESCHLOSSEN"), fertig_mit("BEOBACHTET")
+
+    def gruppe(trades: Sequence[Mapping[str, Any]], basis: float | None = None) -> dict[str, Any]:
         netto = [float(t["netto_r"]) for t in trades]
-        return {"n": len(netto), "im_plus": sum(1 for x in netto if x > 0),
-                "mittel_r": round(sum(netto) / len(netto), 2) if netto else None, "auswertbar": len(netto) >= URTEIL_AB}
+        mittel = sum(netto) / len(netto) if netto else None
+        streu = (sum((x - mittel) ** 2 for x in netto) / (len(netto) - 1)) ** 0.5 if len(netto) > 1 else None
+        unabh = len({(str(t.get("eroeffnet", ""))[:10], json.dumps(t.get("zone"), sort_keys=True)) for t in trades})
+        out = {"n": len(netto), "unabhaengig": unabh, "im_plus": sum(1 for x in netto if x > 0),
+               "mittel_r": round(mittel, 2) if mittel is not None else None,
+               "streuung_r": round(streu, 2) if streu is not None else None, "auswertbar": unabh >= URTEIL_AB}
+        if basis is not None and mittel is not None:
+            out["abstand_zu_alle_r"] = round(mittel - basis, 2)
+        return out
 
+    alle = gruppe(fertig)
     merkmale: dict[str, list[Mapping[str, Any]]] = {}
     for t in fertig:
         akte = t["akte"]
         for w in akte.get("warnungen") or ["OHNE_WARNUNG"]:
             merkmale.setdefault(f"warnung:{w}", []).append(t)
         merkmale.setdefault(f"footprint:{(akte.get('footprint') or {}).get('urteil', 'keine_daten')}", []).append(t)
-        merkmale.setdefault(f"zustand:{akte.get('zustand')}", []).append(t)
+    for t in beob:
+        for k in t.get("schwaechen") or ["OHNE_GRUND"]:
+            merkmale.setdefault(f"beobachtet:{k}", []).append(t)
     schatten = [(float(t["netto_r"]), next(e["schatten_r"] for e in t["akte"]["verlauf"] if e["ereignis"] == "UNGUELTIG"))
                 for t in fertig if any(e.get("ereignis") == "UNGUELTIG" for e in t["akte"].get("verlauf") or [])]
-    return {"ruleset": RULESET, "alle": gruppe(fertig), "gruppen": {k: gruppe(v) for k, v in sorted(merkmale.items())},
+    gruppen = {k: gruppe(v, alle["mittel_r"]) for k, v in sorted(merkmale.items())}
+    return {"ruleset": RULESET, "alle": alle, "beobachtet": gruppe(beob, alle["mittel_r"]), "gruppen": gruppen,
+            "mehrfachtest_schwelle": round(0.05 / max(1, len(gruppen)), 4),
             "schatten": {"n": len(schatten), "echt_r": round(sum(a for a, _ in schatten), 2),
                          "bei_ungueltig_r": round(sum(b for _, b in schatten), 2)},
-            "hinweis": f"Nur gezählt; ein Urteil über ein Merkmal erst ab {URTEIL_AB} Trades je Gruppe und mit Kosten im Schatten."}
+            "hinweis": f"Nur gezählt; ein Urteil über ein Merkmal erst ab {URTEIL_AB} unabhängigen Fällen je Gruppe, "
+                       "mit Mehrfachtest-Schwelle und an neuen Fällen geprüft."}
 
 
 def mit_orderbuch(akte: dict[str, Any], messung: Mapping[str, Any] | None) -> dict[str, Any]:

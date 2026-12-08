@@ -1,4 +1,4 @@
-"""zonen-liquiditaet/1: Bid/Ask-Liquidität in der Zone ausgeführt, entfernt, nachgelegt (synthetisches Orderbuch)."""
+"""zonen-liquiditaet/2: Bid/Ask-Liquidität in der Zone ausgeführt, entfernt, nachgelegt (synthetisches Orderbuch)."""
 import gzip
 import json
 from datetime import datetime, timezone
@@ -21,6 +21,11 @@ def depth(t, u, bids=(), asks=()):
                                                    "b": [list(b) for b in bids], "a": [list(a) for a in asks]}}
 
 
+def aus(menge):
+    """Ausgeführtes für alle ganzen Fenster des Besuchs (sonst bleibt es offen)."""
+    return {F + k * 300: (menge if k == 0 else 0.0) for k in range(6)}
+
+
 def pfad(nachlegen):
     rows = [snap(T0 - 60_000), {"kind": "depth", "recv_ms": T0 - 50_000,
                                 "msg": {"E": T0 - 50_000, "U": 100, "u": 101, "pu": 99, "b": [], "a": []}}]
@@ -41,7 +46,7 @@ def pfad(nachlegen):
 
 def test_nachgelegt_wenn_die_bids_wieder_aufgefuellt_werden():
     rows, ende = pfad(nachlegen=True)
-    out = zl.messen(rows, 47300, 47575, "bids", T0, ende, {F: 6.0})
+    out = zl.messen(rows, 47300, 47575, "bids", T0, ende, aus(6.0))
     assert out["status"] == "GEMESSEN" and out["wort"] == "nachgelegt"
     assert out["start_btc"] == 20.0 and out["ende_btc"] == 22.0
     assert out["abnahme_btc"] == 6.0 and out["ausgefuehrt_btc"] == 6.0 and out["entfernt_btc"] == 0.0
@@ -50,13 +55,13 @@ def test_nachgelegt_wenn_die_bids_wieder_aufgefuellt_werden():
 
 def test_weggezogen_wenn_mehr_entfernt_als_ausgefuehrt_wird():
     rows, ende = pfad(nachlegen=False)
-    out = zl.messen(rows, 47300, 47575, "bids", T0, ende, {F: 6.0})
+    out = zl.messen(rows, 47300, 47575, "bids", T0, ende, aus(6.0))
     assert out["wort"] == "weggezogen" and out["entfernt_btc"] == 9.0 and out["ende_btc"] == 5.0
 
 
 def test_aufgezehrt_und_offen_ohne_footprint():
     rows, ende = pfad(nachlegen=False)
-    out = zl.messen(rows, 47300, 47575, "bids", T0, ende, {F: 15.0})
+    out = zl.messen(rows, 47300, 47575, "bids", T0, ende, aus(15.0))
     assert out["wort"] == "aufgezehrt" and out["entfernt_btc"] == 0.0
     assert zl.messen(rows, 47300, 47575, "bids", T0, ende, None)["wort"] == "offen"
 
@@ -82,13 +87,18 @@ def test_nachtragen_schreibt_eigene_datei_und_akte_uebernimmt(tmp_path):
     trade = {"id": "abc", "richtung": "LONG", "eroeffnet": iso(ende), "einstieg": 47575.0, "status": "OFFEN", "akte": akte}
     journal = tmp_path / "journal"
     journal.mkdir()
+    # Perp-Handelsspeicher (derselbe Markt wie das Buch): 6 BTC Taker-Verkäufe im Band im Fenster F+300
+    perp = tmp_path / "perp_flow"
+    perp.mkdir()
+    zeilen_perp = [[F + k * 300, 48000.0, 1.0, 1.0] for k in range(6)] + [[F + 300, 47450.0, 6.0, 1.0]]
+    (perp / "perp-2026-12-07.json.gz").write_bytes(gzip.compress(json.dumps({"day": "2026-12-07", "rows": zeilen_perp}).encode()))
     (journal / "tim_zonen_urteil.json").write_text(json.dumps({**zonen_urteil._leer(), "trades": [trade]}))
     spaeter = datetime.fromtimestamp(ende / 1000, timezone.utc) + zl.WARTEN
     assert zl.nachtragen(journal, tmp_path / "ob", now=spaeter - zl.WARTEN)["neu"] == 0  # zu früh: Archiv evtl. unvollständig
     out = zl.nachtragen(journal, tmp_path / "ob", now=spaeter)
     assert out["neu"] == 1 and zl.nachtragen(journal, tmp_path / "ob", now=spaeter)["neu"] == 0  # jeder Trade nur einmal
     messung = json.loads((journal / zl.SIDECAR).read_text())["abc"]
-    assert messung["status"] == "GEMESSEN" and messung["wort"] == "nachgelegt" and messung["versatz"] == 0.0
+    assert messung["status"] == "GEMESSEN" and messung["wort"] == "nachgelegt" and messung["ausgefuehrt_btc"] == 6.0
     stand = zonen_urteil.laden(journal / "tim_zonen_urteil.json")
     assert zonen_urteil._orderbuch_uebernehmen(stand, journal) == 1
     a = stand["trades"][0]["akte"]
@@ -115,3 +125,25 @@ def test_abgeschnittenes_segment_bricht_nicht_ab(tmp_path):
     (ordner / f"2026-12-07.{T0}.jsonl.gz").write_bytes(daten[:-8])  # ohne gzip-Ende wie beim laufenden Segment
     gelesen = list(zl.zeilen(tmp_path, "BTCUSDT", T0, ende))
     assert len(gelesen) > 10
+
+
+def test_ohne_perp_speicher_kein_wort_und_ohne_ganzes_fenster_zu_kurz():
+    rows, ende = pfad(nachlegen=False)
+    # ein Fenster fehlt im Ausgeführten: kein Wort (P41: Spot-Footprint ist ein anderer Markt, nicht als Ersatz)
+    out = zl.messen(rows, 47300, 47575, "bids", T0, ende, {F: 6.0})
+    assert out["wort"] == "offen" and out["entfernt_btc"] is None
+    kurz = zl.messen(rows, 47300, 47575, "bids", T0 + 60_000, T0 + 8 * 60_000, {F: 6.0, F + 300: 0.0})
+    assert kurz["status"] == "ZU_KURZ" and "wort" not in kurz
+
+
+def test_fenster_mit_buchluecke_zaehlt_nicht():
+    rows, ende = pfad(nachlegen=True)
+    voll = {F + k * 300: 0.0 for k in range(6)}
+    voll[F + 300] = 6.0
+    # nach Minute 10 reißt die Kette, ein neuer Snapshot setzt ab Minute 11 wieder auf
+    rows[13:13] = [{"kind": "gap", "from_ms": T0 + 600_000, "to_ms": T0 + 600_000, "reason": "stall"},
+                   {"kind": "snapshot", "recv_ms": T0 + 630_000, "msg": {"lastUpdateId": 113,
+                    "bids": [["47450.0", "12"], ["47400.0", "10"], ["47000.0", "50"]], "asks": [["47700.0", "5"]]}}]
+    out = zl.messen(rows, 47300, 47575, "bids", T0, ende, voll)
+    assert out["status"] == "GEMESSEN" and out["fenster_mit_luecke"] == 1 and out["fenster"] == 4
+    assert out["wort"] == "nachgelegt"
