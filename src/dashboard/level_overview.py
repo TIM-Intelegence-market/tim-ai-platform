@@ -486,7 +486,7 @@ def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], lage: 
         from src.dashboard import zonen_urteil
         # all visits go in; the verdict file remembers which it has seen, so a failed step is caught up later
         zonen_urteil.update(Path(path).parent / zonen_urteil.DEFAULT_PATH.name, state["visits"], view,
-                            list(series.get("1m") or []))
+                            list(series.get("1m") or []), trades)
     except Exception:  # noqa: BLE001 - a paper shadow must not stop the level watch
         logging.getLogger(__name__).warning("zone verdict update failed", exc_info=True)
     return state
