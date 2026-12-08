@@ -73,6 +73,8 @@ LAYERS: dict[str, list[Mark]] = {
         (("line", "#ff9800", "solid"), "Fibonacci auf dem letzten großen Swing: 1 = Start, 0 = Ende", "Fibonacci on the last big swing: 1 = start, 0 = end"),
         (("box", "rgba(76,175,80,0.25)", "#4caf50"), "Zonen 0,236 bis 1 farbig wie in TradingView, dazu 0,886 / 0,941 / 1,618", "Zones 0.236 to 1 coloured as in TradingView, plus 0.886 / 0.941 / 1.618"),
     ],
+    "tpo_month": [(_line("tpo_month"), "Monatsprofil nach Zeit (4h-Blöcke, 50-$-Zeilen bei BTC): TPOC, TVAH, TVAL des laufenden und des Vormonats (grau gestrichelt)",
+                   "Month profile by time (4h blocks, 50 $ rows for BTC): TPOC, TVAH, TVAL of the running and the prior month (grey, dashed)")],
     "tpo": [
         (("box", "rgba(94,200,216,0.38)", "none"), "TPO-Tagesprofil aus 30-min-Perioden (Buchstaben A, B, C …), Value Area heller", "TPO day profile from 30-min periods (letters A, B, C …), value area lighter"),
         (("box", "rgba(245,197,66,0.70)", "none"), "POC gelb", "POC yellow"),
@@ -102,6 +104,22 @@ LAYERS: dict[str, list[Mark]] = {
     "bubbles_exo": [
         (("dot", "rgba(38,200,140,0.55)", BUY, False), "Käufer-Bubble grün, Stärke als Farbverlauf: je größer gegenüber dem Schnitt, desto kräftiger", "Buy bubble green, strength as a gradient: the larger against the average, the stronger"),
         (("dot", "rgba(239,83,80,0.55)", SELL, False), "Verkäufer-Bubble rot; nur Medium (ab 3× Schnitt) und Large (ab 4,5×), Small aus", "Sell bubble red; only medium (3× average and up) and large (4.5×), small is off"),
+    ],
+    "tape": [
+        (("box", "rgba(38,200,140,0.22)", BUY), "Großorder-Zone grün = große Käufe: mindestens 3 große Market Orders trafen denselben Preis, Käufer überwiegen (ab 60 %). Oft eine Stelle, die der Preis wieder besucht",
+         "Big order zone green = big buys: at least 3 large market orders hit one price, buyers ahead (60 % and up). Often a place the price comes back to"),
+        (("box", "rgba(239,83,80,0.22)", SELL), "rot = große Verkäufe; gelb-braun = gemischt (beide Seiten kämpfen dort). Balken vom ersten bis zum letzten Treffer",
+         "Red = big sells; amber = mixed (both sides fight there). Bar from the first to the last hit"),
+        (("text", "#e8edf5", "5× große Käufe · 42 BTC"), "Schrift = Anzahl großer Orders, Seite und gehandelte Menge. Höchstens 10 Zonen, die stärksten. Nur Anzeige, kein Signal",
+         "Label = count of large orders, side and traded size. At most 10 zones, the strongest. Display only, no signal"),
+    ],
+    "depth": [
+        (("box", "rgba(239,83,80,0.55)", "none"), "rote Balken über dem Preis: wartende Verkaufsaufträge (Limit-Orders) je Preisstufe, Binance live; grüne darunter: wartende Kaufaufträge",
+         "Red bars above the price: resting sell orders (limit orders) per price step, Binance live; green below: resting buy orders"),
+        (("text", "#e8edf5", "Verkauf 120 BTC · 14 Min"), "Knopf \"Orderbuch: nur wichtige\" (Standard): nur Aufträge ab dem 5-Fachen der üblichen Stufe; Schrift rot = Verkaufsauftrag, grün = Kaufauftrag, dazu Menge und wie lange er schon steht. \"neu\" und blass = jünger als 1 Minute (kann schnell verschwinden)",
+         "Button \"Order book: important only\" (default): only orders of 5 times the usual step and more; red text = sell order, green = buy order, with size and how long it has stood. \"new\" and pale = younger than 1 minute (can vanish fast)"),
+        (("text", "#e8edf5", "4h"), "Ab 15 Min. das tiefe Spot-Buch (5000 Stufen je Seite, bei BTC etwa ±4 %): herauszoomen zeigt mehr; 1 bis 5 Min. das schnelle Buch nahe am Preis. Aufträge können jederzeit zurückgezogen werden; kein Signal",
+         "From 15 min the deep spot book (5000 levels per side, on BTC about ±4 %): zoom out to see more; 1 to 5 min the fast book near the price. Orders can be pulled at any time; no signal"),
     ],
     "vp_range": [
         (("box", "rgba(76,141,255,0.42)", "none"), "Volume Profile der letzten 240 Kerzen rechts neben der letzten Kerze (130 Zeilen, Breite 40, Abstand 13), Value Area 70 % kräftiger", "Volume profile of the last 240 candles right of the last candle (130 rows, width 40, offset 13), value area 70 % stronger"),
@@ -219,6 +237,8 @@ TILES: list[tuple[str, str, str, str]] = [
     ("own_liq_{venue}", "Liquidationen Binance / Bybit", "Betrieb", "Rohdaten der echten Liquidationen je Börse (Quelle der Dreiecke im Chart)."),
     ("own_gamma", "Gamma-Walls", "Betrieb", "Gespeicherte Schnappschüsse von Call/Put Wall und Gamma Flip (alle 5 min)."),
     ("own_backup", "Kopie eigene Daten", "Betrieb", "Tägliche Kopie der eigenen Daten: wann zuletzt, wie groß, ob vollständig."),
+    ("own_recorder_copy", "Kopie Recorder-Tage", "Betrieb",
+     "Abgeschlossene Tagesdateien der Recorder (Orderbuch, Bitunix, Options-Flow), einmal kopiert: neu, vorhanden, fehlende Quelle."),
     ("own_gaps", "Datenlücken (Nachholer)", "Betrieb", "Offene Lücken in den eigenen Daten und ob der Nachholer sie füllt."),
     ("hermes", "TIM-KI (Hermes)", "Cockpit", "Läuft der lokale KI-Agent Hermes (liest TIM nur, kann nicht handeln)."),
     ("hermes_mcp", "TIM-Anbindung", "TIM-KI", "Ob Hermes TIMs Daten lesen kann."),
