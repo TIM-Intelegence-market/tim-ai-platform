@@ -634,7 +634,7 @@ class DashboardRefresh:
         return status
 
     # ---------- Control Center ----------
-    def timctl(self, command: str, timeout: float = 240) -> subprocess.CompletedProcess:
+    def timctl(self, command: str, timeout: float = 360) -> subprocess.CompletedProcess:
         return self.run([str(self.python), str(self.root / "scripts/timctl"), command], timeout=timeout,
                         env=dict(os.environ))
 

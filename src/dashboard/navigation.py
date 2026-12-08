@@ -50,6 +50,7 @@ AREAS: list[Area] = [
         ("Analysen", "/analytics"),
         ("Erkenntnisse", "/insights"),
         ("Recherche-Werkzeug", "/research"),
+        ("Signalgruppe", "/community"),
     ]},
     {"key": "system", "label": "System", "href": "/system", "pages": [
         ("Ampel", "/system"),
@@ -97,6 +98,7 @@ PAGE_PATHS = {
     "Chart": "/chart", "Orderbuch": "/orderbuch", "V2 Readiness": "/v2-readiness", "Security": "/security",
     "Audit & Evidence": "/audit-evidence", "Graphify & MCP": "/mcp", "Graphify-Graph": "/graphify",
     "Research": "/research", "Pilotansicht": "/pilot", "Archiv": "/archiv", "Legende": "/legende",
+    "Community": "/community",
 }
 
 _ARCHIVE_PATHS = {href for _, href, _ in ARCHIVE}

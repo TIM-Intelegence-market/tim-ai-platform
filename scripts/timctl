@@ -79,6 +79,10 @@ SYSTEMD_UNIT = "tim-runtime.service"
 # launchd waits ExitTimeOut (45 s in ops/launchd/com.tim.runtime.plist) before it kills the runtime and
 # only then does bootout return, so the wait here has to be longer than that.
 LAUNCHD_BOOTOUT_TIMEOUT = 60
+# Status and bootstrap of the durable ingestion read the database while the runtime may be busy
+# (start-up backfill, heavy SELECTs). 10 s (limit 20 s with the process start) was too short on
+# 05.12.2026: every deploy rolled back although health and pages answered. Limit is this + 10 s.
+INGESTION_STATUS_TIMEOUT = 30
 
 # Same file and env override as src/dashboard/security.py (read here directly so timctl does not
 # import the dashboard package). Present with a *.ts.net host = owner switched on phone access.
@@ -517,7 +521,7 @@ class RuntimeControl:
         if command not in {"status", "bootstrap", "checkpoint"} or not self.ingestion_control.is_file():
             raise RuntimeControlError("durable ingestion control is unavailable")
         result = run(
-            [self.runtime_python, str(self.ingestion_control), command, "--timeout", str(timeout)],
+            [self.runtime_python, str(self.ingestion_control), command, "--timeout", str(timeout), "--lean"],
             timeout=timeout + 10,
             env=self.runtime_env,
         )
@@ -568,7 +572,7 @@ class RuntimeControl:
         observe = self.static_observe_gate()
         secret = self.secret_gate()
         database = self.database_boundary_gate()
-        ingestion = self.ingestion_gate("status", timeout=10)
+        ingestion = self.ingestion_gate("status", timeout=INGESTION_STATUS_TIMEOUT)
         service = self.service_status()
         if not service["loaded"] or service["state"] != "RUNNING":
             raise RuntimeControlError(f"TIM {self.service_manager} service is not running")
@@ -615,7 +619,7 @@ class RuntimeControl:
         requested_at = utc_now()
         observe = self.static_observe_gate()
         secret = self.secret_gate()
-        durable_before = self.ingestion_gate("status", timeout=10)
+        durable_before = self.ingestion_gate("status", timeout=INGESTION_STATUS_TIMEOUT)
         service = self.service_status()
         prior_pid = service["pid"]
         pre_health: dict[str, Any] | None = None
@@ -667,7 +671,7 @@ class RuntimeControl:
             "observe": self.static_observe_gate(),
             "secret_provider": self.secret_gate(),
             "database_boundary": self.database_boundary_gate(),
-            "durable_ingestion": self.ingestion_gate("bootstrap", timeout=10),
+            "durable_ingestion": self.ingestion_gate("bootstrap", timeout=INGESTION_STATUS_TIMEOUT),
         }
         self._start_service(self.service_status())
 

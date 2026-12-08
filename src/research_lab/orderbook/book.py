@@ -10,18 +10,59 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from src.research_lab.bitunix.recorder import read_segment
 
 
+QTY_EXPONENTS = (-30, 30)  # accepted magnitude of a positive quantity (1e-30 .. <1e31)
+QTY_DIGITS = 40            # accepted significant digits; feed quantities have about 10 (<= 8 decimals)
+
+
+def _qty(q: object) -> Decimal | None:
+    """A feed quantity as an exact Decimal, or None when it is not a valid quantity.
+
+    Strings are taken as written; a JSON number goes through its shortest text form (``Decimal(0.1)`` would carry
+    the binary error). Valid: 0 (removes a level) or a finite positive number within ``QTY_EXPONENTS`` and
+    ``QTY_DIGITS``. These bounds keep every bucket sum far inside the exact context of :mod:`.walls` and every float
+    view away from underflow and overflow. Invalid (NaN, Infinity, empty, None, negative, garbage, out of bounds) is
+    handled like a chain break by :class:`Book`, never as a quantity."""
+    try:
+        qty = Decimal(q if isinstance(q, str) else repr(q))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    if not qty.is_finite() or qty < 0:
+        return None
+    if qty == 0:
+        return Decimal(0)
+    low, high = QTY_EXPONENTS
+    if not low <= qty.adjusted() <= high or len(qty.as_tuple().digits) > QTY_DIGITS:
+        return None
+    return qty
+
+
+def _levels(rows: object) -> dict[str, Decimal] | None:
+    """``[[price, qty], ...]`` as ``{price: qty}``; None when any quantity is invalid (the whole message is unusable)."""
+    out: dict[str, Decimal] = {}
+    for p, q in rows or []:
+        qty = _qty(q)
+        if qty is None:
+            return None
+        out[p] = qty
+    return out
+
+
 @dataclass
 class Book:
-    bids: dict[str, float] = field(default_factory=dict)
-    asks: dict[str, float] = field(default_factory=dict)
+    # P21-2-03: quantities as Decimal, exactly as the feed's strings say (recorder format unchanged); float only
+    # for display (:meth:`top`, wall views).
+    bids: dict[str, Decimal] = field(default_factory=dict)
+    asks: dict[str, Decimal] = field(default_factory=dict)
     last_u: int | None = None
     synced: bool = False      # True once the first event after a snapshot fitted the chain
     _pending: bool = False    # snapshot loaded, waiting for the first fitting event
+    invalid: int = 0          # snapshots and events refused for an invalid quantity (kept across resets)
 
     def reset(self) -> None:
         self.bids.clear()
@@ -29,8 +70,14 @@ class Book:
         self.last_u, self.synced, self._pending = None, False, False
 
     def load_snapshot(self, snap: dict) -> None:
-        self.bids = {p: float(q) for p, q in snap.get("bids", []) if float(q) > 0}
-        self.asks = {p: float(q) for p, q in snap.get("asks", []) if float(q) > 0}
+        """A snapshot with any invalid quantity is refused: the book stays empty until the next snapshot."""
+        bids, asks = _levels(snap.get("bids")), _levels(snap.get("asks"))
+        if bids is None or asks is None:
+            self.invalid += 1
+            self.reset()
+            return
+        self.bids = {p: q for p, q in bids.items() if q > 0}
+        self.asks = {p: q for p, q in asks.items() if q > 0}
         self.last_u, self.synced, self._pending = int(snap["lastUpdateId"]), False, True
 
     def apply(self, ev: dict) -> str:
@@ -48,18 +95,23 @@ class Book:
         elif prev is None or int(prev) != self.last_u:
             self.reset()
             return "break"
-        for side, levels in ((self.bids, ev.get("b", [])), (self.asks, ev.get("a", []))):
-            for p, q in levels:
-                if float(q) == 0:
+        bids, asks = _levels(ev.get("b")), _levels(ev.get("a"))
+        if bids is None or asks is None:  # an invalid quantity is a break like a broken chain: nothing is guessed
+            self.invalid += 1
+            self.reset()
+            return "break"
+        for side, levels in ((self.bids, bids), (self.asks, asks)):
+            for p, qty in levels.items():
+                if qty == 0:
                     side.pop(p, None)
                 else:
-                    side[p] = float(q)
+                    side[p] = qty
         self.last_u = u
         return "applied"
 
     def top(self, n: int = 10) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
-        bids = sorted(((float(p), q) for p, q in self.bids.items()), reverse=True)[:n]
-        asks = sorted((float(p), q) for p, q in self.asks.items())[:n]
+        bids = sorted(((float(p), float(q)) for p, q in self.bids.items()), reverse=True)[:n]
+        asks = sorted((float(p), float(q)) for p, q in self.asks.items())[:n]
         return bids, asks
 
     @property
@@ -113,6 +165,7 @@ def check(paths: Iterable[Path]) -> dict:
             if res == "applied" and out["applied"] % 100 == 0 and book.crossed:   # sampled: O(levels) per check
                 out["crossed"] += 1
     out["levels_bid"], out["levels_ask"] = len(book.bids), len(book.asks)
+    out["invalid_quantity"] = book.invalid
     depth = out["rows"].get("depth", 0)
     out["synced_share"] = round(out["applied"] / depth, 4) if depth else 0.0
     hours = (out["last_ms"] - out["first_ms"]) / 3_600_000 if out["first_ms"] is not None and out["last_ms"] != out["first_ms"] else 0
