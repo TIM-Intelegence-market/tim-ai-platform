@@ -159,6 +159,8 @@ def test_paket_e_plan_gets_the_lage_of_its_moment_or_none(tmp_path):
     assert record["lage_at_plan_status"] == pit_lage.UNKNOWN_FUTURE_TIME and record["chart_at_plan"]["orderflow"] is None
 
 
+
+
 def test_r7_never_judges_a_wave_whose_side_is_not_proven():
     """Mission 07-FINAL: the chart verdict uses the shadow's gate, so it needs the known-side check too."""
     base = lage("auf", price=73700.0, at=NOW)

@@ -27,6 +27,12 @@ from typing import Any, Iterable, Mapping, Sequence
 
 SOURCE = "BINANCE_FUTURES_OPEN_INTEREST_HIST_ESTIMATE"
 LEVERAGE_MIX = ((10, 0.30), (25, 0.30), (50, 0.25), (100, 0.15))
+# Chart estimate since 07.12.2026 (Uzi: "unbedingt verbessern und kalibrieren"): measured against the real Binance
+# liquidations of TIM's S12 record (src/liquidation_map/calibration.py, docs/LIQUIDATIONS_HEATMAP.md), less leverage and
+# the maintenance margin hit the real events better than LEVERAGE_MIX in both halves of the record. LEVERAGE_MIX and
+# maintenance_margin=0 stay the defaults: study S12 evaluates the frozen model.
+DISPLAY_LEVERAGE_MIX = ((5, 0.20), (10, 0.35), (20, 0.25), (50, 0.15), (100, 0.05))
+DISPLAY_MAINTENANCE_MARGIN = 0.004  # Binance BTCUSDT perp, smallest bracket: liquidation 0.4 % of notional before zero
 LONG_SHARE = 0.5
 STEP_FRACTION = 0.0012  # price row about 0.12 % of the price (BTC 80k -> 100 $)
 MIN_SHARE = 0.02  # cells below 2 % of the strongest active cell are dropped
@@ -63,7 +69,8 @@ def _row(price: float, step: float) -> float:
 def build_heatmap(candles: Sequence[Candle], open_interest: Mapping[int, float], as_of: datetime,
                   symbol: str = "BTCUSDT", period_seconds: int = 1800,
                   leverage_mix: Sequence[tuple[int, float]] = LEVERAGE_MIX,
-                  min_share: float = MIN_SHARE, max_cells: int = MAX_CELLS) -> dict[str, Any]:
+                  min_share: float = MIN_SHARE, max_cells: int = MAX_CELLS,
+                  maintenance_margin: float = 0.0) -> dict[str, Any]:
     """Liquidation estimate per price row.
 
     ``candles`` are futures candles in time order (open time in epoch seconds).
@@ -72,6 +79,8 @@ def build_heatmap(candles: Sequence[Candle], open_interest: Mapping[int, float],
     opened at ``t`` and is placed at that candle's typical price.
     ``min_share`` and ``max_cells`` only thin out the result for display; study S12
     evaluates with ``min_share=0`` and no cell limit.
+    ``maintenance_margin``: share of the notional the exchange keeps; a position is liquidated that much before its
+    margin is gone, so a long at ``entry * (1 - 1/leverage + mm)``, a short at ``entry * (1 + 1/leverage - mm)``.
     """
     candles = sorted(candles, key=lambda c: c.time)
     if len(candles) < 2:
@@ -104,8 +113,8 @@ def build_heatmap(candles: Sequence[Candle], open_interest: Mapping[int, float],
         price = candle.typical
         notional = change * price
         for leverage, weight in mix:
-            for side, share, level in (("long", LONG_SHARE, price * (1 - 1 / leverage)),
-                                       ("short", 1 - LONG_SHARE, price * (1 + 1 / leverage))):
+            for side, share, level in (("long", LONG_SHARE, price * (1 - 1 / leverage + maintenance_margin)),
+                                       ("short", 1 - LONG_SHARE, price * (1 + 1 / leverage - maintenance_margin))):
                 key = (side, _row(level, step))
                 cell = active.setdefault(key, {"usd": 0.0, "start": candle.time})
                 cell["usd"] += notional * weight * share
@@ -136,7 +145,7 @@ def build_heatmap(candles: Sequence[Candle], open_interest: Mapping[int, float],
         "first_candle": candles[0].time,
         "periods_with_oi": used,
         "assumptions": {"long_share": LONG_SHARE, "leverage_mix": [[lev, round(w, 4)] for lev, w in mix],
-                        "maintenance_margin": "ignored", "swept": "level gone once a later candle trades through it"},
+                        "maintenance_margin": maintenance_margin or "ignored", "swept": "level gone once a later candle trades through it"},
         "max_usd": round(max((c["usd"] for c in cells), default=0.0), 2),
         "cells": cells,
         "analysis": analysis,

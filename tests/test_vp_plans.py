@@ -101,7 +101,7 @@ def test_update_with_vp_rule_writes_its_own_journal(tmp_path, monkeypatch) -> No
         assert entry["journal_decision"] == "NO_TRADE" and "absorption" in entry and "volume_vs_hour" in entry
 
 
-def test_vp_journal_is_listed_for_the_public_page_and_runs_in_main(tmp_path) -> None:
+def test_vp_journal_is_listed_for_the_public_page_and_no_longer_runs_in_main(tmp_path) -> None:
     from pathlib import Path
     from types import SimpleNamespace
 
@@ -113,7 +113,8 @@ def test_vp_journal_is_listed_for_the_public_page_and_runs_in_main(tmp_path) -> 
     page = journal_page({"tim": {"entries": []}, "vp/1": {"entries": []}}, "vp")
     assert "Volume profile rule 30m" in page
     main_source = (Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8")
-    assert "rule=RULE_VP, footprint=footprint, gamma=gamma" in main_source
+    # Aufgeräumt 08.12.2026 (Uzis Karte "aufräumen ja"): the VP journal keeps its history but is no longer written.
+    assert "rule=RULE_VP" not in main_source and "plan journal vp" not in main_source
 
 
 def test_gamma_walls_are_recorded_without_look_ahead() -> None:

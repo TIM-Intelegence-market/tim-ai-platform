@@ -1046,3 +1046,76 @@ def test_codex_runde3_visible_invalid_row_keeps_the_bucket_ambiguous_after_a_val
     _note(swapped, (N + 5, N + 5, 60, [[N - 120, 75000.0, 0.0, 7.0]]), now=N + 5)
     _note(swapped, (N, N, 60, [[N - 120, 75000.0, 0.0, -1.0]]), now=N + 5)
     assert _query(swapped, N + 5) == (60, None, None)
+
+
+# P21-2-02: a level traded on one side only is the strongest imbalance, not "none".
+def _level_row(bid_qty: float, ask_qty: float, unknown_qty: float = 0.0) -> dict:
+    trades = []
+    if bid_qty:
+        trades.append((0.0, 100.0, bid_qty, ls.SELL))     # seller aggressive -> bid column
+    if ask_qty:
+        trades.append((1.0, 100.0, ask_qty, ls.BUY))      # buyer aggressive -> ask column
+    if unknown_qty:
+        trades.append((2.0, 100.0, unknown_qty, ls.UNKNOWN))
+    return ls._levels(trades, [{"name": "L", "price": 100.0}], 100.0, 0.5)[0]
+
+
+@pytest.mark.parametrize(("bid", "ask", "unknown", "expected"), [
+    (0.0, 2.0, 0.0, "Käufer"),     # only buyers hit the level
+    (2.0, 0.0, 0.0, "Verkäufer"),  # only sellers hit the level
+    (1.0, 3.0, 0.0, "Käufer"),     # both sides, ratio at the threshold
+    (3.0, 1.0, 0.0, "Verkäufer"),
+    (1.0, 2.0, 0.0, None),         # both sides, below the threshold
+    (0.0, 0.0, 0.0, None),         # nothing traded
+    (0.0, 0.0, 5.0, None),         # unknown side only: no side can be named
+])
+def test_one_sided_level_is_an_imbalance(bid, ask, unknown, expected):
+    row = _level_row(bid, ask, unknown)
+    assert (row["bid"], row["ask"]) == (bid, ask)
+    assert row["imbalance"] == expected
+
+
+# P31-K3 (critique of B8): a one-sided level is an imbalance only with real known volume. A single dust trade among
+# normally traded levels, or a dust trade beside a large unknown-side volume, names no side.
+def _rows(trades: list, levels: list[float]) -> dict:
+    rows = ls._levels(trades, [{"name": str(p), "price": p} for p in levels], 100.0, 0.5)
+    return {row["price"]: row for row in rows}
+
+
+def test_dust_trade_on_one_side_is_no_imbalance():
+    trades = [(0.0, 100.0, 0.00001, ls.BUY)]                          # dust at the level
+    trades += [(1.0, p, 5.0, s) for p in (103.0, 104.0, 97.0) for s in (ls.BUY, ls.SELL)]  # normal levels, outside the 2-tick tolerance
+    row = _rows(trades, [100.0])[100.0]
+    assert (row["bid"], row["ask"]) == (0.0, 0.0)                     # rounded display; the side is the question
+    assert row["imbalance"] is None
+
+
+def test_dust_trade_beside_a_large_unknown_volume_is_no_imbalance():
+    row = _rows([(0.0, 100.0, 0.00001, ls.BUY), (1.0, 100.0, 500.0, ls.UNKNOWN)], [100.0])[100.0]
+    assert row["imbalance"] is None
+
+
+@pytest.mark.parametrize(("ask", "unknown", "expected"), [
+    (5.0, 0.0, "Käufer"),     # one-sided with normal volume stays an imbalance
+    (5.0, 4.0, "Käufer"),     # known side still the larger part
+    (5.0, 6.0, None),         # most of the volume has no side
+])
+def test_one_sided_level_needs_known_volume(ask, unknown, expected):
+    trades = [(0.0, 100.0, ask, ls.BUY)] + ([(1.0, 100.0, unknown, ls.UNKNOWN)] if unknown else [])
+    trades += [(2.0, p, 5.0, ls.BUY) for p in (103.0, 97.0)]
+    assert _rows(trades, [100.0])[100.0]["imbalance"] == expected
+
+
+# Critique K3: the dust guard must hold for two-sided trading too (ratio branch), not only for one side.
+@pytest.mark.parametrize("unknown", [0.0, 500.0])
+def test_two_sided_dust_is_no_imbalance(unknown):
+    trades = [(0.0, 100.0, 0.00003, ls.BUY), (0.1, 100.0, 0.00001, ls.SELL)]
+    trades += [(0.2, 100.0, unknown, ls.UNKNOWN)] if unknown else []
+    trades += [(1.0, p, 5.0, s) for p in (103.0, 104.0, 97.0) for s in (ls.BUY, ls.SELL)]
+    assert _rows(trades, [100.0])[100.0]["imbalance"] is None
+
+
+def test_two_sided_ratio_with_normal_volume_still_counts():
+    trades = [(0.0, 100.0, 9.0, ls.BUY), (0.1, 100.0, 3.0, ls.SELL)]
+    trades += [(1.0, p, 5.0, s) for p in (103.0, 104.0, 97.0) for s in (ls.BUY, ls.SELL)]
+    assert _rows(trades, [100.0])[100.0]["imbalance"] == "Käufer"
