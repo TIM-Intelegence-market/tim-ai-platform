@@ -329,6 +329,27 @@ def schritt(stand: dict[str, Any], geschlossen: Sequence[Mapping[str, Any]], pre
     return stand
 
 
+def _orderbuch_uebernehmen(stand: Mapping[str, Any], ordner: Path) -> int:
+    """Orderbuch-Messungen (eigene Datei der Werkstatt, ``zonen-liquiditaet/1``) in offene Akten übernehmen."""
+    datei = ordner / "tim_zonen_orderbuch.json"
+    if not datei.is_file():
+        return 0
+    try:
+        messungen = json.loads(datei.read_text(encoding="utf-8"))
+        from src.dashboard import signal_akte
+    except (ValueError, OSError, ImportError):
+        return 0
+    if not isinstance(messungen, dict):
+        return 0
+    zahl = 0
+    for trade in stand.get("trades") or []:
+        akte = trade.get("akte")
+        if isinstance(akte, dict) and (akte.get("orderbuch") or {}).get("status") == "NICHT_GEMESSEN" and trade.get("id") in messungen:
+            signal_akte.mit_orderbuch(akte, messungen[trade["id"]])
+            zahl += 1
+    return zahl
+
+
 def update(path: Path | str, besuche: Sequence[Mapping[str, Any]], view: Mapping[str, Any],
            kerzen: Sequence[Mapping[str, Any]] | None, trades: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
     """Laufzeit-Haken: alle Besuche des Protokolls rein, hier wird ausgesucht, was neu ist."""
@@ -342,8 +363,11 @@ def update(path: Path | str, besuche: Sequence[Mapping[str, Any]], view: Mapping
         stand = schritt(stand, [], float(preis), kerzen, at)
         _speichern(stand, Path(path))
         return stand
+    geaendert = _orderbuch_uebernehmen(stand, Path(path).parent)
     neu = neue_besuche(stand, besuche)
     if not neu and not any(t["status"] == "OFFEN" for t in stand["trades"]):
+        if geaendert:
+            _speichern(stand, Path(path))
         return stand  # nichts zu tun, keine Schreibarbeit
     stand = schritt(stand, neu, float(preis), kerzen, at, trades, bool(view.get("price_stale")))
     _speichern(stand, Path(path))

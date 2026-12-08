@@ -230,6 +230,11 @@ def anlegen(besuch: Mapping[str, Any], trade: Mapping[str, Any], kerzen: Sequenc
     fenster_soll = max(1, int((zu - auf).total_seconds() // float((trades or {}).get("bucket_seconds") or 300)))
     zeilen = _zeilen(trades, auf, zu, low, high)
     fp = _footprint(trades, auf, zu, min(low, extrem), max(high, extrem), long)
+    je_fenster: dict[float, list[float]] = {}
+    for fenster, _, verkauf, kauf in _zeilen(trades, auf, zu, min(low, extrem), max(high, extrem)):
+        summe = je_fenster.setdefault(fenster, [0.0, 0.0])
+        summe[0] += verkauf
+        summe[1] += kauf
     fenster_ist = len({z[0] for z in _zeilen(trades, auf, zu, 0.0, float("inf"))}) if trades else 0
     abdeckung = round(min(1.0, fenster_ist / fenster_soll), 2) if trades else 0.0
     fehlend = []
@@ -269,7 +274,8 @@ def anlegen(besuch: Mapping[str, Any], trade: Mapping[str, Any], kerzen: Sequenc
     return {"ruleset": RULESET, "these": f"{druck_seite} gescheitert", "richtung": trade.get("richtung"),
             "zone": {"low": low, "high": high, "labels": list(besuch.get("labels") or [])},
             "aggressiv": aggressiv, "reaktion": reaktion, "footprint": fp,
-            "orderbuch": {"status": "NICHT_GEMESSEN", "grund": "Bid/Ask-Liquidität (ausgeführt, entfernt, aufgefüllt) ist noch nicht angeschlossen"},
+            "orderbuch": {"status": "NICHT_GEMESSEN", "grund": "wird nachträglich aus dem Orderbuch-Archiv gemessen (zonen-liquiditaet/1)"},
+            "fenster_zone": [[int(k), round(v[0], 3), round(v[1], 3)] for k, v in sorted(je_fenster.items())],
             "zeit": zeit, "einstieg": einstieg_info, "daten": daten, "historie": historie, "warnungen": warnungen,
             "zustand": "AKTIV", "in_zone": False, "geprueft_bis": _iso(eingestiegen),
             "verlauf": [{"zeit": _iso(zu), "ereignis": "URTEIL", "kurs": besuch.get("exit_price")},
@@ -337,7 +343,8 @@ def _de(wert: float, stellen: int = 0) -> str:
 
 
 WARNUNG_EN = {"SPAETER_EINSTIEG": "late entry", "WEITER_STOP": "wide stop", "DUENNES_VOLUMEN": "thin volume",
-              "ALTER_KURS": "stale price", "LUECKE_ORDERFLOW": "orderflow gaps", "FOOTPRINT_WIDERSPRICHT": "footprint disagrees"}
+              "ALTER_KURS": "stale price", "LUECKE_ORDERFLOW": "orderflow gaps", "FOOTPRINT_WIDERSPRICHT": "footprint disagrees",
+              "ORDERBUCH_WEGGEZOGEN": "defending orders were pulled"}
 
 
 def text_en(akte: Mapping[str, Any]) -> list[str]:
@@ -358,7 +365,13 @@ def text_en(akte: Mapping[str, Any]) -> list[str]:
         out.append(f"Footprint (last third): buy imbalances {hinten['kauf']}, sell imbalances {hinten['verkauf']} → {fp['urteil']}.")
     else:
         out.append("Footprint: no data.")
-    out.append("Order book (bids filled/pulled/refilled): not measured yet.")
+    ob = akte.get("orderbuch") or {}
+    if ob.get("status") == "GEMESSEN":
+        seite = "bids" if akte.get("richtung") == "LONG" else "asks"
+        out.append(f"Order book ({seite} in zone): executed {ob.get('ausgefuehrt_btc')} BTC, pulled {ob.get('entfernt_btc')} BTC, "
+                   f"added {ob.get('nachgelegt_btc')} BTC → {ob.get('wort')}.")
+    else:
+        out.append(f"Order book: {str(ob.get('status', 'NICHT_GEMESSEN')).lower().replace('_', ' ')}.")
     out.append(f"Entry {e.get('abstand_zone_pct')} % ({e.get('abstand_zone_r')} R) from the zone, stop {e.get('stop_pct')} %.")
     out.append(f"Track record of this rule: {h.get('n', 0)} closed, {h.get('im_plus', 0)} winners"
                + (" (too few to judge)." if h.get("aussage") == "zu wenig Fälle" else "."))
@@ -407,3 +420,19 @@ def auswertung(stand: Mapping[str, Any] | None) -> dict[str, Any]:
             "schatten": {"n": len(schatten), "echt_r": round(sum(a for a, _ in schatten), 2),
                          "bei_ungueltig_r": round(sum(b for _, b in schatten), 2)},
             "hinweis": f"Nur gezählt; ein Urteil über ein Merkmal erst ab {URTEIL_AB} Trades je Gruppe und mit Kosten im Schatten."}
+
+
+def mit_orderbuch(akte: dict[str, Any], messung: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Orderbuch-Messung (``zonen-liquiditaet/1``, eigene Datei) in die Akte übernehmen; Daten-Status nachziehen."""
+    if not isinstance(messung, Mapping):
+        return akte
+    akte["orderbuch"] = dict(messung)
+    daten = akte.setdefault("daten", {})
+    fehlend = [f for f in daten.get("fehlend") or [] if f != "Orderbuch"]
+    if messung.get("status") != "GEMESSEN":
+        fehlend.append("Orderbuch")
+    daten["fehlend"] = fehlend
+    daten["status"] = "VOLLSTAENDIG" if not fehlend else "TEILWEISE" if len(fehlend) == 1 else "LUECKENHAFT"
+    if messung.get("wort") == "weggezogen" and "ORDERBUCH_WEGGEZOGEN" not in akte.setdefault("warnungen", []):
+        akte["warnungen"].append("ORDERBUCH_WEGGEZOGEN")
+    return akte

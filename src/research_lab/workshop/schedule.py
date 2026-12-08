@@ -27,6 +27,7 @@ the step wrote new events or failed.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from dataclasses import dataclass, field
@@ -189,6 +190,18 @@ def _of_live_pull(root: Path) -> Mapping[str, Any]:
     return of_live_mirror.pull(root)
 
 
+def _zonen_orderbuch(root: Path) -> Mapping[str, Any]:
+    """Orderbuch-Belege für neue Zonen-Urteil-Trades (Issue #482, ``zonen-liquiditaet/1``): nur wo das Orderbuch-Archiv
+    (``TIM_ORDERBOOK_ROOT`` oder ~/Documents/TIM/orderbook/binance) und das Tagebuch liegen; sonst nichts."""
+    from src.research_lab.orderbook import zonen_liquiditaet
+
+    archiv = Path(os.environ.get("TIM_ORDERBOOK_ROOT") or Path.home() / "Documents/TIM/orderbook/binance")
+    journal = Path(root) / "data/journal"
+    if not archiv.is_dir() or not (journal / "tim_zonen_urteil.json").is_file():
+        return {"neu": 0, "aktiv": False}
+    return zonen_liquiditaet.nachtragen(journal, archiv)
+
+
 def _level_watch(root: Path) -> Mapping[str, Any] | None:
     """Besuchs-Protokoll der Level-Übersicht, nur gelesen; fehlt oder kaputt = kein Block."""
     try:
@@ -219,6 +232,7 @@ class Workshop:
     of_paper: Callable[[Path], Mapping[str, Any]] = _of_paper_step
     of_m8: Callable[[Path], Mapping[str, Any]] = _of_m8_step
     of_live_pull: Callable[[Path], Mapping[str, Any]] = _of_live_pull
+    zonen_orderbuch: Callable[[Path], Mapping[str, Any]] = _zonen_orderbuch
 
     @property
     def research(self) -> Path:
@@ -460,11 +474,18 @@ class Workshop:
             state["of_live"] = {"last_run": _iso(now), "last_result": live}
             if live["ok"] is False or live.get("abgleich") is False:
                 summary["of_live"] = live
+            try:  # Orderbuch-Belege der Zonen-Urteile (Issue #482): nur neue Trades, Ergebnis in eigener Datei
+                ob = {"ok": True, "neu": dict(self.zonen_orderbuch(self.root)).get("neu", 0)}
+            except Exception as exc:  # shown in the status, retried next wake-up
+                ob = {"ok": False, "error": f"{type(exc).__name__}: {exc}"[:500]}
+            state["zonen_orderbuch"] = {"last_run": _iso(now), "last_result": ob}
+            if ob["ok"] is False or ob.get("neu"):
+                summary["zonen_orderbuch"] = ob
         if not dry_run:
             state["schema"], state["checked_at"] = SCHEMA, _iso(now)
             self.write_state(state)
             forward = summary.get("forward") or {}
             if summary["ran"] or forward.get("new_events") or forward.get("ok") is False or "of_paper" in summary or "of_m8" in summary \
-                    or "of_live" in summary:
+                    or "of_live" in summary or "zonen_orderbuch" in summary:
                 self.log(summary)
         return summary
