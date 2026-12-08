@@ -224,8 +224,10 @@ def test_drawdown() -> None:
     assert fwd.max_drawdown([1, -1, -1, 3, -2]) == 2
 
 
-def test_workshop_steps_forward_and_survives_its_failure(tmp_path: Path) -> None:
+def test_workshop_steps_forward_and_survives_its_failure(tmp_path: Path, monkeypatch) -> None:
+    from src.research_lab.workshop import schedule
     from src.research_lab.workshop.schedule import Workshop
+    monkeypatch.setattr(schedule, "S7B_FORWARD_ENDED", None)
     seen = []
 
     def forward(root: Path) -> dict:
@@ -254,6 +256,17 @@ def test_workshop_steps_forward_and_survives_its_failure(tmp_path: Path) -> None
     (tmp_path / "data/research/schedule/PAUSE").touch()
     assert "forward" not in Workshop(tmp_path, ps=lambda: "", forward=forward).run_once(now + timedelta(hours=4))
     assert Workshop(tmp_path, ps=lambda: "").forward is None  # tests and other callers: no network unless asked
+
+
+def test_workshop_skips_the_ended_s7b_forward_journal(tmp_path: Path) -> None:
+    from src.research_lab.workshop.schedule import S7B_FORWARD_ENDED, Workshop
+
+    def forward(root: Path) -> dict:
+        raise AssertionError("an ended forward journal must not be stepped")
+
+    summary = Workshop(tmp_path, ask=None, ps=lambda: "", forward=forward).run_once(datetime(2026, 12, 9, 2, 30, tzinfo=timezone.utc))
+    assert S7B_FORWARD_ENDED and summary["forward"] == {"ok": True, "new_events": 0, "beendet": S7B_FORWARD_ENDED,
+                                                        "seconds": summary["forward"]["seconds"]}
 
 
 def test_forschung_screen_shows_the_forward_card(tmp_path: Path) -> None:

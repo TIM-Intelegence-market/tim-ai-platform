@@ -494,11 +494,18 @@ def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], lage: 
     before = load(path)
     state = track(before, view, trades=trades)
     _save(state, Path(path))
+    trend = _trend(series, view)
     try:  # Zonen-Urteil (Uzi 07.12.2026): paper decisions from the visits closed in this step; never stops the log
         from src.dashboard import zonen_urteil
         # all visits go in; the verdict file remembers which it has seen, so a failed step is caught up later
         zonen_urteil.update(Path(path).parent / zonen_urteil.DEFAULT_PATH.name, state["visits"], view,
-                            list(series.get("1m") or []), trades, _trend(series, view), kontext)
+                            list(series.get("1m") or []), trades, trend, kontext)
     except Exception:  # noqa: BLE001 - a paper shadow must not stop the level watch
         logging.getLogger(__name__).warning("zone verdict update failed", exc_info=True)
+    try:  # S49 (Uzi 08.12.2026): early entry on exhaustion inside open visits, own file, paper shadow only
+        from src.dashboard import zonen_frueh
+        zonen_frueh.update(Path(path).parent / zonen_frueh.DEFAULT_PATH.name, state["open"], view,
+                           list(series.get("1m") or []), trades, trend)
+    except Exception:  # noqa: BLE001 - a paper shadow must not stop the level watch
+        logging.getLogger(__name__).warning("zone early shadow update failed", exc_info=True)
     return state

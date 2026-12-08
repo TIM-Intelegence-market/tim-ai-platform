@@ -155,6 +155,17 @@ def _zonen_urteil(stand: Mapping[str, Any] | None) -> dict[str, Any] | None:
         return {"fehler": f"{type(exc).__name__}: {exc}"[:120]}
 
 
+def _zonen_frueh(stand: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """S49 (08.12.2026): Papier-Schatten Früh-Einstieg bei Erschöpfung. Darf den Bericht nie stoppen."""
+    if not stand:
+        return None
+    try:
+        from src.dashboard import zonen_frueh
+        return zonen_frueh.bilanz(stand)
+    except Exception as exc:  # sichtbar machen statt still verschwinden
+        return {"fehler": f"{type(exc).__name__}: {exc}"[:120]}
+
+
 STOP_SHADOW_NAMES = {"STOP_ENG": "engerer Stop", "STOP_WEIT": "weiterer Stop"}
 STOP_SHADOW_RESULTS = {"BESSER": "besser", "SCHLECHTER": "schlechter", "NICHT_BELEGT": "kein belegter Unterschied",
                        "ZU_WENIG_TAGE": "zu wenige Tage für ein Urteil"}
@@ -182,7 +193,7 @@ def _stop_shadow_line(stops: Mapping[str, Any]) -> str:
 def build(journals: Mapping[str, Mapping[str, Any]], learning: Mapping[str, Any], events: Sequence[Mapping[str, Any]],
           now: datetime, exit_shadow: Mapping[str, Any] | None = None,
           stop_shadow: Mapping[str, Any] | None = None, level_watch: Mapping[str, Any] | None = None,
-          zonen_urteil: Mapping[str, Any] | None = None) -> dict[str, Any]:
+          zonen_urteil: Mapping[str, Any] | None = None, zonen_frueh: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """The week in numbers. ``learning`` is the report of ``self_improve.step`` from the same round."""
     since = now - timedelta(days=7)
     trades = si.closed(journals)
@@ -218,7 +229,8 @@ def build(journals: Mapping[str, Mapping[str, Any]], learning: Mapping[str, Any]
             "regeln": _regeln(trades),
             "volltreffer": _volltreffer(trades, since),
             "zonen": _zonen(level_watch),
-            "zonen_urteil": _zonen_urteil(zonen_urteil)}
+            "zonen_urteil": _zonen_urteil(zonen_urteil),
+            "zonen_frueh": _zonen_frueh(zonen_frueh)}
 
 
 def render(report: Mapping[str, Any]) -> str:
@@ -327,6 +339,19 @@ def render(report: Mapping[str, Any]) -> str:
             block = zonen_urteil.render(urteil)
         except Exception as exc:  # der Bericht darf an diesem Block nie scheitern
             block = [f"Zonen-Urteil: nicht gelaufen ({type(exc).__name__})."]
+        if block:
+            lines.append("")
+            lines.extend(block)
+    frueh = report.get("zonen_frueh")
+    if frueh and frueh.get("fehler"):
+        lines.append("")
+        lines.append(f"Früh-Einstieg (S49): nicht gelaufen ({frueh['fehler']}).")
+    elif frueh:
+        try:
+            from src.dashboard import zonen_frueh
+            block = zonen_frueh.render(frueh)
+        except Exception as exc:  # der Bericht darf an diesem Block nie scheitern
+            block = [f"Früh-Einstieg (S49): nicht gelaufen ({type(exc).__name__})."]
         if block:
             lines.append("")
             lines.extend(block)
