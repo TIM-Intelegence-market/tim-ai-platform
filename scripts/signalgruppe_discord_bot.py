@@ -14,7 +14,7 @@ The export goes to data/signalgruppe_feed/memory/ and to every --memory-dir:
 SIGNALGRUPPE_KANAL.md (whole channel, verbatim), SIGNALGRUPPE_KURZ.md (under 4 KB, for a
 memory index) and signalgruppe_calls.json (good calls, for TIM).
 
-Setup guide: docs/knowledge/SIGNALGRUPPE_DISCORD_FEED.md
+Setup guide: private repo tim-ai-platform-private, folder community/
 """
 
 from __future__ import annotations

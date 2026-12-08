@@ -27,12 +27,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from src.data_ingestion.durable import ACTIVE_OUTBOX_STATUSES, FIRST_WORKER
 from src.models.market_data import Candle
+
+_monotonic = time.monotonic  # patched in tests; never patch time.monotonic itself
+
+
+class InventoryTimeout(TimeoutError):
+    """The inventory query timed out: the caller may plan a smaller step next time."""
 
 
 UTC = timezone.utc
@@ -95,6 +102,8 @@ class MinutePlan:
     open_time: datetime
     deferred_items: int
     active_items: int
+    # Always 0 from the inventories: COMPLETED rows have no index that the
+    # count could use, and reading them scanned the whole outbox (timeouts).
     completed_items: int
     raw_trades: int
     min_trade_id: int
@@ -168,7 +177,9 @@ WITH deferred AS (
     FROM ingestion_outbox o
     JOIN agg_trades t ON t.symbol=o.symbol AND t.aggregate_trade_id=o.aggregate_trade_id
     WHERE o.worker_name=$2 AND o.symbol=$1 AND o.status='DEFERRED'
-      AND ($5::bigint IS NULL OR o.aggregate_trade_id >= $5::bigint)
+      AND o.aggregate_trade_id >= COALESCE($5::bigint, 0)  -- an index range even in a generic plan
+    ORDER BY o.aggregate_trade_id
+    LIMIT $6
 ), minutes AS (
     SELECT date_trunc('minute', trade_time) AS open_time
     FROM deferred GROUP BY 1 ORDER BY 1 LIMIT $4
@@ -179,17 +190,23 @@ WITH deferred AS (
     JOIN agg_trades t ON t.symbol=$1 AND t.trade_time >= m.open_time AND t.trade_time < m.open_time + interval '1 minute'
     GROUP BY m.open_time
 ), work AS (
-    SELECT m.open_time,
-           count(*) FILTER (WHERE o.status = ANY($3::text[])) AS active_items,
-           count(*) FILTER (WHERE o.status='COMPLETED') AS completed_items,
-           count(*) FILTER (WHERE o.status='DEFERRED') AS deferred_items
-    FROM minutes m
-    JOIN agg_trades t ON t.symbol=$1 AND t.trade_time >= m.open_time AND t.trade_time < m.open_time + interval '1 minute'
-    JOIN ingestion_outbox o ON o.symbol=t.symbol AND o.aggregate_trade_id=t.aggregate_trade_id AND o.worker_name=$2
-    GROUP BY m.open_time
+    -- Per minute through its trade-ID range: only the partial active index
+    -- covers (worker, trade id), so COMPLETED rows are never read. A join on
+    -- trade_time alone let the planner scan the whole outbox.
+    SELECT r.open_time, w.active_items, w.deferred_items
+    FROM raw r
+    CROSS JOIN LATERAL (
+        SELECT count(*) FILTER (WHERE o.status = ANY($3::text[])) AS active_items,
+               count(*) FILTER (WHERE o.status='DEFERRED') AS deferred_items
+        FROM ingestion_outbox o
+        JOIN agg_trades t ON t.symbol=o.symbol AND t.aggregate_trade_id=o.aggregate_trade_id
+        WHERE o.worker_name=$2 AND o.status <> 'COMPLETED' AND o.symbol=$1
+          AND o.aggregate_trade_id BETWEEN r.min_trade_id AND r.max_trade_id
+          AND t.trade_time >= r.open_time AND t.trade_time < r.open_time + interval '1 minute'
+    ) w
 )
 SELECT m.open_time, COALESCE(w.deferred_items, 0) AS deferred_items, r.raw_trades, r.min_trade_id, r.max_trade_id,
-       COALESCE(w.active_items, 0) AS active_items, COALESCE(w.completed_items, 0) AS completed_items,
+       COALESCE(w.active_items, 0) AS active_items, 0 AS completed_items,
        (SELECT count(*) FROM ingestion_gap_incidents g
          WHERE g.symbol=$1 AND g.status IN ('OPEN','CATCHING_UP')
            AND ((g.missing_from_id IS NOT NULL AND g.missing_from_id <= r.max_trade_id + 1 AND g.missing_to_id >= r.min_trade_id - 1)
@@ -217,18 +234,21 @@ WITH minutes AS (
     WHERE c.open_time IS NULL OR c.closed = false
     ORDER BY m.open_time LIMIT $6
 ), work AS (
-    SELECT ms.open_time,
-           count(*) FILTER (WHERE o.status = ANY($5::text[])) AS active_items,
-           count(*) FILTER (WHERE o.status='DEFERRED') AS deferred_items,
-           count(*) FILTER (WHERE o.status='COMPLETED') AS completed_items
+    SELECT ms.open_time, w.active_items, w.deferred_items
     FROM missing ms
-    JOIN agg_trades t ON t.symbol=$1 AND t.trade_time >= ms.open_time AND t.trade_time < ms.open_time + interval '1 minute'
-    JOIN ingestion_outbox o ON o.symbol=t.symbol AND o.aggregate_trade_id=t.aggregate_trade_id AND o.worker_name=$4
-    GROUP BY ms.open_time
+    CROSS JOIN LATERAL (
+        SELECT count(*) FILTER (WHERE o.status = ANY($5::text[])) AS active_items,
+               count(*) FILTER (WHERE o.status='DEFERRED') AS deferred_items
+        FROM ingestion_outbox o
+        JOIN agg_trades t ON t.symbol=o.symbol AND t.aggregate_trade_id=o.aggregate_trade_id
+        WHERE o.worker_name=$4 AND o.status <> 'COMPLETED' AND o.symbol=$1
+          AND o.aggregate_trade_id BETWEEN ms.min_trade_id AND ms.max_trade_id
+          AND t.trade_time >= ms.open_time AND t.trade_time < ms.open_time + interval '1 minute'
+    ) w
 )
 SELECT ms.open_time, ms.raw_trades, ms.min_trade_id, ms.max_trade_id,
        COALESCE(w.active_items, 0) AS active_items, COALESCE(w.deferred_items, 0) AS deferred_items,
-       COALESCE(w.completed_items, 0) AS completed_items,
+       0 AS completed_items,
        (SELECT count(*) FROM ingestion_gap_incidents g
          WHERE g.symbol=$1 AND g.status IN ('OPEN','CATCHING_UP')
            AND ((g.missing_from_id IS NOT NULL AND g.missing_from_id <= ms.max_trade_id + 1 AND g.missing_to_id >= ms.min_trade_id - 1)
@@ -257,20 +277,30 @@ async def inventory(
     safety_seconds: int = 120,
     max_minutes: int = 500,
     min_trade_id: int | None = None,
+    max_rows: int | None = None,
 ) -> list[MinutePlan]:
     """Oldest-first minutes with DEFERRED CANDLE_V1 rows and their verdicts. Read-only.
 
     ``min_trade_id`` limits the scan to DEFERRED rows from that trade ID on (an
     index range on ``ingestion_outbox_deferred_idx``). The background gap filler
     uses it to rebuild only what it filled, not the millions of legacy rows.
+
+    ``max_rows`` caps how many DEFERRED rows (lowest trade IDs first) one call
+    reads. Without it the query joins every DEFERRED row above ``min_trade_id``
+    before it can pick the oldest minutes: on 07.12.2026 that was millions of
+    rows, 4 to 8 minutes per call and a TimeoutError, while the live candles
+    fell behind. A minute cut at the edge is still planned and rebuilt whole,
+    because its counts come from the raw trades of the minute, not from this window.
     """
     if not 1 <= max_minutes <= 10_000:
         raise ValueError("max_minutes must be between 1 and 10000")
     if min_trade_id is not None and min_trade_id < 0:
         raise ValueError("min_trade_id must not be negative")
+    if max_rows is not None and max_rows < 1:
+        raise ValueError("max_rows must be positive")
     closed_through = closed_before(now or datetime.now(UTC), safety_seconds)
     rows = await connection.fetch(
-        _INVENTORY_SQL, symbol, FIRST_WORKER, list(ACTIVE_OUTBOX_STATUSES), max_minutes, min_trade_id,
+        _INVENTORY_SQL, symbol, FIRST_WORKER, list(ACTIVE_OUTBOX_STATUSES), max_minutes, min_trade_id, max_rows,
     )
     return [
         classify_minute(
@@ -370,6 +400,11 @@ class RebuildReport:
     window_end_utc: str | None = None
     rebuilt_minutes: int = 0
     rebuilt_items: int = 0
+    # Lowest trade ID the next run must start from: the first minute that is still open (blocked
+    # except by an open gap, or in conflict), else just past the last minute planned. None = no plan.
+    next_min_trade_id: int | None = None
+    # Lowest trade ID of a minute held aside (open gap or stuck live work); the filler returns to it after a fill.
+    gap_blocked_min_trade_id: int | None = None
     blocked_minutes: int = 0
     conflict_minutes: int = 0
     candles_inserted: int = 0
@@ -430,9 +465,10 @@ async def _rebuild_minute(connection: Any, plan: MinutePlan, scope: str = SCOPE_
             """SELECT o.outbox_id FROM ingestion_outbox o
                JOIN agg_trades t ON t.symbol=o.symbol AND t.aggregate_trade_id=o.aggregate_trade_id
                WHERE o.symbol=$1 AND o.worker_name=$2 AND o.status='DEFERRED'
+                 AND o.aggregate_trade_id BETWEEN $4 AND $5  -- index range; a late trade outside it fails the raw count below
                  AND t.trade_time >= $3 AND t.trade_time < $3 + interval '1 minute'
                FOR UPDATE OF o""",
-            plan.symbol, FIRST_WORKER, plan.open_time,
+            plan.symbol, FIRST_WORKER, plan.open_time, plan.min_trade_id, plan.max_trade_id,
         )
         expected_deferred = plan.deferred_items if scope == SCOPE_DEFERRED else 0
         if len(locked) != expected_deferred:
@@ -441,8 +477,10 @@ async def _rebuild_minute(connection: Any, plan: MinutePlan, scope: str = SCOPE_
             """SELECT count(*) FROM ingestion_outbox o
                JOIN agg_trades t ON t.symbol=o.symbol AND t.aggregate_trade_id=o.aggregate_trade_id
                WHERE o.symbol=$1 AND o.worker_name=$2 AND o.status = ANY($4::text[])
+                 AND o.status <> 'COMPLETED'  -- a generic plan cannot prove this from $4; keeps the active index
+                 AND o.aggregate_trade_id BETWEEN $5 AND $6
                  AND t.trade_time >= $3 AND t.trade_time < $3 + interval '1 minute'""",
-            plan.symbol, FIRST_WORKER, plan.open_time, list(ACTIVE_OUTBOX_STATUSES),
+            plan.symbol, FIRST_WORKER, plan.open_time, list(ACTIVE_OUTBOX_STATUSES), plan.min_trade_id, plan.max_trade_id,
         )
         if int(active) != 0:
             raise _MinuteConflict("live CANDLE_V1 work appeared in the minute since planning")
@@ -513,8 +551,14 @@ async def rebuild_deferred_candles(
     max_minutes: int = 500,
     min_trade_id: int | None = None,
     count_deferred: bool = True,
+    max_rows: int | None = None,
+    time_budget_seconds: float | None = None,
 ) -> RebuildReport:
     """Plan (and with ``apply`` execute) the rebuild for one symbol.
+
+    ``time_budget_seconds`` stops starting new minutes once spent; the report
+    still carries ``next_min_trade_id`` so the next call continues there. A
+    query timeout is re-raised as ``TimeoutError`` naming the step.
 
     Dry run is the default: it reports every minute and its verdict and writes
     nothing. With ``apply`` each rebuildable minute runs in its own transaction,
@@ -522,10 +566,13 @@ async def rebuild_deferred_candles(
     simply continues with what is still DEFERRED.
     """
     checked_at = now or datetime.now(UTC)
-    plans = await inventory(
-        connection, symbol, now=checked_at, safety_seconds=safety_seconds, max_minutes=max_minutes,
-        min_trade_id=min_trade_id,
-    )
+    try:
+        plans = await inventory(
+            connection, symbol, now=checked_at, safety_seconds=safety_seconds, max_minutes=max_minutes,
+            min_trade_id=min_trade_id, max_rows=max_rows,
+        )
+    except TimeoutError as error:
+        raise InventoryTimeout(f"inventory from trade {min_trade_id}") from error
     report = RebuildReport(
         symbol=symbol,
         mode="OBSERVE",
@@ -536,8 +583,46 @@ async def rebuild_deferred_candles(
         planned_minutes=len(plans),
         deferred_by_worker=await deferred_counts(connection, symbol) if count_deferred else {},
     )
-    await _execute_plans(connection, plans, report, apply=apply, scope=SCOPE_DEFERRED)
+    # The clock starts after the inventory: a slow inventory must not eat the budget
+    # and leave a run that rebuilds nothing (the next run would start at the same place).
+    deadline = None if time_budget_seconds is None else _monotonic() + time_budget_seconds
+    await _execute_plans(connection, plans, report, apply=apply, scope=SCOPE_DEFERRED, deadline=deadline)
+    if apply:
+        closed_through = closed_before(checked_at, safety_seconds)
+        report.next_min_trade_id = next_start(plans, report, closed_through)
+        report.gap_blocked_min_trade_id = held_aside_from(plans, closed_through)
     return report
+
+
+STUCK_LIVE_WORK = timedelta(hours=1)  # live work this old in a minute is stuck (e.g. QUARANTINED), not on its way
+
+
+def _held_aside(plan: MinutePlan, closed_through: datetime) -> bool:
+    """A minute the start does not wait for: an open gap touches it, or its live work is stuck."""
+    return plan.blocker == BLOCKER_OPEN_GAP or (
+        plan.blocker == BLOCKER_LIVE_WORK and plan.open_time < closed_through - STUCK_LIVE_WORK)
+
+
+def next_start(plans: list[MinutePlan], report: RebuildReport, closed_through: datetime) -> int | None:
+    """Where the next run can start without skipping work it still owes (07.12.2026).
+
+    A minute that is still open keeps the start at its lowest trade ID: not yet closed, live work
+    on its way, or a conflict. A minute held aside does not (``_held_aside``): waiting for it would
+    pin every run to an old gap that may never close, or to a quarantined row. Its trade ID goes to
+    ``held_aside_from`` and the gap filler goes back to it after the next fill. Without an open
+    minute the start moves past the last planned minute. Trade IDs grow with trade time, so the
+    plans (oldest minute first) never leave older DEFERRED work behind.
+    """
+    if not plans:
+        return None
+    status = {item.open_time: item.status for item in report.minutes}
+    open_ids = [plan.min_trade_id for plan in plans
+                if not _held_aside(plan, closed_through) and status.get(plan.open_time.isoformat()) != "REBUILT"]
+    return min(open_ids) if open_ids else max(plan.max_trade_id for plan in plans) + 1
+
+
+def held_aside_from(plans: list[MinutePlan], closed_through: datetime) -> int | None:
+    return min((plan.min_trade_id for plan in plans if _held_aside(plan, closed_through)), default=None)
 
 
 async def rebuild_uncandled_candles(
@@ -579,8 +664,14 @@ async def rebuild_uncandled_candles(
     return report
 
 
-async def _execute_plans(connection: Any, plans: list[MinutePlan], report: RebuildReport, *, apply: bool, scope: str) -> None:
+async def _execute_plans(
+    connection: Any, plans: list[MinutePlan], report: RebuildReport, *, apply: bool, scope: str,
+    deadline: float | None = None,
+) -> None:
     for plan in plans:
+        attempted = report.rebuilt_minutes + report.conflict_minutes
+        if apply and deadline is not None and attempted > 0 and _monotonic() >= deadline:
+            break  # budget spent (at least one minute tried): the minutes left are not REBUILT, so next_start resumes before them
         if plan.blocker is not None:
             report.blocked_minutes += 1
             report.minutes.append(MinuteResult(
@@ -596,6 +687,8 @@ async def _execute_plans(connection: Any, plans: list[MinutePlan], report: Rebui
             continue
         try:
             result = await _rebuild_minute(connection, plan, scope)
+        except TimeoutError as error:
+            raise TimeoutError(f"minute {plan.open_time.isoformat()} after {report.rebuilt_minutes} rebuilt") from error
         except _MinuteConflict as conflict:
             report.conflict_minutes += 1
             report.minutes.append(MinuteResult(

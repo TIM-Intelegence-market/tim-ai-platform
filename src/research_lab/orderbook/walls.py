@@ -17,13 +17,14 @@ from __future__ import annotations
 
 import json
 import zlib
+from decimal import Context, Decimal, Inexact, localcontext
 from pathlib import Path
 from statistics import median
 from typing import Any
 
 from src.research_lab.orderbook.book import Book
 
-RULESET = "orderbuch-mauern/1.0"
+RULESET = "orderbuch-mauern/1.1"  # 1.1 (P21-B9): parameters unchanged; exact Decimal sums and invalid quantity = chain break
 BUCKET_USD = {"BTCUSDT": 50.0}  # price bucket per symbol; only recorded symbols are listed
 REACH_PCT = 0.05                # buckets within 5 % of the mid price are looked at
 ENTER_FACTOR = 5.0              # a bucket becomes a wall at this multiple of the median bucket of its side ...
@@ -35,12 +36,17 @@ SHOWN = 5                       # standing walls reported per side
 CHUNK = 1 << 20                 # compressed bytes read per step
 LOOKBACK_SECONDS = 7200         # at the first read, rows older than this are skipped unparsed (the day's file is large);
                                 # the book then starts at the first snapshot inside the window
+# P21-2-03: bucket sums, median and thresholds are exact. Decimal's default context (28 digits) rounds silently, so
+# the sums run in a wide context that raises instead of rounding (``Inexact``), and thresholds are decided by
+# multiplication (qty >= factor x usual), never by a rounded quotient. Feed quantities have ~10 significant digits.
+EXACT = Context(prec=1000, traps=[Inexact])
 MAX_STEP_BYTES = 4 << 20        # compressed bytes per call of Tail.advance: catch-up comes in small steps, so the
                                 # runtime that hosts the reader is never busy for long
 
 
-def buckets(book: Book, width: float) -> tuple[dict[float, float], dict[float, float], float | None]:
-    """Quantity per price bucket (lower edge) for bids and asks within reach, and the mid price."""
+def buckets(book: Book, width: float) -> tuple[dict[float, Decimal], dict[float, Decimal], float | None]:
+    """Quantity per price bucket (lower edge) for bids and asks within reach, and the mid price. Quantities are
+    exact sums (Decimal, P21-2-03), so a bucket right at a threshold does not tip on float rounding."""
     if not book.bids or not book.asks:
         return {}, {}, None
     best_bid = max(float(p) for p in book.bids)
@@ -49,16 +55,22 @@ def buckets(book: Book, width: float) -> tuple[dict[float, float], dict[float, f
         return {}, {}, None
     mid = (best_bid + best_ask) / 2
     low, high = mid * (1 - REACH_PCT), mid * (1 + REACH_PCT)
-    out: list[dict[float, float]] = []
+    with localcontext(EXACT):
+        out = _sum_buckets(book, width, low, high)
+    return out[0], out[1], mid
+
+
+def _sum_buckets(book: Book, width: float, low: float, high: float) -> list[dict[float, Decimal]]:
+    out: list[dict[float, Decimal]] = []
     for levels in (book.bids, book.asks):
-        side: dict[float, float] = {}
+        side: dict[float, Decimal] = {}
         for price, qty in levels.items():
             p = float(price)
             if low <= p <= high:
                 edge = (p // width) * width
-                side[edge] = side.get(edge, 0.0) + qty
+                side[edge] = side.get(edge, Decimal(0)) + qty
         out.append(side)
-    return out[0], out[1], mid
+    return out
 
 
 class Tracker:
@@ -86,14 +98,16 @@ class Tracker:
         for side, levels in (("bid", bids), ("ask", asks)):
             if len(levels) < MIN_BUCKETS:
                 continue
-            usual = median(levels.values())
+            with localcontext(EXACT):
+                usual = median(levels.values())
+                enter, stay = Decimal(ENTER_FACTOR) * usual, Decimal(STAY_FACTOR) * usual  # exact: binary factors
             if usual <= 0:
                 continue
             for edge, qty in levels.items():
                 key = (side, edge)
-                ratio = qty / usual
+                ratio = float(qty / usual)  # display only: Decimal quotient (usual > 0), never a float 0 divisor
                 known = self.walls.get(key)
-                if ratio >= ENTER_FACTOR or (known is not None and ratio >= STAY_FACTOR):
+                if qty >= enter or (known is not None and qty >= stay):
                     seen.add(key)
                     if known is None:
                         self.walls[key] = {"side": side, "low": edge, "high": edge + self.width, "since_ms": t_ms,
@@ -112,8 +126,8 @@ class Tracker:
             rows = [w for w in self.walls.values()
                     if w["side"] == side and self.last_scan_ms - w["since_ms"] >= STAND_SECONDS * 1000]
             rows.sort(key=lambda w: w["qty"], reverse=True)
-            out += [{**w, "qty": round(w["qty"], 3), "ratio": round(w["ratio"], 2),
-                     "notional_usd": round(w["qty"] * (w["low"] + w["high"]) / 2)} for w in rows[:limit]]
+            out += [{**w, "qty": round(float(w["qty"]), 3), "ratio": round(float(w["ratio"]), 2),
+                     "notional_usd": round(float(w["qty"]) * (w["low"] + w["high"]) / 2)} for w in rows[:limit]]
         return out
 
 
@@ -170,7 +184,13 @@ class Tail:
             if not self.book.synced:
                 self.book.load_snapshot(row["msg"])
         elif kind == "depth":
-            if self.book.apply(row["msg"]) != "applied":
+            refused = self.book.invalid
+            result = self.book.apply(row["msg"])
+            if result == "break" and self.book.invalid > refused:
+                # P21-B9 rule 0b: a break for an invalid quantity also ends every wall's standing time. Other
+                # breaks and gaps keep the tracker's own hole rule (3 x SCAN_SECONDS in Tracker.scan).
+                self.tracker.reset()
+            if result != "applied":
                 return
             t = int(row["msg"].get("E", row.get("recv_ms", 0)))
             self.last_event_ms = t
@@ -245,4 +265,5 @@ class Tail:
         return {"ruleset": RULESET, "symbol": self.symbol, "source": "Binance USD-M Perp, eigenes Orderbuch-Archiv",
                 "caught_up": self.caught_up, "synced": self.book.synced, "last_event_ms": self.last_event_ms,
                 "mid": self.tracker.mid, "bucket_usd": self.tracker.width, "stand_seconds": STAND_SECONDS,
-                "walls": self.tracker.standing(), "walls_all": self.tracker.standing(None), "candidates": len(self.tracker.walls)}
+                "walls": self.tracker.standing(), "walls_all": self.tracker.standing(None), "candidates": len(self.tracker.walls),
+                "invalid_quantity": self.book.invalid}

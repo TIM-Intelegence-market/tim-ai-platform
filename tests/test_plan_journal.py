@@ -1061,3 +1061,49 @@ def test_stop_steps_follow_the_protected_stop_and_never_go_back() -> None:
     after_tp1 = pj.stop_steps({**old, "tp_hits": ["2026-10-24T03:30:00Z"]})
     assert after_tp1[-1][2] in {"BREAK_EVEN_COSTS", "BREAK_EVEN"} and after_tp1[-1][1] >= 100.0
     assert pj.stop_steps({**old, "filled_at": None}) == []
+
+
+# P32 (Datenabdeckung): on restart days the candle series briefly lacked its newest close. update() only checked
+# "last_plan_candle != latest", so it planned the older candle again (last_plan_candle went backwards) and then
+# processed the newest close a second time: 17 double CANDLE_CLOSE_PROCESSED in tim_plan_journal_short, 03.-06.12.
+def _closes(path: Path) -> list[str]:
+    rows = [json.loads(line) for line in pj.events_path_for(path).read_text().splitlines() if line.strip()]
+    return [r["payload"]["close_time"] for r in rows if r["kind"] == pj.CANDLE_CLOSE_PROCESSED]
+
+
+def test_a_series_lagging_one_candle_does_not_move_the_journal_back(tmp_path: Path) -> None:
+    start = datetime(2026, 10, 22, 0, 0, tzinfo=timezone.utc)
+    full = _series(start)
+    lagging = {"30m": full["30m"][:-1], "1m": []}
+    path = tmp_path / "journal.json"
+    now = start + timedelta(minutes=30 * 90 + 1)
+    first = pj.update(path, full, now)
+    newest = first["last_plan_candle"]
+    behind = pj.update(path, lagging, now + timedelta(minutes=1))       # newest close missing for a moment
+    assert behind["last_plan_candle"] == newest                          # never backwards
+    again = pj.update(path, full, now + timedelta(minutes=2))            # series complete again
+    assert again["last_plan_candle"] == newest
+    assert len(again["entries"]) == len(first["entries"])                # no plan made twice
+    closes = _closes(path)
+    assert len(closes) == len(set(closes))                               # every close processed once
+
+
+# Critique of the P32 fix: a series that stays behind the journal must not leave it silently still. Past the stale
+# limit the lag is noted once as CANDLE_CLOSE_SKIPPED (reason series_behind), as stale data was before.
+def test_a_series_stuck_behind_the_journal_is_noted_once(tmp_path: Path, caplog) -> None:
+    start = datetime(2026, 10, 22, 0, 0, tzinfo=timezone.utc)
+    full = _series(start)
+    lagging = {"30m": full["30m"][:-1], "1m": []}
+    path = tmp_path / "journal.json"
+    now = start + timedelta(minutes=30 * 90 + 1)
+    newest = pj.update(path, full, now)["last_plan_candle"]
+    pj.update(path, lagging, now + timedelta(minutes=5))                    # short lag: nothing to note
+    late = now + pj.stale_after("30m") + timedelta(minutes=5)
+    with caplog.at_level("WARNING"):
+        pj.update(path, lagging, late)
+        stuck = pj.update(path, lagging, late + timedelta(minutes=30))
+    assert stuck["last_plan_candle"] == newest
+    rows = [json.loads(line) for line in pj.events_path_for(path).read_text().splitlines() if line.strip()]
+    behind = [r for r in rows if r["kind"] == pj.CANDLE_CLOSE_SKIPPED and r["payload"].get("reason") == "series_behind"]
+    assert len(behind) == 1
+    assert any("behind the journal" in message for message in caplog.messages)
