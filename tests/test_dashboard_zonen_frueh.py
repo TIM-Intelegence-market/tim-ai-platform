@@ -126,8 +126,10 @@ def test_rueckblick_frueh_gegen_spaet_und_bilanz():
     assert f["einstieg"] > s["einstieg"]  # früher = höher beim Short
     assert f["trend_tag"] == "mit"  # Tagestrend abwärts
     aus = rb.auswerten(erg)
-    assert aus["F"]["n"] == 1 and aus["F"]["kandidat"] is False  # unter 30 Trades nie Kandidat
-    assert aus["gepaart"]["n"] == 1
+    assert aus["F"]["n"] == 0 and aus["referenztag"]["F"]["n"] == 1  # Referenzfall-Tag zählt nicht ins Urteil
+    assert aus["F"]["kandidat"] is False  # unter 30 Trades nie Kandidat
+    assert aus["referenztag"]["F"]["summe_stress_r"] < aus["referenztag"]["F"]["summe_protokoll_r"] <= aus["referenztag"]["F"]["summe_netto_r"]
+    assert aus["gepaart"]["n"] == 0  # gepaart ebenfalls ohne Referenztag
     b = zf.bilanz({"trades": erg["frueh"]})
     assert b["alle"]["n"] == 1 and zf.render(b)
 
@@ -142,3 +144,21 @@ def test_wochenbericht_block():
     stand = {"trades": [{"status": "GESCHLOSSEN", "netto_r": 0.5, "richtung": "SHORT", "trend_tag": "mit"}]}
     rep = {"zonen_frueh": weekly_report._zonen_frueh(stand)}
     assert rep["zonen_frueh"]["alle"]["n"] == 1
+
+
+def test_rueckblick_ordnet_nach_einstieg_ein_offener_je_richtung():
+    # Besuch A beginnt früher, sein Früh-Trade kommt aber später als der von B: B zuerst, A gesperrt
+    a = {**BESUCH, "closed_at": "2026-12-08T12:40:00Z", "outcome": "abgelehnt"}
+    b = {**BESUCH, "opened_at": "2026-12-08T11:58:00Z", "low": 48000.0, "closed_at": "2026-12-08T12:40:00Z", "outcome": "abgelehnt"}
+    erg = rb.rechnen(sorted([a, b], key=lambda v: v["opened_at"]), footprint(), kerzen(bis_min=300), [])
+    assert len(erg["frueh"]) == 1  # dieselbe Bewegung nur einmal
+
+
+def test_live_einstieg_zum_kurs_bei_der_entscheidung(tmp_path):
+    stand = zf.update(tmp_path / "f.json", [BESUCH], {"as_of": "2026-12-08T12:24:50Z", "price": 48040.0},
+                      kerzen(bis_min=40), footprint())
+    t = stand["trades"][0]
+    assert t["eroeffnet"] == "2026-12-08T12:24:00Z"  # nicht rückwirkend 12:23
+    spaeter = zf.update(tmp_path / "g.json", [BESUCH], {"as_of": "2026-12-08T12:25:10Z", "price": 48040.0},
+                        kerzen(bis_min=40), footprint())
+    assert spaeter["trades"] == []  # mehr als 2 Minuten nach t + 3: nicht nachholen

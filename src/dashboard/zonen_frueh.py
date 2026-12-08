@@ -32,6 +32,7 @@ SCHEMA = "tim_zonen_frueh/1"
 DEFAULT_PATH = Path("data/journal/tim_zonen_frueh.json")
 RASTER = timedelta(minutes=5)
 ENTSCHEID = timedelta(minutes=3)
+SPAET = timedelta(minutes=2)  # live: höchstens so lange nach t + ENTSCHEID wird noch entschieden
 MAX_TRADES = 1000
 MAX_BESUCHE = 500
 
@@ -74,9 +75,11 @@ def _druck(trades: Mapping[str, Any] | None, besuch: Mapping[str, Any], t: datet
 
 
 def signal(besuch: Mapping[str, Any], t: datetime, kerzen: Sequence[tuple[datetime, float, float, float]],
-           trades: Mapping[str, Any] | None) -> dict[str, Any] | None:
-    """Papier-Trade, wenn am Prüfpunkt ``t`` alle drei Bedingungen gelten; sonst None. Nur Daten bis ``t + ENTSCHEID``.
+           trades: Mapping[str, Any] | None, entscheid: datetime | None = None) -> dict[str, Any] | None:
+    """Papier-Trade, wenn am Prüfpunkt ``t`` alle drei Bedingungen gelten; sonst None.
 
+    Orderflow nur bis ``t``; Kurs (Einstieg, Rand, Stop) zur Entscheidzeit ``entscheid`` (Rückblick: ``t + ENTSCHEID``,
+    live: der Laufzeit-Schritt, also ein Kurs, der wirklich noch zu haben war).
     ``kerzen``: (Beginn, Hoch, Tief, Schluss) je 1-Minuten-Kerze, sortiert (``zonen_urteil._kerzen``)."""
     from src.dashboard import signal_kontext
 
@@ -90,7 +93,7 @@ def signal(besuch: Mapping[str, Any], t: datetime, kerzen: Sequence[tuple[dateti
     ersch = signal_kontext.erschoepfung(richtung, t, trades)
     if ersch.get("lage") != "ja":
         return None
-    entscheid = t + ENTSCHEID
+    entscheid = entscheid or t + ENTSCHEID
     kurs = zu.letzter_kurs(kerzen, entscheid)
     if kurs is None:
         return None
@@ -194,10 +197,10 @@ def schritt(stand: dict[str, Any], offen: Sequence[Mapping[str, Any]], kerzen: S
             continue
         t = punkte[-1]
         geprueft[schluessel] = _iso(t)
-        if at - (t + ENTSCHEID) > RASTER:  # Laufzeit hing: Entscheidung wäre zu spät, nicht nachholen
+        if at - (t + ENTSCHEID) > SPAET:  # Laufzeit hing: Entscheidung wäre zu spät, nicht nachholen
             continue
         try:
-            neu = signal(besuch, t, liste, trades)
+            neu = signal(besuch, t, liste, trades, at)  # Einstieg zum Kurs bei der Entscheidung, nicht rückwirkend
         except Exception:  # noqa: BLE001 - eine kaputte Messung darf den Schatten nicht stoppen
             logging.getLogger(__name__).warning("zonen frueh signal failed", exc_info=True)
             neu = None

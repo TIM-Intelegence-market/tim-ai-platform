@@ -30,6 +30,9 @@ BOOT = 10_000
 SEED = 49
 ALPHA = 0.025 / 2  # einseitig, zwei Gruppen (Bonferroni)
 URTEIL_AB = 30
+BLASEN_ALLE = 1_000_000  # Rückblick: alle großen Orders >= 100.000 USD, keine Tages-Top-Liste (die kennt die Zukunft)
+PROTOKOLL_KOSTEN = (0.0005 + 0.0003, 0.0005)  # protocol.BASE_COSTS: Gebühr + Schlupf je Seite, Stop-Schlupf
+AUSGESCHLOSSEN_TAGE = ("2026-12-08",)  # Referenzfall-Tag: Regel stammt daher, nur getrennt berichtet
 
 
 def besuche(watch: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -96,6 +99,7 @@ def rechnen(vs: Sequence[Mapping[str, Any]], store: Mapping[str, Any], kerzen_1m
     zeilen = []
     from src.dashboard.level_overview import reaction
 
+    kandidaten: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
     for v in vs:
         auf, ende = zf._zeit(v["opened_at"]), zf._zeit(v["closed_at"])
         teil = _ausschnitt(store, auf - VORLAUF, ende + timedelta(minutes=5))
@@ -108,27 +112,29 @@ def rechnen(vs: Sequence[Mapping[str, Any]], store: Mapping[str, Any], kerzen_1m
             if not neu:
                 continue
             neu["trend_tag"] = zf.trend_lage(_trend_bei(tages, zf._zeit(neu["eroeffnet"])), neu["richtung"])
-            if _frei(frueh, neu["richtung"], zf._zeit(neu["eroeffnet"])):
-                _verfolgen(neu, liste)
-                frueh.append(neu)
-                zeile["frueh"] = neu["id"]
+            kandidaten.append(("frueh", neu, zeile))
             break
         # S: Zonen-Urteil in Rohform (gescheitert über den ganzen Besuch, Einstieg beim Besuchsende)
         flow = reaction(teil, float(v["low"]), float(v["high"]), v["opened_at"], v["closed_at"])
-        besuch_s = {**zu.mit_dochten({**v, "hoch": v.get("hoch", v["high"]), "tief": v.get("tief", v["low"])}, kz)}
+        fertig_kz = [k for k in kz if k[0] + zu.MINUTE <= ende]  # nur Kerzen, die beim Besuchsende geschlossen waren
+        besuch_s = {**zu.mit_dochten({**v, "hoch": v.get("hoch", v["high"]), "tief": v.get("tief", v["low"])}, fertig_kz)}
         if flow:
             besuch_s["orderflow"] = flow
-        kurs = zu.letzter_kurs(kz, ende + zu.MINUTE)
+        kurs = zu.letzter_kurs(kz, ende)  # wie live: letzte geschlossene Kerze beim Schritt, der den Besuch beendet
         if zu.urteil(besuch_s) == "gescheitert" and kurs:
             neu_s = zu.eroeffnen({**besuch_s, "exit_price": kurs[1]})
             if neu_s:
                 neu_s.update(eroeffnet=zf._iso(kurs[0]), geprueft_bis=zf._iso(kurs[0]))
                 neu_s["trend_tag"] = zf.trend_lage(_trend_bei(tages, kurs[0]), neu_s["richtung"])
-                if _frei(spaet, neu_s["richtung"], kurs[0]):
-                    _verfolgen(neu_s, liste)
-                    spaet.append(neu_s)
-                    zeile["spaet"] = neu_s["id"]
+                kandidaten.append(("spaet", neu_s, zeile))
         zeilen.append(zeile)
+    # erst nach Einstiegszeit ordnen, dann "ein offener je Richtung" anwenden (sonst zählt dieselbe Bewegung doppelt)
+    for art, trade, zeile in sorted(kandidaten, key=lambda x: zf._zeit(x[1]["eroeffnet"])):
+        ziel = frueh if art == "frueh" else spaet
+        if _frei(ziel, trade["richtung"], zf._zeit(trade["eroeffnet"])):
+            _verfolgen(trade, liste)
+            ziel.append(trade)
+            zeile[art] = trade["id"]
     return {"frueh": frueh, "spaet": spaet, "besuche": zeilen}
 
 
@@ -153,8 +159,17 @@ def bootstrap_untergrenze(trades: Sequence[Mapping[str, Any]], alpha: float = AL
     return round(mittel[int(alpha * n)], 4)
 
 
+def netto_protokoll(t: Mapping[str, Any], faktor: float = 1.0) -> float:
+    """Netto R mit den Protokoll-Kosten (Gebühr + Schlupf je Seite, Stop-Schlupf auf Stop-Ausstiegen); faktor 2 = Stress."""
+    je_seite, stop_schlupf = PROTOKOLL_KOSTEN
+    kosten = 2 * je_seite * faktor
+    if t.get("grund") in ("STOP", "EINSTAND"):
+        kosten += stop_schlupf * faktor * (0.5 if t.get("ziel_1") else 1.0)
+    return float(t["brutto_r"]) - kosten * float(t["einstieg"]) / float(t["risiko"])
+
+
 def gruppe(trades: Sequence[Mapping[str, Any]], zeilen: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
-    zu_ende = [t for t in trades if t.get("status") in ("GESCHLOSSEN", "BEOBACHTET")]
+    zu_ende = [t for t in trades if t.get("status") in ("GESCHLOSSEN", "BEOBACHTET") and t.get("grund") != "DATENENDE"]
     netto = [float(t["netto_r"]) for t in zu_ende]
     brutto = [float(t["brutto_r"]) for t in zu_ende]
     out: dict[str, Any] = {
@@ -167,6 +182,10 @@ def gruppe(trades: Sequence[Mapping[str, Any]], zeilen: Sequence[Mapping[str, An
                                key=lambda kv: str(kv[0]))),
         "short": sum(1 for t in zu_ende if t["richtung"] == "SHORT"),
         "untergrenze": bootstrap_untergrenze(zu_ende),
+        "summe_protokoll_r": round(sum(netto_protokoll(t) for t in zu_ende), 2),
+        "untergrenze_protokoll": bootstrap_untergrenze([{**t, "netto_r": netto_protokoll(t)} for t in zu_ende]),
+        "summe_stress_r": round(sum(netto_protokoll(t, 2.0) for t in zu_ende), 2),
+        "datenende": sum(1 for t in trades if t.get("grund") == "DATENENDE"),
     }
     if zeilen is not None:
         ids = {t["id"] for t in zu_ende}
@@ -176,14 +195,20 @@ def gruppe(trades: Sequence[Mapping[str, Any]], zeilen: Sequence[Mapping[str, An
 
 
 def auswerten(ergebnis: Mapping[str, Any]) -> dict[str, Any]:
-    frueh, spaet, zeilen = ergebnis["frueh"], ergebnis["spaet"], ergebnis["besuche"]
+    alle_f, alle_s, zeilen = ergebnis["frueh"], ergebnis["spaet"], ergebnis["besuche"]
+    # Referenzfall-Tag gehört nicht in das Urteil (die Regel stammt von dort), nur getrennt berichtet
+    frueh = [t for t in alle_f if _tag(t) not in AUSGESCHLOSSEN_TAGE]
+    spaet = [t for t in alle_s if _tag(t) not in AUSGESCHLOSSEN_TAGE]
     f_t = [t for t in frueh if t.get("trend_tag") == "mit"]
     g = {"F": gruppe(frueh, zeilen), "F_T": gruppe(f_t, zeilen), "S": gruppe(spaet),
-         "S_T": gruppe([t for t in spaet if t.get("trend_tag") == "mit"])}
-    for name, vergleich in (("F", "S"), ("F_T", "S_T")):
+         "S_T": gruppe([t for t in spaet if t.get("trend_tag") == "mit"]),
+         "referenztag": {"F": gruppe([t for t in alle_f if _tag(t) in AUSGESCHLOSSEN_TAGE]),
+                         "S": gruppe([t for t in alle_s if _tag(t) in AUSGESCHLOSSEN_TAGE])}}
+    for name in ("F", "F_T"):  # präregistriert: beide gegen S (S_T nur zusätzlich berichtet)
         a = g[name]
         a["kandidat"] = bool(a["n"] >= URTEIL_AB and a["untergrenze"] is not None and a["untergrenze"] > 0
-                             and a["summe_netto_r"] > g[vergleich]["summe_netto_r"])
+                             and a["untergrenze_protokoll"] is not None and a["untergrenze_protokoll"] > 0
+                             and a["summe_netto_r"] > g["S"]["summe_netto_r"])
     # gepaart: Besuche mit Früh-Trade, was hätte der späte Einstieg dort gebracht (kein Trade = 0)
     nach_id = {t["id"]: t for t in frueh + spaet}
     paare = [(float(nach_id[z["frueh"]].get("netto_r") or 0), float((nach_id.get(z["spaet"]) or {}).get("netto_r") or 0))
@@ -215,7 +240,7 @@ async def laden_db(vs: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any], lis
             ende = min(tag + timedelta(days=1), letzter)
             key = tag.date().isoformat()
             tage[key] = fd._rows(await repo.agg_trade_levels(settings.symbol, tag, ende, fd.tick_for(settings.symbol), fd.BUCKET_SECONDS))
-            blasen[key] = fd._bubble_rows(await repo.agg_trade_bubbles(settings.symbol, tag, ende, fd.BUBBLE_MIN_USD, fd.BUBBLES_PER_DAY))
+            blasen[key] = fd._bubble_rows(await repo.agg_trade_bubbles(settings.symbol, tag, ende, fd.BUBBLE_MIN_USD, BLASEN_ALLE))
             tag += timedelta(days=1)
         def form(c: Any) -> dict[str, Any]:
             return {"open_time": c.open_time.isoformat(), "close_time": c.close_time.isoformat(), "open": float(c.open),
@@ -240,7 +265,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     store, k1, kd = asyncio.run(laden_db(vs))
     ergebnis = rechnen(vs, store, k1, kd)
     bericht = {"ruleset": zf.RULESET, "abdeckung": {"besuche": len(vs), "kerzen_1m": len(k1), "tageskerzen": len(kd),
-                                                  "footprint_tage": len(store["days"])},
+                                                  "footprint_tage": len(store["days"]),
+                                                  "erster_besuch": vs[0]["opened_at"], "letzter_besuch": vs[-1]["opened_at"],
+                                                  "blasen": sum(len(x) for x in store["bubbles"].values())},
                "auswertung": auswerten(ergebnis), "trades": ergebnis}
     out = Path(a.out).expanduser()
     out.parent.mkdir(parents=True, exist_ok=True)

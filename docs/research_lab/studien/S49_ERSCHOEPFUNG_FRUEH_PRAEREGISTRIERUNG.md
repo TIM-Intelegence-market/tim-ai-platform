@@ -77,3 +77,29 @@ entscheidet über eine Übernahme.
 - Enge Stops nahe am Extrem machen die Kosten je R groß (S47, R-ABS, SNIPE-1). Das wird ausgewiesen, nicht
   weggerechnet.
 - Die Rückblick-Besuche stammen aus dem Live-Takt der Laufzeit; Besuchsbeginn und -ende sind so ungenau wie dort.
+
+## Nachtrag 1.1 (08.12.2026, nach der Studienprüfung, vor dem ersten gelesenen Ergebnis)
+
+Ein erster Rückblick-Lauf am Mac war schon gestartet, sein Ergebnis wurde nicht gelesen und zählt nicht.
+Geändert nach den bestätigten Prüfbefunden:
+
+- Große Orders im Rückblick: alle ab 100.000 USD, nicht die 2.000 größten des ganzen Tages (die Tagesliste kennt
+  Orders, die erst später am Tag kamen).
+- Ein offener Trade je Richtung wird nach Einstiegszeit angewendet, nicht nach Besuchsbeginn.
+- Vergleich S: Einstieg zur letzten geschlossenen 1-Minuten-Kerze beim Besuchsende (wie live), Stop nur aus Kerzen,
+  die bis dahin geschlossen waren.
+- Live-Schatten: Einstieg zum Kurs beim Laufzeit-Schritt der Entscheidung (höchstens 2 Minuten nach `t + 3`),
+  nicht rückwirkend zum Kurs bei `t + 3`. Der Rückblick bucht bei `t + 3` (kann den Takt nicht kennen).
+- Kriterium 3: F und F_T jeweils gegen S (wie oben vorab festgelegt); S_T nur zusätzlich berichtet.
+- Kosten: zusätzlich mit den Protokoll-Kosten (0,05 % + 0,03 % je Seite, 0,05 % Stop-Schlupf) und Stress
+  (doppelt). Kandidat nur, wenn die Untergrenze auch mit Protokoll-Kosten über 0 liegt. Funding fehlt (höchstens
+  24 Stunden), als Schwäche vermerkt.
+- Der 08.12. (Referenzfall, Herkunft der Regel) zählt nicht ins Urteil, er wird getrennt berichtet.
+- Trades, deren Kerzen vor dem Ende ausgehen (`DATENENDE`), zählen nicht ins Urteil.
+
+Weiter offen und so benannt: Der Rückblick nutzt Live-Daten ab Nov. 2026. Nach `protocol.py` liegt alles ab 2025 im
+Holdout-Abschnitt der historischen Studien; diese Live-Mitschnitte wurden aber schon für die Einstiegsverzug- und
+Trendfilter-Messung benutzt, sind also kein unberührter Prüfbestand. Deshalb gilt der Rückblick nur als Hinweis
+(gleiche Daten wie frühere Varianten derselben Familie: früh am Rand, spät, Bestätigungskerze, Trendfilter, USDT.D);
+das Urteil fällt an mindestens 30 neuen Live-Trades im Schatten. F_T nutzt einen Filter, der auf denselben Besuchen
+gefunden wurde, und ist im Rückblick deshalb besonders schwach belegt.
