@@ -26,6 +26,8 @@ import json
 import os
 import time
 import urllib.request
+from collections import deque
+from datetime import datetime, timezone
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 
@@ -55,10 +57,34 @@ LINE_STAGGER_SECONDS = 5.0   # line B connects this much later, and no line reco
 # An update ahead of the chain (pu != last written u) waits this long for the other line to deliver the missing ones
 # before it counts as a real break on both lines (gap row). Lines differ by milliseconds, a reconnect by more.
 HOLD_MS = 1000
+# P39: as long as another connected line has not reached the held number yet, it may still deliver the missing ones
+# (live 07./08.12.: a line ran 3 s and once 22.3 s behind the exchange before its keepalive timeout dropped it). The
+# hold then lasts up to HOLD_MAX_MS: above the 22.3 s seen, below the 60 s stall limit (a silent line is cut by its
+# guard anyway). P42-R2: a late line now keeps its connection up to PING_TIMEOUT (60 s); a hold of 30 s would break
+# the chain while that line still delivers. 55 s: as long as possible, still below the 60 s of keepalive and stall
+# guard, so a line the guard cuts never leaves a hold waiting for it. Price: up to 55 s delay in file and live reader.
+HOLD_MAX_MS = 55_000
+MAX_HELD = 2_000   # held updates per symbol (about 200 s of BTCUSDT at ~10 per second); beyond that: break at once
+# P42 (P40: a line 22 s behind was dropped by websockets' keepalive, ping_timeout default 20 s, max_queue default 16):
+# a late line keeps its connection up to PING_TIMEOUT. The pong is read only while websockets reads the socket, and it
+# stops reading once MAX_QUEUE messages wait unread; so the queue must hold 60 s of backlog: ~10 updates/s per symbol
+# (100 ms stream), 4096 = 60 s for up to 6 symbols. Memory: ~2.7 kB per BTCUSDT message (P40) -> about 11 MB per line
+# at worst. A dead line is still cut by the 60 s stall guard; the timeout stays at that level.
+PING_INTERVAL = 20.0
+PING_TIMEOUT = 60.0
+MAX_QUEUE = 4096
+# P42: how late the event loop wakes (a 1 s timer), max per minute over the last LOOP_MINUTES minutes, in status.json:
+# on the next break it shows whether the loop, the process or the connection stalled.
+LOOP_WATCH_SECONDS = 1.0
+LOOP_MINUTES = 60
 
 
 def stream_url(symbols: Iterable[str]) -> str:
     return WS_BASE + "/".join(f"{s.lower()}@depth@100ms" for s in symbols)
+
+
+def _iso(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat(timespec="milliseconds")
 
 
 def fetch_snapshot(symbol: str, limit: int = 1000, timeout: float = 10.0) -> dict:
@@ -79,29 +105,104 @@ def parse(raw: str | bytes) -> dict | None:
     return data
 
 
+class LoopLag:
+    """Event loop lateness: the highest since start and the highest per wall-clock minute (last ``minutes``)."""
+
+    def __init__(self, minutes: int = LOOP_MINUTES, recent_ms: int = 60_000) -> None:
+        self.minutes, self.max_ms, self._per = minutes, 0, {}
+        self.recent_ms = recent_ms
+        self._recent: deque[tuple[int, int]] = deque()   # (wall_ms, lag_ms) of the last ``recent_ms``
+
+    def recent_max(self, now_ms: int) -> int:
+        """Highest lag of the last ``recent_ms`` before ``now_ms`` (P42-R2: kept in the gap row and the log)."""
+        return max((lag for wall, lag in self._recent if wall >= now_ms - self.recent_ms), default=0)
+
+    def add(self, lag_ms: int, wall_ms: int) -> None:
+        lag_ms = max(0, int(lag_ms))
+        self._recent.append((wall_ms, lag_ms))
+        while self._recent and self._recent[0][0] < wall_ms - self.recent_ms:
+            self._recent.popleft()
+        minute = wall_ms // 60_000 * 60_000
+        self._per[minute] = max(lag_ms, self._per.get(minute, 0))
+        for old in sorted(self._per)[:-self.minutes]:
+            del self._per[old]
+        self.max_ms = max(self.max_ms, lag_ms)
+
+    def per_minute(self) -> list[list[int]]:
+        return [[m, v] for m, v in sorted(self._per.items())]
+
+
+def watch_loop(lag: LoopLag, clock: Callable[[], float] = time.time,
+               interval: float = LOOP_WATCH_SECONDS) -> asyncio.TimerHandle:
+    """Wake every ``interval`` seconds on the running loop and record how late it woke (loop time, not ``clock``,
+    so a test's fake clock or patched sleep does not count). Returns a handle whose ``cancel`` stops the watch."""
+    loop = asyncio.get_running_loop()
+    holder: list[asyncio.TimerHandle] = []
+
+    class _Handle:
+        def cancel(self) -> None:
+            holder[0].cancel()
+
+    def tick(due: float) -> None:
+        now = loop.time()
+        lag.add(int((now - due) * 1000), int(clock() * 1000))
+        holder[0] = loop.call_at(now + interval, tick, now + interval)
+
+    holder.append(loop.call_at(loop.time() + interval, tick, loop.time() + interval))
+    return _Handle()  # type: ignore[return-value]
+
+
 class ChainMerge:
-    """Writes each depth update of several lines exactly once, in update-id order, per symbol (P38).
+    """Writes each depth update of several lines exactly once, in update-id order, per symbol (P38, P39).
 
     Key is Binance's update id: an update is written when its ``pu`` is the last written ``u`` of its symbol (or it is
     the first one). An update another line already wrote (``u`` <= last written ``u``) is dropped (``dup_dropped``).
-    An update ahead of the chain is held up to ``hold_ms``: the other line may still deliver the missing ones. When the
-    hold runs out the chain is broken on every line: one ``gap`` row (from the last written update to the held one),
-    then the held updates in order. The order book reader resets on that row and waits for the next snapshot, as it
-    always did on a broken chain. A repeat on the line that wrote the last update is kept as before (one line never
-    repeats an id; the book drops old events itself).
+    An update ahead of the chain is held: the other line may still deliver the missing ones. It waits at least
+    ``hold_ms``, and longer, up to ``hold_max_ms``, while another connected line has not reached its number (a line
+    that is only late). The hold ends early when no other line is connected or the other line passed the number
+    without the missing ones (lost on every line). Then one ``gap`` row (from the last written update; it never ends
+    before it starts), then the held updates in order. The order book reader resets on that row and waits for the next
+    snapshot, as it always did on a broken chain. A repeat on the line that wrote the last update is kept as before
+    (one line never repeats an id; the book drops old events itself).
     """
 
-    def __init__(self, write: Callable[[str, dict, int], None], hold_ms: int = HOLD_MS) -> None:
-        self.write, self.hold_ms = write, hold_ms
+    def __init__(self, write: Callable[[str, dict, int], None], hold_ms: int = HOLD_MS,
+                 hold_max_ms: int = HOLD_MAX_MS, max_held: int = MAX_HELD) -> None:
+        self.write, self.hold_ms, self.hold_max_ms, self.max_held = write, hold_ms, hold_max_ms, max_held
         self.last_u: dict[str, int] = {}
         self.last_line: dict[str, str] = {}
         self.last_ms: dict[str, int] = {}
         self.held: dict[str, list[tuple[int, int, str, int, dict]]] = {}
+        self.connected: set[str] = set()
+        self.seen: dict[tuple[str, str], int] = {}   # (line, symbol) -> highest update id received on that line
         self.dup_dropped = 0
         self.written = 0
         self.gaps = 0
+        self.gaps_by_reason: dict[str, int] = {}
+        self.held_max_ms = 0
         self.stall_since_write = False   # set by the recorder: the dead air before a break was a stall
         self.on_gap: Callable[[str, int], None] | None = None
+        # P42: the last u per (line, symbol) on the current connection, and held ids whose own line jumped over a
+        # hole on a live connection (TCP loses nothing: the exchange did not send them; L3 08.12. 05:05:03)
+        self.conn_last: dict[tuple[str, str], int] = {}
+        self.line_jumps: dict[str, set[int]] = {}
+        self.exchange_gaps = 0
+        self.health: Callable[[], dict] | None = None   # P42-R2: loop and line lag at the moment of a gap
+
+    def _reset_line(self, line: str) -> None:
+        for key in [k for k in self.conn_last if k[0] == line]:
+            del self.conn_last[key]
+
+    def line_up(self, line: str) -> None:
+        self.connected.add(line)
+        self._reset_line(line)
+
+    def line_down(self, line: str) -> None:
+        self.connected.discard(line)
+        self._reset_line(line)
+
+    def held_count(self) -> int:
+        return sum(len(h) for h in self.held.values())
 
     def _put(self, symbol: str, data: dict, line: str, recv_ms: int) -> None:
         self.write(symbol, {"kind": "depth", "recv_ms": recv_ms, "msg": data}, recv_ms)
@@ -112,25 +213,61 @@ class ChainMerge:
         self.written += 1
         self.stall_since_write = False
 
-    def _drain(self, symbol: str) -> None:
+    def _drain(self, symbol: str, now_ms: int) -> None:
         held = self.held.get(symbol)
         while held:
             u, pu, line, recv_ms, data = held[0]
             if u <= self.last_u[symbol]:
                 held.pop(0)
+                self.line_jumps.get(symbol, set()).discard(u)
                 self.dup_dropped += 1
             elif pu == self.last_u[symbol]:
                 held.pop(0)
+                self.line_jumps.get(symbol, set()).discard(u)
+                self.held_max_ms = max(self.held_max_ms, now_ms - recv_ms)
                 self._put(symbol, data, line, recv_ms)
             else:
                 break
 
+    def _break(self, symbol: str, reason: str, now_ms: int) -> None:
+        """The chain broke on every line: gap row, then the oldest held update and what follows it."""
+        u, pu, line, recv_ms, data = self.held[symbol].pop(0)
+        jumped = u in self.line_jumps.get(symbol, set())
+        self.line_jumps.get(symbol, set()).discard(u)
+        if u <= self.last_u.get(symbol, u - 1):
+            self.dup_dropped += 1
+            return
+        start = self.last_ms[symbol]
+        gap = {"kind": "gap", "from_ms": start, "to_ms": max(recv_ms, start)}   # the late line may have written later
+        if jumped:
+            gap["reason"] = "exchange_chain"   # the exchange's own hole, not ours (P42)
+            self.exchange_gaps += 1
+        elif self.stall_since_write:
+            gap["reason"] = "stall"
+        if self.health is not None:
+            gap["health"] = self.health()
+        self.write(symbol, gap, gap["to_ms"])
+        self.gaps += 1
+        self.gaps_by_reason[reason] = self.gaps_by_reason.get(reason, 0) + 1
+        if self.on_gap is not None:
+            self.on_gap(symbol, gap["to_ms"])
+        self.held_max_ms = max(self.held_max_ms, now_ms - recv_ms)
+        self._put(symbol, data, line, recv_ms)
+        self._drain(symbol, now_ms)
+
     def offer(self, line: str, data: dict, recv_ms: int) -> None:
         symbol, u, pu = data.get("s"), data.get("u"), data.get("pu")
+        jumped = False
+        if isinstance(u, int):
+            key = (line, symbol)
+            self.seen[key] = max(u, self.seen.get(key, u))
+            prev = self.conn_last.get(key)
+            jumped = isinstance(pu, int) and prev is not None and u > prev and pu != prev
+            self.conn_last[key] = u if prev is None else max(u, prev)
         last = self.last_u.get(symbol)
         if not (isinstance(u, int) and isinstance(pu, int)) or last is None:
             self._put(symbol, data, line, recv_ms)     # no id to order by, or the first update: as before
-            self._drain(symbol)
+            self._drain(symbol, recv_ms)
             return
         if u <= last:
             if line != self.last_line.get(symbol):
@@ -140,33 +277,43 @@ class ChainMerge:
             return
         if pu == last:
             self._put(symbol, data, line, recv_ms)
-            self._drain(symbol)
+            self._drain(symbol, recv_ms)
             return
         held = self.held.setdefault(symbol, [])
+        if jumped:   # before the duplicate check: the fresh line may have offered this id first (KRITIK/P42 run 2)
+            self.line_jumps.setdefault(symbol, set()).add(u)
         if any(h[0] == u for h in held):
             self.dup_dropped += 1
             return
         held.append((u, pu, line, recv_ms, data))
         held.sort(key=lambda h: h[0])
-        self._drain(symbol)
+        self._drain(symbol, recv_ms)
+        while len(held) > self.max_held:               # memory bound: a hole nobody fills any more
+            self._break(symbol, "held_limit", recv_ms)
+
+    def _waiting_for(self, symbol: str, u: int, holder: str) -> bool:
+        """Another connected line has not reached ``u`` yet: it may still bring the missing updates."""
+        return any(self.seen.get((line, symbol), -1) < u for line in self.connected if line != holder)
 
     def expire(self, now_ms: int, force: bool = False) -> None:
-        """Held updates older than the hold window (all with ``force``): the chain broke on every line."""
+        """End holds that ran out (all with ``force``): the chain broke on every line."""
         for symbol, held in self.held.items():
-            while held and (force or now_ms - held[0][3] >= self.hold_ms):
-                u, pu, line, recv_ms, data = held.pop(0)
-                if u <= self.last_u.get(symbol, u - 1):
-                    self.dup_dropped += 1
-                    continue
-                gap = {"kind": "gap", "from_ms": self.last_ms[symbol], "to_ms": recv_ms}
-                if self.stall_since_write:
-                    gap["reason"] = "stall"
-                self.write(symbol, gap, recv_ms)
-                self.gaps += 1
-                if self.on_gap is not None:
-                    self.on_gap(symbol, recv_ms)
-                self._put(symbol, data, line, recv_ms)
-                self._drain(symbol)
+            while held:
+                u, pu, line, recv_ms, data = held[0]
+                age = now_ms - recv_ms
+                if force:
+                    reason = "stop"
+                elif age < self.hold_ms:
+                    break
+                elif self._waiting_for(symbol, u, line):
+                    if age < self.hold_max_ms:
+                        break
+                    reason = "hold_max"
+                elif any(other != line for other in self.connected):
+                    reason = "other_line_passed"
+                else:
+                    reason = "no_other_line"
+                self._break(symbol, reason, now_ms)
 
     def next_expiry_ms(self) -> int | None:
         times = [h[0][3] + self.hold_ms for h in self.held.values() if h]
@@ -228,11 +375,30 @@ async def record(
         state["next_snapshot"] = recv_ms / 1000 + 1.0 if nxt is None else min(nxt, recv_ms / 1000 + 1.0)
 
     merge = ChainMerge(writer.write)
+    loop_lag = LoopLag()
+    line_lag = {name: LoopLag() for name in names}
+
+    def health() -> dict:
+        """P42-R2: the evidence at this moment, for gap rows and the log (status.json is overwritten)."""
+        now_ms = int(clock() * 1000)
+        lines_now = {}
+        for n in names:
+            c = counts["lines"][n]
+            lines_now[n] = {k: c[k] for k in ("lag_ms", "lag_max_ms", "last_recv_ms") if k in c}
+            if "lag_ms" in c:
+                lines_now[n]["lag_max_ms_60s"] = line_lag[n].recent_max(now_ms)
+        return {"at_ms": now_ms, "at": _iso(now_ms), "loop_lag_max_ms_60s": loop_lag.recent_max(now_ms),
+                "lines": lines_now}
+
+    merge.health = health
     merge.on_gap = on_gap
 
     def sync_counts() -> None:
         counts["depth"], counts["dup_dropped"] = merge.written, merge.dup_dropped
+        counts["held_max_ms"], counts["gaps_by_reason"] = merge.held_max_ms, dict(merge.gaps_by_reason)
         counts["gaps"] = restart_rows[0] + merge.gaps
+        counts["exchange_chain_gaps"] = merge.exchange_gaps
+        counts["loop"] = {"lag_max_ms": loop_lag.max_ms, "per_minute": loop_lag.per_minute()}
 
     restart_rows = [0]
 
@@ -303,15 +469,18 @@ async def record(
             if not running():
                 break
             try:
-                async with connect_line(stream_url(symbols), max_size=2**24) as ws:
+                async with connect_line(stream_url(symbols), max_size=2**24, ping_interval=PING_INTERVAL,
+                                        ping_timeout=PING_TIMEOUT, max_queue=MAX_QUEUE) as ws:
                     now = clock()
                     connected_at[name] = now
                     mine["connects"] += 1
+                    merge.line_up(name)   # P39: a connected line may still bring what another line missed
                     if restart_gap:
                         restart_gap = False
                         now_ms = int(now * 1000)
                         for s in symbols:
-                            writer.write(s, {"kind": "gap", "from_ms": last_ok_ms, "to_ms": now_ms}, now_ms)
+                            writer.write(s, {"kind": "gap", "from_ms": last_ok_ms, "to_ms": now_ms, "health": health()},
+                                         now_ms)
                         restart_rows[0] += 1
                     if state["next_snapshot"] is None:
                         # first events must be on the wire before the snapshot so the chain can start (Binance docs)
@@ -330,6 +499,12 @@ async def record(
                             data = parse(raw)
                             if data is not None:
                                 guard.data(recv_ms / 1000)
+                                e_ms = data.get("E")
+                                if isinstance(e_ms, int):   # P42: how far this line is behind the exchange
+                                    mine["last_recv_ms"], mine["last_E"] = recv_ms, e_ms
+                                    mine["lag_ms"] = recv_ms - e_ms
+                                    mine["lag_max_ms"] = max(mine["lag_ms"], mine.get("lag_max_ms", mine["lag_ms"]))
+                                    line_lag[name].add(mine["lag_ms"], recv_ms)
                                 if data.get("s") in writer.allowed:
                                     written = merge.written
                                     merge.offer(name, data, recv_ms)
@@ -341,25 +516,34 @@ async def record(
                         guard.check(now)
                         await maintain(now)
             except StorageError:
+                merge.line_down(name)
                 raise
             except StalledConnection as exc:
+                merge.line_down(name)
                 mine["stalls"] = mine.get("stalls", 0) + 1
                 counts["stalls"] = counts.get("stalls", 0) + 1  # key only after the first stall
                 mine["reconnects"] += 1
                 counts["reconnects"] += 1
                 merge.stall_since_write = True
-                print(f"orderbook recorder: line {name} stall, reconnect: {exc}", flush=True)
+                h = health()
+                print(f"orderbook recorder: {h['at']} line {name} stall, reconnect: {exc} health={json.dumps(h)}",
+                      flush=True)
             except Exception as exc:  # noqa: BLE001 - network side; storage re-raised above
+                merge.line_down(name)
                 mine["reconnects"] += 1
                 counts["reconnects"] += 1
-                print(f"orderbook recorder: line {name} reconnect after {type(exc).__name__}: {exc}", flush=True)
+                h = health()
+                print(f"orderbook recorder: {h['at']} line {name} reconnect after {type(exc).__name__}: {exc} "
+                      f"health={json.dumps(h)}", flush=True)
             if not running():
                 break
             await maintain(clock())
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 60.0)
 
+    watch = None
     try:
+        watch = watch_loop(loop_lag, clock)
         heartbeat("starting")
         tasks = [asyncio.create_task(line(name, c, i * LINE_STAGGER_SECONDS))
                  for i, (name, c) in enumerate(zip(names, connects))]
@@ -386,6 +570,8 @@ async def record(
             pass
         raise
     finally:
+        if watch is not None:
+            watch.cancel()
         try:
             writer.close()
         except StorageError:

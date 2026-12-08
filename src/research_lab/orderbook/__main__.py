@@ -2,6 +2,7 @@
 
     python -m src.research_lab.orderbook record --root ~/Documents/TIM/orderbook/binance [--symbols BTCUSDT] [--seconds 600]
     python -m src.research_lab.orderbook check --root ~/Documents/TIM/orderbook/binance --symbol BTCUSDT [--day 2026-11-17]
+    python -m src.research_lab.orderbook merge --a DATEI --b DATEI --out DATEI [--hold-ms 60000]
 """
 from __future__ import annotations
 
@@ -12,7 +13,7 @@ import signal
 from pathlib import Path
 
 from src.research_lab.bitunix.recorder import StorageError, validate_symbols
-from src.research_lab.orderbook import binance, book
+from src.research_lab.orderbook import binance, book, merge
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -34,6 +35,11 @@ def main(argv: list[str] | None = None) -> int:
     zn.add_argument("--root", type=Path, required=True)
     zn.add_argument("--journal", type=Path, required=True, help="Ordner mit tim_zonen_urteil.json")
     zn.add_argument("--symbol", default="BTCUSDT")
+    mg = sub.add_parser("merge")
+    mg.add_argument("--a", type=Path, required=True)
+    mg.add_argument("--b", type=Path, required=True)
+    mg.add_argument("--out", type=Path, required=True)
+    mg.add_argument("--hold-ms", type=int, default=merge.MERGE_HOLD_MS)
     a = p.parse_args(argv)
     if a.cmd == "zonen":
         from src.research_lab.orderbook import zonen_liquiditaet
@@ -44,6 +50,10 @@ def main(argv: list[str] | None = None) -> int:
         (symbol,) = validate_symbols([a.symbol])
         pattern = f"{a.day}.*.jsonl.gz" if a.day else "*.jsonl.gz"
         print(json.dumps(book.check((a.root.expanduser() / symbol).glob(pattern)), indent=1))
+        return 0
+    if a.cmd == "merge":
+        print(json.dumps(merge.merge_files(a.a.expanduser(), a.b.expanduser(), a.out.expanduser(), hold_ms=a.hold_ms),
+                         indent=1))
         return 0
 
     def _term(*_):  # launchd/kill send SIGTERM: stop like Ctrl-C so every segment is closed cleanly
