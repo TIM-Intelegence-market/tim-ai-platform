@@ -31,3 +31,5 @@ Futures je 5 Minuten (UTC, Delta / große Käufe / große Verkäufe, BTC): 12:15
 - Futures sind für Uzis Lesart die richtige Quelle (Referenzfall), aber die Regel "15 Minuten versiegt + Delta"
   reagiert zu langsam und verlangt Druck innerhalb des Besuchs, der oft schon davor kam.
 - Ein Nachstellen der Fenster am Referenzfall wäre Anpassen an einen Fall; nicht gemacht.
+
+Hinweis: zitierte Commit-Kennungen dieses PRs wurden am 08.12.2026 neu geschrieben (Sign-off); Zuordnung alt → neu in `S51_BERICHT.md`.

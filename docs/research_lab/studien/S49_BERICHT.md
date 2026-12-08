@@ -47,3 +47,5 @@ richtige Quelle; das Zonen-Urteil und dieser Schatten lesen bisher nur Spot.
   anderer Stop oder ein anderes Ziel schafft daraus keinen Vorteil, es verteilt nur die Kosten anders. Was fehlt, ist
   ein Merkmal, das gehaltene von gebrochenen Zonen **vor** dem Ende des Besuchs trennt; 15 Minuten große Orders plus
   Delta tun das nicht.
+
+Hinweis: zitierte Commit-Kennungen dieses PRs wurden am 08.12.2026 neu geschrieben (Sign-off); Zuordnung alt → neu in `S51_BERICHT.md`.

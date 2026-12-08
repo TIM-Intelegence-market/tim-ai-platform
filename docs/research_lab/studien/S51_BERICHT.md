@@ -31,3 +31,24 @@ eine Eigenschaft des Abwärtsmarkts dieser Wochen, nicht der Zonen.
   (gleiche Jahre wären angepasst).
 - Die Zonen allein (nur Preis) tragen keine Richtung; ein Vorteil müsste von woanders kommen (Orderflow nur live,
   oder ein reiner Trendansatz ohne Zonen).
+
+## Commit-Zuordnung (Sign-off-Rebase 08.12.2026 23:40 Ortszeit, Inhalt gleich)
+
+Die Zwischenstände in PR #489 wurden zum Nachtragen der DCO-Unterschrift neu geschrieben (Uzis Karte "merge 489"). Alte → neue Kennung:
+
+- `f1405195` → `f1405195`
+- `26a28e38` → `26a28e38`
+- `45ccd7f8` → `45ccd7f8`
+- `55ccb544` → `55ccb544`
+- `5651295d` → `5651295d`
+- `f7b34a83` → `f7b34a83`
+- `b721f021` → `b721f021`
+- `f04766cc` → `f04766cc`
+- `7d6ef59b` → `7d6ef59b`
+- `dc76cfce` → `4c7ca45a`
+- `91a3504f` → `b222292c`
+- `34c3dc73` → `1269f8ae`
+- `0410b885` → `106abcb6`
+- `ca60ee65` → `5800d672`
+- `a0dc9834` → `9c8fdbd3`
+- `9b3ecf9d` → `c891d99a`
