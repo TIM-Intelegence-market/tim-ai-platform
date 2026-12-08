@@ -60,6 +60,7 @@ DELTA_FENSTER = timedelta(minutes=15)
 URTEIL_AB = 30
 MINUTE = timedelta(minutes=1)
 MAX_VERLAUF = 60
+KONTEXT_PUNKTE = ("wand", "gamma", "termin", "delta", "hebel", "erschoepfung")  # wie signal_kontext.PUNKTE
 
 
 def _zeit(wert: Any) -> datetime:
@@ -437,6 +438,9 @@ def text_de(akte: Mapping[str, Any]) -> list[str]:
     t = akte.get("trend") or {}
     if t.get("tag_lage"):
         out.append(f"- Trend (nur Vermerk): Tag {t['tag_lage']}, 4h {t.get('h4_lage', 'unbekannt')}, 5m-EMA200 {t.get('m5_lage', 'unbekannt')}.")
+    if isinstance(akte.get("kontext"), Mapping):
+        from src.dashboard.signal_kontext import text_de as kontext_text
+        out += [f"- {z}" for z in kontext_text(akte["kontext"])]
     for schritt in akte.get("verlauf") or []:
         if schritt["ereignis"] not in ("URTEIL", "EINSTIEG"):
             out.append(f"- {schritt['zeit']}: {schritt['ereignis']} bei {_de(float(schritt['kurs']))}")
@@ -479,6 +483,10 @@ def auswertung(stand: Mapping[str, Any] | None) -> dict[str, Any]:
         merkmale.setdefault(f"footprint:{(akte.get('footprint') or {}).get('urteil', 'keine_daten')}", []).append(t)
         for k in TREND_EMA:  # Trend-Schatten: steht beim Einstieg fest
             merkmale.setdefault(f"trend_{k}:{(akte.get('trend') or {}).get(f'{k}_lage', 'unbekannt')}", []).append(t)
+        kontext = akte.get("kontext")
+        if isinstance(kontext, Mapping):  # Signal-Kontext (08.12.2026): steht beim Einstieg fest
+            for punkt in KONTEXT_PUNKTE:
+                merkmale.setdefault(f"kontext_{punkt}:{(kontext.get(punkt) or {}).get('lage', 'unbekannt')}", []).append(t)
     for t in beob:
         for k in t.get("schwaechen") or ["OHNE_GRUND"]:
             merkmale.setdefault(f"beobachtet:{k}", []).append(t)
