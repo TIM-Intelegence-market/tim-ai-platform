@@ -17,7 +17,7 @@ from src.data_ingestion.durable import DurableIngestionStore
 from src.database.connection import Database
 
 
-async def run(command: str, symbol: str, timeout: float) -> tuple[int, dict]:
+async def run(command: str, symbol: str, timeout: float, lean: bool = False) -> tuple[int, dict]:
     database = None
     try:
         database = Database(settings.database_url, min_size=1, max_size=2)
@@ -42,7 +42,9 @@ async def run(command: str, symbol: str, timeout: float) -> tuple[int, dict]:
         control = IngestionControl(DurableIngestionStore(database), symbol)
         if command == "bootstrap":
             await control.store.bootstrap_cursor(symbol)
-        report = await control.checkpoint(timeout) if command == "checkpoint" else await control.status()
+        report = (
+            await control.checkpoint(timeout, lean=lean) if command == "checkpoint" else await control.status(lean=lean)
+        )
         if schema_evidence is not None:
             report["schema_bootstrap"] = schema_evidence
         passed = report.get("checkpoint_safe", report.get("cursor_valid", False))
@@ -65,8 +67,13 @@ def main() -> int:
     parser.add_argument("command", choices=("status", "bootstrap", "checkpoint"))
     parser.add_argument("--symbol", default=settings.symbol)
     parser.add_argument("--timeout", type=float, default=30.0)
+    parser.add_argument(
+        "--lean",
+        action="store_true",
+        help="restart gate: cursor and in-flight count only, no queue-depth or per-status counts",
+    )
     arguments = parser.parse_args()
-    code, report = asyncio.run(run(arguments.command, arguments.symbol.upper(), arguments.timeout))
+    code, report = asyncio.run(run(arguments.command, arguments.symbol.upper(), arguments.timeout, arguments.lean))
     print(json.dumps(report, indent=2, sort_keys=True))
     return code
 

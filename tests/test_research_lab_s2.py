@@ -243,9 +243,10 @@ def test_fast_reduction_matches_the_reference() -> None:
     assert count == 0 and all(item.trade_count == 0 for item in aggregates) and prices == [None] * s2.MINUTES_PER_DAY
 
 
-def test_fetch_with_verify_compares_both_paths(tmp_path) -> None:
+def test_fetch_with_verify_compares_both_paths(tmp_path, monkeypatch) -> None:
     if not fast_available():
         pytest.skip("numpy/pandas not installed")
+    monkeypatch.setenv("TIM_AGGREDUCE", "")  # pandas path; the Rust path has its own test
     rows, _ = synthetic_day(43)
     fake = FakeArchive()
     fake.add(DAY.date(), rows)

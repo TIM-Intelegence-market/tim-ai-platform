@@ -210,6 +210,27 @@ def files_backup_tile(operational: Path, now: datetime) -> Tile:
                      as_of=report.get("completed_at"), max_age_seconds=FILES_BACKUP_MAX_AGE, now=now)
 
 
+def recorder_copy_tile(operational: Path, now: datetime) -> Tile:
+    """Closed recorder day files copied once next to the backups (P34-I); FAIL/WARN must show (critique P34-4)."""
+    tile_id, name, source = "own_recorder_copy", "Kopie Recorder-Tage", "data/operational/backup_recorders.json"
+    try:
+        report = json.loads((operational / "backup_recorders.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return unavailable(tile_id, name, "Noch keine Recorder-Kopie gelaufen", source)
+    except (OSError, ValueError) as exc:
+        return make_tile(tile_id, name, "—", state="fail", reason=f"Bericht unlesbar: {type(exc).__name__}", source=source, now=now)
+    status = str(report.get("status") or "UNKNOWN").upper()
+    sources = report.get("sources") if isinstance(report.get("sources"), dict) else {}
+    counts = [entry for entry in sources.values() if isinstance(entry, dict)]
+    copied = sum(int(entry.get("copied") or 0) for entry in counts)
+    present = sum(int(entry.get("present") or 0) for entry in counts)
+    value = f"{copied} neu, {present} vorhanden" if counts else "—"
+    reason = str(report.get("reason") or f"Kopie meldet {status}") if status != "PASS" else \
+        "Nur auf dem Mac-Laufwerk, keine zweite Kopie außerhalb"
+    return make_tile(tile_id, name, value, status, reason=reason, source=source,
+                     as_of=report.get("completed_at"), max_age_seconds=FILES_BACKUP_MAX_AGE, now=now)
+
+
 def _thousands(value: Any) -> str:
     return f"{int(value):,}".replace(",", ".") if isinstance(value, int) and not isinstance(value, bool) else "—"
 
@@ -248,13 +269,14 @@ def status(data_root: Path, liq_root: Path, now: datetime | None = None) -> list
              perp_tile(data_root, now, "XMRUSDT"), oi_tile(data_root, now, "XMRUSDT"), bybit_tile(data_root, now), gamma_tile(data_root, now)]
     tiles += [liquidation_tile(liq_root, venue, now) for venue in LIQ_VENUES]
     tiles.append(files_backup_tile(data_root / "operational", now))
+    tiles.append(recorder_copy_tile(data_root / "operational", now))
     tiles.append(gap_filler_tile(data_root / "operational", now))
     return tiles
 
 
 def summary_tile(tiles: list[Tile], now: datetime | None = None) -> Tile:
     """The one tile on the Lage page: worst source decides, the reason names the sources."""
-    collectors = [t for t in tiles if t.id not in {"own_backup", "own_gaps"}]
+    collectors = [t for t in tiles if t.id not in {"own_backup", "own_recorder_copy", "own_gaps"}]
     fresh = sum(t.state == "ok" for t in collectors)
     bad = [t for t in tiles if t.state in {"fail", "warn"}]
     state = worst([t.state for t in tiles if t.state != "unknown"]) if any(t.state != "unknown" for t in tiles) else "unknown"

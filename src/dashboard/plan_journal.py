@@ -1074,6 +1074,15 @@ def with_vol_4h(plans: Sequence[Mapping[str, Any]], candles_4h: Sequence[Mapping
     return out
 
 
+def with_entry_context(plans: Sequence[Mapping[str, Any]], series: Mapping[str, Sequence[Mapping[str, Any]]], at: datetime,
+                       gamma: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    """Volltreffer-Akte (07.12.2026): where the entry sits against the day levels and option walls, fixed on the plan.
+
+    Only adds the field ``einstieg_kontext`` (src.dashboard.einstieg_kontext); nothing is decided by it."""
+    from src.dashboard.einstieg_kontext import mit_kontext
+    return mit_kontext(plans, series, at, gamma)
+
+
 def with_evidence(plans: Sequence[Mapping[str, Any]], timeframe: str = PLAN_TIMEFRAME, register_path: Path | str = DEFAULT_REGISTER_PATH) -> list[dict[str, Any]]:
     """Plans with their evidence fields from the hypothesis register (fail closed).
 
@@ -1252,7 +1261,23 @@ def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], now: d
         latest = _minute_ceil(closed_30m[-1]["close_time"])
         close_hash = journal_log.content_hash(plan_candles[-PLAN_VISIBLE:])
         age = now - latest
-        if journal.get("last_plan_candle") != _iso(latest) and age > stale_after(timeframe):
+        last_done = journal.get("last_plan_candle")
+        # P32: a series that briefly lacks its newest close (restart, rebuild) yields an older ``latest``. Such a
+        # close is behind the journal: it is neither planned again nor noted, so last_plan_candle never moves back
+        # and the newest close is not processed twice. Only a newer close counts as new.
+        behind = last_done is not None and datetime.fromisoformat(str(last_done).replace("Z", "+00:00")) > latest
+        if behind:
+            # Not silent (critique of the P32 fix): a series stuck behind the journal stops new plans like stale data
+            # does. Past the stale limit it is noted once per close (append is idempotent on event_id) and logged.
+            if age > stale_after(timeframe):
+                logging.getLogger(__name__).warning("plan journal %s: candle series %s behind the journal (%s)",
+                                                    path.name, _iso(latest), last_done)
+                new_events.append({"event_id": journal_log.event_id(CANDLE_CLOSE_SKIPPED, _iso(latest), "series_behind"),
+                                   "kind": CANDLE_CLOSE_SKIPPED, "aggregate_id": "journal", "recorded_at": _iso(now),
+                                   "source_hash": close_hash, "source_range": source_range,
+                                   "payload": {"close_time": _iso(latest), "reason": "series_behind",
+                                               "journal_close": last_done, "age_seconds": int(age.total_seconds())}})
+        elif last_done != _iso(latest) and age > stale_after(timeframe):
             # Stale market data: no new plans (section 2). Noted once per close; the next close records again.
             new_events.append({"event_id": journal_log.event_id(CANDLE_CLOSE_SKIPPED, _iso(latest), "stale"), "kind": CANDLE_CLOSE_SKIPPED,
                                "aggregate_id": "journal", "recorded_at": _iso(now), "source_hash": close_hash, "source_range": source_range,
@@ -1298,6 +1323,7 @@ def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], now: d
             if market_type:
                 plans = [{**plan, "market_type": market_type} for plan in plans]
             plans = with_vol_4h(plans, series.get("4h") or [], latest)
+            plans = with_entry_context(plans, series, latest, gamma)
             record_plans(journal, with_evidence(plans, timeframe, register_path), latest, timeframe)
             judge_trades(journal, model, closed_30m)
             journal["last_plan_candle"] = _iso(latest)

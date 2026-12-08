@@ -4,7 +4,7 @@
 |---|---|
 | Studie | S7b (Ableitung aus S7, offen deklariert) |
 | Version | **1.0 (eingefroren, freigegeben von Uzi am 26.10.2026, 13:52 Ortszeit per Entscheidungskarte)** |
-| Status | FREIGEGEBEN: Gate 6.1 bestanden (Zähllauf 26.10. 13:36 Ortszeit, Commit 26cd763, `../reports/s7b_count_2026-10-26T1236Z.md`); S7b-D20-T3/T4 registriert (56 → 58). Uzi hat mit der Karte die Vorbelastung (2), die geringe Power von K2 (6), den Holdout-Verbrauch für das ganze Register (8) und die zwei verbleibenden Registerplätze zur Kenntnis genommen. **BEENDET OHNE HOLDOUT-URTEIL (Uzis Karte „Nein, S7b ohne Holdout beenden“, 26.10. 20:47 Ortszeit, Abschnitt 13).** Training/Validierung bestanden (Abschnitt 12), S7b-D20-T3/T4 bleiben im Register eingefrorene Kandidatinnen (`candidate`); der Holdout 2025+ wurde nie geladen und bleibt für das ganze Register unverbraucht. **Seit 01.11.2026 Papier-Vorwärtstest auf Live-Kerzen (Abschnitt 14)** |
+| Status | FREIGEGEBEN: Gate 6.1 bestanden (Zähllauf 26.10. 13:36 Ortszeit, Commit 26cd763, `../reports/s7b_count_2026-10-26T1236Z.md`); S7b-D20-T3/T4 registriert (56 → 58). Uzi hat mit der Karte die Vorbelastung (2), die geringe Power von K2 (6), den Holdout-Verbrauch für das ganze Register (8) und die zwei verbleibenden Registerplätze zur Kenntnis genommen. Training/Validierung bestanden (Abschnitt 12); am 26.10. zunächst ohne Holdout beendet (Abschnitt 13), seit 01.11.2026 Papier-Vorwärtstest (Abschnitt 14). **Stand 08.12.2026: HOLDOUT GERECHNET, beide Kandidatinnen `failed_holdout` (Abschnitt 16); `HOLDOUT_LOCK.json` gesetzt, Holdout für das ganze Register verbraucht. Abschnitte 13 und 14 sind insoweit überholt.** |
 | Anlass | S7 scheiterte am 26.10.2026 in der Validierung **nur an K4** (maximaler Drawdown 30,2 R bzw. 30,8 R > 20 R), alle anderen Kriterien erfüllt (`S7_3_4R_TRENDFOLGE_AUSBRUCH_PRAEREGISTRIERUNG.md` Abschnitt 12). Uzi wählte am 26.10. 12:34 Ortszeit per Karte „S7b: eine Position über alle Coins“ |
 | Hypothese | Dieselben Regeln wie S7 mit **höchstens einer offenen Position über alle drei Instrumente zusammen** halten den Drawdown unter 20 R, ohne dass der Netto-Erwartungswert je Trade verloren geht |
 | Lesart des Ziels | wie S7: Ziel je Gewinntrade 3 R bzw. 4 R; Erwartungswert je Trade voraussichtlich +0,1 bis +0,4 R |
@@ -421,3 +421,22 @@ Der Holdout bleibt zu. Diese Regeln sind vor dem Start eingefroren und werden ni
 | 2026-10-26 | 1.0 | Abschnitt 13 ergänzt: S7b auf Uzis Karte ohne Holdout beendet; Status, O4 und P6 aktualisiert; Register unverändert (`candidate`), kein Lock, keine Regeländerung | Uzis Karte „Nein, S7b ohne Holdout beenden“ 20:47 Ortszeit | wie Abschnitt 12; kein Holdout |
 | 2026-11-01 | 1.0 | Abschnitt 14 ergänzt: Papier-Vorwärtstest der Kandidatinnen auf Live-Kerzen (`src/research_lab/forward/s7b.py`), Regeln, Register und Holdout unverändert | Uzis Wort „go s7b-Journal“ 01.11. 09:04 Ortszeit | wie Abschnitt 13, zusätzlich Probelauf 2026-07-04 bis 2026-11-01 (Teil des Holdout-Fensters, offengelegt in Abschnitt 14) |
 | 2026-11-04 | 1.0 | Abschnitt 15 ergänzt: Schattenbetrieb mit den Makro-Filtern F5 und F3, Zählung nach 60 Trades von S7b ohne Filter, Bericht als Beobachtung, Mindestzahl 30 je gefilterter Reihe, getrennte Aussagen „besser“ und „profitabel“, zweites Urteil bei 150 Trades; Regeln und Register unverändert | Uzis Entscheidung A und C, nicht B (privater PR #460, 04.11. 13:25 Ortszeit) | wie Abschnitt 14, zusätzlich die Erkundung F1–F5 auf 2017–2024 (`S7B_MAKRO_FILTER.md`); kein Holdout |
+| 2026-12-08 | 1.0 | Abschnitt 16 ergänzt: Holdout-Lauf nach Abschnitt 8, beide Kandidatinnen `failed_holdout`, `HOLDOUT_LOCK.json` gesetzt; Abweichung von Satzung C (ohne Bartis Zustimmung) offengelegt; Regeln unverändert | Uzis Karten „holdout trend“ 20:53 und „holdout trend ja“ 21:30 Ortszeit, Wort 21:48 Ortszeit; Mac-Lauf 21:50–21:54 Ortszeit, Commit ff2c8c6c | Holdout 2025-01 bis 2026-09 (verbraucht) |
+
+## 16. Holdout gerechnet (08.12.2026, Uzis Karten 20:53 und 21:30 Ortszeit)
+
+Uzi wählte nach Aufklärung (Verbrauch des Holdouts für das ganze Register, Juli bis Oktober 2026 für S7b schon gesehen,
+Power K2 ≈ 10–17 %) „holdout trend ja“. **Abweichung von der Satzung C** (`../FORSCHUNGSBEREICH.md`: Holdout nur mit
+Zustimmung von Uzi und Barti): Barti wurde in Issue #490 gefragt, hatte vor dem Lauf nicht zugestimmt; Uzi entschied um
+21:48 Ortszeit (20:48 UTC, vor dem Laufstart 20:50 UTC) „zustimmung von chris ist egal“ (Chris = Barti,
+GitHub fleckbarti-ai; im Issue stand bis zum Lauf keine Antwort von ihm). Der Lauf erfolgte also auf Uzis
+Wort allein; die Satzung selbst wurde nicht geändert. Ein Lauf nach Abschnitt 8 auf dem Mac, unverändert, Commit ff2c8c6c,
+Archiv-Datensatz bis 2024 identisch mit dem Training (9ac4d135…), mit Holdout `eab18c40…`.
+
+**Urteil: beide Kandidatinnen NICHT BESTANDEN (`failed_holdout`).** S7b-D20-T3: 177 Trades, E −0,142 R
+(CI −0,398 … 0,111), PF 0,81, DD 35,3 R, Stress-E −0,226, p(A) 0,81. S7b-D20-T4: 167 Trades, E −0,129 R, PF 0,83,
+DD 33,9 R, p(A) 0,75. Verfehlt: K1, K2, K4, K5, K7. Bericht `../reports/s7b_holdout_2026-12-08T2053Z.md`; die
+Volldatei `s7b_holdout_2026-12-08T2053Z.json` (208 KB, SHA-256 c88726bd5a06da2b6a107eeb1f0ba0e45c0ab360c090425e0eec8e263b4626aa)
+liegt nur auf dem Mac (`~/Documents/TIM/analysen/s7b-holdout-2026-12-08/research_lab/reports/`).
+`HOLDOUT_LOCK.json` ist gesetzt: Der Holdout 2025-01 bis 2026-09 ist für alle 58 Registereinträge verbraucht. Der
+S7b-Papier-Vorwärtstest (Abschnitt 14) hat damit keine Kandidatin mehr zu bestätigen.

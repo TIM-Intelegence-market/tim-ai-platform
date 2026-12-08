@@ -17,9 +17,14 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 import pytest_asyncio
 
-from src.data_ingestion.catchup import CatchUpCoordinator, CatchUpResult, HttpResponse, PublicBinanceAggTradeClient
+from src.data_ingestion.catchup import (
+    CatchUpCoordinator,
+    CatchUpResult,
+    HttpResponse,
+    PublicBinanceAggTradeClient,
+)
 from src.data_ingestion.durable import DurableIngestionError
-from src.data_ingestion.gap_filler import GapFiller
+from src.data_ingestion.gap_filler import GapFiller, RebuildProgress
 from src.data_ingestion.ingress import DurableIngress
 from src.models.market_data import Trade
 
@@ -359,7 +364,11 @@ async def test_large_gap_live_first_then_filled_in_background(database, tmp_path
 
 @pytest.mark.asyncio
 async def test_historical_batch_rules(database) -> None:
-    from src.data_ingestion.durable import CursorConflictError, DurableIngestionStore, HistoricalBatchError
+    from src.data_ingestion.durable import (
+        CursorConflictError,
+        DurableIngestionStore,
+        HistoricalBatchError,
+    )
 
     store = DurableIngestionStore(database)
     symbol = "GAPFILLB"
@@ -489,3 +498,156 @@ async def test_rebuild_waits_for_filled_trades_and_starts_at_lowest_filled_id(tm
     assert seen == [200]
     restored = GapFiller(FillerStore([]), ScriptedCoordinator({}), "BTCUSDT", status_path=tmp_path / "status.json")
     assert restored.status.rebuild_from_trade_id == 200
+
+
+@pytest.mark.asyncio
+async def test_rebuild_start_moves_up_once_the_minutes_below_are_done(tmp_path) -> None:
+    """07.12.2026: the start only ever moved down (min of every fill), so every run read all DEFERRED rows since
+    mid-November: 4 to 8 minutes per query, TimeoutError, live candles 12 minutes behind and growing."""
+    seen = []
+    answers = [RebuildProgress(3, next_floor=500), RebuildProgress(0, next_floor=None)]
+
+    async def rebuilder(min_trade_id):
+        seen.append(min_trade_id)
+        return answers.pop(0)
+
+    filler = GapFiller(FillerStore([]), ScriptedCoordinator({}), "BTCUSDT", candle_rebuilder=rebuilder,
+                       status_path=tmp_path / "status.json")
+    filler.status.rebuild_from_trade_id = 100
+    assert (await filler.run_once()).work_left
+    assert filler.status.rebuild_from_trade_id == 500
+    await filler.run_once()
+    assert seen == [100, 500] and filler.status.rebuild_from_trade_id == 500  # None keeps the start
+    restored = GapFiller(FillerStore([]), ScriptedCoordinator({}), "BTCUSDT", status_path=tmp_path / "status.json")
+    assert restored.status.rebuild_from_trade_id == 500  # survives a runtime restart
+
+
+@pytest.mark.asyncio
+async def test_rebuild_start_never_moves_down_by_the_rebuilder_and_a_fill_returns_to_a_gap_blocked_minute(tmp_path) -> None:
+    async def rebuilder(min_trade_id):
+        return RebuildProgress(0, next_floor=50, gap_blocked_from=80)
+
+    filler = GapFiller(FillerStore([]), ScriptedCoordinator({}), "BTCUSDT", candle_rebuilder=rebuilder, status_path=None)
+    filler.status.rebuild_from_trade_id = 100
+    await filler.run_once()
+    assert filler.status.rebuild_from_trade_id == 100  # a lower answer never moves the start back
+    assert filler.status.rebuild_gap_blocked_from == 80
+    filler._note_filled({"missing_from_id": 900, "missing_to_id": 950})
+    assert filler.status.rebuild_from_trade_id == 80 and filler.status.rebuild_gap_blocked_from is None
+
+
+@pytest.mark.asyncio
+async def test_held_aside_minute_is_revisited_without_a_fill_and_moving_past_it_counts_as_progress() -> None:
+    """Review 07.12.: a gap closed by the inline catch-up never reaches _note_filled; the held minute comes back hourly."""
+    now = [0.0]
+    seen = []
+
+    async def rebuilder(min_trade_id):
+        seen.append(min_trade_id)
+        return RebuildProgress(0, next_floor=200, gap_blocked_from=120) if len(seen) == 1 else RebuildProgress(0)
+
+    filler = GapFiller(FillerStore([]), ScriptedCoordinator({}), "BTCUSDT", candle_rebuilder=rebuilder, status_path=None,
+                       clock=lambda: now[0], rebuild_idle_seconds=1800.0, held_revisit_seconds=3600.0)
+    filler.status.rebuild_from_trade_id = 100
+    assert (await filler.run_once()).work_left  # nothing built, but the start moved past the held minute: go on
+    assert filler.status.rebuild_from_trade_id == 200 and filler.status.rebuild_gap_blocked_from == 120
+    now[0] = 1.0
+    await filler.run_once()
+    assert seen == [100, 200]  # no immediate revisit
+    now[0] = 3601.0
+    await filler.run_once()
+    assert seen == [100, 200, 120] and filler.status.rebuild_gap_blocked_from is None
+
+
+
+@pytest.mark.asyncio
+async def test_rebuilder_plans_less_after_an_inventory_timeout_and_grows_back(monkeypatch) -> None:
+    """07.12.2026: the inventory timed out on every run; the next run must plan less, not the same again."""
+    import contextlib
+
+    from src.data_ingestion import deferred_candles
+    from src.data_ingestion.gap_filler import (
+        REBUILD_GROW_AFTER,
+        deferred_candle_rebuilder,
+    )
+
+    executed: list[str] = []
+
+    class Connection:
+        async def execute(self, sql: str, *_args: object) -> str:
+            executed.append(sql)
+            return "SET"
+
+    class Database:
+        @contextlib.asynccontextmanager
+        async def acquire(self):
+            yield Connection()
+
+    sizes: list[tuple[int, int]] = []
+    outcomes: list[str] = []
+
+    async def fake(_connection, _symbol, *, max_minutes, max_rows, **_kwargs):
+        sizes.append((max_minutes, max_rows))
+        outcome = outcomes.pop(0)
+        if outcome == "inventory":
+            raise deferred_candles.InventoryTimeout("inventory from trade 7")
+        if outcome == "minute":
+            raise TimeoutError("minute 2026-11-15T00:00:00+00:00 after 0 rebuilt")
+        return SimpleNamespace(rebuilt_minutes=1, next_min_trade_id=8, gap_blocked_min_trade_id=None)
+
+    monkeypatch.setattr(deferred_candles, "rebuild_deferred_candles", fake)
+    rebuild = deferred_candle_rebuilder(Database(), SYMBOL)  # defaults: 60 minutes, 50,000 rows
+
+    async def run(outcome: str) -> None:
+        outcomes.append(outcome)
+        if outcome == "ok":
+            assert (await rebuild(7)).next_floor == 8
+        else:
+            with pytest.raises(TimeoutError):
+                await rebuild(7)
+
+    for _ in range(6):  # down to the floor and it stays there
+        await run("inventory")
+    assert sizes == [(60, 50_000), (30, 25_000), (15, 12_500), (7, 6_250), (5, 3_125), (5, 2_000)]
+    sizes.clear()
+    for _ in range(REBUILD_GROW_AFTER - 1):  # a few successes do not jump straight back to the size that failed
+        await run("ok")
+    await run("minute")  # a slow minute is no inventory problem: size kept, success streak restarts
+    for _ in range(REBUILD_GROW_AFTER):
+        await run("ok")
+    await run("ok")
+    assert sizes == [(5, 2_000)] * (2 * REBUILD_GROW_AFTER) + [(10, 4_000)]
+    for _ in range(4 * REBUILD_GROW_AFTER):  # grows back, but never past the configured maximum
+        await run("ok")
+    assert sizes[-1] == (60, 50_000)
+    assert executed.count("RESET plan_cache_mode") == len(executed) // 2  # reset after every run, failed ones too
+
+
+@pytest.mark.asyncio
+async def test_rebuilder_floor_never_exceeds_a_small_maximum(monkeypatch) -> None:
+    import contextlib
+
+    from src.data_ingestion import deferred_candles
+    from src.data_ingestion.gap_filler import deferred_candle_rebuilder
+
+    class Database:
+        @contextlib.asynccontextmanager
+        async def acquire(self):
+            yield SimpleNamespace(execute=_noop)
+
+    sizes: list[tuple[int, int]] = []
+
+    async def fake(_connection, _symbol, *, max_minutes, max_rows, **_kwargs):
+        sizes.append((max_minutes, max_rows))
+        raise deferred_candles.InventoryTimeout("inventory from trade 7")
+
+    monkeypatch.setattr(deferred_candles, "rebuild_deferred_candles", fake)
+    rebuild = deferred_candle_rebuilder(Database(), SYMBOL, max_minutes=2, max_rows=1_000)
+    for _ in range(3):
+        with pytest.raises(TimeoutError, match=r"next run plans 2 minutes, 1000 rows"):
+            await rebuild(7)
+    assert sizes == [(2, 1_000)] * 3
+
+
+async def _noop(*_args: object) -> str:
+    return "OK"
