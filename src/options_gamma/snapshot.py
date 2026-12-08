@@ -175,6 +175,7 @@ def build_gamma_snapshot(rows: Sequence[Mapping[str, Any]], spot: float, as_of: 
     main_expiry = max(soon, key=lambda expiry: (soon[expiry], -expiry.timestamp())) if soon else min(by_expiry)
     main_quotes = [q for q in inside if q.expiry == main_expiry]
     overall = _summary(inside, spot, as_of)
+    overall["max_pain_mixed"] = overall.pop("max_pain")
     main = _summary(main_quotes, spot, as_of)
     main["expiry"] = main_expiry.isoformat()
     main["share_of_open_interest"] = round(by_expiry[main_expiry] / total_oi, 4)
