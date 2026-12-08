@@ -194,5 +194,5 @@ def test_trend_vermerk_aus_geschlossenen_kerzen():
     series = _trending_series()
     v = lo.build(series, NOW)
     t = lo._trend(series, v)
-    assert set(t) == {"tag", "h4"} and all(x["richtung"] in ("AUF", "AB", "UNBEKANNT") for x in t.values())
+    assert set(t) == {"tag", "h4", "m5"} and all(x["richtung"] in ("AUF", "AB", "UNBEKANNT") for x in t.values())
     assert lo._trend({}, {"as_of": "kaputt"}) is None  # ein Fehler kostet nur den Vermerk

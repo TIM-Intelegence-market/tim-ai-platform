@@ -478,7 +478,7 @@ def _trend(series: Mapping[str, Sequence[Mapping[str, Any]]], view: Mapping[str,
     try:
         from src.dashboard.chart_model import analytical_series
         from src.dashboard.signal_akte import trend
-        teil = {tf: series[tf] for tf in ("1h", "4h", "1d") if series.get(tf)}
+        teil = {tf: series[tf] for tf in ("15m", "1h", "4h", "1d") if series.get(tf)}
         return trend(analytical_series(teil, _time(view["as_of"])))
     except Exception:  # noqa: BLE001 - only a note
         return None

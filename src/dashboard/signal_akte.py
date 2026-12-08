@@ -43,7 +43,10 @@ from itertools import pairwise
 from typing import Any
 
 RULESET = "signal-akte/1.1"
-TREND_EMA = {"tag": ("1d", 20), "h4": ("4h", 50)}  # vorab festgelegt (Trendfilter-Rechnung 08.12.: T1, T2)
+TREND_EMA = {"tag": ("1d", 20), "h4": ("4h", 50),  # vorab festgelegt (Trendfilter-Rechnung 08.12.: T1, T2)
+             # 5m-EMA200 (Uzi 08.12. "USDT.D 5m 200 EMA"; nachgerechnet: USDT.D und BTC zeigen in 97 % dasselbe).
+             # Die Laufzeit hält nur 500 1m-Kerzen, daher gleiche Zeitspanne (1000 Minuten) auf 15m: EMA67.
+             "m5": ("15m", 67)}
 IMBALANCE = 3.0
 TREPPE = 3
 UEBERGEWICHT = 2.0
@@ -169,7 +172,8 @@ def trend(serien: Mapping[str, Sequence[Mapping[str, Any]]] | None) -> dict[str,
     """Trend-Vermerk (1.1, Trend-Schatten 08.12.2026): Schluss der letzten geschlossenen Kerze über/unter ihrem EMA.
 
     ``serien`` sind geschlossene Kerzen bis zum Einstieg (``chart_model.analytical_series``), kein Blick nach vorn.
-    Tag: EMA20 der Tagesschlüsse, 4h: EMA50 der 4h-Schlüsse. Weniger Kerzen als die EMA-Länge: ``UNBEKANNT``."""
+    Tag: EMA20 der Tagesschlüsse, 4h: EMA50 der 4h-Schlüsse, m5: Näherung der 5m-EMA200 (15m-EMA67). Weniger Kerzen
+    als die EMA-Länge: ``UNBEKANNT``."""
     out: dict[str, Any] = {}
     for name, (tf, laenge) in TREND_EMA.items():
         schluesse = []
@@ -416,8 +420,9 @@ def text_en(akte: Mapping[str, Any]) -> list[str]:
         out.append("⚠️ " + ", ".join(WARNUNG_EN.get(w, w) for w in akte["warnungen"]))
     t = akte.get("trend") or {}
     if t.get("tag_lage") in ("mit", "gegen"):
+        wort = {"mit": "with", "gegen": "against"}
         out.append(f"Trend (shadow only): daily {'with' if t['tag_lage'] == 'mit' else 'AGAINST'} trend, "
-                   f"4h {'with' if t.get('h4_lage') == 'mit' else 'against' if t.get('h4_lage') == 'gegen' else 'unknown'}.")
+                   f"4h {wort.get(t.get('h4_lage'), 'unknown')}, 5m EMA200 {wort.get(t.get('m5_lage'), 'unknown')}.")
     return out
 
 
@@ -431,7 +436,7 @@ def text_de(akte: Mapping[str, Any]) -> list[str]:
     out.append(f"- Daten {d.get('status')}, fehlt: {', '.join(d.get('fehlend') or []) or 'nichts'}.")
     t = akte.get("trend") or {}
     if t.get("tag_lage"):
-        out.append(f"- Trend (nur Vermerk): Tag {t['tag_lage']}, 4h {t.get('h4_lage', 'unbekannt')}.")
+        out.append(f"- Trend (nur Vermerk): Tag {t['tag_lage']}, 4h {t.get('h4_lage', 'unbekannt')}, 5m-EMA200 {t.get('m5_lage', 'unbekannt')}.")
     for schritt in akte.get("verlauf") or []:
         if schritt["ereignis"] not in ("URTEIL", "EINSTIEG"):
             out.append(f"- {schritt['zeit']}: {schritt['ereignis']} bei {_de(float(schritt['kurs']))}")
