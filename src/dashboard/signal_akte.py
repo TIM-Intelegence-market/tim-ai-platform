@@ -82,7 +82,8 @@ def _zeilen(trades: Mapping[str, Any] | None, t0: datetime, t1: datetime, low: f
         return []
     breite = float(trades.get("bucket_seconds") or 300)
     a, b = t0.timestamp(), t1.timestamp()
-    tage = {(t0 + timedelta(days=i)).date().isoformat() for i in range(int((b - a) // 86400) + 2)}
+    erster = t0.astimezone(timezone.utc)
+    tage = {(erster + timedelta(days=i)).date().isoformat() for i in range(int((b - a) // 86400) + 2)}
     out = []
     for tag in tage:
         for row in (trades.get("days") or {}).get(tag) or []:
@@ -147,7 +148,9 @@ def _footprint(trades: Mapping[str, Any] | None, auf: datetime, zu: datetime, lo
     if not zeilen:
         return {"status": "KEINE_DATEN"}
     spaet_ab = auf + (zu - auf) * 2 / 3
-    spaet = [z for z in zeilen if z[0] >= spaet_ab.timestamp()] or zeilen
+    spaet = [z for z in zeilen if z[0] >= spaet_ab.timestamp()]
+    if not spaet:
+        return {"status": "KEINE_DATEN", "grund": "kein ganzes Fenster im letzten Drittel"}
     ganz, hinten = imbalances(zeilen), imbalances(spaet)
     druck, gegen = ("verkauf", "kauf") if long else ("kauf", "verkauf")
     if hinten[gegen] > hinten[druck]:
@@ -185,13 +188,15 @@ def anlegen(besuch: Mapping[str, Any], trade: Mapping[str, Any], kerzen: Sequenc
                          delta_btc=flow.get("delta_btc"))
 
     # Preisreaktion: wie weit kam die drückende Seite, und wie viel Bewegung brachte ihr Volumen
-    extrem = float(trade.get("stop", 0))
-    extrem_zeit = None
+    werte, extrem_zeit = [], None
     if im_besuch:
         kerze = min(im_besuch, key=lambda k: k[2]) if long else max(im_besuch, key=lambda k: k[1])
-        extrem, extrem_zeit = (kerze[2] if long else kerze[1]), kerze[0]
-    else:
-        extrem = float(besuch.get("tief" if long else "hoch", low if long else high))
+        werte.append(kerze[2] if long else kerze[1])
+        extrem_zeit = kerze[0]
+    gemerkt = besuch.get("tief" if long else "hoch")  # mit Dochten, daraus setzt die Regel den Stop
+    if isinstance(gemerkt, (int, float)):
+        werte.append(float(gemerkt))
+    extrem = (min(werte) if long else max(werte)) if werte else (low if long else high)
     breite = max(high - low, 1e-9)
     eindringen = ((high - extrem) if long else (extrem - low)) / breite
     reaktion: dict[str, Any] = {"extrem": round(extrem, 2), "eindringtiefe_zone": round(max(0.0, eindringen), 2),
@@ -273,6 +278,7 @@ def anlegen(besuch: Mapping[str, Any], trade: Mapping[str, Any], kerzen: Sequenc
 
 def _ereignis(akte: dict[str, Any], zeit: datetime, ereignis: str, kurs: float, **mehr: Any) -> None:
     akte["verlauf"].append({"zeit": _iso(zeit), "ereignis": ereignis, "kurs": round(kurs, 2), **mehr})
+    akte["verlauf"].sort(key=lambda e: e["zeit"])  # Ziel 1 kommt aus dem Trade und kann älter sein
     if len(akte["verlauf"]) > MAX_VERLAUF:
         akte["verlauf"] = akte["verlauf"][:2] + akte["verlauf"][-(MAX_VERLAUF - 2):]
 
@@ -316,9 +322,10 @@ def verfolgen(akte: dict[str, Any], trade: Mapping[str, Any], kerzen: Sequence[M
             _ereignis(akte, zu, "WIEDER_GEHALTEN", schluss)
         akte["in_zone"] = drin
         akte["geprueft_bis"] = _iso(zu)
-    if trade.get("ziel_1") and not any(e["ereignis"] == "ZIEL_1" for e in akte["verlauf"]):
+    if trade.get("ziel_1") and not akte.get("ziel_1_gemeldet"):
+        akte["ziel_1_gemeldet"] = True
         _ereignis(akte, _zeit(trade["ziel_1"]), "ZIEL_1", float(trade["ziele"][0]))
-    if trade.get("status") == "GESCHLOSSEN" and not any(e["ereignis"] == "ENDE" for e in akte["verlauf"]):
+    if trade.get("status") == "GESCHLOSSEN" and not akte.get("ergebnis"):
         _ereignis(akte, _zeit(trade["geschlossen"]), "ENDE", float(trade["ausstieg"]), grund=trade.get("grund"),
                   netto_r=trade.get("netto_r"))
         akte["ergebnis"] = {"grund": trade.get("grund"), "netto_r": trade.get("netto_r")}

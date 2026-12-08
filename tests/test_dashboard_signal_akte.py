@@ -160,3 +160,34 @@ def test_auswertung_zaehlt_nur():
     assert out["alle"]["n"] == 1 and out["alle"]["auswertbar"] is False
     assert out["gruppen"]["warnung:SPAETER_EINSTIEG"]["n"] == 1
     assert out["schatten"] == {"n": 1, "echt_r": -1.1, "bei_ungueltig_r": -0.98}
+
+
+def test_short_gespiegelt():
+    besuch = {**BESUCH, "from": "unten", "left": "unten", "low": 48000.0, "high": 48266.67, "hoch": 48400.0, "tief": 47900.0,
+              "entry_price": 47950.0, "exit_price": 47600.0,
+              "orderflow": {"kaeufe_gross_btc": 300.0, "verkaeufe_gross_btc": 50.0, "kaeufe_btc": 600.0, "verkaeufe_btc": 400.0, "delta_btc": 200.0}}
+    trade = {**TRADE, "richtung": "SHORT", "einstieg": 47600.0, "stop": 48448.4, "risiko": 848.4, "ziele": [46327.4, 45054.8]}
+    a = sa.anlegen(besuch, trade, [], None, None, 20)
+    assert a["these"] == "Käufer gescheitert" and a["aggressiv"]["druck_gross_btc"] == 300.0
+    assert a["reaktion"]["extrem"] == 48400.0 and a["einstieg"]["abstand_zone_punkte"] == 400.0
+    start = datetime(2026, 12, 7, 23, 32, tzinfo=timezone.utc)
+    pfad = [folge(0, 47700, start), folge(1, 48100, start), folge(2, 47900, start), folge(3, 48410, start)]
+    sa.verfolgen(a, trade, pfad, None, start + timedelta(minutes=4))
+    assert [e["ereignis"] for e in a["verlauf"]][-2:] == ["ZURUECK_IN_ZONE", "UNGUELTIG"]
+
+
+def test_ende_bestaetigt():
+    assert zu.ende_bestaetigt(BESUCH, 47945.6) and not zu.ende_bestaetigt(BESUCH, 47930.0)
+    unten = {**BESUCH, "left": "unten"}
+    assert zu.ende_bestaetigt(unten, 46900.0) and not zu.ende_bestaetigt(unten, 47000.0)
+    assert zu.ende_bestaetigt({k: v for k, v in BESUCH.items() if k != "pad"}, 47500.0)  # alte Protokolle ohne Puffer
+
+
+def test_ziel_und_ende_nur_einmal_und_zeitlich_sortiert():
+    a = akte()
+    trade = {**TRADE, "ziel_1": "2026-12-07T23:40:00Z"}
+    pfad = [folge(i, 47900, datetime(2026, 12, 7, 23, 32, tzinfo=timezone.utc)) for i in range(20)]
+    for minute in (45, 50, 55):
+        sa.verfolgen(a, trade, pfad, None, datetime(2026, 12, 7, 23, minute, tzinfo=timezone.utc))
+    zeiten = [e["zeit"] for e in a["verlauf"]]
+    assert zeiten == sorted(zeiten) and sum(1 for e in a["verlauf"] if e["ereignis"] == "ZIEL_1") == 1
