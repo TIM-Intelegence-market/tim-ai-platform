@@ -162,3 +162,31 @@ def test_live_einstieg_zum_kurs_bei_der_entscheidung(tmp_path):
     spaeter = zf.update(tmp_path / "g.json", [BESUCH], {"as_of": "2026-12-08T12:25:10Z", "price": 48040.0},
                         kerzen(bis_min=40), footprint())
     assert spaeter["trades"] == []  # mehr als 2 Minuten nach t + 3: nicht nachholen
+
+
+def test_perp_untergrenze_einheitlich_ueber_tage():
+    voll = [[i, 100.0, 1000.0 + i, 1] for i in range(2500)]  # gekürzter Tag: 2.000.-größte = 100*(1000+500)
+    duenn = [[1, 100.0, 5000.0, 1]]
+    assert rb.perp_untergrenze({"a": voll, "b": duenn}) == 100.0 * 1500.0
+    assert rb.perp_untergrenze({"b": duenn}) == 100_000.0
+
+
+def test_perp_store_liest_tage_und_filtert(tmp_path):
+    import gzip
+    (tmp_path / "archive").mkdir()
+    for ordner, tag in ((tmp_path, "2026-12-08"), (tmp_path / "archive", "2026-12-07")):
+        daten = {"day": tag, "rows": [[1.0, 48100.0, 1.0, 2.0]], "bubbles": [[1000.0, 48000.0, 3.0, 1], [2000.0, 48000.0, 1.0, -1]]}
+        (ordner / f"perp-{tag}.json.gz").write_bytes(gzip.compress(json.dumps(daten).encode()))
+    store, info = rb.perp_store(tmp_path, AUF - timedelta(days=2), AUF + timedelta(days=1))
+    assert sorted(store["days"]) == ["2026-12-07", "2026-12-08"]
+    assert all(r[1] * r[2] >= 100_000 for rows in store["bubbles"].values() for r in rows)
+    assert info["untergrenze_usd"] == 100_000 and "2026-12-06" in info["fehlende_tage"]
+
+
+def test_rechnen_s_liest_spot_f_liest_perp_und_diagnose():
+    besuch = {**BESUCH, "closed_at": "2026-12-08T12:40:00Z", "outcome": "abgelehnt"}
+    leer = {"bucket_seconds": 300, "days": {}, "bubbles": {}}
+    erg = rb.rechnen([besuch], leer, kerzen(bis_min=300), [], spot=footprint())
+    assert erg["frueh"] == [] and len(erg["spaet"]) == 1  # F ohne Futures-Daten kein Signal, S aus Spot
+    d = rb.diagnose(besuch, footprint(), kerzen(bis_min=60))
+    assert any(p["signal"] for p in d["pruefpunkte"]) and d["je_5_minuten"]

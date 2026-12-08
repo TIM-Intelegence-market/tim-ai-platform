@@ -5,7 +5,10 @@ Regeln: ``docs/research_lab/studien/S49_ERSCHOEPFUNG_FRUEH_PRAEREGISTRIERUNG.md`
 Abfragen wie der Chart-Footprint). Schreibt nur die Ergebnisdatei.
 
     python -m src.research_lab.zonen_frueh_rueckblick --watch ~/TIM-live/data/journal/tim_level_watch.json \\
-        --out analysen/s49/ergebnis.json
+        --out analysen/s49/ergebnis.json [--perp-dir ~/TIM-live/data/perp_flow] [--diagnose 2026-12-08T12:16]
+
+``--perp-dir`` (S50): Orderflow (Druck, Erschöpfung) aus dem eigenen Futures-Mitschnitt statt Spot, große Orders ab
+der einheitlichen Untergrenze ``perp_untergrenze``; der späte Vergleich S bleibt Spot wie das Zonen-Urteil.
 
 ``rechnen`` ist rein und getestet; ``laden_db`` ist die einzige Stelle mit Datenbank.
 """
@@ -91,8 +94,12 @@ def _frei(offen: list[dict[str, Any]], richtung: str, at: datetime) -> bool:
 
 
 def rechnen(vs: Sequence[Mapping[str, Any]], store: Mapping[str, Any], kerzen_1m: Sequence[Mapping[str, Any]],
-            tages: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """F (früh) und S (spät) für jeden Besuch, nur Daten bis zum jeweiligen Einstieg für die Entscheidung."""
+            tages: Sequence[Mapping[str, Any]], spot: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """F (früh) und S (spät) für jeden Besuch, nur Daten bis zum jeweiligen Einstieg für die Entscheidung.
+
+    ``store``: Orderflow für F (Spot oder, S50, Futures). ``spot``: Orderflow für S (Zonen-Urteil liest Spot);
+    fehlt er, gilt ``store``."""
+    spot = store if spot is None else spot
     liste = zu._kerzen(kerzen_1m)
     frueh: list[dict[str, Any]] = []
     spaet: list[dict[str, Any]] = []
@@ -103,6 +110,7 @@ def rechnen(vs: Sequence[Mapping[str, Any]], store: Mapping[str, Any], kerzen_1m
     for v in vs:
         auf, ende = zf._zeit(v["opened_at"]), zf._zeit(v["closed_at"])
         teil = _ausschnitt(store, auf - VORLAUF, ende + timedelta(minutes=5))
+        teil_s = teil if spot is store else _ausschnitt(spot, auf - VORLAUF, ende + timedelta(minutes=5))
         kz = _kerzen_fenster(liste, auf - timedelta(minutes=5), ende + timedelta(minutes=5))
         zeile: dict[str, Any] = {"besuch": zf.besuch_kennung(v), "von": v["from"], "ausgang": v.get("outcome"),
                                  "frueh": None, "spaet": None}
@@ -115,7 +123,7 @@ def rechnen(vs: Sequence[Mapping[str, Any]], store: Mapping[str, Any], kerzen_1m
             kandidaten.append(("frueh", neu, zeile))
             break
         # S: Zonen-Urteil in Rohform (gescheitert über den ganzen Besuch, Einstieg beim Besuchsende)
-        flow = reaction(teil, float(v["low"]), float(v["high"]), v["opened_at"], v["closed_at"])
+        flow = reaction(teil_s, float(v["low"]), float(v["high"]), v["opened_at"], v["closed_at"])
         fertig_kz = [k for k in kz if k[0] + zu.MINUTE <= ende]  # nur Kerzen, die beim Besuchsende geschlossen waren
         besuch_s = {**zu.mit_dochten({**v, "hoch": v.get("hoch", v["high"]), "tief": v.get("tief", v["low"])}, fertig_kz)}
         if flow:
@@ -220,6 +228,93 @@ def auswerten(ergebnis: Mapping[str, Any]) -> dict[str, Any]:
     return g
 
 
+PERP_TOP = 2000  # perp_flow.BUBBLES_PER_DAY: so viele größte Orders hält ein gekürzter Tag sicher
+
+
+def perp_untergrenze(blasen: Mapping[str, Sequence[Sequence[float]]], boden: float = 100_000.0) -> float:
+    """Einheitliche USD-Untergrenze F (S50): größter Wert über alle Tage der 2.000.-größten Order des Tages.
+
+    Der Sammler kürzt laufend auf die größten 2.000; jede Order ab der 2.000.-größten des ganzen Tages wurde nie
+    gekürzt. Über alle Tage das Maximum genommen, gilt die Untergrenze an jedem Tag gleich (kein Tageswissen)."""
+    f = boden
+    for rows in blasen.values():
+        werte = sorted((float(r[1]) * float(r[2]) for r in rows), reverse=True)
+        if len(werte) >= PERP_TOP:
+            f = max(f, werte[PERP_TOP - 1])
+    return f
+
+
+def perp_store(ordner: Path | str, von: datetime, bis: datetime) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Futures-Footprint im Format des Spot-Stores aus ``perp-<Tag>.json.gz`` (Ordner und ``archive/``). Nur lesen."""
+    import gzip
+
+    basis = Path(ordner).expanduser()
+    tage, blasen = {}, {}
+    for pfad in sorted(list(basis.glob("perp-*.json.gz")) + list((basis / "archive").glob("perp-*.json.gz"))):
+        tag = pfad.name[5:15]
+        if not (von.date().isoformat() <= tag <= bis.date().isoformat()):
+            continue
+        try:
+            daten = json.loads(gzip.decompress(pfad.read_bytes()))
+        except (OSError, ValueError):
+            continue
+        tage[tag] = [list(map(float, r)) for r in daten.get("rows") or []]
+        blasen[tag] = [list(map(float, r)) for r in daten.get("bubbles") or []]
+    f = perp_untergrenze(blasen)
+    gefiltert = {k: [r for r in v if r[1] * r[2] >= f] for k, v in blasen.items()}
+    luecken = []
+    try:
+        zustand = json.loads((basis / "state.json").read_text(encoding="utf-8"))
+        luecken = [g for g in zustand.get("gaps") or [] if von.isoformat() <= str(g.get("at")) <= bis.isoformat()]
+    except (OSError, ValueError):
+        pass
+    info = {"tage": len(tage), "untergrenze_usd": round(f), "blasen": sum(len(v) for v in gefiltert.values()),
+            "luecken_im_zeitraum": len(luecken), "fehlende_tage": sorted(
+                d for d in ((von + timedelta(days=i)).date().isoformat() for i in range((bis - von).days + 1)) if d not in tage)}
+    return {"bucket_seconds": 300, "days": tage, "bubbles": gefiltert}, info
+
+
+def diagnose(v: Mapping[str, Any], store: Mapping[str, Any], kerzen_1m: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Je Prüfpunkt die drei Bedingungen einzeln, dazu große Orders und Delta je 5 Minuten (nur Anschauung)."""
+    from src.dashboard import signal_kontext
+    from src.dashboard.level_overview import reaction
+
+    auf, ende = zf._zeit(v["opened_at"]), zf._zeit(v["closed_at"])
+    liste = zu._kerzen(kerzen_1m)
+    short = v.get("from") == "unten"
+    punkte = []
+    for t in zf.pruefpunkte(auf, ende + timedelta(minutes=10)):
+        flow = reaction(store, float(v["low"]), float(v["high"]), v["opened_at"], t) or {}
+        kurs = zu.letzter_kurs(liste, t + zf.ENTSCHEID)
+        pad = float(v.get("pad") or 0)
+        punkte.append({"t": zf._iso(t), "druck_kauf": flow.get("kaeufe_gross_btc"), "druck_verkauf": flow.get("verkaeufe_gross_btc"),
+                       "erschoepfung": signal_kontext.erschoepfung("SHORT" if short else "LONG", t, store),
+                       "kurs_t3": kurs and kurs[1],
+                       "am_rand": bool(kurs and float(v["low"]) - pad <= kurs[1] <= float(v["high"]) + pad),
+                       "signal": bool(zf.signal(v, t, liste, store))})
+    fenster = []
+    t = auf.replace(minute=auf.minute - auf.minute % 5, second=0, microsecond=0) - timedelta(minutes=20)
+    while t < ende + timedelta(minutes=10):
+        a, b = t.timestamp(), (t + timedelta(minutes=5)).timestamp()
+        kauf = verkauf = gk = gv = 0.0
+        for rows in (store.get("days") or {}).values():
+            for r in rows:
+                if a <= r[0] < b:
+                    verkauf += r[2]
+                    kauf += r[3]
+        for rows in (store.get("bubbles") or {}).values():
+            for r in rows:
+                if a <= r[0] / 1000 < b:
+                    if r[3] > 0:
+                        gk += r[2]
+                    else:
+                        gv += r[2]
+        fenster.append({"von": zf._iso(t), "delta_btc": round(kauf - verkauf, 1), "gross_kauf_btc": round(gk, 1),
+                        "gross_verkauf_btc": round(gv, 1)})
+        t += timedelta(minutes=5)
+    return {"besuch": zf.besuch_kennung(v), "pruefpunkte": punkte, "je_5_minuten": fenster}
+
+
 async def laden_db(vs: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any], list[dict[str, Any]], list[dict[str, Any]]]:
     """Footprint-Store (wie ``footprint_data.refresh``), 1-Minuten- und Tageskerzen. Nur lesend."""
     from config.settings import settings
@@ -257,14 +352,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="S49 Rückblick (nur lesen)")
     p.add_argument("--watch", required=True)
     p.add_argument("--out", required=True)
+    p.add_argument("--perp-dir", help="S50: Orderflow aus dem Futures-Mitschnitt (data/perp_flow)")
+    p.add_argument("--diagnose", help="opened_at-Anfang eines Besuchs (z. B. 2026-12-08T12:16): nur Diagnose")
     a = p.parse_args(argv)
     vs = besuche(json.loads(Path(a.watch).expanduser().read_text(encoding="utf-8")))
     if not vs:
         print("keine Besuche")
         return 1
     store, k1, kd = asyncio.run(laden_db(vs))
-    ergebnis = rechnen(vs, store, k1, kd)
-    bericht = {"ruleset": zf.RULESET, "abdeckung": {"besuche": len(vs), "kerzen_1m": len(k1), "tageskerzen": len(kd),
+    spot = store
+    perp_info = None
+    if a.perp_dir:
+        von = min(zf._zeit(v["opened_at"]) for v in vs) - timedelta(days=1)
+        bis = max(zf._zeit(v["closed_at"]) for v in vs) + timedelta(days=1)
+        store, perp_info = perp_store(a.perp_dir, von, bis)
+    if a.diagnose:
+        treffer = [v for v in vs if str(v["opened_at"]).startswith(a.diagnose)]
+        out = {"quelle": "perp" if a.perp_dir else "spot", "perp": perp_info,
+               "besuche": [diagnose(v, store, k1) for v in treffer]}
+        Path(a.out).expanduser().write_text(json.dumps(out, ensure_ascii=False, indent=1, default=str) + "\n", encoding="utf-8")
+        print(json.dumps(out, ensure_ascii=False, indent=1, default=str))
+        return 0
+    ergebnis = rechnen(vs, store, k1, kd, spot)
+    bericht = {"ruleset": zf.RULESET, "quelle": "perp" if a.perp_dir else "spot", "perp": perp_info, "abdeckung": {"besuche": len(vs), "kerzen_1m": len(k1), "tageskerzen": len(kd),
                                                   "footprint_tage": len(store["days"]),
                                                   "erster_besuch": vs[0]["opened_at"], "letzter_besuch": vs[-1]["opened_at"],
                                                   "blasen": sum(len(x) for x in store["bubbles"].values())},
