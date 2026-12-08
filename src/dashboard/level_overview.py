@@ -28,7 +28,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-RULESET = "level-uebersicht/1.1"
+RULESET = "level-uebersicht/1.2"  # 1.2: the watch follows the fresh 1-minute price, never a stale one
 ATR_PERIOD = 14
 ZONE_ATR = 0.5  # lines closer than this share of the 1h ATR(14) form one zone ...
 ZONE_PCT = 0.0025  # ... and never closer than 0.25 % of the price (1.0 used 0.25 ATR: 49 lines stayed 30 zones)
@@ -53,6 +53,7 @@ DEFAULT_PATH = Path("data/journal/tim_level_watch.json")
 SCHEMA = "tim_level_watch/1"
 START_MINUTES = 15  # orderflow of the first minutes of a visit, before its outcome
 START_MARGIN_MINUTES = 5
+MAX_PRICE_AGE = timedelta(minutes=6)  # older than this the price is stale: the watch waits instead of guessing
 MAX_VISITS = 500  # closed visits kept in the shadow log
 MISSING = ("Single Prints der Woche", "Liquidations-Heatmap", "Footprint je Preisstufe")  # on the chart, not in this overview
 
@@ -76,6 +77,19 @@ def atr(candles: Sequence[Mapping[str, Any]], period: int = ATR_PERIOD) -> float
     return sum(ranges) / period
 
 
+def _last_minute(rows: Sequence[Mapping[str, Any]] | None, at: datetime) -> tuple[datetime, float] | None:
+    """(close time, close) of the newest 1-minute candle that closed by ``at``; broken rows are skipped."""
+    best: tuple[datetime, float] | None = None
+    for row in rows or []:
+        try:
+            closed, close = _time(row["open_time"]) + timedelta(minutes=1), float(row["close"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if closed <= at and close > 0 and (best is None or closed > best[0]):
+            best = (closed, close)
+    return best
+
+
 def collect(series: Mapping[str, Sequence[Mapping[str, Any]]], at: datetime, trades: Mapping[str, Any] | None = None,
             lage: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
     """Every line of the chart as ``{"label", "price", "weight", "group"}`` plus price, ATR and structure at ``at``."""
@@ -89,7 +103,10 @@ def collect(series: Mapping[str, Sequence[Mapping[str, Any]]], at: datetime, tra
     base = clean.get("30m") or clean.get("15m") or clean.get("1h") or []
     if not base:
         return None
-    price = float(base[-1]["close"])
+    price, price_as_of, price_tf = float(base[-1]["close"]), base[-1]["close_time"], "30m" if clean.get("30m") else "15m" if clean.get("15m") else "1h"
+    minute = _last_minute(series.get("1m"), at)
+    if minute and minute[0] > price_as_of:  # the newest closed 1-minute candle: the 30m close can be half an hour old
+        price_as_of, price, price_tf = minute[0], minute[1], "1m"
     lines: list[dict[str, Any]] = []
 
     def add(label: str, value: Any, weight: int, group: str) -> None:
@@ -127,7 +144,7 @@ def collect(series: Mapping[str, Sequence[Mapping[str, Any]]], at: datetime, tra
         for line in trend_drawings(clean.get(tf) or [], tf):
             if not line.get("broken"):
                 add(line["label"], line["price"], TF_WEIGHT[tf], "trend")
-    return {"as_of": at.isoformat(), "price": price, "atr": atr(clean.get("1h") or []), "lines": lines, "structure": structure,
+    return {"as_of": at.isoformat(), "price": price, "price_as_of": price_as_of.isoformat(), "price_tf": price_tf, "atr": atr(clean.get("1h") or []), "lines": lines, "structure": structure,
             "orderflow": orderflow_view(lage, at),  # None unless fresh and taken around ``at``
             "source": "echte Trades" if trades and trades.get("days") else "Kerzen-Näherung"}
 
@@ -218,7 +235,8 @@ def build(series: Mapping[str, Sequence[Mapping[str, Any]]], now: datetime | Non
         span = {"low": lower["high"], "high": upper["low"], "mid": round((upper["low"] + lower["high"]) / 2, 2),
                 "width_pct": round(width / price * 100, 2), "position": round((price - lower["high"]) / width, 2)}
     flow = data["orderflow"]
-    return {"ruleset": RULESET, "as_of": data["as_of"], "price": price, "atr": data["atr"], "tolerance": round(tolerance, 2),
+    return {"ruleset": RULESET, "as_of": data["as_of"], "price": price, "price_as_of": data["price_as_of"], "price_tf": data["price_tf"],
+            "price_stale": _time(data["as_of"]) - _time(data["price_as_of"]) > MAX_PRICE_AGE, "atr": data["atr"], "tolerance": round(tolerance, 2),
             "pad": round(pad, 2), "lines": len(data["lines"]), "zones": len(all_zones),
             "near": sum(1 for zone in all_zones if abs(zone["distance_pct"]) <= REACH_PCT * 100), "here": here,
             "above": above[:SHOWN], "below": below[:SHOWN], "all": sorted(all_zones, key=lambda zone: -zone["high"]), "watch": {"upper": upper, "lower": lower}, "range": span,
@@ -416,6 +434,12 @@ def track(state: Mapping[str, Any] | None, view: Mapping[str, Any], previous_pri
     """
     out = {"schema": SCHEMA, "ruleset": RULESET, "started_at": (state or {}).get("started_at") or view["as_of"],
            "open": [], "visits": list((state or {}).get("visits") or []), "last_price": view["price"], "updated_at": view["as_of"]}
+    if view.get("price_stale"):
+        # No fresh price: a visit must neither open nor close on an old one (08.12.2026: the watch sat on a 30m close
+        # for 28 minutes, saw a zone the market had left and found no orders there). Keep everything and say so.
+        out.update(open=list((state or {}).get("open") or []), last_price=(state or {}).get("last_price"),
+                   price_stale=True, price_as_of=view.get("price_as_of"))
+        return out
     price, last = view["price"], previous_price if previous_price is not None else (state or {}).get("last_price")
     for visit in (state or {}).get("open") or []:
         if price < visit["low"] - visit["pad"] or price > visit["high"] + visit["pad"]:
