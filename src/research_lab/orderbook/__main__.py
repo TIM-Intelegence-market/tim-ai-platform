@@ -30,7 +30,16 @@ def main(argv: list[str] | None = None) -> int:
     ck.add_argument("--root", type=Path, required=True)
     ck.add_argument("--symbol", default="BTCUSDT")
     ck.add_argument("--day", help="YYYY-MM-DD, default all days")
+    zn = sub.add_parser("zonen", help="Orderbuch-Belege für Zonen-Urteile nachtragen (zonen-liquiditaet/2)")
+    zn.add_argument("--root", type=Path, required=True)
+    zn.add_argument("--journal", type=Path, required=True, help="Ordner mit tim_zonen_urteil.json")
+    zn.add_argument("--symbol", default="BTCUSDT")
     a = p.parse_args(argv)
+    if a.cmd == "zonen":
+        from src.research_lab.orderbook import zonen_liquiditaet
+        (symbol,) = validate_symbols([a.symbol])
+        print(json.dumps(zonen_liquiditaet.nachtragen(a.journal.expanduser(), a.root.expanduser(), symbol), indent=1))
+        return 0
     if a.cmd == "check":
         (symbol,) = validate_symbols([a.symbol])
         pattern = f"{a.day}.*.jsonl.gz" if a.day else "*.jsonl.gz"

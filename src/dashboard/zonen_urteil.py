@@ -27,6 +27,13 @@ Regel ``zonen-urteil/1`` (vorab festgelegt, nicht nachstellen):
   Trade. Der frische 1-Minuten-Kurs muss das Ende bestätigen (jenseits von Zone plus Puffer auf der Ausgangsseite), und die
   Level-Übersicht darf ihren Kurs nicht als veraltet melden. Sonst ``UEBERSPRUNGEN`` mit Grund. Einstieg, Stop, Ziele und
   Urteil sind unverändert; Trades aus 1.1 behalten ihre Kennung, die Bilanz weist sie je Version aus.
+- Nur Beobachtung (1.3, Uzi/Co-Leitung 08.12., Issue #482): Ein Urteil mit spätem Einstieg (Einstieg mehr als 0,5 R
+  oder 0,3 % jenseits der Zone) oder dünnem Volumen (große Orders der drückenden Seite unter 300 BTC) wird kein Trade,
+  sondern ``BEOBACHTUNG``: gleiche Preise, gleich weiterverfolgt (Schatten), am Ende ``BEOBACHTET`` mit R, getrennt
+  gezählt, nie in der Bilanz der Trades. So zeigt sich später, ob der Filter Verluste spart oder Gewinner kostet.
+  Die Schwellen sind NICHT vorab festgelegt: Startwerte, an einem echten Fall gewählt (LONG 08.12. 00:32, −1,1 R; Prüfung
+  P41). Je Richtung läuft höchstens eine Beobachtung (wie bei Trades), damit dieselbe Bewegung im Schatten nicht
+  mehrfach zählt; jeder Grund steht als Kennung in ``schwaechen`` (``SPAETER_EINSTIEG``, ``DUENNES_VOLUMEN``).
 - Signal-Akte (``signal_akte.py``): jeder Trade bekommt die gemessene Begründung und einen Verlauf (These wackelt / ungültig,
   Ziel, Ende). Die Akte beschreibt nur, sie ändert keinen Trade.
 """
@@ -41,7 +48,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-RULESET = "zonen-urteil/1.2"
+RULESET = "zonen-urteil/1.3"
 SCHEMA = "tim_zonen_urteil/1"
 DEFAULT_PATH = Path("data/journal/tim_zonen_urteil.json")
 UEBERGEWICHT = 2.0
@@ -51,6 +58,9 @@ ZIEL_1_R, ZIEL_2_R = 1.5, 3.0
 MAX_STUNDEN = 24
 KOSTEN_JE_SEITE = 0.0005 + 0.0002
 URTEIL_AB = 30
+SPAET_R, SPAET_PCT = 0.5, 0.003
+DUENN_BTC = 300.0
+LAEUFT = ("OFFEN", "BEOBACHTUNG")
 MAX_TRADES = 1000
 MAX_VERARBEITET = 5000
 MINUTE = timedelta(minutes=1)
@@ -163,13 +173,13 @@ def _kosten_r(trade: Mapping[str, Any]) -> float:
 def _schliessen(trade: dict[str, Any], preis: float, grund: str, at: datetime) -> None:
     rest = _r(trade, preis)
     brutto = 0.5 * ZIEL_1_R + 0.5 * rest if trade.get("ziel_1") else rest
-    trade.update(status="GESCHLOSSEN", geschlossen=_iso(at), ausstieg=round(preis, 2), grund=grund,
+    trade.update(status="GESCHLOSSEN" if trade["status"] == "OFFEN" else "BEOBACHTET", geschlossen=_iso(at), ausstieg=round(preis, 2), grund=grund,
                  brutto_r=round(brutto, 3), netto_r=round(brutto - _kosten_r(trade), 3))
 
 
 def folgen(trade: dict[str, Any], hoch: float, tief: float, schluss: float, at: datetime) -> None:
     """Ein Schritt mit dem Hoch/Tief seit dem letzten Schritt. Stop vor Ziel, wenn beides im selben Schritt liegt."""
-    if trade["status"] != "OFFEN":
+    if trade["status"] not in LAEUFT:
         return
     long = trade["richtung"] == "LONG"
     stop = trade["stop_aktiv"]
@@ -250,6 +260,27 @@ def ende_bestaetigt(besuch: Mapping[str, Any], kurs: float) -> bool:
     return True
 
 
+SCHWAECHE_KENNUNG = {"später Einstieg": "SPAETER_EINSTIEG", "dünnes Volumen": "DUENNES_VOLUMEN"}
+
+
+def schwaechen(besuch: Mapping[str, Any], trade: Mapping[str, Any]) -> list[str]:
+    """Gründe, ein Urteil nur zu beobachten (1.3): später Einstieg, dünnes Volumen (Text; Kennung über SCHWAECHE_KENNUNG)."""
+    out = []
+    long = trade["richtung"] == "LONG"
+    try:
+        rand = float(besuch["high"] if long else besuch["low"])
+        abstand = (trade["einstieg"] - rand) if long else (rand - trade["einstieg"])
+        if abstand > SPAET_R * trade["risiko"] or abstand > SPAET_PCT * trade["einstieg"]:
+            out.append(f"später Einstieg ({abstand / trade['risiko']:.2f} R neben der Zone)")
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        pass
+    flow = besuch.get("orderflow") or {}
+    druck = float(flow.get("verkaeufe_gross_btc" if long else "kaeufe_gross_btc") or 0)
+    if druck < DUENN_BTC:
+        out.append(f"dünnes Volumen ({druck:.0f} BTC große Orders)")
+    return out
+
+
 def _akte(trade: dict[str, Any], besuch: Mapping[str, Any], kerzen: Sequence[Mapping[str, Any]] | None,
           trades: Mapping[str, Any] | None, stand: Mapping[str, Any], kurs_alter_s: float | None) -> None:
     try:  # die Akte beschreibt nur; ein Fehler darin darf keinen Trade verhindern
@@ -276,7 +307,7 @@ def schritt(stand: dict[str, Any], geschlossen: Sequence[Mapping[str, Any]], pre
     """Rein: offene Trades mit den Kerzen seit dem letzten Prüfpunkt weiterführen, dann neue Besuche werten."""
     liste = _kerzen(kerzen)
     for trade in stand["trades"]:
-        if trade["status"] != "OFFEN":
+        if trade["status"] not in LAEUFT:
             continue
         ab = _zeit(trade.get("geprueft_bis") or trade["eroeffnet"])
         fenster = [k for k in liste if k[0] >= ab and k[0] + MINUTE <= at]  # nur geschlossene, nach dem Einstieg
@@ -321,12 +352,41 @@ def schritt(stand: dict[str, Any], geschlossen: Sequence[Mapping[str, Any]], pre
             neu.update(status="UEBERSPRUNGEN", grund="frischer Kurs bestätigt das Ende des Besuchs nicht (alter Kurs?)")
         elif any(t["status"] == "OFFEN" and t["richtung"] == neu["richtung"] for t in stand["trades"]):
             neu.update(status="UEBERSPRUNGEN", grund="schon ein offener Trade in dieser Richtung")
+        elif schwach := schwaechen(besuch, neu):
+            codes = [SCHWAECHE_KENNUNG[k] for k in SCHWAECHE_KENNUNG if any(x.startswith(k) for x in schwach)]
+            neu["schwaechen"] = codes
+            if any(t["status"] == "BEOBACHTUNG" and t["richtung"] == neu["richtung"] for t in stand["trades"]):
+                # wie bei Trades: je Richtung nur eine laufende Beobachtung, sonst zählt dieselbe Bewegung mehrfach
+                neu.update(status="UEBERSPRUNGEN", grund="schon eine laufende Beobachtung in dieser Richtung")
+            else:
+                neu.update(status="BEOBACHTUNG", grund="nur Beobachtung: " + ", ".join(schwach))
         _akte(neu, mit_dochten(besuch, liste), kerzen, trades, stand, (at - kurs[0]).total_seconds())
         stand["trades"].append(neu)
     stand["verarbeitet"] = fertig[-MAX_VERARBEITET:]
     stand["trades"] = stand["trades"][-MAX_TRADES:]
     stand["updated_at"] = _iso(at)
     return stand
+
+
+def _orderbuch_uebernehmen(stand: Mapping[str, Any], ordner: Path) -> int:
+    """Orderbuch-Messungen (eigene Datei der Werkstatt, ``zonen-liquiditaet/2``) in offene Akten übernehmen."""
+    datei = ordner / "tim_zonen_orderbuch.json"
+    if not datei.is_file():
+        return 0
+    try:
+        messungen = json.loads(datei.read_text(encoding="utf-8"))
+        from src.dashboard import signal_akte
+    except (ValueError, OSError, ImportError):
+        return 0
+    if not isinstance(messungen, dict):
+        return 0
+    zahl = 0
+    for trade in stand.get("trades") or []:
+        akte = trade.get("akte")
+        if isinstance(akte, dict) and (akte.get("orderbuch") or {}).get("status") == "NICHT_GEMESSEN" and trade.get("id") in messungen:
+            signal_akte.mit_orderbuch(akte, messungen[trade["id"]])
+            zahl += 1
+    return zahl
 
 
 def update(path: Path | str, besuche: Sequence[Mapping[str, Any]], view: Mapping[str, Any],
@@ -342,8 +402,11 @@ def update(path: Path | str, besuche: Sequence[Mapping[str, Any]], view: Mapping
         stand = schritt(stand, [], float(preis), kerzen, at)
         _speichern(stand, Path(path))
         return stand
+    geaendert = _orderbuch_uebernehmen(stand, Path(path).parent)
     neu = neue_besuche(stand, besuche)
-    if not neu and not any(t["status"] == "OFFEN" for t in stand["trades"]):
+    if not neu and not any(t["status"] in LAEUFT for t in stand["trades"]):
+        if geaendert:
+            _speichern(stand, Path(path))
         return stand  # nichts zu tun, keine Schreibarbeit
     stand = schritt(stand, neu, float(preis), kerzen, at, trades, bool(view.get("price_stale")))
     _speichern(stand, Path(path))
@@ -353,7 +416,12 @@ def update(path: Path | str, besuche: Sequence[Mapping[str, Any]], view: Mapping
 def bilanz(stand: Mapping[str, Any] | None) -> dict[str, Any]:
     trades = [t for t in (stand or {}).get("trades") or [] if t.get("status") == "GESCHLOSSEN"]
     netto = [float(t["netto_r"]) for t in trades]
-    return {"geschlossen": len(trades), "offen": sum(1 for t in (stand or {}).get("trades") or [] if t.get("status") == "OFFEN"),
+    beob = [t for t in (stand or {}).get("trades") or [] if t.get("status") == "BEOBACHTET"]
+    je_grund = {k: round(sum(float(t.get("netto_r") or 0) for t in beob if k in (t.get("schwaechen") or [])), 2)
+                for k in SCHWAECHE_KENNUNG.values()}
+    return {"beobachtet": len(beob), "beobachtet_summe_r": round(sum(float(t.get("netto_r") or 0) for t in beob), 2),
+            "beobachtet_je_grund_r": je_grund,
+            "geschlossen": len(trades), "offen": sum(1 for t in (stand or {}).get("trades") or [] if t.get("status") == "OFFEN"),
             "summe_r": round(sum(netto), 2), "mittel_r": round(sum(netto) / len(netto), 3) if netto else None,
             "gewinner": sum(1 for x in netto if x > 0), "urteile": dict((stand or {}).get("urteile") or {}),
             "urteil_ab": URTEIL_AB, "je_version": _je_version(trades)}
@@ -380,6 +448,9 @@ def render(b: Mapping[str, Any]) -> list[str]:
                    f"nach Kosten (offen {b['offen']}).")
     elif b.get("offen"):
         out.append(f"- Papier-Trades: {b['offen']} offen, noch keiner geschlossen.")
+    if b.get("beobachtet"):
+        summe = f"{b['beobachtet_summe_r']:+.2f}".replace(".", ",")
+        out.append(f"- Nur beobachtet (später Einstieg oder dünnes Volumen): {b['beobachtet']}, zusammen {summe} R im Schatten.")
     if b["geschlossen"] < b["urteil_ab"]:
         out.append(f"- Ein Urteil über die Regel gibt es erst ab {b['urteil_ab']} Trades.")
     return out

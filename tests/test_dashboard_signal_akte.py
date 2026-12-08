@@ -138,7 +138,9 @@ def test_zonen_urteil_haengt_die_akte_an_und_blockt_veralteten_kurs():
     kerzen = kerzen_im_besuch()
     s = zu.schritt(stand, [BESUCH], 47945.6, kerzen, at, footprint())
     t = s["trades"][-1]
-    assert t["status"] == "OFFEN" and t["ruleset"] == "zonen-urteil/1.2"
+    # 1.3: 0,55 R neben der Zone und nur 129 BTC große Verkäufe → nur Beobachtung, gleiche Preise, kein Trade
+    assert t["status"] == "BEOBACHTUNG" and t["ruleset"] == "zonen-urteil/1.3"
+    assert "später Einstieg" in t["grund"] and "dünnes Volumen" in t["grund"]
     assert t["akte"]["these"] == "Verkäufer gescheitert" and t["einstieg_verzug_s"] == -20
     # derselbe Besuch, aber der frische Kurs steht noch in der Zone: kein Trade
     besuch = {**BESUCH, "closed_at": "2026-12-07T23:40:00Z"}
@@ -155,10 +157,16 @@ def test_auswertung_zaehlt_nur():
     a["verlauf"].append({"zeit": "2026-12-07T23:56:00Z", "ereignis": "UNGUELTIG", "kurs": 47290, "schatten_r": -0.98})
     a["zustand"] = "UNGUELTIG"
     stand = {"trades": [{**TRADE, "status": "GESCHLOSSEN", "netto_r": -1.1, "akte": a},
-                        {**TRADE, "status": "UEBERSPRUNGEN", "akte": a}]}
+                        {**TRADE, "status": "UEBERSPRUNGEN", "akte": a},
+                        {**TRADE, "status": "BEOBACHTET", "netto_r": 0.5, "akte": a, "schwaechen": ["SPAETER_EINSTIEG"]}]}
     out = sa.auswertung(stand)
     assert out["alle"]["n"] == 1 and out["alle"]["auswertbar"] is False
     assert out["gruppen"]["warnung:SPAETER_EINSTIEG"]["n"] == 1
+    # Beobachtungen zählen mit, der Zustand nach dem Einstieg nicht (P41)
+    assert out["beobachtet"]["n"] == 1 and out["beobachtet"]["abstand_zu_alle_r"] == 1.6
+    assert out["gruppen"]["beobachtet:SPAETER_EINSTIEG"]["n"] == 1
+    assert not any(k.startswith("zustand:") for k in out["gruppen"])
+    assert out["mehrfachtest_schwelle"] < 0.05
     assert out["schatten"] == {"n": 1, "echt_r": -1.1, "bei_ungueltig_r": -0.98}
 
 
