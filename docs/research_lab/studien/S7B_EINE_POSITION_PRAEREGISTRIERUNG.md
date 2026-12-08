@@ -421,12 +421,15 @@ Der Holdout bleibt zu. Diese Regeln sind vor dem Start eingefroren und werden ni
 | 2026-10-26 | 1.0 | Abschnitt 13 ergänzt: S7b auf Uzis Karte ohne Holdout beendet; Status, O4 und P6 aktualisiert; Register unverändert (`candidate`), kein Lock, keine Regeländerung | Uzis Karte „Nein, S7b ohne Holdout beenden“ 20:47 Ortszeit | wie Abschnitt 12; kein Holdout |
 | 2026-11-01 | 1.0 | Abschnitt 14 ergänzt: Papier-Vorwärtstest der Kandidatinnen auf Live-Kerzen (`src/research_lab/forward/s7b.py`), Regeln, Register und Holdout unverändert | Uzis Wort „go s7b-Journal“ 01.11. 09:04 Ortszeit | wie Abschnitt 13, zusätzlich Probelauf 2026-07-04 bis 2026-11-01 (Teil des Holdout-Fensters, offengelegt in Abschnitt 14) |
 | 2026-11-04 | 1.0 | Abschnitt 15 ergänzt: Schattenbetrieb mit den Makro-Filtern F5 und F3, Zählung nach 60 Trades von S7b ohne Filter, Bericht als Beobachtung, Mindestzahl 30 je gefilterter Reihe, getrennte Aussagen „besser“ und „profitabel“, zweites Urteil bei 150 Trades; Regeln und Register unverändert | Uzis Entscheidung A und C, nicht B (privater PR #460, 04.11. 13:25 Ortszeit) | wie Abschnitt 14, zusätzlich die Erkundung F1–F5 auf 2017–2024 (`S7B_MAKRO_FILTER.md`); kein Holdout |
+| 2026-12-08 | 1.0 | Abschnitt 16 ergänzt: Holdout-Lauf nach Abschnitt 8, beide Kandidatinnen `failed_holdout`, `HOLDOUT_LOCK.json` gesetzt; Abweichung von Satzung C (ohne Bartis Zustimmung) offengelegt; Regeln unverändert | Uzis Karten „holdout trend“ 20:53 und „holdout trend ja“ 21:30 Ortszeit, Wort 21:48 Ortszeit; Mac-Lauf 21:50–21:54 Ortszeit, Commit ff2c8c6c | Holdout 2025-01 bis 2026-09 (verbraucht) |
 
-## 15. Holdout gerechnet (08.12.2026, Uzis Karten 20:53 und 21:30 Ortszeit)
+## 16. Holdout gerechnet (08.12.2026, Uzis Karten 20:53 und 21:30 Ortszeit)
 
 Uzi wählte nach Aufklärung (Verbrauch des Holdouts für das ganze Register, Juli bis Oktober 2026 für S7b schon gesehen,
-Power K2 ≈ 10–17 %) „holdout trend ja“ und schrieb um 21:48 Ortszeit „zustimmung von chris ist egal“ (Satzung C:
-Uzis Wort genügt; Anfrage an Barti in Issue #490). Ein Lauf nach Abschnitt 8 auf dem Mac, unverändert, Commit ff2c8c6c,
+Power K2 ≈ 10–17 %) „holdout trend ja“. **Abweichung von der Satzung C** (`../FORSCHUNGSBEREICH.md`: Holdout nur mit
+Zustimmung von Uzi und Barti): Barti wurde in Issue #490 gefragt, hatte vor dem Lauf nicht zugestimmt; Uzi entschied um
+21:48 Ortszeit (20:48 UTC, vor dem Laufstart 20:50 UTC) „zustimmung von chris ist egal“. Der Lauf erfolgte also auf Uzis
+Wort allein; die Satzung selbst wurde nicht geändert. Ein Lauf nach Abschnitt 8 auf dem Mac, unverändert, Commit ff2c8c6c,
 Archiv-Datensatz bis 2024 identisch mit dem Training (9ac4d135…), mit Holdout `eab18c40…`.
 
 **Urteil: beide Kandidatinnen NICHT BESTANDEN (`failed_holdout`).** S7b-D20-T3: 177 Trades, E −0,142 R
