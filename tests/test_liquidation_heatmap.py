@@ -182,3 +182,32 @@ def test_server_serves_the_estimate(monkeypatch) -> None:
         assert body["stale"] is False and body["estimate"] is True and body["cells"]
     finally:
         server.stop()
+
+
+def test_maintenance_margin_moves_liquidations_toward_the_entry():
+    """07.12.2026 calibration: a long is liquidated mm before its margin is gone, a short likewise."""
+    from datetime import datetime, timezone
+
+    from src.liquidation_map import heatmap as hm
+
+    candles = [hm.Candle(0, 101.0, 99.0, 100.0), hm.Candle(1800, 101.0, 99.0, 100.0)]
+    oi = {0: 1000.0, 1800: 1100.0, 3600: 1100.0}
+    plain = hm.build_heatmap(candles, oi, datetime.now(timezone.utc), leverage_mix=((10, 1.0),), min_share=0)
+    margin = hm.build_heatmap(candles, oi, datetime.now(timezone.utc), leverage_mix=((10, 1.0),), min_share=0,
+                              maintenance_margin=0.004)
+    price = lambda heat, side: [c["price"] for c in heat["cells"] if c["side"] == side][0]
+    assert price(margin, "long") > price(plain, "long") and price(margin, "short") < price(plain, "short")
+    assert plain["assumptions"]["maintenance_margin"] == "ignored"  # S12's frozen model is unchanged
+
+
+def test_calibration_counts_only_reached_rows_and_compares_with_luck():
+    from src.liquidation_map import calibration as cal
+
+    cells = {("long", 90.0): 100.0, ("long", 95.0): 10.0, ("short", 110.0): 50.0}
+    # Price went from 100 down to 89 and up to 104: longs 100..85 rows reached, shorts 100..100 (step 5).
+    one = cal.window(cells, 5.0, 100.0, 104.0, 89.0, [("long", 91.0, 300.0), ("long", 97.0, 100.0), ("short", 120.0, 999.0)])
+    assert one["hit"] == 0.75  # 300 of the 400 real dollars on reached rows fell into the bright 90 row
+    assert one["area"] == pytest.approx(1 / 5)  # 1 bright row of 5 reached rows (long 100, 95, 90, 85 + short 100)
+    summary = cal.summary([one])
+    assert summary["lift"] == pytest.approx(3.75) and summary["per_row"]["über 50 %"] == {"rows": 1, "usd": 300}
+    assert cal.window(cells, 5.0, 100.0, 104.0, 89.0, []) is None  # nothing happened: no verdict

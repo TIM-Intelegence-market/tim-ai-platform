@@ -22,12 +22,13 @@ Only values known at ``at`` are used (closed candles with close_time <= at), as 
 from __future__ import annotations
 
 import json
+import logging
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-RULESET = "level-uebersicht/1.1"
+RULESET = "level-uebersicht/1.2"  # 1.2: the watch follows the fresh 1-minute price, never a stale one
 ATR_PERIOD = 14
 ZONE_ATR = 0.5  # lines closer than this share of the 1h ATR(14) form one zone ...
 ZONE_PCT = 0.0025  # ... and never closer than 0.25 % of the price (1.0 used 0.25 ATR: 49 lines stayed 30 zones)
@@ -50,6 +51,9 @@ GROUP_WEIGHT = {"session": 1, "ib": 1, "running": 1}
 SKIPPED_GROUPS = ("fib",)
 DEFAULT_PATH = Path("data/journal/tim_level_watch.json")
 SCHEMA = "tim_level_watch/1"
+START_MINUTES = 15  # orderflow of the first minutes of a visit, before its outcome
+START_MARGIN_MINUTES = 5
+MAX_PRICE_AGE = timedelta(minutes=6)  # older than this the price is stale: the watch waits instead of guessing
 MAX_VISITS = 500  # closed visits kept in the shadow log
 MISSING = ("Single Prints der Woche", "Liquidations-Heatmap", "Footprint je Preisstufe")  # on the chart, not in this overview
 
@@ -73,6 +77,19 @@ def atr(candles: Sequence[Mapping[str, Any]], period: int = ATR_PERIOD) -> float
     return sum(ranges) / period
 
 
+def _last_minute(rows: Sequence[Mapping[str, Any]] | None, at: datetime) -> tuple[datetime, float] | None:
+    """(close time, close) of the newest 1-minute candle that closed by ``at``; broken rows are skipped."""
+    best: tuple[datetime, float] | None = None
+    for row in rows or []:
+        try:
+            closed, close = _time(row["open_time"]) + timedelta(minutes=1), float(row["close"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if closed <= at and close > 0 and (best is None or closed > best[0]):
+            best = (closed, close)
+    return best
+
+
 def collect(series: Mapping[str, Sequence[Mapping[str, Any]]], at: datetime, trades: Mapping[str, Any] | None = None,
             lage: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
     """Every line of the chart as ``{"label", "price", "weight", "group"}`` plus price, ATR and structure at ``at``."""
@@ -86,7 +103,10 @@ def collect(series: Mapping[str, Sequence[Mapping[str, Any]]], at: datetime, tra
     base = clean.get("30m") or clean.get("15m") or clean.get("1h") or []
     if not base:
         return None
-    price = float(base[-1]["close"])
+    price, price_as_of, price_tf = float(base[-1]["close"]), base[-1]["close_time"], "30m" if clean.get("30m") else "15m" if clean.get("15m") else "1h"
+    minute = _last_minute(series.get("1m"), at)
+    if minute and minute[0] > price_as_of:  # the newest closed 1-minute candle: the 30m close can be half an hour old
+        price_as_of, price, price_tf = minute[0], minute[1], "1m"
     lines: list[dict[str, Any]] = []
 
     def add(label: str, value: Any, weight: int, group: str) -> None:
@@ -124,7 +144,7 @@ def collect(series: Mapping[str, Sequence[Mapping[str, Any]]], at: datetime, tra
         for line in trend_drawings(clean.get(tf) or [], tf):
             if not line.get("broken"):
                 add(line["label"], line["price"], TF_WEIGHT[tf], "trend")
-    return {"as_of": at.isoformat(), "price": price, "atr": atr(clean.get("1h") or []), "lines": lines, "structure": structure,
+    return {"as_of": at.isoformat(), "price": price, "price_as_of": price_as_of.isoformat(), "price_tf": price_tf, "atr": atr(clean.get("1h") or []), "lines": lines, "structure": structure,
             "orderflow": orderflow_view(lage, at),  # None unless fresh and taken around ``at``
             "source": "echte Trades" if trades and trades.get("days") else "Kerzen-Näherung"}
 
@@ -215,7 +235,8 @@ def build(series: Mapping[str, Sequence[Mapping[str, Any]]], now: datetime | Non
         span = {"low": lower["high"], "high": upper["low"], "mid": round((upper["low"] + lower["high"]) / 2, 2),
                 "width_pct": round(width / price * 100, 2), "position": round((price - lower["high"]) / width, 2)}
     flow = data["orderflow"]
-    return {"ruleset": RULESET, "as_of": data["as_of"], "price": price, "atr": data["atr"], "tolerance": round(tolerance, 2),
+    return {"ruleset": RULESET, "as_of": data["as_of"], "price": price, "price_as_of": data["price_as_of"], "price_tf": data["price_tf"],
+            "price_stale": _time(data["as_of"]) - _time(data["price_as_of"]) > MAX_PRICE_AGE, "atr": data["atr"], "tolerance": round(tolerance, 2),
             "pad": round(pad, 2), "lines": len(data["lines"]), "zones": len(all_zones),
             "near": sum(1 for zone in all_zones if abs(zone["distance_pct"]) <= REACH_PCT * 100), "here": here,
             "above": above[:SHOWN], "below": below[:SHOWN], "all": sorted(all_zones, key=lambda zone: -zone["high"]), "watch": {"upper": upper, "lower": lower}, "range": span,
@@ -357,7 +378,54 @@ def summary(state: Mapping[str, Any]) -> dict[str, int]:
             "accepted": sum(1 for visit in visits if visit["outcome"] == "akzeptiert")}
 
 
-def track(state: Mapping[str, Any] | None, view: Mapping[str, Any], previous_price: float | None = None) -> dict[str, Any]:
+def reaction(trades: Mapping[str, Any] | None, low: float, high: float, start: Any, end: Any) -> dict[str, Any] | None:
+    """Orderflow inside a zone during a visit (Uzi 07.12.2026: Reaktionen an Preiszonen mit dem Orderflow verbinden).
+
+    From the footprint store that the runtime already holds: large taker orders (bubbles, ``[ms, price, qty, side]``)
+    and the footprint rows (``[bucket_s, level, bid, ask]``: bid = aggressive sellers, ask = aggressive buyers) whose
+    price lies in ``low``..``high`` and whose time lies in the visit (rows: only whole buckets inside the window). Only counted, nothing decided. None without data."""
+    if not trades:
+        return None
+    try:
+        t0, t1 = _time(start).timestamp(), _time(end).timestamp()
+    except (TypeError, ValueError):
+        return None
+    if t1 < t0:
+        return None
+    first = _time(start).astimezone(timezone.utc)
+    days = {(first + timedelta(days=i)).date().isoformat() for i in range(int((t1 - t0) // 86400) + 2)}
+    width = float(trades.get("bucket_seconds") or 300)
+    out = {"kaeufe_gross_n": 0, "kaeufe_gross_btc": 0.0, "verkaeufe_gross_n": 0, "verkaeufe_gross_btc": 0.0,
+           "kaeufe_btc": 0.0, "verkaeufe_btc": 0.0}
+    seen = False
+    for day in days:
+        for row in (trades.get("bubbles") or {}).get(day) or []:
+            try:
+                ms, price, qty, side = float(row[0]), float(row[1]), float(row[2]), int(row[3])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if t0 <= ms / 1000 <= t1 and low <= price <= high:
+                key = "kaeufe_gross" if side > 0 else "verkaeufe_gross"
+                out[key + "_n"] += 1
+                out[key + "_btc"] += qty
+        for row in (trades.get("days") or {}).get(day) or []:
+            try:
+                bucket, level, bid, ask = float(row[0]), float(row[1]), float(row[2]), float(row[3])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if t0 <= bucket and bucket + width <= t1 and low <= level <= high:  # only whole buckets inside the window
+                seen = True
+                out["verkaeufe_btc"] += bid
+                out["kaeufe_btc"] += ask
+    if not seen and not out["kaeufe_gross_n"] and not out["verkaeufe_gross_n"]:
+        return None
+    out = {k: (round(v, 3) if isinstance(v, float) else v) for k, v in out.items()}
+    out["delta_btc"] = round(out["kaeufe_btc"] - out["verkaeufe_btc"], 3)
+    return out
+
+
+def track(state: Mapping[str, Any] | None, view: Mapping[str, Any], previous_price: float | None = None,
+          trades: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """One step of the shadow log, pure: close visits the price has left, open one when it stands in a zone.
 
     A visit starts when the price stands in a zone and it is known from which side it came (the price of the step
@@ -366,31 +434,78 @@ def track(state: Mapping[str, Any] | None, view: Mapping[str, Any], previous_pri
     """
     out = {"schema": SCHEMA, "ruleset": RULESET, "started_at": (state or {}).get("started_at") or view["as_of"],
            "open": [], "visits": list((state or {}).get("visits") or []), "last_price": view["price"], "updated_at": view["as_of"]}
+    if view.get("price_stale"):
+        # No fresh price: a visit must neither open nor close on an old one (08.12.2026: the watch sat on a 30m close
+        # for 28 minutes, saw a zone the market had left and found no orders there). Keep everything and say so.
+        out.update(open=list((state or {}).get("open") or []), last_price=(state or {}).get("last_price"),
+                   price_stale=True, price_as_of=view.get("price_as_of"))
+        return out
     price, last = view["price"], previous_price if previous_price is not None else (state or {}).get("last_price")
     for visit in (state or {}).get("open") or []:
         if price < visit["low"] - visit["pad"] or price > visit["high"] + visit["pad"]:
             left = "unten" if price < visit["low"] else "oben"
-            out["visits"].append({**visit, "closed_at": view["as_of"], "exit_price": price, "left": left,
-                                  "outcome": "abgelehnt" if left == visit["from"] else "akzeptiert"})
-        else:
-            out["open"].append(visit)
+            closed = {**visit, "closed_at": view["as_of"], "exit_price": price, "left": left,
+                      "outcome": "abgelehnt" if left == visit["from"] else "akzeptiert"}
+            try:  # a broken footprint store must never stop the shadow log
+                flow = reaction(trades, visit["low"], visit["high"], visit["opened_at"], view["as_of"])
+                # the first minutes alone: known before the visit was decided, so they can be compared with the outcome
+                cut = min(_time(view["as_of"]), _time(visit["opened_at"]) + timedelta(minutes=START_MINUTES))
+                start = reaction(trades, visit["low"], visit["high"], visit["opened_at"], cut)
+            except Exception:  # noqa: BLE001
+                flow = start = None
+            if flow:
+                closed["orderflow"] = flow
+            # only when the visit clearly outlasted the first minutes (the exit is noticed one runtime step late)
+            if start and _time(view["as_of"]) >= cut + timedelta(minutes=START_MARGIN_MINUTES):
+                closed["orderflow_start"] = {**start, "minuten": START_MINUTES}
+            out["visits"].append(closed)
+        else:  # still in or near the zone: remember how far the price got (for the zone verdict's stop)
+            out["open"].append({**visit, "hoch": max(float(visit.get("hoch", price)), price),
+                                "tief": min(float(visit.get("tief", price)), price)})
     here = view.get("here")
     if here and last is not None and not any(v["low"] <= here["high"] and here["low"] <= v["high"] for v in out["open"]):
         if last < here["low"] or last > here["high"]:  # the side it came from must be known
             out["open"].append({"opened_at": view["as_of"], "low": here["low"], "high": here["high"], "labels": list(here["labels"]),
                                 "weight": here["weight"], "strength": here["strength"], "pad": view["pad"], "entry_price": price,
                                 "from": "unten" if last < here["low"] else "oben", "absorption": bool(here.get("absorption")),
-                                "bias": view["bias"]})
+                                "bias": view["bias"], "hoch": price, "tief": price})
     out["visits"] = out["visits"][-MAX_VISITS:]
     return out
 
 
+def _trend(series: Mapping[str, Sequence[Mapping[str, Any]]], view: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Trend-Vermerk für neue Zonen-Urteil-Akten (Tag/4h, nur geschlossene Kerzen bis jetzt); Fehler = kein Vermerk."""
+    try:
+        from src.dashboard.chart_model import analytical_series
+        from src.dashboard.signal_akte import trend
+        teil = {tf: series[tf] for tf in ("15m", "1h", "4h", "1d") if series.get(tf)}
+        return trend(analytical_series(teil, _time(view["as_of"])))
+    except Exception:  # noqa: BLE001 - only a note
+        return None
+
+
 def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], lage: Mapping[str, Any] | None = None,
-           now: datetime | None = None, trades: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+           now: datetime | None = None, trades: Mapping[str, Any] | None = None,
+           kontext: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
     """Runtime hook: build the overview, advance the shadow log and save it. Reads only, apart from its own file."""
     view = build(series, now, trades, lage)
     if not view:
         return None
-    state = track(load(path), view)
+    before = load(path)
+    state = track(before, view, trades=trades)
     _save(state, Path(path))
+    trend = _trend(series, view)
+    try:  # Zonen-Urteil (Uzi 07.12.2026): paper decisions from the visits closed in this step; never stops the log
+        from src.dashboard import zonen_urteil
+        # all visits go in; the verdict file remembers which it has seen, so a failed step is caught up later
+        zonen_urteil.update(Path(path).parent / zonen_urteil.DEFAULT_PATH.name, state["visits"], view,
+                            list(series.get("1m") or []), trades, trend, kontext)
+    except Exception:  # noqa: BLE001 - a paper shadow must not stop the level watch
+        logging.getLogger(__name__).warning("zone verdict update failed", exc_info=True)
+    try:  # S49 (Uzi 08.12.2026): early entry on exhaustion inside open visits, own file, paper shadow only
+        from src.dashboard import zonen_frueh
+        zonen_frueh.update(Path(path).parent / zonen_frueh.DEFAULT_PATH.name, state["open"], view,
+                           list(series.get("1m") or []), trades, trend)
+    except Exception:  # noqa: BLE001 - a paper shadow must not stop the level watch
+        logging.getLogger(__name__).warning("zone early shadow update failed", exc_info=True)
     return state

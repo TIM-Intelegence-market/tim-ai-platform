@@ -1,6 +1,8 @@
 """Multiple-testing correction, bootstrap and robustness rules (protocol 5, 7, 9)."""
 from __future__ import annotations
 
+import calendar
+
 import random
 import statistics
 from collections.abc import Mapping, Sequence
@@ -92,17 +94,26 @@ class Window:
 
 
 def walk_forward_windows(start_ms: int, end_ms: int, *, fit_months: int = 24, test_months: int = 6) -> list[Window]:
-    def add(ms: int, count: int) -> int:
-        stamp = datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
-        month = stamp.month - 1 + count
-        return int(stamp.replace(year=stamp.year + month // 12, month=month % 12 + 1).timestamp() * 1000)
+    """Rolling windows: fit ``fit_months``, then test ``test_months``, stepping by ``test_months``.
+
+    Every boundary is the original start plus a whole number of months, clamped once to the last day of the target
+    month (P21-4-03: Jan 31 + 1 month = Feb 28, not an error). Because clamping is not reversible, boundaries are
+    never built from an earlier, already clamped boundary: window k is start + k*test, + fit, + test months. So the
+    test end of window k is exactly the fit end of window k+1, and the windows tile without gap or overlap.
+    """
+    origin = datetime.fromtimestamp(start_ms / 1000, tz=timezone.utc)
+
+    def at(months: int) -> int:
+        month = origin.month - 1 + months
+        year, month = origin.year + month // 12, month % 12 + 1
+        day = min(origin.day, calendar.monthrange(year, month)[1])
+        return int(origin.replace(year=year, month=month, day=day).timestamp() * 1000)
 
     windows = []
-    fit_start = start_ms
-    while add(fit_start, fit_months + test_months) <= end_ms:
-        fit_end = add(fit_start, fit_months)
-        windows.append(Window(fit_start, fit_end, add(fit_end, test_months)))
-        fit_start = add(fit_start, test_months)
+    k = 0
+    while (test_end := at(k * test_months + fit_months + test_months)) <= end_ms:
+        windows.append(Window(at(k * test_months), at(k * test_months + fit_months), test_end))
+        k += 1
     return windows
 
 

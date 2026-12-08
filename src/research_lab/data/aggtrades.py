@@ -21,6 +21,8 @@ import csv
 import hashlib
 import io
 import json
+import os
+import subprocess
 import zipfile
 from dataclasses import dataclass
 from decimal import Decimal
@@ -217,6 +219,65 @@ def reduce_day_fast(archive: bytes, day: date) -> tuple[list[MinuteAggregate], l
     return aggregates, prices, rows
 
 
+RUST_ENV = "TIM_AGGREDUCE"
+RUST_DEFAULT = Path(__file__).resolve().parents[3] / "tools" / "rust" / "aggreduce" / "target" / "release" / "aggreduce"
+
+
+def rust_binary() -> Path | None:
+    """The compiled Rust reducer (tools/rust/aggreduce), or None when it is not built.
+
+    ``TIM_AGGREDUCE`` points at another build; an empty value switches the Rust path off.
+    """
+    override = os.environ.get(RUST_ENV)
+    if override is not None:
+        return Path(override) if override and Path(override).is_file() else None
+    return RUST_DEFAULT if RUST_DEFAULT.is_file() else None
+
+
+def reduce_day_rust(archive: bytes, day: date) -> tuple[list[MinuteAggregate], list[MinutePrices | None], int]:
+    """Same result as ``reduce_day``; see ``reduce_day_rust_traced``."""
+    return reduce_day_rust_traced(archive, day)[0]
+
+
+def reduce_day_rust_traced(archive: bytes, day: date) -> tuple[tuple[list[MinuteAggregate], list[MinutePrices | None], int], str]:
+    """Same result as ``reduce_day`` from the Rust reducer, without numpy or pandas.
+
+    Exact integer and decimal arithmetic (no float rounding), price strings are
+    passed through unchanged. Whatever the Rust side refuses or does not
+    understand exactly (exit code 2) is handed to the Python reference, which
+    then returns the result or raises its own error, so callers see the same
+    behavior either way. The second value names who computed it: "rust" or
+    "reference" (after such a hand-over).
+    """
+    binary = rust_binary()
+    if binary is None:
+        raise RuntimeError("Rust reducer not built (cargo build --release in tools/rust/aggreduce)")
+    start = day_start_ms(day)
+    done = subprocess.run([str(binary), str(start)], input=archive, capture_output=True, check=False)
+    if done.returncode == 2:
+        return reduce_day(archive, day), "reference"
+    if done.returncode != 0:
+        raise RuntimeError(f"Rust reducer failed with exit code {done.returncode}: {done.stderr.decode('utf-8', 'replace')[:200]}")
+    rows = -1
+    aggregates: list[MinuteAggregate] = []
+    prices: list[MinutePrices | None] = [None] * MINUTES_PER_DAY
+    for line in done.stdout.decode("utf-8").splitlines():
+        kind, _, rest = line.partition(",")
+        fields = rest.split(",")
+        if kind == "R":
+            rows = int(fields[0])
+        elif kind == "A":
+            aggregates.append(MinuteAggregate.from_row(fields))
+        elif kind == "P":
+            minute = int(fields[0])
+            prices[minute] = MinutePrices(start + minute * MINUTE_MS, fields[1], fields[2], fields[3], fields[4], int(fields[5]), int(fields[6]))
+        else:
+            raise RuntimeError(f"unexpected Rust reducer line {line[:40]!r}")
+    if rows < 0 or len(aggregates) != MINUTES_PER_DAY:
+        raise RuntimeError("Rust reducer output incomplete")
+    return (aggregates, prices, rows), "rust"
+
+
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -271,8 +332,14 @@ class AggTradeDayStore:
         digest = parse_official_checksum(checksum, expected_filename=ref.filename)
         if not verify_archive(payload, digest):
             raise ValueError(f"checksum mismatch for {ref.filename}")
-        use_fast = fast_available() if fast is None else fast
-        aggregates, prices, rows = (reduce_day_fast if use_fast else reduce_day)(payload, day)
+        use_fast = (rust_binary() is not None or fast_available()) if fast is None else fast
+        use_rust = use_fast and rust_binary() is not None
+        if use_rust:
+            (aggregates, prices, rows), reduction = reduce_day_rust_traced(payload, day)
+        elif use_fast:
+            (aggregates, prices, rows), reduction = reduce_day_fast(payload, day), "fast"
+        else:
+            (aggregates, prices, rows), reduction = reduce_day(payload, day), "reference"
         if verify:
             reference = reduce_day(payload, day) if use_fast else reduce_day_fast(payload, day)
             if reference != (aggregates, prices, rows):
@@ -283,7 +350,7 @@ class AggTradeDayStore:
             self.raw_path(day).parent.mkdir(parents=True, exist_ok=True)
             self.raw_path(day).write_bytes(payload)
         return {"archive_sha256": digest, "url": ref.url, "rows": rows, "agg_sha256": _sha256(self.agg_path(day)),
-                "px_sha256": _sha256(self.px_path(day)), "raw_kept": keep_raw, "reduction": "fast" if use_fast else "reference", "verified_both": verify}
+                "px_sha256": _sha256(self.px_path(day)), "raw_kept": keep_raw, "reduction": reduction, "verified_both": verify}
 
     def record(self, day: date, entry: dict) -> dict:
         """Write one day's entry into the manifest (single writer: the parent process)."""
@@ -295,8 +362,9 @@ class AggTradeDayStore:
     def fetch(self, day: date, *, keep_raw: bool = False, fast: bool | None = None, verify: bool = False) -> dict:
         """Download, verify, reduce and record one day. Returns its manifest entry.
 
-        ``fast`` picks the pandas path (default: when available); ``verify``
-        runs both paths and refuses the day if they differ.
+        ``fast`` picks a fast path (default: when available): the Rust reducer when
+        it is built, else pandas; ``verify`` also runs the Python reference and
+        refuses the day if they differ.
         """
         self.guard(day)
         cached = self.cached(day)

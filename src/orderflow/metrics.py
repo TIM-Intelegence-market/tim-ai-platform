@@ -12,6 +12,8 @@ from src.models.market_data import Trade
 
 SOURCE = "BINANCE_SPOT_AGGTRADE"
 METRIC_VERSION = "1.0.0"
+# Price impact fields (Uzi 07.12.2026, "go"): additive, they leave every 1.0.0 field and the source hash unchanged.
+PRICE_IMPACT_VERSION = "1.0.0"
 ZERO = Decimal("0")
 
 
@@ -61,6 +63,12 @@ class OrderflowMetric:
     source: str = SOURCE
     metric_version: str = METRIC_VERSION
     mode: str = "OBSERVE"
+    # First and last trade price of the window, and the efficiency |last - first| / (aggressive buy + sell volume):
+    # how far the executed aggression moved the price. None for an empty window.
+    first_price: Decimal | None = None
+    last_price: Decimal | None = None
+    price_displacement: Decimal | None = None
+    price_impact_efficiency: Decimal | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -72,6 +80,9 @@ class OrderflowMetric:
             "trades_per_second": _text(self.trades_per_second), "volume_per_second": _text(self.volume_per_second),
             "buy_sell_ratio": _text(self.buy_sell_ratio), "source_hash": self.source_hash, "source": self.source,
             "metric_version": self.metric_version, "mode": self.mode,
+            "first_price": _text(self.first_price), "last_price": _text(self.last_price),
+            "price_displacement": _text(self.price_displacement), "price_impact_efficiency": _text(self.price_impact_efficiency),
+            "price_impact_version": PRICE_IMPACT_VERSION,
         }
 
 
@@ -98,7 +109,12 @@ class OrderflowMetricsEngine:
         sell_volume = sum((_decimal(trade.quantity) for trade in sells), ZERO)
         total = buy_volume + sell_volume; count = len(ordered); duration = _decimal((end - start).total_seconds())
         delta = buy_volume - sell_volume
-        return OrderflowMetric(symbol, start, end, count, len(buys), len(sells), buy_volume, sell_volume, total, delta, opening_cvd + delta, total / count if count else ZERO, max((_decimal(trade.quantity) for trade in ordered), default=ZERO), _decimal(count) / duration, total / duration, buy_volume / sell_volume if sell_volume else None, source_hash)
+        first_price = _decimal(ordered[0].price) if ordered else None
+        last_price = _decimal(ordered[-1].price) if ordered else None
+        displacement = abs(last_price - first_price) if ordered else None
+        efficiency = displacement / total if displacement is not None and total else None
+        return OrderflowMetric(symbol, start, end, count, len(buys), len(sells), buy_volume, sell_volume, total, delta, opening_cvd + delta, total / count if count else ZERO, max((_decimal(trade.quantity) for trade in ordered), default=ZERO), _decimal(count) / duration, total / duration, buy_volume / sell_volume if sell_volume else None, source_hash,
+                               first_price=first_price, last_price=last_price, price_displacement=displacement, price_impact_efficiency=efficiency)
 
     def series(self, trades: Iterable[Trade], start: datetime, end: datetime, bucket_seconds: int, *, symbol: str) -> list[OrderflowMetric]:
         _validate_window(start, end)

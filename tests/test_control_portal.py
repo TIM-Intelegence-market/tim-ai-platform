@@ -280,3 +280,96 @@ def test_owner_controls_admin_lifecycle_and_admin_controls_operator_roles(tmp_pa
         pass
     store.set_user_active(owner["id"], second["id"], False)
     assert not store.get_user(second["id"])["active"]
+
+
+# P31-N2 / B8-10: the login brake must hold under parallel requests. A slow password check used to let every
+# parallel request read the same count below the limit, so far more than 8 checks ran before the first 429.
+PARALLEL_BACKLOG = 64
+
+
+def test_parallel_wrong_logins_run_at_most_eight_password_checks(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    server = PortalServer(config(tmp_path))
+    server.store.create_first_admin("owner", "Owner", PASSWORD)
+    checks: list[str] = []
+    real = server.store.authenticate
+
+    def slow_authenticate(username: str, password: str):
+        checks.append(password)
+        time.sleep(0.2)                                   # a slow hash: the window where the race happened
+        return real(username, password)
+
+    server.store.authenticate = slow_authenticate
+    # P31-N2 (cloud, Linux): ThreadingHTTPServer listens with a backlog of 5; 20 connects at the same instant overflow
+    # it and the kernel resets some of them before the server sees them. A larger backlog for this test server only;
+    # the throttle under test is unchanged and every one of the 20 requests must still be answered.
+    server.server.socket.listen(PARALLEL_BACKLOG)
+    server.start()
+    try:
+        barrier = threading.Barrier(20)
+        statuses: list[int] = []
+        errors: list[BaseException] = []
+
+        def attempt() -> None:
+            barrier.wait()
+            try:
+                statuses.append(request(server, "POST", "/login", {"username": "owner", "password": "wrong"})[0])
+            except BaseException as exc:  # a lost request must fail the test by name, not shorten ``statuses``
+                errors.append(exc)
+
+        threads = [threading.Thread(target=attempt) for _ in range(20)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        assert errors == []
+        assert len(checks) <= 8                           # at most eight password checks before the lock-out
+        assert sorted(statuses) == [401] * 8 + [429] * 12
+        status, _, _ = request(server, "POST", "/login", {"username": "owner", "password": PASSWORD})
+        assert status == 429 and len(checks) == 8         # locked: even the right password is not checked
+    finally:
+        server.stop()
+
+
+def test_successful_login_clears_finished_failures_of_the_source(tmp_path: Path) -> None:
+    """Leadership 0m: a success clears the failed attempts of its source; then 8 attempts are possible again."""
+    server = PortalServer(config(tmp_path))
+    server.store.create_first_admin("owner", "Owner", PASSWORD)
+    server.start()
+    try:
+        for _ in range(7):
+            assert request(server, "POST", "/login", {"username": "owner", "password": "wrong"})[0] == 401
+        assert request(server, "POST", "/login", {"username": "owner", "password": PASSWORD})[0] == 303
+        for _ in range(8):
+            assert request(server, "POST", "/login", {"username": "owner", "password": "wrong"})[0] == 401
+        assert request(server, "POST", "/login", {"username": "owner", "password": "wrong"})[0] == 429
+    finally:
+        server.stop()
+
+
+# Review N2 at the throttle itself (no port): a success clears finished failures, never checks still running.
+def test_throttle_success_keeps_reservations_still_running() -> None:
+    from src.control_portal.app import _LoginThrottle
+
+    throttle = _LoginThrottle(limit=8, window=900)
+    tokens = [throttle.reserve("10.0.0.1", 100.0) for _ in range(8)]   # 7 checks still running + 1 success
+    assert all(tokens) and throttle.reserve("10.0.0.1", 100.0) is None
+    throttle.succeed("10.0.0.1", tokens[-1])
+    assert throttle.reserve("10.0.0.1", 101.0) is not None          # one slot free again ...
+    assert throttle.reserve("10.0.0.1", 101.0) is None              # ... and not eight: 8 open checks at most
+    for token in tokens[:7]:
+        throttle.fail("10.0.0.1", token)                            # their failures keep counting afterwards
+    assert throttle.reserve("10.0.0.1", 102.0) is None
+
+
+def test_throttle_success_clears_finished_failures() -> None:
+    from src.control_portal.app import _LoginThrottle
+
+    throttle = _LoginThrottle(limit=8, window=900)
+    for _ in range(7):
+        throttle.fail("10.0.0.1", throttle.reserve("10.0.0.1", 100.0))
+    throttle.succeed("10.0.0.1", throttle.reserve("10.0.0.1", 100.0))
+    assert all(throttle.reserve("10.0.0.1", 101.0) is not None for _ in range(8))
+    assert throttle.reserve("10.0.0.1", 101.0) is None
