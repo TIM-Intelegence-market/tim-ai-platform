@@ -23,18 +23,25 @@ Regel ``zonen-urteil/1`` (vorab festgelegt, nicht nachstellen):
   bis zu 30 Minuten alt sein kann. Ohne frische 1-Minuten-Kerze kein Trade (``UEBERSPRUNGEN``).
 - Hoch/Tief für Stop und Ziele kommen nur aus geschlossenen 1-Minuten-Kerzen, die nach dem Einstieg begannen (kein Blick
   zurück vor den Einstieg); der weiteste Punkt des Besuchs nimmt die Dochte der Kerzen während des Besuchs mit.
+- Datenschutz (1.2, Uzi 08.12., Issue #482 P0): Ein Besuch, dessen Ende nur auf einem veralteten Kurs beruht, ergibt keinen
+  Trade. Der frische 1-Minuten-Kurs muss das Ende bestätigen (jenseits von Zone plus Puffer auf der Ausgangsseite), und die
+  Level-Übersicht darf ihren Kurs nicht als veraltet melden. Sonst ``UEBERSPRUNGEN`` mit Grund. Einstieg, Stop, Ziele und
+  Urteil sind unverändert; Trades aus 1.1 behalten ihre Kennung, die Bilanz weist sie je Version aus.
+- Signal-Akte (``signal_akte.py``): jeder Trade bekommt die gemessene Begründung und einen Verlauf (These wackelt / ungültig,
+  Ziel, Ende). Die Akte beschreibt nur, sie ändert keinen Trade.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-RULESET = "zonen-urteil/1.1"
+RULESET = "zonen-urteil/1.2"
 SCHEMA = "tim_zonen_urteil/1"
 DEFAULT_PATH = Path("data/journal/tim_zonen_urteil.json")
 UEBERGEWICHT = 2.0
@@ -227,8 +234,45 @@ def neue_besuche(stand: Mapping[str, Any], besuche: Sequence[Mapping[str, Any]])
     return out
 
 
+def ende_bestaetigt(besuch: Mapping[str, Any], kurs: float) -> bool:
+    """Steht der frische Kurs dort, wo der Besuch endete (jenseits von Zone plus Puffer auf der Ausgangsseite)?
+
+    Ohne Puffer oder Ausgangsseite im Besuch (ältere Protokolle) gilt das Ende als bestätigt."""
+    try:
+        pad, low, high = float(besuch["pad"]), float(besuch["low"]), float(besuch["high"])
+    except (KeyError, TypeError, ValueError):
+        return True
+    seite = besuch.get("left") or besuch.get("from")
+    if seite == "oben":
+        return kurs > high + pad
+    if seite == "unten":
+        return kurs < low - pad
+    return True
+
+
+def _akte(trade: dict[str, Any], besuch: Mapping[str, Any], kerzen: Sequence[Mapping[str, Any]] | None,
+          trades: Mapping[str, Any] | None, stand: Mapping[str, Any], kurs_alter_s: float | None) -> None:
+    try:  # die Akte beschreibt nur; ein Fehler darin darf keinen Trade verhindern
+        from src.dashboard import signal_akte
+        trade["akte"] = signal_akte.anlegen(besuch, trade, kerzen, trades, stand, kurs_alter_s)
+    except Exception:  # noqa: BLE001
+        trade["akte"] = None
+
+
+def _verfolgen(trade: dict[str, Any], kerzen: Sequence[Mapping[str, Any]] | None, trades: Mapping[str, Any] | None,
+               at: datetime) -> None:
+    if not isinstance(trade.get("akte"), dict):
+        return
+    try:
+        from src.dashboard import signal_akte
+        signal_akte.verfolgen(trade["akte"], trade, kerzen, trades, at)
+    except Exception:
+        logging.getLogger(__name__).warning("signal akte follow-up failed", exc_info=True)
+
+
 def schritt(stand: dict[str, Any], geschlossen: Sequence[Mapping[str, Any]], preis: float,
-            kerzen: Sequence[Mapping[str, Any]] | None, at: datetime) -> dict[str, Any]:
+            kerzen: Sequence[Mapping[str, Any]] | None, at: datetime, trades: Mapping[str, Any] | None = None,
+            kurs_veraltet: bool = False) -> dict[str, Any]:
     """Rein: offene Trades mit den Kerzen seit dem letzten Prüfpunkt weiterführen, dann neue Besuche werten."""
     liste = _kerzen(kerzen)
     for trade in stand["trades"]:
@@ -243,6 +287,7 @@ def schritt(stand: dict[str, Any], geschlossen: Sequence[Mapping[str, Any]], pre
         elif at - _zeit(trade["eroeffnet"]) >= timedelta(hours=MAX_STUNDEN + 1):
             # keine 1-Minuten-Kerzen mehr: nach der Frist zum letzten bekannten Kurs schließen
             folgen(trade, preis, preis, preis, at)
+        _verfolgen(trade, kerzen, trades, at)
     fertig = list(stand.get("verarbeitet") or [])
     for besuch in geschlossen:
         schluessel = kennung(besuch)
@@ -266,8 +311,17 @@ def schritt(stand: dict[str, Any], geschlossen: Sequence[Mapping[str, Any]], pre
             continue
         neu.update(eroeffnet=_iso(kurs[0]), geprueft_bis=_iso(kurs[0]), signal_zeit=besuch.get("closed_at"),
                    signal_kurs=besuch.get("exit_price"))
-        if any(t["status"] == "OFFEN" and t["richtung"] == neu["richtung"] for t in stand["trades"]):
+        try:
+            neu["einstieg_verzug_s"] = round((kurs[0] - _zeit(besuch["closed_at"])).total_seconds())
+        except (KeyError, TypeError, ValueError):
+            pass
+        if kurs_veraltet:
+            neu.update(status="UEBERSPRUNGEN", grund="Level-Übersicht meldet veralteten Kurs")
+        elif not ende_bestaetigt(besuch, kurs[1]):
+            neu.update(status="UEBERSPRUNGEN", grund="frischer Kurs bestätigt das Ende des Besuchs nicht (alter Kurs?)")
+        elif any(t["status"] == "OFFEN" and t["richtung"] == neu["richtung"] for t in stand["trades"]):
             neu.update(status="UEBERSPRUNGEN", grund="schon ein offener Trade in dieser Richtung")
+        _akte(neu, mit_dochten(besuch, liste), kerzen, trades, stand, (at - kurs[0]).total_seconds())
         stand["trades"].append(neu)
     stand["verarbeitet"] = fertig[-MAX_VERARBEITET:]
     stand["trades"] = stand["trades"][-MAX_TRADES:]
@@ -276,7 +330,7 @@ def schritt(stand: dict[str, Any], geschlossen: Sequence[Mapping[str, Any]], pre
 
 
 def update(path: Path | str, besuche: Sequence[Mapping[str, Any]], view: Mapping[str, Any],
-           kerzen: Sequence[Mapping[str, Any]] | None) -> dict[str, Any] | None:
+           kerzen: Sequence[Mapping[str, Any]] | None, trades: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
     """Laufzeit-Haken: alle Besuche des Protokolls rein, hier wird ausgesucht, was neu ist."""
     preis = view.get("price")
     if not isinstance(preis, (int, float)) or isinstance(preis, bool):
@@ -291,7 +345,7 @@ def update(path: Path | str, besuche: Sequence[Mapping[str, Any]], view: Mapping
     neu = neue_besuche(stand, besuche)
     if not neu and not any(t["status"] == "OFFEN" for t in stand["trades"]):
         return stand  # nichts zu tun, keine Schreibarbeit
-    stand = schritt(stand, neu, float(preis), kerzen, at)
+    stand = schritt(stand, neu, float(preis), kerzen, at, trades, bool(view.get("price_stale")))
     _speichern(stand, Path(path))
     return stand
 
@@ -302,7 +356,16 @@ def bilanz(stand: Mapping[str, Any] | None) -> dict[str, Any]:
     return {"geschlossen": len(trades), "offen": sum(1 for t in (stand or {}).get("trades") or [] if t.get("status") == "OFFEN"),
             "summe_r": round(sum(netto), 2), "mittel_r": round(sum(netto) / len(netto), 3) if netto else None,
             "gewinner": sum(1 for x in netto if x > 0), "urteile": dict((stand or {}).get("urteile") or {}),
-            "urteil_ab": URTEIL_AB}
+            "urteil_ab": URTEIL_AB, "je_version": _je_version(trades)}
+
+
+def _je_version(trades: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for t in trades:
+        zeile = out.setdefault(str(t.get("ruleset")), {"geschlossen": 0, "summe_r": 0.0})
+        zeile["geschlossen"] += 1
+        zeile["summe_r"] = round(zeile["summe_r"] + float(t.get("netto_r") or 0), 3)
+    return out
 
 
 def render(b: Mapping[str, Any]) -> list[str]:
