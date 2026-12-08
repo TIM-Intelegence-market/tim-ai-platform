@@ -473,6 +473,17 @@ def track(state: Mapping[str, Any] | None, view: Mapping[str, Any], previous_pri
     return out
 
 
+def _trend(series: Mapping[str, Sequence[Mapping[str, Any]]], view: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Trend-Vermerk für neue Zonen-Urteil-Akten (Tag/4h, nur geschlossene Kerzen bis jetzt); Fehler = kein Vermerk."""
+    try:
+        from src.dashboard.chart_model import analytical_series
+        from src.dashboard.signal_akte import trend
+        teil = {tf: series[tf] for tf in ("15m", "1h", "4h", "1d") if series.get(tf)}
+        return trend(analytical_series(teil, _time(view["as_of"])))
+    except Exception:  # noqa: BLE001 - only a note
+        return None
+
+
 def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], lage: Mapping[str, Any] | None = None,
            now: datetime | None = None, trades: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
     """Runtime hook: build the overview, advance the shadow log and save it. Reads only, apart from its own file."""
@@ -486,7 +497,7 @@ def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], lage: 
         from src.dashboard import zonen_urteil
         # all visits go in; the verdict file remembers which it has seen, so a failed step is caught up later
         zonen_urteil.update(Path(path).parent / zonen_urteil.DEFAULT_PATH.name, state["visits"], view,
-                            list(series.get("1m") or []), trades)
+                            list(series.get("1m") or []), trades, _trend(series, view))
     except Exception:  # noqa: BLE001 - a paper shadow must not stop the level watch
         logging.getLogger(__name__).warning("zone verdict update failed", exc_info=True)
     return state

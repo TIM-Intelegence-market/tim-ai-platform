@@ -188,3 +188,11 @@ def test_a_stale_price_is_named_and_neither_opens_nor_closes_a_visit():
     opened = lo.track(lo.track(None, view(105.0)), {**view(100.5, zone), "price_stale": True})
     assert opened["open"] == [] and opened["last_price"] == 105.0
     assert lo.track(stale, view(160.0))["visits"][-1]["outcome"] == "abgelehnt"  # fresh again: the watch goes on
+
+
+def test_trend_vermerk_aus_geschlossenen_kerzen():
+    series = _trending_series()
+    v = lo.build(series, NOW)
+    t = lo._trend(series, v)
+    assert set(t) == {"tag", "h4", "m5"} and all(x["richtung"] in ("AUF", "AB", "UNBEKANNT") for x in t.values())
+    assert lo._trend({}, {"as_of": "kaputt"}) is None  # ein Fehler kostet nur den Vermerk

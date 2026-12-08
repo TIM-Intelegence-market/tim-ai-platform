@@ -42,7 +42,11 @@ from datetime import datetime, timedelta, timezone
 from itertools import pairwise
 from typing import Any
 
-RULESET = "signal-akte/1"
+RULESET = "signal-akte/1.1"
+TREND_EMA = {"tag": ("1d", 20), "h4": ("4h", 50),  # vorab festgelegt (Trendfilter-Rechnung 08.12.: T1, T2)
+             # 5m-EMA200 (Uzi 08.12. "USDT.D 5m 200 EMA"; nachgerechnet: USDT.D und BTC zeigen in 97 % dasselbe).
+             # Die Laufzeit hält nur 500 1m-Kerzen, daher gleiche Zeitspanne (1000 Minuten) auf 15m: EMA67.
+             "m5": ("15m", 67)}
 IMBALANCE = 3.0
 TREPPE = 3
 UEBERGEWICHT = 2.0
@@ -164,8 +168,41 @@ def _footprint(trades: Mapping[str, Any] | None, auf: datetime, zu: datetime, lo
             "fenster": len({z[0] for z in zeilen})}
 
 
+def trend(serien: Mapping[str, Sequence[Mapping[str, Any]]] | None) -> dict[str, Any]:
+    """Trend-Vermerk (1.1, Trend-Schatten 08.12.2026): Schluss der letzten geschlossenen Kerze über/unter ihrem EMA.
+
+    ``serien`` sind geschlossene Kerzen bis zum Einstieg (``chart_model.analytical_series``), kein Blick nach vorn.
+    Tag: EMA20 der Tagesschlüsse, 4h: EMA50 der 4h-Schlüsse, m5: Näherung der 5m-EMA200 (15m-EMA67). Weniger Kerzen
+    als die EMA-Länge: ``UNBEKANNT``."""
+    out: dict[str, Any] = {}
+    for name, (tf, laenge) in TREND_EMA.items():
+        schluesse = []
+        for k in (serien or {}).get(tf) or []:
+            try:
+                schluesse.append(float(k["close"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+        if len(schluesse) < laenge:
+            out[name] = {"richtung": "UNBEKANNT", "kerzen": len(schluesse)}
+            continue
+        alpha, ema = 2 / (laenge + 1), sum(schluesse[:laenge]) / laenge
+        for x in schluesse[laenge:]:
+            ema += alpha * (x - ema)
+        out[name] = {"richtung": "AUF" if schluesse[-1] > ema else "AB", "schluss": round(schluesse[-1], 2),
+                     "ema": round(ema, 2), "kerzen": len(schluesse)}
+    return out
+
+
+def _mit_trend(info: Mapping[str, Any] | None, richtung: Any) -> str:
+    r = (info or {}).get("richtung")
+    if r not in ("AUF", "AB"):
+        return "unbekannt"
+    return "mit" if (r == "AUF") == (richtung == "LONG") else "gegen"
+
+
 def anlegen(besuch: Mapping[str, Any], trade: Mapping[str, Any], kerzen: Sequence[Mapping[str, Any]] | None,
-            trades: Mapping[str, Any] | None, stand: Mapping[str, Any] | None, kurs_alter_s: float | None = None) -> dict[str, Any]:
+            trades: Mapping[str, Any] | None, stand: Mapping[str, Any] | None, kurs_alter_s: float | None = None,
+            trend_info: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Begründung eines Zonen-Urteils aus den Daten bis zum Einstieg."""
     long = trade.get("richtung") == "LONG"
     low, high = float(besuch["low"]), float(besuch["high"])
@@ -278,6 +315,8 @@ def anlegen(besuch: Mapping[str, Any], trade: Mapping[str, Any], kerzen: Sequenc
             "orderbuch": {"status": "NICHT_GEMESSEN", "grund": "wird nachträglich aus dem Orderbuch-Archiv gemessen (zonen-liquiditaet/2)"},
             "fenster_zone": [[int(k), round(v[0], 3), round(v[1], 3)] for k, v in sorted(je_fenster.items())],
             "zeit": zeit, "einstieg": einstieg_info, "daten": daten, "historie": historie, "warnungen": warnungen,
+            "trend": {**{k: dict(v) for k, v in (trend_info or {}).items()},
+                      **{f"{k}_lage": _mit_trend((trend_info or {}).get(k), trade.get("richtung")) for k in TREND_EMA}},
             "zustand": "AKTIV", "in_zone": False, "geprueft_bis": _iso(eingestiegen),
             "verlauf": [{"zeit": _iso(zu), "ereignis": "URTEIL", "kurs": besuch.get("exit_price")},
                         {"zeit": _iso(eingestiegen), "ereignis": "EINSTIEG", "kurs": einstieg}]}
@@ -379,6 +418,11 @@ def text_en(akte: Mapping[str, Any]) -> list[str]:
     out.append(f"Data: {d.get('status')}; missing: {', '.join(d.get('fehlend') or []) or 'nothing'}.")
     if akte.get("warnungen"):
         out.append("⚠️ " + ", ".join(WARNUNG_EN.get(w, w) for w in akte["warnungen"]))
+    t = akte.get("trend") or {}
+    if t.get("tag_lage") in ("mit", "gegen"):
+        wort = {"mit": "with", "gegen": "against"}
+        out.append(f"Trend (shadow only): daily {'with' if t['tag_lage'] == 'mit' else 'AGAINST'} trend, "
+                   f"4h {wort.get(t.get('h4_lage'), 'unknown')}, 5m EMA200 {wort.get(t.get('m5_lage'), 'unknown')}.")
     return out
 
 
@@ -390,6 +434,9 @@ def text_de(akte: Mapping[str, Any]) -> list[str]:
         out.append(f"- Druck in der Zone: {_de(a['druck_gesamt_btc'])} BTC, große Orders {_de(a['druck_gross_btc'])} gegen {_de(a['gegen_gross_btc'])} BTC.")
     out.append(f"- Einstieg {_de(e.get('abstand_zone_pct', 0), 2)} % neben der Zone, Stop {_de(e.get('stop_pct', 0), 2)} %.")
     out.append(f"- Daten {d.get('status')}, fehlt: {', '.join(d.get('fehlend') or []) or 'nichts'}.")
+    t = akte.get("trend") or {}
+    if t.get("tag_lage"):
+        out.append(f"- Trend (nur Vermerk): Tag {t['tag_lage']}, 4h {t.get('h4_lage', 'unbekannt')}, 5m-EMA200 {t.get('m5_lage', 'unbekannt')}.")
     for schritt in akte.get("verlauf") or []:
         if schritt["ereignis"] not in ("URTEIL", "EINSTIEG"):
             out.append(f"- {schritt['zeit']}: {schritt['ereignis']} bei {_de(float(schritt['kurs']))}")
@@ -430,9 +477,12 @@ def auswertung(stand: Mapping[str, Any] | None) -> dict[str, Any]:
         for w in akte.get("warnungen") or ["OHNE_WARNUNG"]:
             merkmale.setdefault(f"warnung:{w}", []).append(t)
         merkmale.setdefault(f"footprint:{(akte.get('footprint') or {}).get('urteil', 'keine_daten')}", []).append(t)
+        for k in TREND_EMA:  # Trend-Schatten: steht beim Einstieg fest
+            merkmale.setdefault(f"trend_{k}:{(akte.get('trend') or {}).get(f'{k}_lage', 'unbekannt')}", []).append(t)
     for t in beob:
         for k in t.get("schwaechen") or ["OHNE_GRUND"]:
             merkmale.setdefault(f"beobachtet:{k}", []).append(t)
+        merkmale.setdefault(f"beobachtet_trend_tag:{(t['akte'].get('trend') or {}).get('tag_lage', 'unbekannt')}", []).append(t)
     schatten = [(float(t["netto_r"]), next(e["schatten_r"] for e in t["akte"]["verlauf"] if e["ereignis"] == "UNGUELTIG"))
                 for t in fertig if any(e.get("ereignis") == "UNGUELTIG" for e in t["akte"].get("verlauf") or [])]
     gruppen = {k: gruppe(v, alle["mittel_r"]) for k, v in sorted(merkmale.items())}

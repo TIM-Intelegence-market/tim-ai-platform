@@ -199,3 +199,18 @@ def test_ziel_und_ende_nur_einmal_und_zeitlich_sortiert():
         sa.verfolgen(a, trade, pfad, None, datetime(2026, 12, 7, 23, minute, tzinfo=timezone.utc))
     zeiten = [e["zeit"] for e in a["verlauf"]]
     assert zeiten == sorted(zeiten) and sum(1 for e in a["verlauf"] if e["ereignis"] == "ZIEL_1") == 1
+
+
+def test_trend_vermerk_nur_beschreibend():
+    # Tagestrend: 25 fallende Tagesschlüsse -> AB; 4h zu wenig Kerzen -> UNBEKANNT
+    tage = [{"close": 60000.0 - 500 * i} for i in range(25)]
+    viertel = [{"close": 40000.0 + 10 * i} for i in range(70)]  # 15m steigend: 5m-EMA200-Näherung AUF
+    t = sa.trend({"1d": tage, "4h": [{"close": 1.0}] * 10, "15m": viertel})
+    assert t["tag"]["richtung"] == "AB" and t["h4"]["richtung"] == "UNBEKANNT" and t["m5"]["richtung"] == "AUF"
+    a = sa.anlegen(BESUCH, TRADE, [], None, None, 20, t)  # TRADE ist LONG: gegen den Tagestrend
+    assert a["trend"]["tag_lage"] == "gegen" and a["trend"]["h4_lage"] == "unbekannt" and a["trend"]["m5_lage"] == "mit"
+    assert any("AGAINST" in z for z in sa.text_en(a))
+    stand = {"trades": [{**TRADE, "status": "GESCHLOSSEN", "netto_r": -1.1, "akte": a}]}
+    gruppen = sa.auswertung(stand)["gruppen"]
+    assert gruppen["trend_tag:gegen"]["n"] == 1 and gruppen["trend_h4:unbekannt"]["n"] == 1
+    assert sa.anlegen(BESUCH, TRADE, [], None, None, 20)["trend"] == {"tag_lage": "unbekannt", "h4_lage": "unbekannt", "m5_lage": "unbekannt"}
