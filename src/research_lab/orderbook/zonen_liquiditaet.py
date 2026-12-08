@@ -28,8 +28,9 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import zlib
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,9 @@ NACHGELEGT = 0.8
 AUFGEZEHRT = 0.5
 SYNC_MIN = 0.8
 SIDECAR = "tim_zonen_orderbuch.json"
+WARTEN = timedelta(minutes=10)      # so lange nach dem Einstieg warten, bis das Archiv den Zeitraum sicher enthält
+NEU_VERSUCH = timedelta(hours=2)    # eine lückenhafte Messung wird bis dahin nicht festgeschrieben
+MAX_JE_LAUF = 5                     # höchstens so viele Messungen je Werkstatt-Lauf
 
 
 def _ms(wert: Any) -> int:
@@ -55,23 +59,29 @@ def _ms(wert: Any) -> int:
 def zeilen(root: Path, symbol: str, von_ms: int, bis_ms: int) -> Iterator[dict]:
     """Rekorder-Zeilen zwischen ``von_ms`` (minus Vorlauf) und ``bis_ms``; vorher wird nicht geparst."""
     start = von_ms - VORLAUF_S * 1000
-    tage = {datetime.fromtimestamp(t / 1000, timezone.utc).date().isoformat() for t in (start, von_ms, bis_ms)}
+    erster = datetime.fromtimestamp(start / 1000, timezone.utc).date()
+    letzter = datetime.fromtimestamp(bis_ms / 1000, timezone.utc).date()
+    tage = {(erster + timedelta(days=i)).isoformat() for i in range((letzter - erster).days + 1)}
     for pfad in segments(root, symbol):
         if pfad.name.split(".")[0] not in tage:
             continue
-        with gzip.open(pfad, "rb") as fh:
-            for line in fh:
-                t = _recv_ms(line)
-                if t < start:
-                    continue
-                if t != 1 << 62 and t > bis_ms:
-                    break
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(row, dict):
-                    yield row
+        try:
+            with gzip.open(pfad, "rb") as fh:
+                for line in fh:
+                    t = _recv_ms(line)
+                    if t < start:
+                        continue
+                    if t != 1 << 62 and t > bis_ms:
+                        break
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(row, dict):
+                        yield row
+        except (EOFError, zlib.error, OSError):
+            # das laufende Tagessegment hat noch kein gzip-Ende; was bis hierher lesbar war, zählt
+            continue
 
 
 def messen(rows: Iterable[dict], low: float, high: float, seite: str, von_ms: int, bis_ms: int,
@@ -124,7 +134,10 @@ def messen(rows: Iterable[dict], low: float, high: float, seite: str, von_ms: in
         if letzte_t is not None:
             synchron_ms += t - letzte_t
         letzte_t = t
-        f = fenster.setdefault((t // 1000) // FENSTER_S * FENSTER_S, {"abnahme": 0.0, "zunahme": 0.0})
+        schluessel = (t // 1000) // FENSTER_S * FENSTER_S
+        ganz = schluessel * 1000 >= von_ms and (schluessel + FENSTER_S) * 1000 <= bis_ms
+        # nur ganze Fenster: der Footprint (Ausgeführtes) zählt auch nur ganze Fenster im Besuch
+        f = fenster.setdefault(schluessel, {"abnahme": 0.0, "zunahme": 0.0}) if ganz else {"abnahme": 0.0, "zunahme": 0.0}
         stufen = book.bids if seite == "bids" else book.asks
         for p, _ in msg.get("b" if seite == "bids" else "a") or []:
             if not band[0] <= float(p) <= band[1]:
@@ -156,7 +169,7 @@ def messen(rows: Iterable[dict], low: float, high: float, seite: str, von_ms: in
     entfernt = max(0.0, abnahme - (aus or 0.0)) if aus is not None else None
     if aus is None:
         wort = "offen"
-    elif zunahme >= NACHGELEGT * abnahme and aus > 0:
+    elif abnahme > 0 and zunahme >= NACHGELEGT * abnahme and aus > 0:
         wort = "nachgelegt"
     elif entfernt is not None and entfernt > aus and (end_menge or 0) < 0.5 * start_menge:
         wort = "weggezogen"
@@ -189,7 +202,7 @@ def fuer_trade(root: Path, trade: Mapping[str, Any], besuch: Mapping[str, Any] |
     seite = "bids" if long else "asks"
     aus = None
     zeilen_fp = akte.get("fenster_zone")
-    if isinstance(zeilen_fp, Sequence):
+    if isinstance(zeilen_fp, Sequence) and zeilen_fp:  # leer = kein Footprint: Ausgeführtes bleibt offen
         aus = {int(z[0]): float(z[1] if long else z[2]) for z in zeilen_fp}
     einstieg_ms = _ms(trade["eroeffnet"]) if trade.get("eroeffnet") else None
     # erster Lauf nur, um den Versatz zu messen; dann das Band verschieben und richtig messen
@@ -203,7 +216,15 @@ def fuer_trade(root: Path, trade: Mapping[str, Any], besuch: Mapping[str, Any] |
     return out
 
 
-def nachtragen(journal_dir: Path, root: Path, symbol: str = "BTCUSDT") -> dict[str, Any]:
+def _ende(trade: Mapping[str, Any]) -> datetime | None:
+    akte = trade.get("akte") if isinstance(trade.get("akte"), Mapping) else {}
+    wert = trade.get("eroeffnet") or (akte.get("zeit") or {}).get("urteil") or trade.get("signal_zeit")
+    if not wert:
+        return None
+    return datetime.fromtimestamp(_ms(wert) / 1000, timezone.utc)
+
+
+def nachtragen(journal_dir: Path, root: Path, symbol: str = "BTCUSDT", now: datetime | None = None) -> dict[str, Any]:
     """Für jeden Trade ohne Orderbuch-Beleg einmal messen; Ergebnis in eine eigene Datei (kein Schreiben ins Tagebuch)."""
     from src.dashboard.zonen_urteil import DEFAULT_PATH, laden
     stand = laden(journal_dir / DEFAULT_PATH.name)
@@ -219,16 +240,24 @@ def nachtragen(journal_dir: Path, root: Path, symbol: str = "BTCUSDT") -> dict[s
         fertig = json.loads(ziel.read_text(encoding="utf-8")) if ziel.is_file() else {}
     except ValueError:
         fertig = {}
-    neu = 0
+    now = now or datetime.now(timezone.utc)
+    neu = versucht = 0
     for trade in stand.get("trades") or []:
         tid = trade.get("id")
-        if not tid or tid in fertig:
+        ende = _ende(trade)
+        if not tid or tid in fertig or ende is None or now < ende + WARTEN:
             continue
+        if versucht >= MAX_JE_LAUF:
+            break
+        versucht += 1
         besuch = next((b for b in besuche if b.get("closed_at") == trade.get("signal_zeit")), None)
         try:
-            fertig[tid] = fuer_trade(root, trade, besuch, symbol)
-        except (KeyError, TypeError, ValueError, OSError) as fehler:
-            fertig[tid] = {"ruleset": RULESET, "status": "FEHLER", "grund": type(fehler).__name__}
+            messung = fuer_trade(root, trade, besuch, symbol)
+        except (KeyError, TypeError, ValueError, IndexError, OSError, EOFError, zlib.error) as fehler:
+            messung = {"ruleset": RULESET, "status": "FEHLER", "grund": type(fehler).__name__}
+        if messung.get("status") in ("LUECKENHAFT", "FEHLER") and now < ende + NEU_VERSUCH:
+            continue  # das Archiv kann noch nachkommen: später erneut messen
+        fertig[tid] = messung
         neu += 1
     if neu:
         tmp = ziel.with_suffix(f".{os.getpid()}.tmp")

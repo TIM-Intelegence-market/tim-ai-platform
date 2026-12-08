@@ -2,6 +2,7 @@
 import gzip
 import json
 from datetime import datetime, timezone
+from pathlib import Path
 
 from src.dashboard import signal_akte, zonen_urteil
 from src.research_lab.orderbook import zonen_liquiditaet as zl
@@ -82,8 +83,10 @@ def test_nachtragen_schreibt_eigene_datei_und_akte_uebernimmt(tmp_path):
     journal = tmp_path / "journal"
     journal.mkdir()
     (journal / "tim_zonen_urteil.json").write_text(json.dumps({**zonen_urteil._leer(), "trades": [trade]}))
-    out = zl.nachtragen(journal, tmp_path / "ob")
-    assert out["neu"] == 1 and zl.nachtragen(journal, tmp_path / "ob")["neu"] == 0  # jeder Trade nur einmal
+    spaeter = datetime.fromtimestamp(ende / 1000, timezone.utc) + zl.WARTEN
+    assert zl.nachtragen(journal, tmp_path / "ob", now=spaeter - zl.WARTEN)["neu"] == 0  # zu früh: Archiv evtl. unvollständig
+    out = zl.nachtragen(journal, tmp_path / "ob", now=spaeter)
+    assert out["neu"] == 1 and zl.nachtragen(journal, tmp_path / "ob", now=spaeter)["neu"] == 0  # jeder Trade nur einmal
     messung = json.loads((journal / zl.SIDECAR).read_text())["abc"]
     assert messung["status"] == "GEMESSEN" and messung["wort"] == "nachgelegt" and messung["versatz"] == 0.0
     stand = zonen_urteil.laden(journal / "tim_zonen_urteil.json")
@@ -91,3 +94,24 @@ def test_nachtragen_schreibt_eigene_datei_und_akte_uebernimmt(tmp_path):
     a = stand["trades"][0]["akte"]
     assert a["orderbuch"]["wort"] == "nachgelegt" and a["daten"]["status"] == "VOLLSTAENDIG"
     assert "Order book (bids in zone): executed" in "\n".join(signal_akte.text_en({**a, "aggressiv": {}, "reaktion": {}}))
+
+
+def test_randfenster_und_leerer_footprint():
+    rows, ende = pfad(nachlegen=False)
+    # Besuch beginnt mitten im ersten Fenster: dessen Abnahme zählt nicht, weil der Footprint es auch nicht zählt
+    out = zl.messen(rows, 47300, 47575, "bids", T0 + 90_000, ende, {F + 300: 0.0})
+    assert out["abnahme_btc"] == 15.0 and out["fenster"] == 4
+    trade = {"richtung": "LONG", "zone": {"low": 47300.0, "high": 47575.0},
+             "akte": {"zone": {"low": 47300.0, "high": 47575.0}, "fenster_zone": [],
+                      "zeit": {"zone_betreten": "2026-12-07T21:10:00Z", "urteil": "2026-12-07T21:39:00Z"}}}
+    assert zl.fuer_trade(Path("/nicht/da"), trade, None)["status"] == "LUECKENHAFT"
+
+
+def test_abgeschnittenes_segment_bricht_nicht_ab(tmp_path):
+    rows, ende = pfad(nachlegen=True)
+    ordner = tmp_path / "BTCUSDT"
+    ordner.mkdir()
+    daten = gzip.compress("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode())
+    (ordner / f"2026-12-07.{T0}.jsonl.gz").write_bytes(daten[:-8])  # ohne gzip-Ende wie beim laufenden Segment
+    gelesen = list(zl.zeilen(tmp_path, "BTCUSDT", T0, ende))
+    assert len(gelesen) > 10

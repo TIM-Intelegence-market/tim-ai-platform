@@ -6,7 +6,7 @@ from src.dashboard import zonen_urteil as zu
 T0 = datetime(2026, 12, 7, 15, 0, tzinfo=timezone.utc)
 
 
-def besuch(von="unten", kauf=30.0, verkauf=5.0, outcome="abgelehnt", exit_price=47950.0, hoch=48100.0, tief=47900.0):
+def besuch(von="unten", kauf=400.0, verkauf=5.0, outcome="abgelehnt", exit_price=47950.0, hoch=48100.0, tief=47900.0):
     return {"opened_at": "2026-12-07T14:30:00Z", "closed_at": "2026-12-07T15:00:00Z", "low": 47990.0, "high": 48020.0,
             "labels": ["1D High", "IB High"], "weight": 6, "strength": "stark", "from": von, "outcome": outcome,
             "exit_price": exit_price, "hoch": hoch, "tief": tief,
@@ -208,3 +208,22 @@ def test_ausgefallener_schritt_wird_nachgeholt(tmp_path, monkeypatch):
     assert (tmp_path / "tim_level_watch.json").is_file()  # Besuchsprotokoll trotzdem gespeichert
     stand = _update(tmp_path, monkeypatch, "2026-12-07T15:01:00+00:00", [besuch()])
     assert len(stand["trades"]) == 1
+
+
+def test_spaeter_einstieg_oder_duennes_volumen_nur_beobachtung():
+    stand = {**zu._leer(), "seit": "2026-12-07T00:00:00Z"}
+    schwach = besuch(kauf=120.0, verkauf=5.0)  # unter 300 BTC große Käufe
+    s = zu.schritt(stand, [schwach], 47950.0, EINSTIEG, T0)
+    t = s["trades"][-1]
+    assert t["status"] == "BEOBACHTUNG" and "dünnes Volumen" in t["grund"]
+    spaet = {**besuch(), "low": 48100.0, "high": 48200.0, "hoch": 48300.0}  # Einstieg 150 Punkte unter der Zone
+    assert zu.schwaechen(spaet, zu.eroeffnen({**spaet, "exit_price": 47950.0}))[0].startswith("später Einstieg")
+    # die Beobachtung läuft weiter wie ein Trade und endet als BEOBACHTET, getrennt von der Bilanz
+    stop = kerze(1, t["stop"] + 10, 47940.0)
+    zu.schritt(s, [], 47950.0, EINSTIEG + [stop], T0 + timedelta(minutes=3))
+    assert t["status"] == "BEOBACHTET" and t["grund"] == "STOP"
+    b = zu.bilanz(s)
+    assert b["geschlossen"] == 0 and b["beobachtet"] == 1 and b["beobachtet_summe_r"] == round(t["netto_r"], 2)
+    assert any("Nur beobachtet" in zeile for zeile in zu.render(b))
+    # ein starker Fall bleibt ein Trade
+    assert zu.schritt({**zu._leer(), "seit": "2026-12-07T00:00:00Z"}, [besuch()], 47950.0, EINSTIEG, T0)["trades"][-1]["status"] == "OFFEN"

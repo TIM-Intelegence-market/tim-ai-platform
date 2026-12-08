@@ -22,7 +22,7 @@ Begründung beim Urteil (nur Daten bis zum Einstieg):
 - Zeitpunkte: Zone betreten, äußerster Punkt, Urteil, Einstieg; Verzug vom äußersten Punkt bis zum Einstieg und Abstand
   des Einstiegs zur Zone in Prozent und in R.
 - Warnungen: später Einstieg (Abstand > 0,3 % oder > 0,5 R), weiter Stop (> 1 %), dünnes Volumen (große Orders der
-  drückenden Seite < 200 BTC), alter Kurs (> 3 Min) oder lückenhafter Orderflow (< 80 % der 5-Minuten-Fenster).
+  drückenden Seite < 300 BTC), alter Kurs (> 3 Min) oder lückenhafter Orderflow (< 80 % der 5-Minuten-Fenster).
 - Historie: geschlossene Trades derselben Regel (n, im Plus, mittleres R); unter 30 heißt es ausdrücklich "zu wenig Fälle".
 
 Verlauf nach dem Einstieg (Minute für Minute, geschlossene 1-Minuten-Kerzen):
@@ -48,7 +48,7 @@ UEBERGEWICHT = 2.0
 SPAET_PCT = 0.3
 SPAET_R = 0.5
 WEIT_STOP_PCT = 1.0
-DUENN_BTC = 200.0
+DUENN_BTC = 300.0
 KURS_ALTER_MAX = timedelta(minutes=3)
 ABDECKUNG_MIN = 0.8
 DELTA_FENSTER = timedelta(minutes=15)

@@ -138,7 +138,9 @@ def test_zonen_urteil_haengt_die_akte_an_und_blockt_veralteten_kurs():
     kerzen = kerzen_im_besuch()
     s = zu.schritt(stand, [BESUCH], 47945.6, kerzen, at, footprint())
     t = s["trades"][-1]
-    assert t["status"] == "OFFEN" and t["ruleset"] == "zonen-urteil/1.2"
+    # 1.3: 0,55 R neben der Zone und nur 129 BTC große Verkäufe → nur Beobachtung, gleiche Preise, kein Trade
+    assert t["status"] == "BEOBACHTUNG" and t["ruleset"] == "zonen-urteil/1.3"
+    assert "später Einstieg" in t["grund"] and "dünnes Volumen" in t["grund"]
     assert t["akte"]["these"] == "Verkäufer gescheitert" and t["einstieg_verzug_s"] == -20
     # derselbe Besuch, aber der frische Kurs steht noch in der Zone: kein Trade
     besuch = {**BESUCH, "closed_at": "2026-12-07T23:40:00Z"}
