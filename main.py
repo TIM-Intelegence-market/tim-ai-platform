@@ -1028,7 +1028,14 @@ class TIMApplication:
                 with self.dashboard_state.lock:
                     lage = dict(self.dashboard_state.orderflow_live or {})
                     footprint = self.dashboard_state.footprint
-                await asyncio.to_thread(update_watch, watch_path, series, lage or None, trades=footprint or None)
+                try:  # Signal-Kontext (08.12.2026): Quellen für den Vermerk an neuen Zonen-Urteilen, nur lesen
+                    from src.dashboard.signal_kontext import quellen_aus_state
+
+                    kontext = quellen_aus_state(self.dashboard_state)
+                except Exception:  # noqa: BLE001 - only a note
+                    kontext = None
+                await asyncio.to_thread(update_watch, watch_path, series, lage or None, trades=footprint or None,
+                                        kontext=kontext)
             except asyncio.CancelledError:
                 raise
             except Exception as error:  # noqa: BLE001 - a shadow must not stop the runtime

@@ -283,12 +283,18 @@ def schwaechen(besuch: Mapping[str, Any], trade: Mapping[str, Any]) -> list[str]
 
 def _akte(trade: dict[str, Any], besuch: Mapping[str, Any], kerzen: Sequence[Mapping[str, Any]] | None,
           trades: Mapping[str, Any] | None, stand: Mapping[str, Any], kurs_alter_s: float | None,
-          trend: Mapping[str, Any] | None = None) -> None:
+          trend: Mapping[str, Any] | None = None, kontext: Mapping[str, Any] | None = None) -> None:
     try:  # die Akte beschreibt nur; ein Fehler darin darf keinen Trade verhindern
         from src.dashboard import signal_akte
         trade["akte"] = signal_akte.anlegen(besuch, trade, kerzen, trades, stand, kurs_alter_s, trend)
     except Exception:  # noqa: BLE001
         trade["akte"] = None
+    if kontext is not None and isinstance(trade.get("akte"), dict):
+        try:  # Signal-Kontext (08.12.2026): sechs Lernpunkte, nur Vermerk, ändert keinen Trade
+            from src.dashboard import signal_kontext
+            trade["akte"]["kontext"] = signal_kontext.vermerk(trade, trade.get("eroeffnet"), kontext, trades)
+        except Exception:
+            logging.getLogger(__name__).warning("signal kontext failed", exc_info=True)
 
 
 def _verfolgen(trade: dict[str, Any], kerzen: Sequence[Mapping[str, Any]] | None, trades: Mapping[str, Any] | None,
@@ -304,7 +310,8 @@ def _verfolgen(trade: dict[str, Any], kerzen: Sequence[Mapping[str, Any]] | None
 
 def schritt(stand: dict[str, Any], geschlossen: Sequence[Mapping[str, Any]], preis: float,
             kerzen: Sequence[Mapping[str, Any]] | None, at: datetime, trades: Mapping[str, Any] | None = None,
-            kurs_veraltet: bool = False, trend: Mapping[str, Any] | None = None) -> dict[str, Any]:
+            kurs_veraltet: bool = False, trend: Mapping[str, Any] | None = None,
+            kontext: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Rein: offene Trades mit den Kerzen seit dem letzten Prüfpunkt weiterführen, dann neue Besuche werten."""
     liste = _kerzen(kerzen)
     for trade in stand["trades"]:
@@ -361,7 +368,7 @@ def schritt(stand: dict[str, Any], geschlossen: Sequence[Mapping[str, Any]], pre
                 neu.update(status="UEBERSPRUNGEN", grund="schon eine laufende Beobachtung in dieser Richtung")
             else:
                 neu.update(status="BEOBACHTUNG", grund="nur Beobachtung: " + ", ".join(schwach))
-        _akte(neu, mit_dochten(besuch, liste), kerzen, trades, stand, (at - kurs[0]).total_seconds(), trend)
+        _akte(neu, mit_dochten(besuch, liste), kerzen, trades, stand, (at - kurs[0]).total_seconds(), trend, kontext)
         stand["trades"].append(neu)
     stand["verarbeitet"] = fertig[-MAX_VERARBEITET:]
     stand["trades"] = stand["trades"][-MAX_TRADES:]
@@ -392,10 +399,11 @@ def _orderbuch_uebernehmen(stand: Mapping[str, Any], ordner: Path) -> int:
 
 def update(path: Path | str, besuche: Sequence[Mapping[str, Any]], view: Mapping[str, Any],
            kerzen: Sequence[Mapping[str, Any]] | None, trades: Mapping[str, Any] | None = None,
-           trend: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+           trend: Mapping[str, Any] | None = None, kontext: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
     """Laufzeit-Haken: alle Besuche des Protokolls rein, hier wird ausgesucht, was neu ist.
 
-    ``trend``: Trend-Vermerk für neue Akten (``signal_akte.trend``), nur beschreibend, ändert keinen Trade."""
+    ``trend``: Trend-Vermerk für neue Akten (``signal_akte.trend``), nur beschreibend, ändert keinen Trade.
+    ``kontext``: Quellen für den Signal-Kontext (``signal_kontext.quellen_aus_state``), ebenfalls nur Vermerk."""
     preis = view.get("price")
     if not isinstance(preis, (int, float)) or isinstance(preis, bool):
         return None
@@ -412,7 +420,7 @@ def update(path: Path | str, besuche: Sequence[Mapping[str, Any]], view: Mapping
         if geaendert:
             _speichern(stand, Path(path))
         return stand  # nichts zu tun, keine Schreibarbeit
-    stand = schritt(stand, neu, float(preis), kerzen, at, trades, bool(view.get("price_stale")), trend)
+    stand = schritt(stand, neu, float(preis), kerzen, at, trades, bool(view.get("price_stale")), trend, kontext)
     _speichern(stand, Path(path))
     return stand
 
