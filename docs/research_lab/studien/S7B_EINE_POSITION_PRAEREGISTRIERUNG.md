@@ -4,7 +4,7 @@
 |---|---|
 | Studie | S7b (Ableitung aus S7, offen deklariert) |
 | Version | **1.0 (eingefroren, freigegeben von Uzi am 26.10.2026, 13:52 Ortszeit per Entscheidungskarte)** |
-| Status | FREIGEGEBEN: Gate 6.1 bestanden (Zähllauf 26.10. 13:36 Ortszeit, Commit 26cd763, `../reports/s7b_count_2026-10-26T1236Z.md`); S7b-D20-T3/T4 registriert (56 → 58). Uzi hat mit der Karte die Vorbelastung (2), die geringe Power von K2 (6), den Holdout-Verbrauch für das ganze Register (8) und die zwei verbleibenden Registerplätze zur Kenntnis genommen. **BEENDET OHNE HOLDOUT-URTEIL (Uzis Karte „Nein, S7b ohne Holdout beenden“, 26.10. 20:47 Ortszeit, Abschnitt 13).** Training/Validierung bestanden (Abschnitt 12), S7b-D20-T3/T4 bleiben im Register eingefrorene Kandidatinnen (`candidate`); der Holdout 2025+ wurde nie geladen und bleibt für das ganze Register unverbraucht. **Seit 01.11.2026 Papier-Vorwärtstest auf Live-Kerzen (Abschnitt 14)** |
+| Status | FREIGEGEBEN: Gate 6.1 bestanden (Zähllauf 26.10. 13:36 Ortszeit, Commit 26cd763, `../reports/s7b_count_2026-10-26T1236Z.md`); S7b-D20-T3/T4 registriert (56 → 58). Uzi hat mit der Karte die Vorbelastung (2), die geringe Power von K2 (6), den Holdout-Verbrauch für das ganze Register (8) und die zwei verbleibenden Registerplätze zur Kenntnis genommen. Training/Validierung bestanden (Abschnitt 12); am 26.10. zunächst ohne Holdout beendet (Abschnitt 13), seit 01.11.2026 Papier-Vorwärtstest (Abschnitt 14). **Stand 08.12.2026: HOLDOUT GERECHNET, beide Kandidatinnen `failed_holdout` (Abschnitt 16); `HOLDOUT_LOCK.json` gesetzt, Holdout für das ganze Register verbraucht. Abschnitte 13 und 14 sind insoweit überholt.** |
 | Anlass | S7 scheiterte am 26.10.2026 in der Validierung **nur an K4** (maximaler Drawdown 30,2 R bzw. 30,8 R > 20 R), alle anderen Kriterien erfüllt (`S7_3_4R_TRENDFOLGE_AUSBRUCH_PRAEREGISTRIERUNG.md` Abschnitt 12). Uzi wählte am 26.10. 12:34 Ortszeit per Karte „S7b: eine Position über alle Coins“ |
 | Hypothese | Dieselben Regeln wie S7 mit **höchstens einer offenen Position über alle drei Instrumente zusammen** halten den Drawdown unter 20 R, ohne dass der Netto-Erwartungswert je Trade verloren geht |
 | Lesart des Ziels | wie S7: Ziel je Gewinntrade 3 R bzw. 4 R; Erwartungswert je Trade voraussichtlich +0,1 bis +0,4 R |
@@ -428,7 +428,8 @@ Der Holdout bleibt zu. Diese Regeln sind vor dem Start eingefroren und werden ni
 Uzi wählte nach Aufklärung (Verbrauch des Holdouts für das ganze Register, Juli bis Oktober 2026 für S7b schon gesehen,
 Power K2 ≈ 10–17 %) „holdout trend ja“. **Abweichung von der Satzung C** (`../FORSCHUNGSBEREICH.md`: Holdout nur mit
 Zustimmung von Uzi und Barti): Barti wurde in Issue #490 gefragt, hatte vor dem Lauf nicht zugestimmt; Uzi entschied um
-21:48 Ortszeit (20:48 UTC, vor dem Laufstart 20:50 UTC) „zustimmung von chris ist egal“. Der Lauf erfolgte also auf Uzis
+21:48 Ortszeit (20:48 UTC, vor dem Laufstart 20:50 UTC) „zustimmung von chris ist egal“ (Chris = Barti,
+GitHub fleckbarti-ai; im Issue stand bis zum Lauf keine Antwort von ihm). Der Lauf erfolgte also auf Uzis
 Wort allein; die Satzung selbst wurde nicht geändert. Ein Lauf nach Abschnitt 8 auf dem Mac, unverändert, Commit ff2c8c6c,
 Archiv-Datensatz bis 2024 identisch mit dem Training (9ac4d135…), mit Holdout `eab18c40…`.
 
