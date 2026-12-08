@@ -1,0 +1,274 @@
+{
+  "study": "S48",
+  "rule_version": "1.0",
+  "days": 110,
+  "cost_bps": 16.0,
+  "results": {
+    "A_sofort": {
+      "SELL_ABSORPTION": {
+        "15": {
+          "n": 887,
+          "mean_bps": 2.96,
+          "median_bps": 1.85,
+          "hit_rate": 0.552,
+          "ci95_bps": [
+            0.11,
+            5.88
+          ]
+        },
+        "30": {
+          "n": 887,
+          "mean_bps": 4.44,
+          "median_bps": 4.08,
+          "hit_rate": 0.545,
+          "ci95_bps": [
+            0.72,
+            8.21
+          ]
+        },
+        "60": {
+          "n": 887,
+          "mean_bps": 4.05,
+          "median_bps": 1.78,
+          "hit_rate": 0.521,
+          "ci95_bps": [
+            -0.85,
+            9.24
+          ]
+        }
+      },
+      "SELL_IMPULSE": {
+        "15": {
+          "n": 314,
+          "mean_bps": 0.97,
+          "median_bps": 2.91,
+          "hit_rate": 0.586,
+          "ci95_bps": [
+            -3.69,
+            5.46
+          ]
+        },
+        "30": {
+          "n": 314,
+          "mean_bps": 3.07,
+          "median_bps": 3.9,
+          "hit_rate": 0.561,
+          "ci95_bps": [
+            -3.46,
+            9.38
+          ]
+        },
+        "60": {
+          "n": 314,
+          "mean_bps": 3.92,
+          "median_bps": 5.77,
+          "hit_rate": 0.576,
+          "ci95_bps": [
+            -5.52,
+            13.13
+          ]
+        }
+      },
+      "BUY_ABSORPTION": {
+        "15": {
+          "n": 816,
+          "mean_bps": -0.32,
+          "median_bps": -0.01,
+          "hit_rate": 0.5,
+          "ci95_bps": [
+            -3.4,
+            2.67
+          ]
+        },
+        "30": {
+          "n": 816,
+          "mean_bps": -2.88,
+          "median_bps": -1.01,
+          "hit_rate": 0.487,
+          "ci95_bps": [
+            -7.14,
+            1.43
+          ]
+        },
+        "60": {
+          "n": 816,
+          "mean_bps": -1.4,
+          "median_bps": 0.85,
+          "hit_rate": 0.509,
+          "ci95_bps": [
+            -6.83,
+            4.06
+          ]
+        }
+      },
+      "BUY_IMPULSE": {
+        "15": {
+          "n": 375,
+          "mean_bps": 3.16,
+          "median_bps": 2.49,
+          "hit_rate": 0.557,
+          "ci95_bps": [
+            -1.74,
+            7.91
+          ]
+        },
+        "30": {
+          "n": 375,
+          "mean_bps": 5.66,
+          "median_bps": 4.7,
+          "hit_rate": 0.568,
+          "ci95_bps": [
+            -0.1,
+            11.4
+          ]
+        },
+        "60": {
+          "n": 375,
+          "mean_bps": 6.74,
+          "median_bps": 1.35,
+          "hit_rate": 0.52,
+          "ci95_bps": [
+            -1.38,
+            14.99
+          ]
+        }
+      }
+    },
+    "B_bestaetigt": {
+      "SELL_ABSORPTION": {
+        "15": {
+          "n": 308,
+          "mean_bps": -1.06,
+          "median_bps": -1.72,
+          "hit_rate": 0.474,
+          "ci95_bps": [
+            -5.41,
+            3.48
+          ]
+        },
+        "30": {
+          "n": 308,
+          "mean_bps": -0.4,
+          "median_bps": -2.25,
+          "hit_rate": 0.461,
+          "ci95_bps": [
+            -6.2,
+            5.62
+          ]
+        },
+        "60": {
+          "n": 308,
+          "mean_bps": -3.21,
+          "median_bps": -4.78,
+          "hit_rate": 0.451,
+          "ci95_bps": [
+            -11.47,
+            5.23
+          ]
+        }
+      },
+      "SELL_IMPULSE": {
+        "15": {
+          "n": 18,
+          "mean_bps": 2.2,
+          "median_bps": -1.07,
+          "hit_rate": 0.5,
+          "ci95_bps": [
+            -20.86,
+            21.15
+          ]
+        },
+        "30": {
+          "n": 18,
+          "mean_bps": 0.42,
+          "median_bps": -1.33,
+          "hit_rate": 0.444,
+          "ci95_bps": [
+            -22.67,
+            25.44
+          ]
+        },
+        "60": {
+          "n": 18,
+          "mean_bps": 13.69,
+          "median_bps": 1.19,
+          "hit_rate": 0.5,
+          "ci95_bps": [
+            -25.41,
+            56.28
+          ]
+        }
+      },
+      "BUY_ABSORPTION": {
+        "15": {
+          "n": 299,
+          "mean_bps": -1.85,
+          "median_bps": -0.35,
+          "hit_rate": 0.495,
+          "ci95_bps": [
+            -6.98,
+            2.96
+          ]
+        },
+        "30": {
+          "n": 299,
+          "mean_bps": -1.14,
+          "median_bps": 0.98,
+          "hit_rate": 0.505,
+          "ci95_bps": [
+            -7.97,
+            5.57
+          ]
+        },
+        "60": {
+          "n": 299,
+          "mean_bps": 0.87,
+          "median_bps": 3.05,
+          "hit_rate": 0.542,
+          "ci95_bps": [
+            -8.19,
+            9.97
+          ]
+        }
+      },
+      "BUY_IMPULSE": {
+        "15": {
+          "n": 28,
+          "mean_bps": 17.46,
+          "median_bps": 8.05,
+          "hit_rate": 0.536,
+          "ci95_bps": [
+            3.06,
+            33.13
+          ]
+        },
+        "30": {
+          "n": 28,
+          "mean_bps": 16.29,
+          "median_bps": -2.15,
+          "hit_rate": 0.429,
+          "ci95_bps": [
+            -2.33,
+            36.01
+          ]
+        },
+        "60": {
+          "n": 28,
+          "mean_bps": 16.82,
+          "median_bps": 2.7,
+          "hit_rate": 0.536,
+          "ci95_bps": [
+            -9.6,
+            44.19
+          ]
+        }
+      }
+    }
+  },
+  "verdict": {
+    "weiter_pruefen": false,
+    "passed": []
+  },
+  "first_day": "2020-01-01",
+  "last_day": "2022-12-26"
+}

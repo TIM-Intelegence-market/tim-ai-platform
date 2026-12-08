@@ -358,8 +358,14 @@ def real_day_profiles(days: Sequence[dict[str, Any]], profiles: Sequence[Mapping
     return replaced
 
 
+# A US index (Nasdaq-100) trades 9:30-16:00 New York: 13 bars of 30 minutes and 7 of an hour a day (the hour bars
+# start at :30), five days a week. Without this the day (48 bars) and week (168 bars) never count as complete and the
+# chart shows no day or week levels for the Nasdaq (07.12.2026).
+INDEX_SESSION = {"30m": 13, "15m": 26, "week_1h": 35}
+
+
 def build_session_map(series: Mapping[str, Sequence[Mapping[str, Any]]], now: datetime | None = None,
-                      profiles: Sequence[Mapping[str, Any]] | None = None) -> dict[str, Any]:
+                      profiles: Sequence[Mapping[str, Any]] | None = None, index_session: bool = False) -> dict[str, Any]:
     """Everything the preparation page shows, as JSON-ready data.
 
     ``profiles`` (``footprint_data.volume_profiles`` of TIM's trade store) replaces the candle-estimated
@@ -390,7 +396,8 @@ def build_session_map(series: Mapping[str, Sequence[Mapping[str, Any]]], now: da
     model["bias"] = htf_bias(states)
     model["htf"]["1M"] = structure([c for c in clean_candles(series.get("1M") or [], "1M") if c["close_time"] <= now])
 
-    days = _periods(quarter, lambda moment: _utc(moment).date(), 48 if base_tf == "30m" else 96)
+    day_bars = INDEX_SESSION[base_tf] if index_session else (48 if base_tf == "30m" else 96)
+    days = _periods(quarter, lambda moment: _utc(moment).date(), day_bars)
     real_days = real_day_profiles(days, profiles)
     # "echte Trades" only when the prior day, which the value area and the location read, came from the store.
     prior_key = (_utc(now).date() - timedelta(days=1)).isoformat()
@@ -401,7 +408,10 @@ def build_session_map(series: Mapping[str, Sequence[Mapping[str, Any]]], now: da
     previous = [d for d in days if d["period"] < today_date and d["complete"]]
     today = next((d for d in days if d["period"] == today_date), None)
     prev_day = next((d for d in previous if d["period"] == today_date - timedelta(days=1)), None)
-    weeks = _periods(hours, lambda moment: _bucket(moment, "1W"), 168)
+    if index_session and prev_day is None and previous:
+        # No session on weekends and holidays: the prior day is the last complete session (Friday on a Monday).
+        prev_day = previous[-1]
+    weeks = _periods(hours, lambda moment: _bucket(moment, "1W"), INDEX_SESSION["week_1h"] if index_session else 168)
     this_week = _bucket(now, "1W")
     prev_week = next((w for w in reversed(weeks) if w["period"] < this_week and w["complete"]), None)
     current_week = next((w for w in weeks if w["period"] == this_week), None)

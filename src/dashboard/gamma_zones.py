@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from src.dashboard import gamma_data
 from src.research_lab.orderbook import walls as wall_rules
 
 RULESET = "gamma-orderbuch/1.1"  # 1.1 (22.11.2026): every standing wall counts, not only the 5 largest per side
@@ -96,6 +97,15 @@ def build(gamma: Mapping[str, Any] | None, walls_view: Mapping[str, Any] | None,
     out["walls"] = [dict(w) for w in walls_view.get("walls") or []]   # the largest per side, for the display
     if not gamma or not gamma.get("levels"):
         return {**out, "status": "NO_GAMMA", "note": "kein Gamma-Stand"}
+    # P21-2-01: fresh walls do not make an old Deribit snapshot current. Same age rule as the plain gamma layer
+    # (gamma_data.STALE_AFTER); a snapshot without a readable time counts as old.
+    out["gamma_as_of"] = gamma.get("as_of")
+    try:
+        gamma_age = now - datetime.fromisoformat(str(gamma["as_of"]))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        gamma_age = None
+    if gamma_age is None or gamma_age > gamma_data.STALE_AFTER:
+        return {**out, "status": "STALE", "note": "Gamma-Stand ist alt oder ohne Zeit, Zonen ausgeblendet"}
     # Offline check 22.11.2026 (5 h real book): with only the 5 largest walls per side a smaller wall right at the
     # put wall dropped out, zones were missing in 130 of 319 minutes and flickered. Zones look at every standing wall.
     every = walls_view.get("walls_all")
@@ -137,6 +147,11 @@ def chart_drawings(view: Mapping[str, Any] | None, watch: Mapping[str, Any] | No
         return [], []
     now = now or datetime.now(timezone.utc)
     if now - datetime.fromisoformat(str(view["as_of"])) > STALE_AFTER:
+        return [], []
+    try:
+        if now - datetime.fromisoformat(str(view["gamma_as_of"])) > gamma_data.STALE_AFTER:
+            return [], []
+    except (KeyError, TypeError, ValueError, OverflowError):
         return [], []
     drawings = []
     for zone in view.get("zones") or []:

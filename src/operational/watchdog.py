@@ -4,6 +4,7 @@ import asyncio
 import json
 import shutil
 import sys
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from src.database.connection import Database
+from src.operational.logging import RotationPolicy
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,7 +25,10 @@ class WatchdogThresholds:
     gap_age_seconds: float = 300.0
     disk_warning_percent: float = 80.0
     disk_critical_percent: float = 90.0
-    log_warning_bytes: int = 8 * 1024 * 1024
+    # P33: managed logs rotate at RotationPolicy.max_bytes (10 MiB) in the writer and in tim_log_maintenance (every
+    # 15 min for launchd logs). A warning below that size fired for every healthy log once it passed 8 MiB; it now
+    # means "rotation overdue": past the rotation size plus 2 MiB of headroom for logs rotated between job runs.
+    log_warning_bytes: int = RotationPolicy().max_bytes + 2 * 1024 * 1024
 
 
 # Only failures that a clean TIM restart can plausibly resolve are eligible for
@@ -42,9 +47,15 @@ def _check(status: str, value: Any, reason: str) -> dict[str, Any]:
     return {"status": status, "value": value, "reason": reason}
 
 
+# Checks whose facts come from the database probe. When the probe fails they carry its error (P32-F).
+DATABASE_CHECKS = ("collector_freshness", "postgres_listener", "data_age", "queue_age", "cursor_age",
+                   "gap_incidents", "trading_action_count")
+
+
 def evaluate_watchdog(observed: dict[str, Any], thresholds: WatchdogThresholds) -> dict[str, Any]:
     """Pure fail-closed policy evaluation over independently collected facts."""
     checks: dict[str, dict[str, Any]] = {}
+    database_failed = observed.get("database_healthy") is False
     checks["runtime_process"] = _check(
         "GREEN" if observed.get("runtime_running") is True else "RED",
         observed.get("runtime_running"),
@@ -82,7 +93,9 @@ def evaluate_watchdog(observed: dict[str, Any], thresholds: WatchdogThresholds) 
     )
     queue_age = observed.get("queue_oldest_age_seconds")
     checks["queue_age"] = _check(
-        "GREEN" if queue_age is None or (isinstance(queue_age, (int, float)) and queue_age <= thresholds.queue_age_seconds) else "RED",
+        "RED" if database_failed  # unknown is not empty
+        else "GREEN" if queue_age is None or (isinstance(queue_age, (int, float)) and queue_age <= thresholds.queue_age_seconds)
+        else "RED",
         queue_age,
         f"oldest durable work must be <= {thresholds.queue_age_seconds:.0f}s old; None means empty",
     )
@@ -133,6 +146,13 @@ def evaluate_watchdog(observed: dict[str, Any], thresholds: WatchdogThresholds) 
         actions,
         "unexpected execution tables or any trading action fail closed",
     )
+    if database_failed:
+        # Without this the log shows only value null with the normal reason ("Wächter blind", P32-F).
+        seconds = observed.get("database_seconds")
+        after = f" after {seconds:.1f} s" if isinstance(seconds, (int, float)) else ""
+        note = f"; no value: database probe failed ({observed.get('database_error_type') or 'unknown error'}{after})"
+        for name in DATABASE_CHECKS:
+            checks[name]["reason"] += note
     states = [item["status"] for item in checks.values()]
     status = "RED" if "RED" in states else "YELLOW" if "YELLOW" in states else "GREEN"
     return {
@@ -238,6 +258,7 @@ class IndependentWatchdog:
 
     async def _database(self) -> dict[str, Any]:
         database = Database(self.database_url, min_size=1, max_size=1)
+        started = time.monotonic()
         try:
             await database.connect()
             async with database.acquire() as connection:
@@ -303,6 +324,7 @@ class IndependentWatchdog:
             return {
                 "database_healthy": False,
                 "database_error_type": type(error).__name__,
+                "database_seconds": round(time.monotonic() - started, 2),
                 "postgres_loopback_only": False,
                 "trading_action_count": None,
             }
