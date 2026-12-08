@@ -178,7 +178,9 @@ def handeln(k: Mapping[str, Any], bars: Sequence[Bar], min_stop: float) -> dict[
         else:
             if not ziel1 and ((tief <= z1) if short else (hoch >= z1)):
                 ziel1, aktiv = True, e
-            if ziel1 and ((tief <= z2) if short else (hoch >= z2)):
+                if (hoch >= e) if short else (tief <= e):  # Reihenfolge im Bar unbekannt: Einstand zählt zuerst
+                    grund, aus = "EINSTAND", e
+            if grund is None and ziel1 and ((tief <= z2) if short else (hoch >= z2)):
                 grund, aus = "ZIEL_2", z2
         if grund is None and b[0] + BAR_MS >= frist:
             grund, aus = "ZEIT", b[4]

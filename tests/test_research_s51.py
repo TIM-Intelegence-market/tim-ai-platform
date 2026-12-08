@@ -136,3 +136,10 @@ def test_besuche_laufen_mit_level_uebersicht():
     assert vs, "keine Besuche"
     assert all(von <= s51._zeit(v["opened_at"]) < bis for v in vs)
     assert {v["outcome"] for v in vs} <= {"abgelehnt", "akzeptiert"}
+
+
+def test_handeln_einstand_im_selben_bar_wie_ziel1():
+    # Bar erreicht Ziel 1 und Ziel 2, fällt aber auch auf den Einstieg zurück -> Einstand, kein Ziel 2
+    bars = [(_ms(T0), 100, 100, 100, 100), (_ms(T0) + s51.BAR_MS, 100, 104, 99.9, 103)]
+    t = s51.handeln(_kandidat("LONG", 100.0, 99.0, 1, T0), bars, 0.0)
+    assert t["grund"] == "EINSTAND" and t["brutto_r"] == pytest.approx(0.75)
