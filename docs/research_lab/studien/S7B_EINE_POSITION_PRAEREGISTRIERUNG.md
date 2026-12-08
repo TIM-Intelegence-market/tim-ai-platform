@@ -421,3 +421,18 @@ Der Holdout bleibt zu. Diese Regeln sind vor dem Start eingefroren und werden ni
 | 2026-10-26 | 1.0 | Abschnitt 13 ergänzt: S7b auf Uzis Karte ohne Holdout beendet; Status, O4 und P6 aktualisiert; Register unverändert (`candidate`), kein Lock, keine Regeländerung | Uzis Karte „Nein, S7b ohne Holdout beenden“ 20:47 Ortszeit | wie Abschnitt 12; kein Holdout |
 | 2026-11-01 | 1.0 | Abschnitt 14 ergänzt: Papier-Vorwärtstest der Kandidatinnen auf Live-Kerzen (`src/research_lab/forward/s7b.py`), Regeln, Register und Holdout unverändert | Uzis Wort „go s7b-Journal“ 01.11. 09:04 Ortszeit | wie Abschnitt 13, zusätzlich Probelauf 2026-07-04 bis 2026-11-01 (Teil des Holdout-Fensters, offengelegt in Abschnitt 14) |
 | 2026-11-04 | 1.0 | Abschnitt 15 ergänzt: Schattenbetrieb mit den Makro-Filtern F5 und F3, Zählung nach 60 Trades von S7b ohne Filter, Bericht als Beobachtung, Mindestzahl 30 je gefilterter Reihe, getrennte Aussagen „besser“ und „profitabel“, zweites Urteil bei 150 Trades; Regeln und Register unverändert | Uzis Entscheidung A und C, nicht B (privater PR #460, 04.11. 13:25 Ortszeit) | wie Abschnitt 14, zusätzlich die Erkundung F1–F5 auf 2017–2024 (`S7B_MAKRO_FILTER.md`); kein Holdout |
+
+## 15. Holdout gerechnet (08.12.2026, Uzis Karten 20:53 und 21:30 Ortszeit)
+
+Uzi wählte nach Aufklärung (Verbrauch des Holdouts für das ganze Register, Juli bis Oktober 2026 für S7b schon gesehen,
+Power K2 ≈ 10–17 %) „holdout trend ja“ und schrieb um 21:48 Ortszeit „zustimmung von chris ist egal“ (Satzung C:
+Uzis Wort genügt; Anfrage an Barti in Issue #490). Ein Lauf nach Abschnitt 8 auf dem Mac, unverändert, Commit ff2c8c6c,
+Archiv-Datensatz bis 2024 identisch mit dem Training (9ac4d135…), mit Holdout `eab18c40…`.
+
+**Urteil: beide Kandidatinnen NICHT BESTANDEN (`failed_holdout`).** S7b-D20-T3: 177 Trades, E −0,142 R
+(CI −0,398 … 0,111), PF 0,81, DD 35,3 R, Stress-E −0,226, p(A) 0,81. S7b-D20-T4: 167 Trades, E −0,129 R, PF 0,83,
+DD 33,9 R, p(A) 0,75. Verfehlt: K1, K2, K4, K5, K7. Bericht `../reports/s7b_holdout_2026-12-08T2053Z.md`; die
+Volldatei `s7b_holdout_2026-12-08T2053Z.json` (208 KB, SHA-256 c88726bd5a06da2b6a107eeb1f0ba0e45c0ab360c090425e0eec8e263b4626aa)
+liegt nur auf dem Mac (`~/Documents/TIM/analysen/s7b-holdout-2026-12-08/research_lab/reports/`).
+`HOLDOUT_LOCK.json` ist gesetzt: Der Holdout 2025-01 bis 2026-09 ist für alle 58 Registereinträge verbraucht. Der
+S7b-Papier-Vorwärtstest (Abschnitt 14) hat damit keine Kandidatin mehr zu bestätigen.
