@@ -2,6 +2,8 @@
 
     python -m src.research_lab.orderbook record --root ~/Documents/TIM/orderbook/binance [--symbols BTCUSDT] [--seconds 600]
     python -m src.research_lab.orderbook check --root ~/Documents/TIM/orderbook/binance --symbol BTCUSDT [--day 2026-11-17]
+    python -m src.research_lab.orderbook audit --root ~/Documents/TIM/orderbook/binance --symbol BTCUSDT [--start ISO] [--end ISO]
+        [--window-hours 72] [--pause-seconds 10] [--open-grace-seconds 120] [--out FILE]   (read-only, streaming)
     python -m src.research_lab.orderbook merge --a DATEI --b DATEI --out DATEI [--hold-ms 60000]
 """
 from __future__ import annotations
@@ -13,7 +15,7 @@ import signal
 from pathlib import Path
 
 from src.research_lab.bitunix.recorder import StorageError, validate_symbols
-from src.research_lab.orderbook import binance, book, merge
+from src.research_lab.orderbook import audit, binance, book, merge
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -31,6 +33,17 @@ def main(argv: list[str] | None = None) -> int:
     ck.add_argument("--root", type=Path, required=True)
     ck.add_argument("--symbol", default="BTCUSDT")
     ck.add_argument("--day", help="YYYY-MM-DD, default all days")
+    au = sub.add_parser("audit", help="read-only streaming integrity audit (time coverage, update-id chain, segments)")
+    au.add_argument("--root", type=Path, required=True)
+    au.add_argument("--symbol", default="BTCUSDT")
+    au.add_argument("--start", help="ISO 8601, UTC if no offset; default first depth event")
+    au.add_argument("--end", help="ISO 8601, UTC if no offset; default last depth event")
+    au.add_argument("--current", action="store_true",
+                    help="audit exactly the last --window-hours up to now (state of the running recorder)")
+    au.add_argument("--window-hours", type=float, default=audit.ACCEPT_WINDOW_HOURS)
+    au.add_argument("--pause-seconds", type=float, default=audit.DEFAULT_PAUSE_SECONDS)
+    au.add_argument("--open-grace-seconds", type=float, default=audit.DEFAULT_OPEN_GRACE_SECONDS)
+    au.add_argument("--out", type=Path, help="also write the report here (must be outside --root)")
     zn = sub.add_parser("zonen", help="Orderbuch-Belege für Zonen-Urteile nachtragen (zonen-liquiditaet/2)")
     zn.add_argument("--root", type=Path, required=True)
     zn.add_argument("--journal", type=Path, required=True, help="Ordner mit tim_zonen_urteil.json")
@@ -41,6 +54,28 @@ def main(argv: list[str] | None = None) -> int:
     mg.add_argument("--out", type=Path, required=True)
     mg.add_argument("--hold-ms", type=int, default=merge.MERGE_HOLD_MS)
     a = p.parse_args(argv)
+    if a.cmd == "audit":
+        (symbol,) = validate_symbols([a.symbol])
+        root = a.root.expanduser().resolve()
+        if a.out is not None and a.out.expanduser().resolve().is_relative_to(root):
+            print(json.dumps({"state": "refused", "error": "--out must be outside --root (the archive is read-only)"}))
+            return 2
+        if a.current and (a.start or a.end):
+            print(json.dumps({"state": "refused", "error": "--current takes no --start/--end"}))
+            return 2
+        try:
+            start_ms, end_ms = audit.parse_time(a.start), audit.parse_time(a.end)
+        except ValueError as exc:
+            print(json.dumps({"state": "refused", "error": f"bad time: {exc}"}))
+            return 2
+        report = audit.audit(root, symbol, start_ms=start_ms, end_ms=end_ms, window_hours=a.window_hours,
+                             pause_seconds=a.pause_seconds, open_grace_seconds=a.open_grace_seconds,
+                             current=a.current)
+        text = json.dumps(report, indent=1)
+        if a.out is not None:
+            a.out.expanduser().write_text(text + "\n")
+        print(text)
+        return 0
     if a.cmd == "zonen":
         from src.research_lab.orderbook import zonen_liquiditaet
         (symbol,) = validate_symbols([a.symbol])
