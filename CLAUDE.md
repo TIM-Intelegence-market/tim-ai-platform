@@ -24,6 +24,26 @@ Bei Planung, Review, Übergaben oder neuen Playbooks dort nachlesen.
   vertrauenswürdig, bis Quelle, Code und Berechtigungen geprüft sind.
 - Keine Zugangsdaten oder Tokens in Übergaben, Playbooks, Vorlagen oder Commits.
 
+## Code-Disziplin (nach den Karpathy-Leitlinien)
+
+Ergänzt die Arbeitsregeln oben, ersetzt nichts davon. STOP/HOLD-Regeln, Freigaben, Sicherheitsgrenzen,
+Studienregistrierungen und die unabhängige Codex-Prüfung haben Vorrang. Quelle: `karpathy-guidelines`
+aus `forrestchang/andrej-karpathy-skills` (MIT), als Text übernommen, Plugin nicht installiert.
+
+- **Erst denken:** Annahmen und Lesart des Auftrags offen nennen, nicht still wählen. Ist ein
+  einfacherer Weg da, ihn sagen. Bei echter Mehrdeutigkeit mit hohem Schaden fragen; sonst die
+  wahrscheinlichste Lesart umsetzen und sie im Bericht nennen.
+- **Einfach zuerst:** Nur das Verlangte bauen. Keine Zusatzfunktionen, keine Abstraktion für
+  Einmal-Code, keine ungefragte Konfigurierbarkeit, keine Fehlerbehandlung für Unmögliches.
+  Geht es in deutlich weniger Zeilen, kürzer schreiben.
+- **Gezielt ändern:** Jede geänderte Zeile muss sich auf den Auftrag zurückführen lassen. Nachbarcode,
+  Kommentare und Formatierung nicht nebenbei „verbessern“, nichts umbauen, was nicht kaputt ist,
+  vorhandenen Stil übernehmen. Fremden toten Code melden, nicht löschen; nur selbst verwaiste
+  Importe, Variablen und Funktionen entfernen.
+- **Zielgeführt arbeiten:** Auch kleine Aufgaben in prüfbare Ziele übersetzen, z. B. Fehler zuerst
+  mit einem Test nachstellen, dann beheben; Umbau nur mit Tests, die vorher und nachher grün sind.
+  Bei mehreren Schritten je Schritt eine Prüfung nennen.
+
 ## Pipeline-PRs
 
 Regeln für Worker-PRs und Merge-Kriterien: `CI.md`. Worker ändern keine Pfade, die dort als gesperrt
