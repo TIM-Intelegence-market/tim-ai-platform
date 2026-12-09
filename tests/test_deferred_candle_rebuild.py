@@ -24,6 +24,8 @@ from src.data_ingestion.deferred_candles import (
     METRIC_REBUILT_ITEMS,
     METRIC_UNCANDLED_CANDLES,
     SCOPE_UNCANDLED,
+    MinutePlan,
+    MinuteResult,
     candle_output_hash,
     classify_minute,
     closed_before,
@@ -257,6 +259,31 @@ async def test_minute_with_live_work_is_blocked_and_untouched(database) -> None:
 
 @database_only
 @pytest.mark.asyncio
+async def test_inventory_counts_only_unfinished_rows_and_ignores_completed_ones(database) -> None:
+    """The per-minute counts read the trade-ID range through the partial active
+    index; COMPLETED rows are not counted (completed_items is always 0), so a
+    huge finished outbox cannot slow the inventory down."""
+    await seed(database)
+    async with database.acquire() as connection:
+        await connection.execute(
+            """UPDATE ingestion_outbox SET status='COMPLETED',completed_at=clock_timestamp(),output_hash=repeat('a',64)
+               WHERE symbol=$1 AND worker_name='CANDLE_V1' AND aggregate_trade_id=101""",
+            SYMBOL,
+        )
+        await connection.execute(
+            "UPDATE ingestion_outbox SET status='QUARANTINED' WHERE symbol=$1 AND worker_name='CANDLE_V1' AND aggregate_trade_id=104",
+            SYMBOL,
+        )
+        plans = await module.inventory(connection, SYMBOL)
+        uncandled = await module.inventory_uncandled(connection, SYMBOL, window_start=BASE)
+    assert [(p.deferred_items, p.active_items, p.completed_items, p.raw_trades) for p in plans] == [(2, 0, 0, 3), (1, 1, 0, 2)]
+    assert plans[1].blocker == BLOCKER_LIVE_WORK
+    by_minute = {p.open_time: (p.deferred_items, p.active_items, p.completed_items) for p in uncandled}
+    assert by_minute[BASE] == (2, 0, 0) and by_minute[BASE + timedelta(minutes=1)] == (1, 1, 0)
+
+
+@database_only
+@pytest.mark.asyncio
 async def test_open_gap_next_to_the_minute_blocks_it_until_the_gap_is_resolved(database) -> None:
     store = await seed(database)
     # IDs 103..104 exist; a missing trade right before 103 could still belong to minute 1.
@@ -344,6 +371,53 @@ async def test_max_minutes_bounds_one_run_oldest_first(database) -> None:
 
 @database_only
 @pytest.mark.asyncio
+async def test_spent_time_budget_stops_early_and_the_next_run_resumes(database, monkeypatch) -> None:
+    """A run stops starting minutes once its budget is spent and still says where to go on."""
+    await seed(database)
+    calls: list[int] = []
+
+    def clock() -> float:  # the budget starts at 0, every later reading is long past it
+        calls.append(1)
+        return 0.0 if len(calls) == 1 else 999.0
+
+    monkeypatch.setattr(module, "_monotonic", clock)
+    async with database.acquire() as connection:
+        first = await rebuild_deferred_candles(
+            connection, SYMBOL, apply=True, count_deferred=False, time_budget_seconds=60.0,
+        )
+    assert first.planned_minutes == 2 and first.rebuilt_minutes == 1
+    assert first.next_min_trade_id == 103  # minute 1 was not started
+    # Even a budget spent before the first minute still rebuilds one minute, so a run always progresses.
+    monkeypatch.setattr(module, "_monotonic", lambda: 0.0)
+    async with database.acquire() as connection:
+        second = await rebuild_deferred_candles(
+            connection, SYMBOL, apply=True, count_deferred=False, min_trade_id=first.next_min_trade_id,
+            time_budget_seconds=60.0,
+        )
+    assert second.rebuilt_minutes == 1
+    assert all(row["status"] == "COMPLETED" for trade_id, row in (await outbox_rows(database)).items() if trade_id <= 104)
+
+
+@database_only
+@pytest.mark.asyncio
+async def test_a_query_timeout_names_the_step(database, monkeypatch) -> None:
+    await seed(database)
+
+    async def slow(*_args, **_kwargs):
+        raise TimeoutError
+
+    monkeypatch.setattr(module, "_rebuild_minute", slow)
+    async with database.acquire() as connection:
+        with pytest.raises(TimeoutError, match=r"minute .* after 0 rebuilt"):
+            await rebuild_deferred_candles(connection, SYMBOL, apply=True, count_deferred=False)
+    monkeypatch.setattr(module, "inventory", slow)
+    async with database.acquire() as connection:
+        with pytest.raises(TimeoutError, match="inventory from trade 7"):
+            await rebuild_deferred_candles(connection, SYMBOL, apply=True, count_deferred=False, min_trade_id=7)
+
+
+@database_only
+@pytest.mark.asyncio
 async def test_min_trade_id_skips_older_deferred_rows(database) -> None:
     """The gap filler passes its lowest filled ID: older (legacy) DEFERRED minutes stay untouched."""
     await seed(database)
@@ -358,6 +432,77 @@ async def test_min_trade_id_skips_older_deferred_rows(database) -> None:
     with pytest.raises(ValueError):
         async with database.acquire() as connection:
             await rebuild_deferred_candles(connection, SYMBOL, apply=False, min_trade_id=-1)
+
+
+@database_only
+@pytest.mark.asyncio
+async def test_max_rows_reads_a_small_window_and_reports_where_the_next_run_starts(database) -> None:
+    """07.12.2026: one run reads a bounded window of DEFERRED rows and says where the next one starts.
+
+    Before, every run joined all DEFERRED rows above the start (millions on the Mac) before picking the
+    oldest minutes: 4 to 8 minutes per query and a TimeoutError while the live candles fell behind.
+    """
+    await seed(database)
+    async with database.acquire() as connection:
+        # Two rows of minute 0 only: the minute is still planned and rebuilt whole (all three of its trades).
+        first = await rebuild_deferred_candles(connection, SYMBOL, apply=True, max_rows=2, count_deferred=False)
+    assert first.rebuilt_minutes == 1 and first.rebuilt_items == 3
+    assert first.next_min_trade_id == 103 and first.gap_blocked_min_trade_id is None
+    rows = await outbox_rows(database)
+    assert all(rows[i]["status"] == "COMPLETED" for i in (100, 101, 102)) and rows[103]["status"] == "DEFERRED"
+    async with database.acquire() as connection:
+        second = await rebuild_deferred_candles(connection, SYMBOL, apply=True, max_rows=2, count_deferred=False,
+                                                min_trade_id=first.next_min_trade_id)
+        third = await rebuild_deferred_candles(connection, SYMBOL, apply=True, max_rows=2, count_deferred=False,
+                                               min_trade_id=second.next_min_trade_id)
+    assert second.rebuilt_minutes == 1 and second.next_min_trade_id == 105
+    assert third.planned_minutes == 0 and third.next_min_trade_id is None  # nothing left: the caller keeps its start
+    assert [c["open_time"] for c in await candles(database)] == [BASE, BASE + timedelta(minutes=1)]
+    with pytest.raises(ValueError):
+        async with database.acquire() as connection:
+            await rebuild_deferred_candles(connection, SYMBOL, apply=False, max_rows=0)
+
+
+@database_only
+@pytest.mark.asyncio
+async def test_open_minute_keeps_the_start_but_a_gap_blocked_minute_does_not(database) -> None:
+    await seed(database)
+    async with database.acquire() as connection:
+        await connection.execute(
+            """INSERT INTO ingestion_gap_incidents(gap_id,source,market,symbol,data_type,missing_from_id,missing_to_id,reason,status)
+               VALUES($1,'BINANCE','SPOT',$2,'AGG_TRADE',90,99,'TRADE_ID_GAP','OPEN')""", "a" * 64, SYMBOL)
+        report = await rebuild_deferred_candles(connection, SYMBOL, apply=True, count_deferred=False)
+    assert report.blocked_minutes == 1 and report.rebuilt_minutes == 1  # minute 0 touches the gap 90..99
+    assert report.gap_blocked_min_trade_id == 100  # kept aside for the next fill
+    assert report.next_min_trade_id == 105  # not pinned to the gap-blocked minute
+    async with database.acquire() as connection:
+        dry = await rebuild_deferred_candles(connection, SYMBOL, apply=False, count_deferred=False)
+    assert dry.next_min_trade_id is None  # a dry run never moves anything
+
+
+def test_next_start_waits_for_a_minute_that_is_not_closed_yet() -> None:
+    from src.data_ingestion.deferred_candles import RebuildReport, held_aside_from, next_start
+
+
+    def plan(minute: int, low: int, high: int, blocker=None):
+        return MinutePlan(symbol=SYMBOL, open_time=BASE + timedelta(minutes=minute), deferred_items=1, active_items=0,
+                          completed_items=0, raw_trades=high - low + 1, min_trade_id=low, max_trade_id=high,
+                          open_gaps=0, blocker=blocker)
+
+    plans = [plan(0, 10, 12), plan(1, 13, 15, "MINUTE_NOT_CLOSED")]
+    report = RebuildReport(symbol=SYMBOL, mode="OBSERVE", scope="DEFERRED", applied=True, checked_at_utc="",
+                           closed_through_utc="", planned_minutes=2)
+    report.minutes.append(MinuteResult(open_time=plans[0].open_time.isoformat(), status="REBUILT", deferred_items=1, raw_trades=3))
+    report.minutes.append(MinuteResult(open_time=plans[1].open_time.isoformat(), status="BLOCKED", deferred_items=1, raw_trades=3,
+                                       blocker="MINUTE_NOT_CLOSED"))
+    assert next_start(plans, report, BASE) == 13
+    assert next_start([], report, BASE) is None
+    stuck = [plan(0, 10, 12, "ACTIVE_LIVE_WORK_IN_MINUTE"), plan(1, 13, 15)]
+    report.minutes[1] = MinuteResult(open_time=stuck[1].open_time.isoformat(), status="REBUILT", deferred_items=1, raw_trades=3)
+    report.minutes[0] = MinuteResult(open_time=stuck[0].open_time.isoformat(), status="BLOCKED", deferred_items=1, raw_trades=3)
+    assert next_start(stuck, report, BASE + timedelta(minutes=30)) == 10  # live work on its way: wait for it
+    assert next_start(stuck, report, BASE + timedelta(hours=2)) == 16  # stuck for hours: held aside, not pinned
+    assert held_aside_from(stuck, BASE + timedelta(hours=2)) == 10
 
 
 # --- second scope: raw trades without any outbox work ----------------------

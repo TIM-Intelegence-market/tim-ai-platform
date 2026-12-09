@@ -75,11 +75,14 @@ def test_ingestion_gate_uses_the_runtime_plist_environment(control, monkeypatch:
     instance.plist["EnvironmentVariables"] = {"TIM_DATABASE_SECRET_PROVIDER": "file", "TIM_DATABASE_SECRET_FILE": "/tmp/tim-secret"}
     instance.runtime_env.update(instance.plist["EnvironmentVariables"])
     captured = {}
+    commands = []
     def fake_run(command, **kwargs):
         captured.update(kwargs.get("env") or {})
+        commands.append(command)
         return completed(command, stdout='{"status":"PASS","mode":"OBSERVE","trading_actions":0}')
     monkeypatch.setattr(module, "run", fake_run)
     assert instance.ingestion_gate("status")["status"] == "PASS"
+    assert commands[0][-1] == "--lean"  # restart gate must not run the queue-depth counts
     assert captured["TIM_DATABASE_SECRET_PROVIDER"] == "file"
     assert captured["TIM_DATABASE_SECRET_FILE"] == "/tmp/tim-secret"
 

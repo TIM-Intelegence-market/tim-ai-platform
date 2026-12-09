@@ -147,3 +147,88 @@ def test_only_public_read_methods_are_called(tmp_path):
     run(tmp_path, api)
     assert {m for m, _ in api.calls} <= {"get_last_trades_by_currency_and_time", "get_book_summary_by_currency",
                                           "get_volatility_index_data"}
+
+
+# P31-N3 / P21-1-04: a row without a usable timestamp/trade_id never moves the cursor, so with include_old it came
+# back in every poll and was written again each time. Such rows are now counted and never written; valid rows are
+# written exactly as before.
+class RepeatingApi(FakeApi):
+    """Every trades call returns the same page: the include_old repeat of the finding."""
+
+    def __init__(self, page_rows: list) -> None:
+        super().__init__([])
+        self.page_rows = page_rows
+
+    def __call__(self, method: str, params):
+        if method == "get_last_trades_by_currency_and_time":
+            self.calls.append((method, dict(params)))
+            return {"result": {"trades": list(self.page_rows), "has_more": False}}
+        return super().__call__(method, params)
+
+
+@pytest.mark.parametrize("bad", [
+    {"timestamp": T0 - 2000, "instrument_name": "BTC-27MAR26-80000-C"},          # no trade_id
+    {"trade_id": "x", "timestamp": "soon"},                                     # timestamp not an int
+    {"trade_id": "x", "timestamp": True},                                       # bool is not a timestamp
+    {"trade_id": "", "timestamp": T0 - 2000},                                    # empty trade_id
+    ["not", "a", "mapping"],
+])
+def test_invalid_rows_are_counted_not_written_and_not_repeated(tmp_path, bad):
+    good = trade("a", T0 - 1000)
+    api = RepeatingApi([bad, good])
+    counts = run(tmp_path, api, seconds=25)                             # several polls of the same page
+    polls = sum(1 for c in api.calls if c[0] == "get_last_trades_by_currency_and_time")
+    assert polls >= 3 and counts["duplicates_skipped"] == polls - 1      # the good row repeats in later polls only
+    from src.research_lab.bitunix.recorder import read_segment
+    stored, _ = read_segment(next((tmp_path / "BTCOPTTRADES").glob("*.jsonl.gz")))
+    assert [r["raw"] for r in stored if r["kind"] == "trade"] == [good]  # valid row once, unchanged; invalid never
+    assert counts["trades"] == 1 and counts["invalid_skipped"] == 1      # one distinct bad row, counted once
+    status = json.loads((tmp_path / "status.json").read_text())
+    assert status["counts"]["invalid_skipped"] == counts["invalid_skipped"]
+
+
+def test_clean_run_has_no_invalid_counter_so_status_stays_byte_identical(tmp_path):
+    counts = run(tmp_path, FakeApi([trade("a", T0 - 1000)]), seconds=15)
+    assert "invalid_skipped" not in counts
+    assert "invalid_skipped" not in json.loads((tmp_path / "status.json").read_text())["counts"]
+
+
+# Review N3: dedup by trade_id must hold across timestamps, not only within one millisecond.
+def test_same_trade_id_with_a_newer_timestamp_is_written_once(tmp_path):
+    first, again = trade("same", T0 - 2000), trade("same", T0 - 1000, price=0.06)
+    counts = run(tmp_path, RepeatingApi([first, again, trade("other", T0 - 500)]), seconds=15)
+    from src.research_lab.bitunix.recorder import read_segment
+    stored, _ = read_segment(next((tmp_path / "BTCOPTTRADES").glob("*.jsonl.gz")))
+    assert [r["raw"]["trade_id"] for r in stored if r["kind"] == "trade"] == ["same", "other"]
+    assert counts["trades"] == 2 and contract.audit(tmp_path)["duplicates"] == 0
+
+
+# Critique N3: the content of an invalid row must not vanish; it is logged once per distinct row (the day file keeps
+# its format), and the counter counts distinct rows, not polls.
+def test_invalid_row_is_logged_once_with_its_content(tmp_path, capsys):
+    bad = {"timestamp": T0 - 2000, "instrument_name": "BTC-27MAR26-80000-C", "tradeId": "renamed-field"}
+    counts = run(tmp_path, RepeatingApi([bad, trade("a", T0 - 1000)]), seconds=35)
+    out = capsys.readouterr().out
+    logged = [line for line in out.splitlines() if "invalid trade row" in line]
+    assert len(logged) == 1 and "renamed-field" in logged[0]
+    assert counts["invalid_skipped"] == 1
+
+
+# Review N3-2: the trade_id dedup must survive a restart. The ids are taken back from the run's own day files
+# (no new file, no status format change).
+def test_same_trade_id_after_a_restart_is_not_written_again(tmp_path):
+    run(tmp_path, FakeApi([trade("A", T0 - 3000), trade("B", T0 - 2000)]), seconds=5)
+    later = Clock()
+    later.t += 60                                                        # the restart is a new run (new segment)
+    counts = run(tmp_path, RepeatingApi([trade("A", T0 - 1000), trade("C", T0 - 500)]), seconds=5, clock=later)
+    from src.research_lab.bitunix.recorder import read_segment
+    ids = [r["raw"]["trade_id"] for f in sorted((tmp_path / "BTCOPTTRADES").glob("*.jsonl.gz"))
+           for r in read_segment(f)[0] if r["kind"] == "trade"]
+    assert ids == ["A", "B", "C"] and counts["trades"] == 1
+
+
+# Critique N3-2 point 4: a row dropped only because its trade_id came back with another timestamp is not silent.
+def test_trade_id_repeat_with_another_timestamp_is_counted_and_logged_once(tmp_path, capsys):
+    counts = run(tmp_path, RepeatingApi([trade("same", T0 - 2000), trade("same", T0 - 1000, price=0.06)]), seconds=25)
+    logged = [l for l in capsys.readouterr().out.splitlines() if "trade_id repeated" in l]
+    assert counts["id_repeats"] == 1 and len(logged) == 1 and "same" in logged[0]

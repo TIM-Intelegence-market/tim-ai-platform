@@ -115,8 +115,85 @@ def _gedaechtnis(trades: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
         return {"fehler": f"{type(exc).__name__}: {exc}"[:120]}
 
 
+def _regeln(trades: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
+    """R1: Ergebnis je Regel-Baustein. Nur zählen; ein Fehler hier darf den Wochenbericht nie stoppen."""
+    try:
+        from src.research_lab import regel_ergebnis
+        return regel_ergebnis.tabelle(trades)
+    except Exception as exc:  # sichtbar machen statt still verschwinden
+        return {"fehler": f"{type(exc).__name__}: {exc}"[:120]}
+
+
+def _volltreffer(trades: Sequence[Mapping[str, Any]], since: datetime) -> dict[str, Any] | None:
+    """Volltreffer-Akte (07.12.2026): Volltreffer neben Teilziel und Verlierern. Darf den Bericht nie stoppen."""
+    try:
+        from src.research_lab import volltreffer
+        return volltreffer.bericht(trades, seit=since)
+    except Exception as exc:  # sichtbar machen statt still verschwinden
+        return {"fehler": f"{type(exc).__name__}: {exc}"[:120]}
+
+
+def _zonen(level_watch: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Zonen und Orderflow (07.12.2026): Haltequote je Druck der ersten Minuten. Darf den Bericht nie stoppen."""
+    if not level_watch:
+        return None
+    try:
+        from src.research_lab import zonen_reaktion
+        return zonen_reaktion.auswerten(level_watch.get("visits") or [])
+    except Exception as exc:  # sichtbar machen statt still verschwinden
+        return {"fehler": f"{type(exc).__name__}: {exc}"[:120]}
+
+
+def _zonen_urteil(stand: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Zonen-Urteil (07.12.2026): Papier-Trades aus gescheiterten Zonen. Darf den Bericht nie stoppen."""
+    if not stand:
+        return None
+    try:
+        from src.dashboard import zonen_urteil
+        return zonen_urteil.bilanz(stand)
+    except Exception as exc:  # sichtbar machen statt still verschwinden
+        return {"fehler": f"{type(exc).__name__}: {exc}"[:120]}
+
+
+def _zonen_frueh(stand: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """S49 (08.12.2026): Papier-Schatten Früh-Einstieg bei Erschöpfung. Darf den Bericht nie stoppen."""
+    if not stand:
+        return None
+    try:
+        from src.dashboard import zonen_frueh
+        return zonen_frueh.bilanz(stand)
+    except Exception as exc:  # sichtbar machen statt still verschwinden
+        return {"fehler": f"{type(exc).__name__}: {exc}"[:120]}
+
+
+STOP_SHADOW_NAMES = {"STOP_ENG": "engerer Stop", "STOP_WEIT": "weiterer Stop"}
+STOP_SHADOW_RESULTS = {"BESSER": "besser", "SCHLECHTER": "schlechter", "NICHT_BELEGT": "kein belegter Unterschied",
+                       "ZU_WENIG_TAGE": "zu wenige Tage für ein Urteil"}
+
+
+def _stop_shadow_line(stops: Mapping[str, Any]) -> str:
+    """R3 (07.12.2026): progress only until the frozen verdict exists, then the verdict with band and stress test."""
+    verdicts = stops.get("verdicts") or {}
+    ran = f" Letzter Lauf {_date(stops['checked_at'])}." if stops.get("checked_at") else " Noch kein Lauf."
+    left_out = ran + f" Nicht gewertet: {stops.get('data_gaps', 0)} mit Datenlücke, {stops.get('excluded', 0)} ausgeschlossen, {stops.get('skipped', 0)} unvollständig."
+    if not verdicts:
+        return (f"Schatten Stop-Varianten (15m): {stops['complete']} von {stops['target']} Trades, Urteil bei {stops['target']}. "
+                "Bis dahin keine Zwischenzahlen." + left_out)
+    trades = max(verdicts, key=int)
+    parts = []
+    for name, label in STOP_SHADOW_NAMES.items():
+        got = verdicts[trades][name]
+        parts.append(f"{label} {STOP_SHADOW_RESULTS.get(got['result'], got['result'])} ({_r(got['mean_diff_r'])} je Trade"
+                     + (f", Band {_r(got['band_low'])} bis {_r(got['band_high'])}, doppelte Kosten {_r(got['stress_mean_diff_r'])}, "
+                        f"{got['days']} Tage" if "band_low" in got else "") + ")")
+    return (f"Schatten Stop-Varianten (15m): Urteil nach {trades} Trades: " + "; ".join(parts) + "." + left_out
+            + " Eine Übernahme bleibt Uzis Entscheidung.")
+
+
 def build(journals: Mapping[str, Mapping[str, Any]], learning: Mapping[str, Any], events: Sequence[Mapping[str, Any]],
-          now: datetime, exit_shadow: Mapping[str, Any] | None = None) -> dict[str, Any]:
+          now: datetime, exit_shadow: Mapping[str, Any] | None = None,
+          stop_shadow: Mapping[str, Any] | None = None, level_watch: Mapping[str, Any] | None = None,
+          zonen_urteil: Mapping[str, Any] | None = None, zonen_frueh: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """The week in numbers. ``learning`` is the report of ``self_improve.step`` from the same round."""
     since = now - timedelta(days=7)
     trades = si.closed(journals)
@@ -147,7 +224,13 @@ def build(journals: Mapping[str, Mapping[str, Any]], learning: Mapping[str, Any]
             "trades": len(trades), "week_trades": sum(r["week_closed"] for r in rows),
             "week_net_r": round(sum(r["week_net_r"] for r in rows), 3), "filters": filters,
             "proposal": proposal(events), "changes_tim": False,
-            "exit_shadow": (exit_shadow or {}).get("summary"), "gedaechtnis": _gedaechtnis(trades)}
+            "exit_shadow": (exit_shadow or {}).get("summary"), "stop_shadow": (stop_shadow or {}).get("summary"),
+            "gedaechtnis": _gedaechtnis(trades),
+            "regeln": _regeln(trades),
+            "volltreffer": _volltreffer(trades, since),
+            "zonen": _zonen(level_watch),
+            "zonen_urteil": _zonen_urteil(zonen_urteil),
+            "zonen_frueh": _zonen_frueh(zonen_frueh)}
 
 
 def render(report: Mapping[str, Any]) -> str:
@@ -189,6 +272,10 @@ def render(report: Mapping[str, Any]) -> str:
         lines.append(f"Schatten-Journal Läufer (MID 1h): {shadow['trades']} von {shadow['target']} Trades mit TP2. "
                      f"Läufer gegen festen TP3 {_r(shadow['LAEUFER']['vs_fest'])}, mit Orderflow-Filter "
                      f"{_r(shadow['OF_LAEUFER']['vs_fest'])}, weiter Stop {_r(shadow['LAEUFER_WEIT']['vs_fest'])}.")
+    stops = report.get("stop_shadow")
+    if stops:
+        lines.append("")
+        lines.append(_stop_shadow_line(stops))
     fehler = report.get("gedaechtnis")
     if fehler and fehler.get("fehler"):
         lines.append("")
@@ -203,6 +290,71 @@ def render(report: Mapping[str, Any]) -> str:
             if block:
                 lines.append("")
                 lines.extend(block)
+    regeln = report.get("regeln")
+    if regeln and regeln.get("fehler"):
+        lines.append("")
+        lines.append(f"Ergebnis je Regel-Baustein: nicht gelaufen ({regeln['fehler']}).")
+    elif regeln:
+        try:
+            from src.research_lab import regel_ergebnis
+            block = regel_ergebnis.render(regeln)
+        except Exception as exc:  # der Bericht darf an diesem Block nie scheitern
+            block = [f"Ergebnis je Regel-Baustein: nicht gelaufen ({type(exc).__name__})."]
+        if block:
+            lines.append("")
+            lines.extend(block)
+    voll = report.get("volltreffer")
+    if voll and voll.get("fehler"):
+        lines.append("")
+        lines.append(f"Volltreffer-Akte: nicht gelaufen ({voll['fehler']}).")
+    elif voll:
+        try:
+            from src.research_lab import volltreffer
+            block = volltreffer.render(voll)
+        except Exception as exc:  # der Bericht darf an diesem Block nie scheitern
+            block = [f"Volltreffer-Akte: nicht gelaufen ({type(exc).__name__})."]
+        if block:
+            lines.append("")
+            lines.extend(block)
+    zonen = report.get("zonen")
+    if zonen and zonen.get("fehler"):
+        lines.append("")
+        lines.append(f"Zonen und Orderflow: nicht gelaufen ({zonen['fehler']}).")
+    elif zonen:
+        try:
+            from src.research_lab import zonen_reaktion
+            block = zonen_reaktion.render(zonen)
+        except Exception as exc:  # der Bericht darf an diesem Block nie scheitern
+            block = [f"Zonen und Orderflow: nicht gelaufen ({type(exc).__name__})."]
+        if block:
+            lines.append("")
+            lines.extend(block)
+    urteil = report.get("zonen_urteil")
+    if urteil and urteil.get("fehler"):
+        lines.append("")
+        lines.append(f"Zonen-Urteil: nicht gelaufen ({urteil['fehler']}).")
+    elif urteil:
+        try:
+            from src.dashboard import zonen_urteil
+            block = zonen_urteil.render(urteil)
+        except Exception as exc:  # der Bericht darf an diesem Block nie scheitern
+            block = [f"Zonen-Urteil: nicht gelaufen ({type(exc).__name__})."]
+        if block:
+            lines.append("")
+            lines.extend(block)
+    frueh = report.get("zonen_frueh")
+    if frueh and frueh.get("fehler"):
+        lines.append("")
+        lines.append(f"Früh-Einstieg (S49): nicht gelaufen ({frueh['fehler']}).")
+    elif frueh:
+        try:
+            from src.dashboard import zonen_frueh
+            block = zonen_frueh.render(frueh)
+        except Exception as exc:  # der Bericht darf an diesem Block nie scheitern
+            block = [f"Früh-Einstieg (S49): nicht gelaufen ({type(exc).__name__})."]
+        if block:
+            lines.append("")
+            lines.extend(block)
     lines.append("")
     lines.append("Nur Papier. TIM ändert nichts ohne dein Ja; Holdout 2025 bleibt gesperrt.")
     return "\n".join(lines) + "\n"
