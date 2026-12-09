@@ -214,3 +214,34 @@ def test_trend_vermerk_nur_beschreibend():
     gruppen = sa.auswertung(stand)["gruppen"]
     assert gruppen["trend_tag:gegen"]["n"] == 1 and gruppen["trend_h4:unbekannt"]["n"] == 1
     assert sa.anlegen(BESUCH, TRADE, [], None, None, 20)["trend"] == {"tag_lage": "unbekannt", "h4_lage": "unbekannt", "m5_lage": "unbekannt"}
+
+
+def test_footprint_auch_wenn_der_kurs_die_zone_vor_dem_urteil_verlassen_hat():
+    """Fall 09.12.2026 (beide Meldungen): Handel im Band nur in der ersten Hälfte, danach lag der Kurs über der Zone.
+    Bis 1.1 hieß das "Footprint: no data", weil im letzten Zeitdrittel kein Fenster Handel im Band hatte."""
+    tag, rows = "2026-12-07", []
+    for i in range(14):  # 21:10 .. 22:15 UTC im Band, danach nur über der Zone (außerhalb des Bandes)
+        start = (T + timedelta(minutes=3 + 5 * i)).timestamp()
+        rows += [[start, 47400 + 10 * k, 1.0 if i >= 10 else 3.0, 30.0 if i >= 10 else 3.0] for k in range(5)]
+    for i in range(14, 29):
+        start = (T + timedelta(minutes=3 + 5 * i)).timestamp()
+        rows += [[start, 47700 + 10 * k, 3.0, 3.0] for k in range(5)]
+    a = akte(trades={"bucket_seconds": 300, "days": {tag: rows}, "bubbles": {}})
+    assert a["footprint"]["status"] == "GEMESSEN" and a["footprint"]["urteil"] == "bestaetigt"
+    assert a["footprint"]["fenster"] == 14 and a["footprint"]["fenster_hinten"] == 5
+    assert "Footprint" not in a["daten"]["fehlend"]
+    assert any(z.startswith("Footprint (last third)") for z in sa.text_en(a))
+
+
+def test_orderbuch_zeile_und_nachtrag_fuer_den_wecker():
+    a = akte()
+    assert "follow-up" in next(z for z in sa.text_en(a) if z.startswith("Order book"))
+    assert sa.nachtrag_en(a) == []
+    sa.mit_orderbuch(a, {"status": "GEMESSEN", "wort": "nachgelegt", "ausgefuehrt_btc": 1777.21, "entfernt_btc": 86832.09,
+                         "nachgelegt_btc": 88250.91})
+    zeilen = sa.nachtrag_en(a)
+    assert zeilen[0].startswith("Order book (bids in zone): executed 1777.21 BTC") and "refilled" in zeilen[0]
+    assert "Order book" not in ", ".join(a["daten"]["fehlend"])
+    b = akte()
+    sa.mit_orderbuch(b, {"status": "LUECKENHAFT", "grund": "Buch nur 0 % der Besuchszeit synchron"})
+    assert sa.nachtrag_en(b)[0] == "Order book: not usable, the recorded book had gaps during the visit."
