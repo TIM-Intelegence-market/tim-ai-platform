@@ -251,6 +251,8 @@ def quellen_aus_state(state: Any, symbol: str = "BTCUSDT") -> dict[str, Any]:
         out["gamma_zones"] = (getattr(state, "gamma_zones", None) or {}).get(symbol)
         interests = getattr(state, "open_interests", None) or {}
         out["open_interest"] = interests.get(symbol) or getattr(state, "open_interest", None) or None
+        # Perp-Großorders für den Absorptions-Schatten (absorption_signal, 09.12.2026); der Vermerk selbst liest sie nicht
+        out["perp_flow"] = (getattr(state, "perp_flows", None) or {}).get(symbol) or getattr(state, "perp_flow", None) or None
     try:
         import os
 
