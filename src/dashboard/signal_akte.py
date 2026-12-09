@@ -16,9 +16,12 @@ Begründung beim Urteil (nur Daten bis zum Einstieg):
   ihres Volumens in der Zone gegen dieselbe Größe im ganzen Markt im selben Zeitraum (``wirkung_verhaeltnis`` < 1: ihr
   Volumen bewegte den Preis in der Zone weniger als sonst, ein Zeichen für Absorption; kein Beweis).
 - Footprint-Imbalances: diagonal (Käufe auf Stufe i gegen Verkäufe auf Stufe i−1 und umgekehrt), mindestens 3-fach, beide
-  Seiten > 0, im letzten Drittel des Besuchs. Mehr Imbalances der Gegenseite = bestätigt, mehr der drückenden Seite mit
+  Seiten > 0, im letzten Drittel der 5-Minuten-Fenster mit Handel im Band der Zone (1.2; bis 1.1 letztes Zeitdrittel
+  des Besuchs, dort lag der Kurs meist schon außerhalb und es hieß fälschlich "keine Daten"). Mehr Imbalances der Gegenseite = bestätigt, mehr der drückenden Seite mit
   mindestens einer Treppe (3 Stufen) = widerlegt, sonst gemischt.
-- Orderbuch (Bid/Ask-Liquidität ausgeführt, entfernt, aufgefüllt): noch nicht angeschlossen, steht als NICHT_GEMESSEN da.
+- Orderbuch (Bid/Ask-Liquidität ausgeführt, entfernt, aufgefüllt): beim Urteil NICHT_GEMESSEN; die Werkstatt misst es
+  frühestens 10 Minuten nach dem Einstieg aus dem Orderbuch-Archiv (``zonen-liquiditaet/2``) und trägt es nach.
+  ``nachtrag_en`` liefert dann die Folgezeilen für den Discord-Wecker.
 - Zeitpunkte: Zone betreten, äußerster Punkt, Urteil, Einstieg; Verzug vom äußersten Punkt bis zum Einstieg und Abstand
   des Einstiegs zur Zone in Prozent und in R.
 - Warnungen: später Einstieg (Abstand > 0,3 % oder > 0,5 R), weiter Stop (> 1 %), dünnes Volumen (große Orders der
@@ -42,7 +45,7 @@ from datetime import datetime, timedelta, timezone
 from itertools import pairwise
 from typing import Any
 
-RULESET = "signal-akte/1.1"
+RULESET = "signal-akte/1.2"
 TREND_EMA = {"tag": ("1d", 20), "h4": ("4h", 50),  # vorab festgelegt (Trendfilter-Rechnung 08.12.: T1, T2)
              # 5m-EMA200 (Uzi 08.12. "USDT.D 5m 200 EMA"; nachgerechnet: USDT.D und BTC zeigen in 97 % dasselbe).
              # Die Laufzeit hält nur 500 1m-Kerzen, daher gleiche Zeitspanne (1000 Minuten) auf 15m: EMA67.
@@ -150,13 +153,18 @@ def _treppen(bins: Sequence[int]) -> int:
 
 
 def _footprint(trades: Mapping[str, Any] | None, auf: datetime, zu: datetime, low: float, high: float, long: bool) -> dict[str, Any]:
+    """Imbalances im Band der Zone; "hinten" ist das letzte Drittel der Fenster *mit Handel im Band* (1.2).
+
+    Bis 1.1 war es das letzte Drittel der Besuchszeit. Der Besuch endet aber erst, wenn der Kurs die Zone samt Puffer
+    verlassen hat; im letzten Zeitdrittel lag der Kurs meist schon über (LONG) oder unter (SHORT) dem Band, im Band
+    gab es dort keinen Handel, und die Akte meldete "keine Daten", obwohl die Zone Footprint hatte (09.12.2026,
+    beide Meldungen des Tages)."""
     zeilen = _zeilen(trades, auf, zu, low, high)
     if not zeilen:
-        return {"status": "KEINE_DATEN"}
-    spaet_ab = auf + (zu - auf) * 2 / 3
-    spaet = [z for z in zeilen if z[0] >= spaet_ab.timestamp()]
-    if not spaet:
-        return {"status": "KEINE_DATEN", "grund": "kein ganzes Fenster im letzten Drittel"}
+        return {"status": "KEINE_DATEN", "grund": "kein ganzes Footprint-Fenster mit Handel im Band der Zone"}
+    fenster = sorted({z[0] for z in zeilen})
+    hinten_ab = fenster[-max(1, -(-len(fenster) // 3))]
+    spaet = [z for z in zeilen if z[0] >= hinten_ab]
     ganz, hinten = imbalances(zeilen), imbalances(spaet)
     druck, gegen = ("verkauf", "kauf") if long else ("kauf", "verkauf")
     if hinten[gegen] > hinten[druck]:
@@ -166,7 +174,7 @@ def _footprint(trades: Mapping[str, Any] | None, auf: datetime, zu: datetime, lo
     else:
         wort = "gemischt"
     return {"status": "GEMESSEN", "urteil": wort, "ganzer_besuch": ganz, "letztes_drittel": hinten,
-            "fenster": len({z[0] for z in zeilen})}
+            "fenster": len(fenster), "fenster_hinten": len({z[0] for z in spaet})}
 
 
 def trend(serien: Mapping[str, Sequence[Mapping[str, Any]]] | None) -> dict[str, Any]:
@@ -406,13 +414,7 @@ def text_en(akte: Mapping[str, Any]) -> list[str]:
         out.append(f"Footprint (last third): buy imbalances {hinten['kauf']}, sell imbalances {hinten['verkauf']} → {fp['urteil']}.")
     else:
         out.append("Footprint: no data.")
-    ob = akte.get("orderbuch") or {}
-    if ob.get("status") == "GEMESSEN":
-        seite = "bids" if akte.get("richtung") == "LONG" else "asks"
-        out.append(f"Order book ({seite} in zone): executed {ob.get('ausgefuehrt_btc')} BTC, pulled {ob.get('entfernt_btc')} BTC, "
-                   f"added {ob.get('nachgelegt_btc')} BTC → {ob.get('wort')}.")
-    else:
-        out.append(f"Order book: {str(ob.get('status', 'NICHT_GEMESSEN')).lower().replace('_', ' ')}.")
+    out.append(_orderbuch_en(akte))
     out.append(f"Entry {e.get('abstand_zone_pct')} % ({e.get('abstand_zone_r')} R) from the zone, stop {e.get('stop_pct')} %.")
     out.append(f"Track record of this rule: {h.get('n', 0)} closed, {h.get('im_plus', 0)} winners"
                + (" (too few to judge)." if h.get("aussage") == "zu wenig Fälle" else "."))
@@ -424,6 +426,37 @@ def text_en(akte: Mapping[str, Any]) -> list[str]:
         wort = {"mit": "with", "gegen": "against"}
         out.append(f"Trend (shadow only): daily {'with' if t['tag_lage'] == 'mit' else 'AGAINST'} trend, "
                    f"4h {wort.get(t.get('h4_lage'), 'unknown')}, 5m EMA200 {wort.get(t.get('m5_lage'), 'unknown')}.")
+    return out
+
+
+ORDERBUCH_WORT_EN = {"nachgelegt": "refilled (absorption supported)", "weggezogen": "pulled (defence gone)",
+                     "aufgezehrt": "eaten up", "gemischt": "mixed"}
+
+
+def _orderbuch_en(akte: Mapping[str, Any]) -> str:
+    ob = akte.get("orderbuch") or {}
+    status = ob.get("status", "NICHT_GEMESSEN")
+    if status == "GEMESSEN":
+        seite = "bids" if akte.get("richtung") == "LONG" else "asks"
+        return (f"Order book ({seite} in zone): executed {ob.get('ausgefuehrt_btc')} BTC, pulled {ob.get('entfernt_btc')} BTC, "
+                f"added {ob.get('nachgelegt_btc')} BTC → {ORDERBUCH_WORT_EN.get(ob.get('wort'), ob.get('wort'))}.")
+    if status == "NICHT_GEMESSEN":  # die Werkstatt misst erst ~10 Min nach dem Einstieg aus dem Archiv
+        return "Order book: measured from the archive about 10-25 min after entry, follow-up message then."
+    wort = {"LUECKENHAFT": "not usable, the recorded book had gaps during the visit",
+            "ZU_KURZ": "not usable, the visit was shorter than one 5-minute window"}
+    return f"Order book: {wort.get(status, str(status).lower().replace('_', ' '))}."
+
+
+def nachtrag_en(akte: Mapping[str, Any]) -> list[str]:
+    """Folgemeldung für den Discord-Wecker, sobald die Orderbuch-Messung in der Akte steht (``mit_orderbuch``).
+
+    Leer, solange das Orderbuch noch NICHT_GEMESSEN ist; der Wecker sendet sie einmal je Trade."""
+    if (akte.get("orderbuch") or {}).get("status", "NICHT_GEMESSEN") == "NICHT_GEMESSEN":
+        return []
+    d = akte.get("daten") or {}
+    out = [_orderbuch_en(akte), f"Data now: {d.get('status')}; missing: {', '.join(d.get('fehlend') or []) or 'nothing'}."]
+    if "ORDERBUCH_WEGGEZOGEN" in (akte.get("warnungen") or []):
+        out.append("⚠️ " + WARNUNG_EN["ORDERBUCH_WEGGEZOGEN"])
     return out
 
 
