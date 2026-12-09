@@ -112,6 +112,8 @@ LAYERS: dict[str, list[Mark]] = {
          "Red = big sells; amber = mixed (both sides fight there). Bar from the first to the last hit"),
         (("text", "#e8edf5", "5× große Käufe · 42 BTC"), "Schrift = Anzahl großer Orders, Seite und gehandelte Menge. Höchstens 10 Zonen, die stärksten. Nur Anzeige, kein Signal",
          "Label = count of large orders, side and traded size. At most 10 zones, the strongest. Display only, no signal"),
+        (("box", "rgba(201,140,58,0.22)", "#e8ecf3"), "weißer Rand + \"Verkäufer aufgesaugt\": mindestens 40 % der großen Orders waren Verkäufe, danach schloss keine Kerze mehr als eine Zonenstufe unter der Zone und eine fertige Kerze schloss deutlich darüber (5 Zonenstufen, höchstens 30 Kerzen). \"Käufer aufgesaugt\" spiegelbildlich. Erst wenn diese Kerze fertig ist, nie vorher; \"später durchbrochen\" = danach doch durch die Zone. Nur Anzeige",
+         "White edge + \"sellers absorbed\": at least 40 % of the big orders were sells, then no candle closed more than one zone row below the zone and a finished candle closed well above it (5 zone rows, within 30 candles). \"Buyers absorbed\" the mirror. Only once that candle has closed, never before; \"later broken\" = price went through the zone afterwards. Display only"),
     ],
     "depth": [
         (("box", "rgba(239,83,80,0.55)", "none"), "rote Balken über dem Preis: wartende Verkaufsaufträge (Limit-Orders) je Preisstufe, Binance live; grüne darunter: wartende Kaufaufträge",

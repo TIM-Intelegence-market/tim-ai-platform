@@ -993,8 +993,39 @@
     return 10 * power;
   };
   const shortQty = q => q >= 1000 ? (q / 1000).toFixed(1) + 'K' : q >= 100 ? q.toFixed(0) : q >= 10 ? q.toFixed(1) : q.toFixed(2);
-  const TAPE_T = EN ? { buys: 'big buys', sells: 'big sells', mixed: 'big orders, mixed' }
-    : { buys: 'große Käufe', sells: 'große Verkäufe', mixed: 'große Orders, gemischt' };
+  const TAPE_T = EN ? { buys: 'big buys', sells: 'big sells', mixed: 'big orders, mixed', sellersAbs: 'sellers absorbed', buyersAbs: 'buyers absorbed', broken: 'later broken' }
+    : { buys: 'große Käufe', sells: 'große Verkäufe', mixed: 'große Orders, gemischt', sellersAbs: 'Verkäufer aufgesaugt', buyersAbs: 'Käufer aufgesaugt', broken: 'später durchbrochen' };
+  // BEGIN tapeVerdict (absorb-zone/1, Uzi 09.12.2026 "go bubble": 491 BTC of big orders near 49,380 on 1m held, then up)
+  // Absorption verdict of a big order zone, display only. Sellers absorbed: at least 40 % of the zone's big orders were
+  // sells, and from the candle of the LAST big sell on no finished candle closed more than one row below the zone,
+  // until a finished candle closed at least reachRows rows above it, within `within` candles. Buyers absorbed: the mirror.
+  // The verdict needs that reaction candle to be closed (before it, the zone stays unjudged: no look-ahead), and a later
+  // close beyond the zone against the absorbers marks it broken. A running candle (closed not true) never counts.
+  const ABSORB = { minShare: 0.4, tolRows: 1, reachRows: 5, within: 30 };
+  function tapeVerdict(zone, candles, row) {
+    const last = candles[candles.length - 1];
+    const finished = last && last.closed === true ? candles : candles.slice(0, -1);  // the newest candle only once it is closed
+    const qty = zone.buy + zone.sell;
+    const judge = (side, lastBar) => {
+      const share = qty ? (side < 0 ? zone.sell : zone.buy) / qty : 0;
+      if (lastBar === null || share < ABSORB.minShare) return null;
+      const start = finished.findIndex(c => c.time >= lastBar);
+      if (start < 0) return null;
+      const against = c => side < 0 ? c.close < zone.price - ABSORB.tolRows * row : c.close > zone.price + ABSORB.tolRows * row;
+      for (let i = start; i < finished.length && i <= start + ABSORB.within; i += 1) {
+        const c = finished[i];
+        if (against(c)) return null;  // the aggressors got through: no absorption
+        if (side < 0 ? c.close >= zone.price + ABSORB.reachRows * row : c.close <= zone.price - ABSORB.reachRows * row) {
+          const broken = finished.slice(i + 1).find(against);
+          return { side, confirmed: c.time, broken: broken ? broken.time : null };
+        }
+      }
+      return null;
+    };
+    const found = [judge(-1, zone.lastSell), judge(1, zone.lastBuy)].filter(Boolean);
+    return found.sort((a, b) => a.confirmed - b.confirmed)[0] || null;
+  }
+  // END tapeVerdict
   function tapeZones() {
     const data = model && model.bubbles;
     if (!data || !data.items || !data.items.length) return [];
@@ -1004,13 +1035,16 @@
     const byRow = new Map();
     for (const item of data.items) {
       const key = Math.round(item.price / row);
-      const zone = byRow.get(key) || { hits: 0, qty: 0, buy: 0, sell: 0, sum: 0, first: item, last: item };
+      const zone = byRow.get(key) || { hits: 0, qty: 0, buy: 0, sell: 0, sum: 0, first: item, last: item, lastBuy: null, lastSell: null };
       zone.hits += 1; zone.qty += item.quantity; zone.sum += item.price * item.quantity; if (item.side > 0) zone.buy += item.quantity; else if (item.side < 0) zone.sell += item.quantity;
+      if (item.side > 0) zone.lastBuy = Math.max(zone.lastBuy ?? item.bar, item.bar); else if (item.side < 0) zone.lastSell = Math.max(zone.lastSell ?? item.bar, item.bar);
       if (item.time < zone.first.time) zone.first = item;
       if (item.time > zone.last.time) zone.last = item;
       byRow.set(key, zone);
     }
-    return [...byRow.values()].filter(z => z.hits >= TAPE.minHits).sort((a, b) => b.qty - a.qty).slice(0, TAPE.max).map(z => ({ ...z, price: z.qty ? z.sum / z.qty : z.first.price }));
+    return [...byRow.values()].filter(z => z.hits >= TAPE.minHits).sort((a, b) => b.qty - a.qty).slice(0, TAPE.max)
+      .map(z => ({ ...z, price: z.qty ? z.sum / z.qty : z.first.price }))
+      .map(z => ({ ...z, verdict: tapeVerdict(z, model.candles, row) }));
   }
   const tape = {
     chart: null, series: null, requestUpdate: null, visible: false,
@@ -1054,12 +1088,14 @@
                 const rgb = share >= 0.6 ? '38,200,140' : share <= 0.4 ? '239,83,80' : '201,140,58';
                 ctx.fillStyle = `rgba(${rgb},0.28)`;
                 ctx.fillRect(x1, top, x2 - x1, h);
-                ctx.strokeStyle = `rgba(${rgb},0.55)`;
-                ctx.lineWidth = 1;
+                const v = z.verdict, held = v && !v.broken;
+                ctx.strokeStyle = held ? 'rgba(232,236,243,0.95)' : `rgba(${rgb},0.55)`;  // white edge = absorbed, as the white ring on bubbles
+                ctx.lineWidth = held ? 1.5 : 1;
                 ctx.strokeRect(x1 + 0.5, top + 0.5, x2 - x1 - 1, h - 1);
                 // Plain words (Uzi 06.12.2026: "3× | 0%" was not understandable): who hit the price, how often, how much.
                 const who = share >= 0.6 ? TAPE_T.buys : share <= 0.4 ? TAPE_T.sells : TAPE_T.mixed;
-                const label = `${z.hits}× ${who} · ${shortQty(z.qty)} ${unit}`;
+                const verdictText = v ? ` · ${v.side < 0 ? TAPE_T.sellersAbs : TAPE_T.buyersAbs}${v.broken ? `, ${TAPE_T.broken}` : ''}` : '';
+                const label = `${z.hits}× ${who} · ${shortQty(z.qty)} ${unit}${verdictText}`;
                 const w = ctx.measureText(label).width + 8;
                 // No room right of the bar (phone, order book at the edge): the label goes left of the bar.
                 const lx = x2 + 3 + w <= mediaSize.width - 60 ? x2 + 3 : Math.max(0, x1 - 3 - w);
@@ -1068,7 +1104,7 @@
                 ctx.fillStyle = 'rgba(11,15,22,0.85)';
                 ctx.fillRect(lx, y - 8, w, 16);
                 ctx.textAlign = 'left';
-                ctx.fillStyle = share >= 0.6 ? '#5ee0a8' : share <= 0.4 ? '#ff8a87' : '#e6b56a';
+                ctx.fillStyle = held ? (v.side < 0 ? '#5ee0a8' : '#ff8a87') : share >= 0.6 ? '#5ee0a8' : share <= 0.4 ? '#ff8a87' : '#e6b56a';
                 ctx.fillText(label, lx + 4, y);
               }
               ctx.textAlign = 'left';
