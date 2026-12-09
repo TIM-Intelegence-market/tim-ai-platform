@@ -17,12 +17,14 @@ JS = Path(__file__).resolve().parent.parent / "src" / "dashboard" / "assets" / "
 ROW, PRICE = 10.0, 49_380.0
 
 
-def _verdict(zone: dict, closes: list[float]) -> dict | None:
+def _verdict(zone: dict, closes: list[float], last_closed: bool | None = None) -> dict | None:
     if not shutil.which("node"):
         pytest.skip("node not installed")
     source = re.search(r"// BEGIN tapeVerdict.*?// END tapeVerdict", JS.read_text(encoding="utf-8"), re.S)
     assert source, "tapeVerdict markers missing"
     candles = [{"time": 60 * i, "open": c, "high": c + 5, "low": c - 5, "close": c} for i, c in enumerate(closes)]
+    if last_closed is not None:
+        candles[-1]["closed"] = last_closed
     program = (source.group(0) + f"\nprocess.stdout.write(JSON.stringify(tapeVerdict({json.dumps(zone)}, "
                f"{json.dumps(candles)}, {ROW})));")
     result = subprocess.run(["node", "-e", program], capture_output=True, text=True, timeout=30, check=True)
@@ -48,6 +50,8 @@ def test_reaction_only_in_the_running_candle_is_not_judged_yet() -> None:
     closes = [49_390, 49_385, 49_380, 49_390, 49_460]  # the last candle is still running
     assert _verdict(_zone(), closes) is None
     assert _verdict(_zone(), closes + [49_465])["confirmed"] == 4 * 60  # once it has closed, it counts
+    assert _verdict(_zone(), closes, last_closed=False) is None
+    assert _verdict(_zone(), closes, last_closed=True)["confirmed"] == 4 * 60  # a newest candle marked closed counts at once
 
 
 def test_close_through_the_zone_after_the_reaction_marks_it_broken() -> None:

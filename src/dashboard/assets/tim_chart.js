@@ -1000,10 +1000,11 @@
   // sells, and from the candle of the LAST big sell on no finished candle closed more than one row below the zone,
   // until a finished candle closed at least reachRows rows above it, within `within` candles. Buyers absorbed: the mirror.
   // The verdict needs that reaction candle to be closed (before it, the zone stays unjudged: no look-ahead), and a later
-  // close beyond the zone against the absorbers marks it broken. The running candle never counts.
+  // close beyond the zone against the absorbers marks it broken. A running candle (closed not true) never counts.
   const ABSORB = { minShare: 0.4, tolRows: 1, reachRows: 5, within: 30 };
   function tapeVerdict(zone, candles, row) {
-    const finished = candles.slice(0, -1);
+    const last = candles[candles.length - 1];
+    const finished = last && last.closed === true ? candles : candles.slice(0, -1);  // the newest candle only once it is closed
     const qty = zone.buy + zone.sell;
     const judge = (side, lastBar) => {
       const share = qty ? (side < 0 ? zone.sell : zone.buy) / qty : 0;
