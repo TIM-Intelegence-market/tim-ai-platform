@@ -58,6 +58,14 @@ WALL_TOP = 6
 CONFIRM_S = 60.0       # a wall seen for this long counts as standing; younger ones may be pulled again (spoofing)
 KEEP_SHARE = 0.5       # a wall that shrinks below half its biggest size starts again
 FORGET_S = 300.0       # no book read for this long: nobody watched, standing times start again
+# Walls that vanish (Uzi 10.12.2026 "go wand", after a reel on spoofing: 1,200 contracts pulled one tick before the
+# price came, nothing traded). A standing wall that is gone from the book is sorted by where the price is now:
+# "eaten" = the price reached the wall's rows, "pulled" = the price came within NEAR_ROWS rows but not to it,
+# "vanished" = the price was far away (says nothing). The book is read only every few seconds and only while someone
+# watches, so a touch between two reads is missed: a hint, not proof.
+NEAR_ROWS = 5
+GONE_KEEP_S = 1800.0   # how long a vanished wall stays on the chart
+GONE_MAX = 12          # at most this many per book view
 PERP_TICKER = "https://fapi.binance.com/fapi/v1/ticker/bookTicker?"
 
 Fetch = Callable[[str, str, int], Mapping[str, Any]]
@@ -149,25 +157,42 @@ class WallClock:
 
     A wall keeps its start time while a wall of the same side overlapping its rows (one row of slack) holds at least
     ``KEEP_SHARE`` of its biggest size; otherwise, or after ``FORGET_S`` without a read, the clock starts again. A wall
-    already there at the first read gets ``from_start``: it stood at least that long, maybe much longer."""
+    already there at the first read gets ``from_start``: it stood at least that long, maybe much longer.
+
+    With ``mid`` and ``rows`` (the book's rows per side, ``{"ask": [[price, qty], ...], "bid": [...]}``) a standing
+    wall that is no longer in the book is kept in ``gone`` for ``GONE_KEEP_S``, sorted by ``classify``."""
 
     def __init__(self) -> None:
         self.views: dict[Any, dict[str, Any]] = {}
 
-    def update(self, key: Any, walls: list[dict[str, Any]], read_at: float, step: float) -> list[dict[str, Any]]:
+    def update(self, key: Any, walls: list[dict[str, Any]], read_at: float, step: float,
+               mid: float | None = None, rows: Mapping[str, Sequence[Sequence[float]]] | None = None) -> list[dict[str, Any]]:
         view = self.views.get(key)
         if view is None or read_at - view["last"] > FORGET_S or read_at < view["last"]:
-            view = {"since": read_at, "last": read_at, "walls": []}
+            view = {"since": read_at, "last": read_at, "walls": [], "gone": []}
         elif read_at == view["last"] and view.get("out") is not None:
             return view["out"]  # the same book again: same answer
-        known = []
+        known, matched = [], set()
         for wall in walls:
             match = next((old for old in view["walls"] if old["side"] == wall["side"]
                           and old["low"] - step <= wall["high"] + 1e-9 and wall["low"] - step <= old["high"] + 1e-9
                           and wall["qty"] >= KEEP_SHARE * old["max_qty"]), None)
+            if match:
+                matched.add(id(match))
             first = match["first"] if match else read_at
             max_qty = max(wall["qty"], match["max_qty"]) if match else wall["qty"]
             known.append({**wall, "first": first, "max_qty": max_qty})
+        if mid is not None and rows is not None:
+            for old in view["walls"]:
+                if id(old) in matched or view["last"] - old["first"] < CONFIRM_S:
+                    continue  # still there, or too young to count (a young wall is only outlined anyway)
+                kind = classify(old, mid, step, rows.get(old["side"]) or [])
+                if kind:
+                    view["gone"].append({"side": old["side"], "low": old["low"], "high": old["high"],
+                                         "peak": old["peak"], "qty": round(old["max_qty"], 6),
+                                         "usd": round(old["max_qty"] * old["peak"], 2), "kind": kind,
+                                         "stood_s": round(view["last"] - old["first"]), "at": read_at})
+        view["gone"] = [g for g in view["gone"] if read_at - g["at"] <= GONE_KEEP_S][-GONE_MAX:]
         view.update(last=read_at, walls=known)
         out = []
         for wall in known:
@@ -178,6 +203,33 @@ class WallClock:
         view["out"] = out
         self.views[key] = view
         return out
+
+    def gone(self, key: Any) -> list[dict[str, Any]]:
+        """Vanished walls of a view, newest last, with ``ago_s`` counted to the view's last book read."""
+        view = self.views.get(key)
+        if not view:
+            return []
+        return [{k: v for k, v in g.items() if k != "at"} | {"ago_s": round(view["last"] - g["at"])}
+                for g in view["gone"]]
+
+
+def classify(wall: Mapping[str, Any], mid: float, step: float, rows: Sequence[Sequence[float]]) -> str | None:
+    """A standing wall missing from the top list -> "eaten", "pulled", "vanished", or None when it is not gone.
+
+    None when its rows (one row of slack) still hold at least ``KEEP_SHARE`` of its biggest size (it only dropped out
+    of the ``WALL_TOP`` list) or when it lies beyond the rows read (nothing known there)."""
+    low, high = wall["low"] - step - 1e-9, wall["high"] + step + 1e-9
+    if sum(float(q) for p, q in rows if low <= float(p) <= high) >= KEEP_SHARE * wall["max_qty"]:
+        return None
+    ask = wall["side"] == "ask"
+    if rows:
+        edge = max(float(p) for p, _ in rows) if ask else min(float(p) for p, _ in rows)
+        if (ask and wall["low"] > edge) or (not ask and wall["high"] < edge):
+            return None
+    dist = wall["low"] - mid if ask else mid - wall["high"]
+    if dist <= 0:
+        return "eaten"
+    return "pulled" if dist <= NEAR_ROWS * step + 1e-9 else "vanished"
 
 
 def _levels(rows: Sequence[Sequence[Any]]) -> list[tuple[float, float]]:
@@ -206,7 +258,7 @@ def profile(book: Mapping[str, Any], symbol: str, market: str, now: datetime | N
     out: dict[str, Any] = {"symbol": symbol, "market": "perp" if market == "perp" or symbol in PERP_ONLY else "spot",
                            "as_of": now.isoformat(), "provenance": PROVENANCE, "step": None, "mid": None,
                            "bids": [], "asks": [], "walls": [], "max_qty": None, "median_qty": None, "note": None,
-                           "important": [], "low": None, "high": None, "shift": 0.0}
+                           "important": [], "gone": [], "low": None, "high": None, "shift": 0.0}
     if not bids or not asks:
         out["note"] = "Orderbuch leer oder nicht lesbar."
         return out
@@ -293,7 +345,9 @@ class DepthCache:
             out = profile(entry[1], symbol, market, now=entry[2], share=share, ref_mid=ref)  # as_of = when the book was read
             if out["step"]:
                 with self.lock:
-                    out["important"] = self.clock.update((key, share), out["important"], entry[0], out["step"])
+                    out["important"] = self.clock.update((key, share), out["important"], entry[0], out["step"],
+                                                         mid=out["mid"], rows={"ask": out["asks"], "bid": out["bids"]})
+                    out["gone"] = self.clock.gone((key, share))
             out["chart_market"] = chart
             return out
 
