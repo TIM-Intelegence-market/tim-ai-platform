@@ -32,6 +32,8 @@ TIMEFRAMES = ("30m", "1h", "4h", "1d", "1w")
 INTERVAL = {"30m": 1800, "1h": 3600, "4h": 14400, "1d": 86400, "1w": 604800}
 MAX_ENTRIES = 3000     # kept per timeframe (30m: about two months; 1w: decades)
 CHECK_SECONDS = 60.0   # how often the recorder looks for a newly closed candle
+# Candle opens are multiples of INTERVAL counted from here; Binance weeks start on Monday (1970-01-05).
+OPEN_OFFSET = {"1w": 4 * 86400}
 DIR_ENV = "TIM_READING_ARCHIVE_DIR"
 DEFAULT_DIR = Path.home() / "Library/Application Support/TIM/reading-archive"
 
@@ -153,6 +155,8 @@ class ReadingRecorder:
     def tick(self, now: datetime | None = None) -> list[dict[str, Any]]:
         written = []
         for tf in TIMEFRAMES:
+            if self.up_to_date(tf, now or datetime.now(timezone.utc)):
+                continue  # Uzi's Mac 10.12.2026: rebuilding five charts every minute was the service's biggest CPU cost
             try:
                 entry = self.archive.record(self.build_model(tf), tf, now)
             except Exception:  # noqa: BLE001 - one bad timeframe must not stop the others or the thread
@@ -161,6 +165,15 @@ class ReadingRecorder:
             if entry:
                 written.append(entry)
         return written
+
+    def up_to_date(self, tf: str, now: datetime) -> bool:
+        """True when the log already holds the newest candle of ``tf`` that can have closed by ``now``: no chart build."""
+        known = self.archive.last_time(tf)
+        if known is None:
+            return False
+        step, offset = INTERVAL[tf], OPEN_OFFSET.get(tf, 0)
+        last_closed_open = (int(now.timestamp()) - offset) // step * step + offset - step
+        return known >= last_closed_open
 
     def run(self) -> None:
         while not self.stop_event.is_set():
