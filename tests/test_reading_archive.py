@@ -75,3 +75,31 @@ def test_page_shows_newest_per_timeframe_and_the_log(tmp_path):
     assert html.count("Noch keine Analyse.") == 4 and "<script" not in html
     english = public_en.archive_page(entries, "evil<", "en")
     assert "TIM analysis log" in english and "evil<" not in english
+
+
+def test_recorder_builds_a_chart_only_when_a_new_candle_can_have_closed(tmp_path):
+    built = []
+
+    def build(tf):
+        built.append(tf)
+        return {**_btc(), "timeframe": tf}
+
+    recorder = ReadingRecorder(build, ReadingArchive(tmp_path))
+    recorder.tick(NOW)
+    first = list(built)
+    built.clear()
+    recorder.tick(NOW + timedelta(minutes=1))  # nothing new closed on the logged timeframes
+    assert set(built) == set(first) - {"30m", "1h", "4h"}  # 1d/1w had too few test bars, still unknown: tried again
+    built.clear()
+    recorder.tick(NOW + timedelta(minutes=30))  # a new 30m candle can have closed
+    assert "30m" in built and "4h" not in built
+
+
+def test_weeks_start_on_monday():
+    from datetime import datetime, timezone
+
+    archive = ReadingArchive.__new__(ReadingArchive)
+    archive.last = {"1w": int(datetime(2026, 11, 30, tzinfo=timezone.utc).timestamp())}  # a Monday
+    recorder = ReadingRecorder(lambda tf: {}, archive)
+    assert recorder.up_to_date("1w", datetime(2026, 12, 10, 12, tzinfo=timezone.utc))
+    assert not recorder.up_to_date("1w", datetime(2026, 12, 14, 0, 1, tzinfo=timezone.utc))
