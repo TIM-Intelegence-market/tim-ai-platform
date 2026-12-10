@@ -34,6 +34,13 @@ Regel ``zonen-urteil/1`` (vorab festgelegt, nicht nachstellen):
   Die Schwellen sind NICHT vorab festgelegt: Startwerte, an einem echten Fall gewählt (LONG 08.12. 00:32, −1,1 R; Prüfung
   P41). Je Richtung läuft höchstens eine Beobachtung (wie bei Trades), damit dieselbe Bewegung im Schatten nicht
   mehrfach zählt; jeder Grund steht als Kennung in ``schwaechen`` (``SPAETER_EINSTIEG``, ``DUENNES_VOLUMEN``).
+- Band (1.4, Uzi 10.12. "go band"): Gezählt werden die Orders nicht mehr nur genau in der Zone, sondern in einem Band von
+  0,25 % des Kurses um die Zone (``orderflow_band`` der Level-Übersicht 1.3). Anlass: 51.100 am 09.12. (nPOC-Short nur
+  beobachtet, 73 BTC in der Zone, im Band viel mehr) und Linien-Zonen ohne Breite, die fast immer ``ohne_daten`` waren.
+  Besuche ohne Band-Zählung (ältere Protokolle) werden wie bisher gewertet. Schwellen (2:1, 300 BTC) unverändert, also
+  am Band nicht neu geeicht; die Bilanz weist 1.4 getrennt aus (``je_version``).
+  Dazu nur als Vermerk (Uzi 10.12. "go perp zonen"): große Orders vom Binance-Perp in Zone und Band (``perp_btc``),
+  weil TIMs Footprint vom Spot kommt und am Perp ein Vielfaches lief. Entscheidet nichts.
 - Signal-Akte (``signal_akte.py``): jeder Trade bekommt die gemessene Begründung und einen Verlauf (These wackelt / ungültig,
   Ziel, Ende). Die Akte beschreibt nur, sie ändert keinen Trade.
 """
@@ -48,7 +55,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-RULESET = "zonen-urteil/1.3"
+RULESET = "zonen-urteil/1.4"
 SCHEMA = "tim_zonen_urteil/1"
 DEFAULT_PATH = Path("data/journal/tim_zonen_urteil.json")
 UEBERGEWICHT = 2.0
@@ -91,6 +98,16 @@ def urteil(besuch: Mapping[str, Any]) -> str | None:
     eigen = float(flow.get("verkaeufe_gross_btc" if oben else "kaeufe_gross_btc") or 0)
     gegen = float(flow.get("kaeufe_gross_btc" if oben else "verkaeufe_gross_btc") or 0)
     return "gescheitert" if eigen > 0 and eigen >= UEBERGEWICHT * gegen else "gehalten"
+
+
+def mit_band(besuch: Mapping[str, Any]) -> Mapping[str, Any]:
+    """1.4: Besuch mit der Band-Zählung als ``orderflow``, wenn die Level-Übersicht sie mitgeschrieben hat (Schlüssel da)."""
+    if "orderflow_band" not in besuch:
+        return besuch
+    out = {**besuch, "orderflow": besuch.get("orderflow_band"), "orderflow_eng": besuch.get("orderflow")}
+    if out["orderflow"] is None:
+        out.pop("orderflow")
+    return out
 
 
 def kennung(besuch: Mapping[str, Any]) -> str:
@@ -158,7 +175,18 @@ def eroeffnen(besuch: Mapping[str, Any]) -> dict[str, Any] | None:
         "gescheitert": "Käufer" if short else "Verkäufer",
         "grosse_orders_btc": {"kaeufe": flow.get("kaeufe_gross_btc"), "verkaeufe": flow.get("verkaeufe_gross_btc")},
         "status": "OFFEN", "ziel_1": None, "stop_aktiv": round(stop, 2), "geprueft_bis": besuch.get("closed_at"),
+        **({"band": besuch.get("band")} if "orderflow_eng" in besuch else {}),
+        **({"perp_btc": perp_vermerk(besuch)} if "orderflow_perp" in besuch else {}),
     }
+
+
+def perp_vermerk(besuch: Mapping[str, Any]) -> dict[str, Any]:
+    """Große Perp-Orders (Käufe/Verkäufe in BTC) schmal und im Band; nur Vermerk."""
+    out = {}
+    for name, key in (("zone", "orderflow_perp"), ("band", "orderflow_perp_band")):
+        flow = besuch.get(key) or {}
+        out[name] = {"kaeufe": flow.get("kaeufe_gross_btc"), "verkaeufe": flow.get("verkaeufe_gross_btc")}
+    return out
 
 
 def _r(trade: Mapping[str, Any], preis: float) -> float:
@@ -333,6 +361,7 @@ def schritt(stand: dict[str, Any], geschlossen: Sequence[Mapping[str, Any]], pre
         if schluessel in fertig:
             continue
         fertig.append(schluessel)
+        besuch = mit_band(besuch)
         wort = urteil(besuch)
         if wort:
             stand["urteile"][wort] = stand["urteile"].get(wort, 0) + 1

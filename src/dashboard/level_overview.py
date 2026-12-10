@@ -28,7 +28,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-RULESET = "level-uebersicht/1.2"  # 1.2: the watch follows the fresh 1-minute price, never a stale one
+RULESET = "level-uebersicht/1.3"  # 1.2: the watch follows the fresh 1-minute price, never a stale one
+# 1.3 (Uzi 10.12.2026 "go band"): a closed visit also counts the orderflow in a band of BAND_PCT around the zone
+# (``orderflow_band``). Exactly in the zone missed most orders: line zones (low = high) were almost always empty
+# (31 of 43 visits on 09.12. with 0 BTC, hundreds of BTC within ±0.25 %). ``orderflow`` keeps the narrow count.
+# Also 1.3 (Uzi 10.12. "go perp zonen"): the same two counts from the Binance perp store (``orderflow_perp``,
+# ``orderflow_perp_band``), as a note only. At 51.100 on 09.12. the perp showed ~679 BTC large orders in the zone,
+# the spot store 73. Nothing decides on the perp counts yet.
 ATR_PERIOD = 14
 ZONE_ATR = 0.5  # lines closer than this share of the 1h ATR(14) form one zone ...
 ZONE_PCT = 0.0025  # ... and never closer than 0.25 % of the price (1.0 used 0.25 ATR: 49 lines stayed 30 zones)
@@ -55,6 +61,7 @@ START_MINUTES = 15  # orderflow of the first minutes of a visit, before its outc
 START_MARGIN_MINUTES = 5
 MAX_PRICE_AGE = timedelta(minutes=6)  # older than this the price is stale: the watch waits instead of guessing
 MAX_VISITS = 500  # closed visits kept in the shadow log
+BAND_PCT = 0.0025  # band around a zone for ``orderflow_band``, same share as ZONE_PCT (fixed before any look at results)
 MISSING = ("Single Prints der Woche", "Liquidations-Heatmap", "Footprint je Preisstufe")  # on the chart, not in this overview
 
 
@@ -425,7 +432,7 @@ def reaction(trades: Mapping[str, Any] | None, low: float, high: float, start: A
 
 
 def track(state: Mapping[str, Any] | None, view: Mapping[str, Any], previous_price: float | None = None,
-          trades: Mapping[str, Any] | None = None) -> dict[str, Any]:
+          trades: Mapping[str, Any] | None = None, perp: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """One step of the shadow log, pure: close visits the price has left, open one when it stands in a zone.
 
     A visit starts when the price stands in a zone and it is known from which side it came (the price of the step
@@ -453,6 +460,21 @@ def track(state: Mapping[str, Any] | None, view: Mapping[str, Any], previous_pri
                 start = reaction(trades, visit["low"], visit["high"], visit["opened_at"], cut)
             except Exception:  # noqa: BLE001
                 flow = start = None
+            try:  # 1.3: the same counts in a band around the zone (key present = visit was counted with a band)
+                band = BAND_PCT * float(visit.get("entry_price") or price)
+                closed["band"] = round(band, 2)
+                closed["orderflow_band"] = reaction(trades, visit["low"] - band, visit["high"] + band, visit["opened_at"], view["as_of"])
+            except Exception:  # noqa: BLE001
+                closed.pop("band", None)
+                closed.pop("orderflow_band", None)
+            if perp:
+                try:  # note only: the same counts from the perp store (Uzi 10.12.2026 "go perp zonen")
+                    closed["orderflow_perp"] = reaction(perp, visit["low"], visit["high"], visit["opened_at"], view["as_of"])
+                    closed["orderflow_perp_band"] = reaction(perp, visit["low"] - closed["band"], visit["high"] + closed["band"],
+                                                             visit["opened_at"], view["as_of"])
+                except Exception:  # noqa: BLE001
+                    closed.pop("orderflow_perp", None)
+                    closed.pop("orderflow_perp_band", None)
             if flow:
                 closed["orderflow"] = flow
             # only when the visit clearly outlasted the first minutes (the exit is noticed one runtime step late)
@@ -492,7 +514,8 @@ def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], lage: 
     if not view:
         return None
     before = load(path)
-    state = track(before, view, trades=trades)
+    perp = (kontext or {}).get("perp_flow")
+    state = track(before, view, trades=trades, **({"perp": perp} if perp else {}))
     _save(state, Path(path))
     trend = _trend(series, view)
     try:  # Zonen-Urteil (Uzi 07.12.2026): paper decisions from the visits closed in this step; never stops the log
@@ -508,6 +531,12 @@ def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], lage: 
                            list(series.get("1m") or []), trades, trend)
     except Exception:  # noqa: BLE001 - a paper shadow must not stop the level watch
         logging.getLogger(__name__).warning("zone early shadow update failed", exc_info=True)
+    try:  # Uzi 10.12.2026 "go pullback-schatten": pullback with the trend at a zone, own file, paper shadow only
+        from src.dashboard import pullback_schatten
+        pullback_schatten.update(Path(path).parent / pullback_schatten.DEFAULT_PATH.name, state["visits"], view,
+                                 list(series.get("1m") or []), trend)
+    except Exception:  # noqa: BLE001 - a paper shadow must not stop the level watch
+        logging.getLogger(__name__).warning("pullback shadow update failed", exc_info=True)
     try:  # Uzi 09.12.2026: absorption (also "zurückgeholt") and nPOC as entry signal, own file, paper shadow only
         from src.dashboard import absorption_signal
         store = (kontext or {}).get("perp_flow")
