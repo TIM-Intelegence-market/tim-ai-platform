@@ -32,7 +32,9 @@ STREAM_URL = "wss://stream.binance.com:9443/stream?streams=btcusdt@depth@100ms/b
 SNAPSHOT_URL = "https://api.binance.com/api/v3/depth?symbol=BTCUSDT&limit=5000"  # weight 250, only after (re)connect or gap
 SNAPSHOT_MIN_S = 30.0
 FRESH_S = 3.0           # a book older than this is not used
-TRADES_KEEP_S = 2400.0  # trades kept for sorting vanished walls (longer than depth_profile.GONE_KEEP_S)
+# Trades kept for sorting vanished walls: a wall is eaten while the price sits at it, so the last minutes count. Uzi's
+# Mac 10.12.2026: 40 minutes of BTC trades scanned for every candidate wall pushed the chart service to ~90 % CPU.
+TRADES_KEEP_S = 600.0
 LEVELS = 5000           # levels per side handed on, like the REST deep book
 ROTATE_S = 23 * 3600.0  # Binance closes a connection after 24 h
 TICK_S = 1.0
@@ -88,8 +90,15 @@ class Trades:
                 self.rows.popleft()
 
     def qty(self, low: float, high: float, since: float) -> float:
+        """Quantity traded in ``low``..``high`` at or after ``since`` (newest first, stops at ``since``)."""
+        total = 0.0
         with self.lock:
-            return sum(q for t, p, q in self.rows if t >= since and low <= p <= high)
+            for t, p, q in reversed(self.rows):
+                if t < since:
+                    break
+                if low <= p <= high:
+                    total += q
+        return total
 
 
 class DepthStream:

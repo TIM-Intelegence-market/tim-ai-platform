@@ -188,8 +188,11 @@ class WallClock:
             for old in view["walls"]:
                 if id(old) in matched or view["last"] - old["first"] < CONFIRM_S:
                     continue  # still there, or too young to count (a young wall is only outlined anyway)
-                got = traded(old["low"] - step, old["high"] + step, old["first"]) if traded else None
-                kind = classify(old, mid, step, rows.get(old["side"]) or [], got)
+                kind = classify(old, mid, step, rows.get(old["side"]) or [])
+                got = None
+                if kind and traded:  # trades are counted only for a wall that is really gone (a scan costs time)
+                    got = traded(old["low"] - step, old["high"] + step, old["first"])
+                    kind = classify(old, mid, step, rows.get(old["side"]) or [], got)
                 if kind:
                     view["gone"].append({"side": old["side"], "low": old["low"], "high": old["high"],
                                          "peak": old["peak"], "qty": round(old["max_qty"], 6),
