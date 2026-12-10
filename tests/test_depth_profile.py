@@ -306,3 +306,72 @@ def test_spot_book_on_a_perp_chart_is_moved_to_the_perp_price_and_says_where_it_
     assert spot["shift"] == 0.0  # a spot chart keeps spot prices
     broken = dp.DepthCache(lambda s, m, limit=1000: raw, ticker=lambda s: 1.0).get("BTCUSDT", "perp", "15m")
     assert broken["shift"] == 0.0  # an implausible perp price is ignored
+
+
+ASK = {"side": "ask", "low": 200.0, "high": 210.0, "peak": 200.0, "qty": 50.0, "usd": 10000.0, "x": 9.0}
+
+
+def gone_after(mid, rows_ask, wall=ASK, step=10.0):
+    """A standing ask wall at 200..210 seen for 90 s, then missing from the walls of the next read."""
+    clock = dp.WallClock()
+    clock.update("k", [wall], 1000.0, step, mid=150.0, rows={"ask": [[200.0, 50.0], [400.0, 1.0]], "bid": []})
+    clock.update("k", [wall], 1090.0, step, mid=150.0, rows={"ask": [[200.0, 50.0], [400.0, 1.0]], "bid": []})
+    clock.update("k", [], 1100.0, step, mid=mid, rows={"ask": rows_ask, "bid": []})
+    return clock.gone("k")
+
+
+def test_a_wall_pulled_just_before_the_price_came_is_marked_pulled():
+    gone = gone_after(180.0, [[190.0, 1.0], [200.0, 2.0], [400.0, 1.0]])  # two rows away, almost nothing left
+    assert [g["kind"] for g in gone] == ["pulled"]
+    assert gone[0]["stood_s"] == 90 and gone[0]["ago_s"] == 0 and gone[0]["qty"] == 50.0
+
+
+def test_a_wall_the_price_reached_is_marked_eaten_and_a_far_one_vanished():
+    assert [g["kind"] for g in gone_after(205.0, [[210.0, 1.0], [400.0, 1.0]])] == ["eaten"]
+    assert [g["kind"] for g in gone_after(100.0, [[110.0, 1.0], [400.0, 1.0]])] == ["vanished"]
+
+
+def test_a_wall_still_in_the_book_or_beyond_the_read_rows_is_not_gone():
+    # it only dropped out of the top list: its rows still hold more than half
+    assert gone_after(180.0, [[190.0, 1.0], [200.0, 30.0], [400.0, 1.0]]) == []
+    # the price moved and the book read now ends below the wall: nothing is known there
+    assert gone_after(100.0, [[110.0, 1.0], [150.0, 1.0]]) == []
+
+
+def test_young_walls_are_not_counted_and_old_marks_expire():
+    clock = dp.WallClock()
+    clock.update("k", [ASK], 1000.0, 10.0, mid=150.0, rows={"ask": [[200.0, 50.0], [400.0, 1.0]], "bid": []})
+    clock.update("k", [], 1030.0, 10.0, mid=180.0, rows={"ask": [[400.0, 1.0]], "bid": []})  # stood only 0 s seen
+    assert clock.gone("k") == []
+    gone = gone_after(180.0, [[400.0, 1.0]])
+    assert len(gone) == 1
+    clock = dp.WallClock()
+    rows = {"ask": [[200.0, 50.0], [400.0, 1.0]], "bid": []}
+    clock.update("k", [ASK], 1000.0, 10.0, mid=150.0, rows=rows)
+    clock.update("k", [ASK], 1090.0, 10.0, mid=150.0, rows=rows)
+    clock.update("k", [], 1100.0, 10.0, mid=180.0, rows={"ask": [[400.0, 1.0]], "bid": []})
+    t = 1100.0
+    while t < 1100.0 + dp.GONE_KEEP_S + 100:  # someone keeps watching, nothing new vanishes
+        t += 200.0
+        clock.update("k", [], t, 10.0, mid=180.0, rows={"ask": [[400.0, 1.0]], "bid": []})
+    assert clock.gone("k") == []
+
+
+def test_bid_walls_mirror_ask_walls():
+    bid = {"side": "bid", "low": 90.0, "high": 100.0, "peak": 100.0, "qty": 50.0, "usd": 5000.0, "x": 9.0}
+    clock = dp.WallClock()
+    rows = {"bid": [[100.0, 50.0], [10.0, 1.0]], "ask": []}
+    clock.update("k", [bid], 1000.0, 10.0, mid=150.0, rows=rows)
+    clock.update("k", [bid], 1090.0, 10.0, mid=150.0, rows=rows)
+    clock.update("k", [], 1100.0, 10.0, mid=120.0, rows={"bid": [[110.0, 1.0], [10.0, 1.0]], "ask": []})
+    assert [g["kind"] for g in clock.gone("k")] == ["pulled"]
+
+
+def test_cache_hands_vanished_walls_to_the_chart():
+    out = dp.profile(book([(99, 1)], [(101, 1)]), "BTCUSDT", "spot")
+    assert out["gone"] == []
+
+
+def test_chart_script_draws_vanished_walls():
+    script = Path("src/dashboard/assets/tim_chart.js").read_text(encoding="utf-8")
+    assert "book.gone" in script and "weggezogen" in script and "gefressen" in script
