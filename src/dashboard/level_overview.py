@@ -508,4 +508,12 @@ def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], lage: 
                            list(series.get("1m") or []), trades, trend)
     except Exception:  # noqa: BLE001 - a paper shadow must not stop the level watch
         logging.getLogger(__name__).warning("zone early shadow update failed", exc_info=True)
+    try:  # Uzi 09.12.2026: absorption (also "zurückgeholt") and nPOC as entry signal, own file, paper shadow only
+        from src.dashboard import absorption_signal
+        store = (kontext or {}).get("perp_flow")
+        if store:
+            absorption_signal.update(Path(path).parent / absorption_signal.DEFAULT_PATH.name, store,
+                                     absorption_signal.perp_kerzen(), view, trend)
+    except Exception:  # noqa: BLE001 - a paper shadow must not stop the level watch
+        logging.getLogger(__name__).warning("absorption signal update failed", exc_info=True)
     return state
