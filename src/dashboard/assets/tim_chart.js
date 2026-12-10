@@ -1121,7 +1121,11 @@
   // them, touching rows merged) with their standing time, measured on the server across all visitors; a wall younger
   // than a minute may still be pulled (spoofing) and is only outlined. "all" shows every row. The choice stays here.
   // A spot book on perp candles is moved by the perp-spot difference (book.shift), so a wall sits where the perp is.
-  const DEPTH = { everyMs: 5000, maxShare: 0.22, maxPx: 200, labels: 6, gap: 15,
+  // Uzi 10.12.2026 "schneller": the server keeps the BTC book live every second (depth_stream.py), so the browser asks
+  // every second (was 5 s; other books stay cached on the server, so this costs no exchange weight) and the candles
+  // every 5 s (was 30 s; the server's kline cache still refreshes 1m-5m candles every 10 s).
+  const LIVE_EVERY_MS = 5000;
+  const DEPTH = { everyMs: 1000, maxShare: 0.22, maxPx: 200, labels: 6, gap: 15,
     symbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XMRUSDT', 'PAXGUSDT'], store: 'tim-chart-depth-filter-v1' };
   const DEPTH_T = EN
     ? { important: 'Order book: important only', all: 'Order book: all', title: 'Important = several times the orders around it, standing for at least a minute (outlined: younger, may be pulled)', min: 'min', hour: 'h', fresh: 'new', least: '≥', sell: 'Sell', buy: 'Buy', spot: 'Spot book', perp: 'Perp book', moved: 'moved to perp', ends: 'book data ends', ago: 'as of', s: 's', pulled: 'pulled', eaten: 'eaten', vanished: 'gone', live: 'live stream' }
@@ -2560,7 +2564,7 @@
     } catch (error) {
       status.textContent = T.failed(error.message);
     } finally {
-      if (running) timer = setTimeout(load, 30000);
+      if (running) timer = setTimeout(load, LIVE_EVERY_MS);
     }
   }
 
