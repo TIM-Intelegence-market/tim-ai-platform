@@ -33,10 +33,12 @@ DEFAULT_PORT = 8780
 PLAN_PATHS = frozenset({"/chart", "/api/chart/live"})  # open, but TIM's plans on them need the login
 PAGES = ("/chart", "/guide", "/journal", "/journal/trade", "/live", "/reading", "/analyses")
 # Query keys a public page or API may pass on; everything else is dropped before rendering.
-QUERY_KEYS = {"/chart": ("symbol", "tf"), "/guide": ("lang",), "/journal": ("rule",), "/journal/trade": ("rule", "id"), "/live": (), "/reading": ("tf", "lang"), "/analyses": ("tf", "lang"), "/api/chart/live": ("symbol", "tf", "market"), "/api/chart/depth": ("symbol", "market", "tf"), "/api/plan-journal": ("rule",)}
+QUERY_KEYS = {"/chart": ("symbol", "tf"), "/guide": ("lang",), "/journal": ("rule",), "/journal/trade": ("rule", "id"), "/live": (), "/reading": ("tf", "lang"), "/analyses": ("tf", "lang"), "/api/chart/live": ("symbol", "tf", "market"), "/api/chart/depth": ("symbol", "market", "tf"), "/api/chart/tick": ("symbol", "tf"), "/api/plan-journal": ("rule",)}
 PAGE_TTL = 10.0        # seconds a rendered public page is reused
 API_TTL = 5.0          # seconds a data answer is reused
-RATE_PER_MINUTE = 120  # requests per client and minute
+# Live parts the chart asks for every second (Uzi 10.12.2026 "kurs live"): reused only briefly, else they lag 5 s.
+FAST_TTL = {"/api/chart/depth": 1.0, "/api/chart/tick": 0.5}
+RATE_PER_MINUTE = 300  # requests per client and minute (two open charts ask ~2 x 130 times a minute)
 MAX_BUSY = 8           # renders running at the same time
 MAX_URL = 512
 # Written every few minutes by the local live trader (outside the repo, read-only key, no secrets inside).
@@ -199,7 +201,7 @@ class PublicDashboardServer:
                         csp = CHART_CSP if path == "/chart" else reading_csp() if path == "/reading" else \
                             archive_csp() if path == "/analyses" else journal_csp()
                         return self.respond(200, page.encode(), "text/html; charset=utf-8", csp=csp, head=head, private=member)
-                    payload = outer.cache.get(key, API_TTL, lambda: outer.render_api(path, query, member))
+                    payload = outer.cache.get(key, FAST_TTL.get(path, API_TTL), lambda: outer.render_api(path, query, member))
                     return self.respond(200, payload, "application/json", head=head, private=member)
                 except Exception as exc:  # noqa: BLE001 - a visitor gets a short error, never a trace
                     return self.respond(500, json.dumps({"error": type(exc).__name__}).encode(), "application/json", head=head)
@@ -363,6 +365,10 @@ class PublicDashboardServer:
             from src.dashboard.depth_profile import CACHE as DEPTH_CACHE
 
             return json.dumps(DEPTH_CACHE.get(query.get("symbol"), query.get("market"), query.get("tf")), default=str).encode()
+        if path == "/api/chart/tick":  # last candles from the live trades (chart_live.live_tick), no plans
+            from src.dashboard.chart_live import live_tick
+
+            return json.dumps(live_tick(query.get("symbol"), query.get("tf"))).encode()
         if path == "/api/chart/live":
             model = self.chart_model(query, member)
             from src.dashboard.pages.chart import APP_VERSION

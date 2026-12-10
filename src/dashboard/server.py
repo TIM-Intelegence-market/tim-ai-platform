@@ -160,6 +160,11 @@ class DashboardServer:
 
                     view = DEPTH_CACHE.get(query.get("symbol", [None])[0], query.get("market", [None])[0], query.get("tf", [None])[0])
                     return self.respond(200, json.dumps(view, default=str).encode(), "application/json")
+                if path == "/api/chart/tick":  # last candles from the live trades, every second (chart_live.live_tick)
+                    from src.dashboard.chart_live import live_tick
+
+                    tick = live_tick(query.get("symbol", [None])[0], query.get("tf", [None])[0])
+                    return self.respond(200, json.dumps(tick).encode(), "application/json")
                 if path == "/api/chart/live":
                     from src.dashboard.chart_live import build_live_chart
                     from src.dashboard.market_context import chart_context

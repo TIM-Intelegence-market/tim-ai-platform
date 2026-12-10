@@ -2531,6 +2531,7 @@
       fp.byTime = new Map(model.candles.map(c => [c.time, c]));
       buildLayers();
       candles.setData(model.candles.map(c => ({ time: local(c.time), open: c.open, high: c.high, low: c.low, close: c.close })));
+      tickLast = model.candles.length ? local(model.candles[model.candles.length - 1].time) : null;
       volume.setData(model.candles.map(c => ({ time: local(c.time), value: c.volume, color: c.close >= c.open ? 'rgba(38,166,154,0.35)' : 'rgba(239,83,80,0.35)' })));
       syncSubTimes();
       drawLines();
@@ -2565,6 +2566,37 @@
       status.textContent = T.failed(error.message);
     } finally {
       if (running) timer = setTimeout(load, LIVE_EVERY_MS);
+      if (running && !tickTimer) tickTimer = setTimeout(tickLoad, TICK_EVERY_MS);
+    }
+  }
+
+  // Price every second (Uzi 10.12.2026 "kurs live"): the last spot candle from TIM's live trades
+  // (chart_live.live_tick); the full refresh above stays at 5 s. Without the stream the server says live false.
+  const TICK_EVERY_MS = 1000;
+  let tickTimer = null, tickLast = null;
+  async function tickLoad() {
+    clearTimeout(tickTimer);
+    tickTimer = null;
+    if (!running || document.hidden) return;
+    try {
+      const view = model;
+      if (view && tickLast !== null && view.symbol === symbol && view.timeframe === timeframe && (view.candle_market || 'spot') === 'spot') {
+        const response = await fetch(`/api/chart/tick?symbol=${encodeURIComponent(symbol)}&tf=${encodeURIComponent(timeframe)}`, { cache: 'no-store' });
+        const next = response.ok ? await response.json() : null;
+        if (next && next.live && model === view) {
+          for (const c of next.candles) {
+            const time = local(c.time);
+            if (time < tickLast) continue;  // the chart can only change its newest candle or add one
+            candles.update({ time, open: c.open, high: c.high, low: c.low, close: c.close });
+            volume.update({ time, value: c.volume, color: c.close >= c.open ? 'rgba(38,166,154,0.35)' : 'rgba(239,83,80,0.35)' });
+            tickLast = time;
+          }
+        }
+      }
+    } catch (error) {
+      // the next second tries again; the 5 s refresh keeps the chart right meanwhile
+    } finally {
+      if (running && !document.hidden) tickTimer = setTimeout(tickLoad, TICK_EVERY_MS);
     }
   }
 
@@ -2633,11 +2665,11 @@
       layers.querySelectorAll('input').forEach(node => { node.checked = groups.has(node.value); });
       applyVisibility(groups); setActiveLayout('tim:standard'); buildLayouts(); }
   });
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); else clearTimeout(timer); });
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); else { clearTimeout(timer); clearTimeout(tickTimer); tickTimer = null; } });
   load();
   return {
     shown: () => running,
-    pause() { running = false; request += 1; clearTimeout(timer); depth.stop(); },
+    pause() { running = false; request += 1; clearTimeout(timer); clearTimeout(tickTimer); tickTimer = null; depth.stop(); },
     resume() { running = true; load(); },
   };
   }

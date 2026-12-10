@@ -325,6 +325,30 @@ def fetch_perp_klines(symbol: str, interval: str, limit: int) -> list[dict[str, 
 
 CACHE = KlineCache()
 PERP_CACHE = KlineCache(fetch_perp_klines)
+
+
+def stream_rows(symbol: str, timeframe: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Spot BTC candles with the newest trades of the live stream (depth_stream.live_candles); others unchanged."""
+    from src.dashboard import depth_stream
+
+    if symbol != depth_stream.SYMBOL or timeframe not in INTERVAL_SECONDS:
+        return rows
+    return depth_stream.live_candles(rows, INTERVAL_SECONDS[timeframe])
+
+
+def live_tick(symbol: str | None, timeframe: str | None, cache: KlineCache | None = None) -> dict[str, Any]:
+    """The last two spot candles for the chart's 1-second refresh (Uzi 10.12.2026 "kurs live"), cheap: klines
+    from the cache plus the stream's trades. ``live`` is False without the stream; the page then waits for the
+    normal refresh."""
+    from src.dashboard import depth_stream
+
+    if symbol != depth_stream.SYMBOL or timeframe not in INTERVAL_SECONDS or depth_stream.STREAM is None:
+        return {"live": False, "candles": []}
+    klines, _ = (cache or CACHE).get(symbol, timeframe, VIEW_LIMIT)
+    rows = stream_rows(symbol, timeframe, klines)
+    return {"live": rows is not klines, "candles": [{"time": _epoch(r["open_time"]), "open": r["open"],
+                                        "high": r["high"], "low": r["low"], "close": r["close"], "volume": r["volume"],
+                                        "closed": bool(r.get("closed", True))} for r in rows[-2:]]}
 class IndexCache(KlineCache):
     """Own failure pause (an index outage must not pause Binance) and longer keep times: the
     Twelve Data key allows 800 requests a day."""
@@ -1312,6 +1336,7 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
         rows, error = cache.get(symbol, timeframe, VIEW_LIMIT)
         if error:
             model["notes"].append(error)
+        rows = stream_rows(symbol, timeframe, rows)
     if symbol in INDEX_SYMBOLS:
         from src.dashboard.index_data import PROVENANCE as KEYED
 
