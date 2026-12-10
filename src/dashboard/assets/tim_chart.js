@@ -1124,8 +1124,8 @@
   const DEPTH = { everyMs: 5000, maxShare: 0.22, maxPx: 200, labels: 6, gap: 15,
     symbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XMRUSDT', 'PAXGUSDT'], store: 'tim-chart-depth-filter-v1' };
   const DEPTH_T = EN
-    ? { important: 'Order book: important only', all: 'Order book: all', title: 'Important = several times the orders around it, standing for at least a minute (outlined: younger, may be pulled)', min: 'min', hour: 'h', fresh: 'new', least: '≥', sell: 'Sell', buy: 'Buy', spot: 'Spot book', perp: 'Perp book', moved: 'moved to perp', ends: 'book data ends', ago: 'as of', s: 's', pulled: 'pulled', eaten: 'eaten', vanished: 'gone' }
-    : { important: 'Orderbuch: nur wichtige', all: 'Orderbuch: alle', title: 'Wichtig = ein Mehrfaches der Aufträge drumherum, steht seit mindestens einer Minute (nur Umriss: jünger, kann wieder verschwinden)', min: 'Min', hour: 'Std', fresh: 'neu', least: '≥', sell: 'Verkauf', buy: 'Kauf', spot: 'Spot-Orderbuch', perp: 'Perp-Orderbuch', moved: 'auf Perp-Kurs verschoben', ends: 'Ende der Buchdaten', ago: 'Stand vor', s: 's', pulled: 'weggezogen', eaten: 'gefressen', vanished: 'verschwunden', before: 'vor' };
+    ? { important: 'Order book: important only', all: 'Order book: all', title: 'Important = several times the orders around it, standing for at least a minute (outlined: younger, may be pulled)', min: 'min', hour: 'h', fresh: 'new', least: '≥', sell: 'Sell', buy: 'Buy', spot: 'Spot book', perp: 'Perp book', moved: 'moved to perp', ends: 'book data ends', ago: 'as of', s: 's', pulled: 'pulled', eaten: 'eaten', vanished: 'gone', live: 'live stream' }
+    : { important: 'Orderbuch: nur wichtige', all: 'Orderbuch: alle', title: 'Wichtig = ein Mehrfaches der Aufträge drumherum, steht seit mindestens einer Minute (nur Umriss: jünger, kann wieder verschwinden)', min: 'Min', hour: 'Std', fresh: 'neu', least: '≥', sell: 'Verkauf', buy: 'Kauf', spot: 'Spot-Orderbuch', perp: 'Perp-Orderbuch', moved: 'auf Perp-Kurs verschoben', ends: 'Ende der Buchdaten', ago: 'Stand vor', s: 's', pulled: 'weggezogen', eaten: 'gefressen', vanished: 'verschwunden', before: 'vor', live: 'Live-Strom' };
   const standText = w => {
     const m = Math.floor((w.standing_s || 0) / 60);
     if (!w.confirmed) return DEPTH_T.fresh;
@@ -1310,6 +1310,7 @@
               // Source and age in one line at the foot: which book, moved by how much, how old.
               const age = Math.max(0, Math.round((Date.now() - Date.parse(book.as_of || '')) / 1000));
               const parts = [book.market === 'spot' ? DEPTH_T.spot : DEPTH_T.perp];
+              if (book.live) parts.push(DEPTH_T.live);  // live stream (depth_stream.py): read every second
               if (shift) parts.push(`${DEPTH_T.moved} ${shift > 0 ? '+' : '−'}${fmt(Math.abs(shift))}`);
               if (Number.isFinite(age)) parts.push(`${DEPTH_T.ago} ${age} ${DEPTH_T.s}`);
               ctx.font = '500 9px ui-sans-serif, system-ui, sans-serif'; ctx.textAlign = 'right';

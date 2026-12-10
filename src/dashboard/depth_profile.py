@@ -67,6 +67,7 @@ NEAR_ROWS = 5
 GONE_KEEP_S = 1800.0   # how long a vanished wall stays on the chart
 GONE_MAX = 12          # at most this many per book view
 PERP_TICKER = "https://fapi.binance.com/fapi/v1/ticker/bookTicker?"
+STREAM_SYMBOL = "BTCUSDT"  # the one book the live stream keeps (depth_stream.py)
 
 Fetch = Callable[[str, str, int], Mapping[str, Any]]
 
@@ -166,7 +167,8 @@ class WallClock:
         self.views: dict[Any, dict[str, Any]] = {}
 
     def update(self, key: Any, walls: list[dict[str, Any]], read_at: float, step: float,
-               mid: float | None = None, rows: Mapping[str, Sequence[Sequence[float]]] | None = None) -> list[dict[str, Any]]:
+               mid: float | None = None, rows: Mapping[str, Sequence[Sequence[float]]] | None = None,
+               traded: Callable[[float, float, float], float] | None = None) -> list[dict[str, Any]]:
         view = self.views.get(key)
         if view is None or read_at - view["last"] > FORGET_S or read_at < view["last"]:
             view = {"since": read_at, "last": read_at, "walls": [], "gone": []}
@@ -186,12 +188,14 @@ class WallClock:
             for old in view["walls"]:
                 if id(old) in matched or view["last"] - old["first"] < CONFIRM_S:
                     continue  # still there, or too young to count (a young wall is only outlined anyway)
-                kind = classify(old, mid, step, rows.get(old["side"]) or [])
+                got = traded(old["low"] - step, old["high"] + step, old["first"]) if traded else None
+                kind = classify(old, mid, step, rows.get(old["side"]) or [], got)
                 if kind:
                     view["gone"].append({"side": old["side"], "low": old["low"], "high": old["high"],
                                          "peak": old["peak"], "qty": round(old["max_qty"], 6),
                                          "usd": round(old["max_qty"] * old["peak"], 2), "kind": kind,
-                                         "stood_s": round(view["last"] - old["first"]), "at": read_at})
+                                         "stood_s": round(view["last"] - old["first"]), "at": read_at,
+                                         "traded": None if got is None else round(got, 6), "proof": got is not None})
         view["gone"] = [g for g in view["gone"] if read_at - g["at"] <= GONE_KEEP_S][-GONE_MAX:]
         view.update(last=read_at, walls=known)
         out = []
@@ -213,8 +217,12 @@ class WallClock:
                 for g in view["gone"]]
 
 
-def classify(wall: Mapping[str, Any], mid: float, step: float, rows: Sequence[Sequence[float]]) -> str | None:
+def classify(wall: Mapping[str, Any], mid: float, step: float, rows: Sequence[Sequence[float]],
+             traded: float | None = None) -> str | None:
     """A standing wall missing from the top list -> "eaten", "pulled", "vanished", or None when it is not gone.
+
+    With ``traded`` (the quantity traded at its rows while it stood, from the live stream) "eaten" needs at least
+    ``KEEP_SHARE`` of its biggest size traded; less is "pulled" near the price, even when the price reached it.
 
     None when its rows (one row of slack) still hold at least ``KEEP_SHARE`` of its biggest size (it only dropped out
     of the ``WALL_TOP`` list) or when it lies beyond the rows read (nothing known there)."""
@@ -227,6 +235,10 @@ def classify(wall: Mapping[str, Any], mid: float, step: float, rows: Sequence[Se
         if (ask and wall["low"] > edge) or (not ask and wall["high"] < edge):
             return None
     dist = wall["low"] - mid if ask else mid - wall["high"]
+    if traded is not None:
+        if traded >= KEEP_SHARE * wall["max_qty"]:
+            return "eaten"
+        return "pulled" if dist <= NEAR_ROWS * step + 1e-9 else "vanished"
     if dist <= 0:
         return "eaten"
     return "pulled" if dist <= NEAR_ROWS * step + 1e-9 else "vanished"
@@ -308,6 +320,8 @@ class DepthCache:
         self.fetch = fetch or fetch_depth
         self.ticker = ticker if ticker is not None or fetch is not None else fetch_mid  # tests inject neither network
         self.clock = WallClock()
+        self.stream: Any = None  # depth_stream.DepthStream when TIM_DEPTH_STREAM=1 (BTC spot, every second)
+        self.stream_ref: tuple[float, float | None] = (-1e18, None)  # (when, perp mid) for the stream book
         self.lock = threading.Lock()
         self.key_locks: dict[tuple[str, str, int], threading.Lock] = {}  # single flight per book
         self.books: dict[tuple[str, str, int], tuple[float, Mapping[str, Any], datetime]] = {}
@@ -334,6 +348,29 @@ class DepthCache:
         except Exception:  # noqa: BLE001 - without it the rows are drawn at spot prices and the chart says so
             return None
 
+    def _traded(self, symbol: str, market: str, limit: int) -> Callable[[float, float, float], float] | None:
+        """Traded quantity at a wall's rows from the live stream (BTC spot deep book only), else None."""
+        if self.stream is None or market != "spot" or limit != DEEP_LIMIT or symbol != STREAM_SYMBOL:
+            return None
+        return self.stream.trades.qty
+
+    def _stream_ref(self, symbol: str) -> float | None:
+        """Perp mid for a stream book, read at most every ``TTL`` seconds (weight 2)."""
+        at, ref = self.stream_ref
+        if time.monotonic() - at >= TTL:
+            ref = self._ref_mid(symbol, "spot")
+            self.stream_ref = (time.monotonic(), ref)
+        return ref
+
+    def stream_view(self, symbol: str, share: float, entry: tuple) -> None:
+        """Track the walls of one row height with a stream book (depth_stream.tick, once a second)."""
+        key = (symbol, "spot", DEEP_LIMIT)
+        out = profile(entry[1], symbol, "spot", now=entry[2], share=share)
+        if out["step"]:
+            with self.lock:
+                self.clock.update((key, share), out["important"], entry[0], out["step"], mid=out["mid"],
+                                  rows={"ask": out["asks"], "bid": out["bids"]}, traded=self.stream.trades.qty)
+
     def get(self, symbol: str | None, market: str | None, timeframe: str | None = None) -> dict[str, Any]:
         symbol = symbol if symbol in SYMBOLS else "BTCUSDT"
         chart = "perp" if market == "perp" or symbol in PERP_ONLY else "spot"
@@ -346,10 +383,20 @@ class DepthCache:
             if out["step"]:
                 with self.lock:
                     out["important"] = self.clock.update((key, share), out["important"], entry[0], out["step"],
-                                                         mid=out["mid"], rows={"ask": out["asks"], "bid": out["bids"]})
+                                                         mid=out["mid"], rows={"ask": out["asks"], "bid": out["bids"]},
+                                                         traded=self._traded(symbol, market, limit))
                     out["gone"] = self.clock.gone((key, share))
             out["chart_market"] = chart
+            if live:
+                out["live"] = True
             return out
+
+        live = False
+        if self.stream is not None and market == "spot" and limit == DEEP_LIMIT and symbol == STREAM_SYMBOL:
+            got = self.stream.book()
+            if got is not None:
+                live = True
+                return view((*got, self._stream_ref(symbol) if chart == "perp" else None))
 
         with self.lock:
             cached = self.books.get(key)
