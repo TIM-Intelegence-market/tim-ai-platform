@@ -233,3 +233,32 @@ def test_spaeter_einstieg_oder_duennes_volumen_nur_beobachtung():
     assert any("Nur beobachtet" in zeile for zeile in zu.render(b))
     # ein starker Fall bleibt ein Trade
     assert zu.schritt({**zu._leer(), "seit": "2026-12-07T00:00:00Z"}, [besuch()], 47950.0, EINSTIEG, T0)["trades"][-1]["status"] == "OFFEN"
+
+
+def test_band_14_zaehlt_orders_neben_der_zone():
+    # 1.4: die Level-Übersicht schreibt orderflow_band mit; das Urteil zählt das Band, nicht nur die schmale Zone
+    eng = besuch(kauf=0.0, verkauf=0.0)
+    assert zu.urteil(eng) == "gehalten"
+    mit = {**eng, "band": 120.0, "orderflow_band": {"kaeufe_gross_btc": 400.0, "verkaeufe_gross_btc": 5.0}}
+    assert zu.urteil(zu.mit_band(mit)) == "gescheitert"
+    stand = zu.schritt(zu.laden("/nicht/da"), [mit], 47950.0, EINSTIEG, T0)
+    t = stand["trades"][0]
+    assert t["ruleset"] == "zonen-urteil/1.4" and t["band"] == 120.0
+    assert t["grosse_orders_btc"]["kaeufe"] == 400.0
+    # Band-Schlüssel da, aber ohne Daten = ohne_daten; ältere Besuche ohne Schlüssel unverändert
+    assert zu.urteil(zu.mit_band({**eng, "orderflow_band": None})) == "ohne_daten"
+    assert zu.mit_band(eng) is eng
+
+
+def test_level_watch_13_schreibt_band():
+    ms = lambda m: (T0 - timedelta(minutes=m)).timestamp() * 1000
+    store = {"bubbles": {"2026-12-07": [[ms(10), 48080.0, 50.0, 1], [ms(10), 48005.0, 7.0, 1]]}, "days": {}}
+    state = {"open": [{"opened_at": "2026-12-07T14:30:00Z", "low": 47990.0, "high": 48020.0, "labels": ["x"], "weight": 6,
+                       "strength": "stark", "pad": 30.0, "entry_price": 48000.0, "from": "unten", "absorption": False,
+                       "bias": "", "hoch": 48090.0, "tief": 47990.0}], "visits": []}
+    view = {"as_of": T0.isoformat(), "price": 47900.0, "here": None, "pad": 30.0, "bias": ""}
+    out = lo.track(state, view, trades=store)
+    v = out["visits"][0]
+    assert v["band"] == 120.0
+    assert v["orderflow"]["kaeufe_gross_btc"] == 7.0  # schmal wie bisher
+    assert v["orderflow_band"]["kaeufe_gross_btc"] == 57.0
