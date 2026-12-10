@@ -690,6 +690,8 @@ class DashboardServer:
 
     def start(self) -> None:
         self.thread.start()
+        from src.dashboard import depth_profile, depth_stream  # live order book, only with TIM_DEPTH_STREAM=1
+        depth_stream.start(depth_profile.CACHE)
 
     def stop(self) -> None:
         self.server.shutdown()

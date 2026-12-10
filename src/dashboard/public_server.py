@@ -380,6 +380,8 @@ class PublicDashboardServer:
 
     def start(self) -> None:
         self.thread.start()
+        from src.dashboard import depth_profile, depth_stream  # live order book, only with TIM_DEPTH_STREAM=1
+        depth_stream.start(depth_profile.CACHE)
 
     def start_archive(self) -> None:
         """Uzi 07.12.2026: write TIM's reading after every closed 30m/1h/4h/1d/1w candle (BTC), for /analyses."""
