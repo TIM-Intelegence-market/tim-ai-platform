@@ -104,3 +104,89 @@ def test_stream_stays_off_without_the_switch(monkeypatch):
     monkeypatch.delenv("TIM_DEPTH_STREAM", raising=False)
     monkeypatch.setattr(ds, "STREAM", None)
     assert ds.start(dp.DepthCache(fetch=lambda *a: {})) is None
+
+
+# --- Kurs live (Uzi 10.12.2026 "kurs live"): letzte Kerze aus den Strom-Trades -------------------------------------
+from datetime import datetime, timedelta, timezone  # noqa: E402
+
+T0 = datetime(2026, 12, 10, 13, 42, tzinfo=timezone.utc)
+
+
+def kline(opened, o, h, low, c, v, closed=True):
+    return {"symbol": "BTCUSDT", "timeframe": "1m", "open_time": opened.isoformat(),
+            "close_time": (opened + timedelta(minutes=1)).isoformat(), "open": o, "high": h, "low": low, "close": c,
+            "volume": v, "provenance": "BINANCE_PUBLIC_KLINES_CHART_DISPLAY", "closed": closed}
+
+
+def trade(st, at_s, price, qty, when):
+    st.feed({"e": "aggTrade", "s": "BTCUSDT", "p": str(price), "q": str(qty), "T": int(when.timestamp() * 1000)})
+
+
+def test_live_candle_moves_and_a_new_minute_appears_before_the_klines_have_it():
+    clock = Clock()
+    st = ds.DepthStream(clock=clock)
+    # Strom läuft seit 13:41:30: die 13:42-Kerze ist voll abgedeckt, die Kline (10 s alt) kennt nur 13:42:00-13:42:40.
+    trade(st, 0, 48390, 0.5, T0 - timedelta(seconds=30))
+    trade(st, 0, 48400, 1.0, T0 + timedelta(seconds=5))
+    trade(st, 0, 48420, 1.0, T0 + timedelta(seconds=40))
+    trade(st, 0, 48396, 0.5, T0 + timedelta(seconds=55))
+    trade(st, 0, 48373, 2.0, T0 + timedelta(seconds=62))  # schon die 13:43-Kerze
+    rows = [kline(T0 - timedelta(minutes=1), 48380, 48395, 48370, 48390, 9.0),
+            kline(T0, 48400, 48420, 48400, 48420, 2.0, closed=False)]
+    out = ds.live_candles(rows, 60, stream=st, now=T0 + timedelta(seconds=63))
+    assert out is not rows and rows[-1]["close"] == 48420  # Eingabe bleibt unverändert
+    assert [r["open_time"] for r in out] == [r["open_time"] for r in rows] + [(T0 + timedelta(minutes=1)).isoformat()]
+    full = out[1]
+    assert (full["open"], full["high"], full["low"], full["close"], full["volume"], full["closed"]) == (48400, 48420, 48396, 48396, 2.5, True)
+    new = out[2]
+    assert (new["open"], new["close"], new["volume"], new["closed"]) == (48373, 48373, 2.0, False)
+    assert new["provenance"] == ds.LIVE_PROVENANCE
+    assert out[0]["volume"] == 9.0  # vor Strom-Beginn: Kline-Volumen bleibt, nur Hoch/Tief/Schluss bewegt
+    assert out[0]["close"] == 48390
+
+
+def test_live_candle_keeps_the_exchange_volume_when_trades_are_missing():
+    clock = Clock()
+    st = ds.DepthStream(clock=clock)
+    trade(st, 0, 48400, 1.0, T0 + timedelta(seconds=5))
+    st.lost()  # Verbindung weg: ab hier fehlen Trades
+    trade(st, 0, 48450, 0.1, T0 + timedelta(seconds=50))
+    rows = [kline(T0, 48400, 48420, 48390, 48410, 7.0, closed=False)]
+    out = ds.live_candles(rows, 60, stream=st, now=T0 + timedelta(seconds=51))
+    assert (out[0]["open"], out[0]["high"], out[0]["low"], out[0]["close"], out[0]["volume"]) == (48400, 48450, 48390, 48450, 7.0)
+
+
+def test_live_candle_needs_a_fresh_stream():
+    clock = Clock()
+    st = ds.DepthStream(clock=clock)
+    rows = [kline(T0, 48400, 48420, 48390, 48410, 7.0, closed=False)]
+    assert ds.live_candles(rows, 60, stream=st, now=T0) is rows  # noch kein Trade
+    trade(st, 0, 48450, 0.1, T0 + timedelta(seconds=10))
+    clock.t += ds.FRESH_S + 1
+    assert ds.live_candles(rows, 60, stream=st, now=T0 + timedelta(seconds=15)) is rows  # Strom steht
+
+
+def test_latest_candle_takes_btc_spot_from_the_stream(monkeypatch):
+    from src.dashboard import chart_live
+
+    clock = Clock()
+    st = ds.DepthStream(clock=clock)
+
+    class Cache:
+        calls = 0
+
+        def get(self, symbol, interval, limit):
+            Cache.calls += 1
+            return [kline(T0, 48400, 48437, 48400, 48437, 2.0, closed=False)], None
+
+    monkeypatch.setattr(chart_live, "CACHE", Cache())
+    monkeypatch.setattr(chart_live, "TICK_CACHE", Cache())
+    monkeypatch.setattr(ds, "STREAM", None)
+    got = chart_live.latest_candle("BTCUSDT", "1m", "spot")  # ohne Strom: Kline-Abfrage wie bisher
+    assert got["close"] == 48437
+    monkeypatch.setattr(ds, "STREAM", st)
+    trade(st, 0, 48373, 2.0, datetime.now(timezone.utc))
+    got = chart_live.latest_candle("BTCUSDT", "1m", "spot")
+    assert got["close"] == 48373 and got["market"] == "spot"
+    monkeypatch.setattr(chart_live, "TICK_PERP_CACHE", Cache())
+    assert chart_live.latest_candle("BTCUSDT", "1m", "perp")["close"] == 48437  # Perp nie aus dem Spot-Strom

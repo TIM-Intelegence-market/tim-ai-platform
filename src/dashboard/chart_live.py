@@ -343,6 +343,17 @@ TICK_CACHE = TickCache()
 TICK_PERP_CACHE = TickCache(fetch_perp_klines)
 
 
+def stream_rows(symbol: str, timeframe: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Spot BTC candles with the newest trades of the live stream (depth_stream.live_candles); a new list when the
+    stream was used, else ``rows`` itself. Binance's kline servers answer the same open candle a few dollars apart
+    from request to request; the trades do not jump."""
+    from src.dashboard import depth_stream
+
+    if symbol != depth_stream.SYMBOL or timeframe not in INTERVAL_SECONDS:
+        return rows
+    return depth_stream.live_candles(rows, INTERVAL_SECONDS[timeframe])
+
+
 def latest_candle(symbol: str | None, timeframe: str | None, market: str | None) -> dict[str, Any]:
     """The open (or just closed) candle of one Binance symbol, for the page to move its last candle every second.
 
@@ -351,7 +362,13 @@ def latest_candle(symbol: str | None, timeframe: str | None, market: str | None)
     if symbol not in SYMBOLS or timeframe not in INTERVAL_SECONDS or symbol in INDEX_SYMBOLS or symbol == "USDTD":
         return {}
     perp = market == "perp" or symbol in PERP_ONLY
-    rows, error = (TICK_PERP_CACHE if perp else TICK_CACHE).get(symbol, timeframe, 2)
+    rows, error = [], None
+    if not perp:  # BTC spot: from TIM's own trade stream (Uzi 10.12.2026 "kurs strom"), no kline request a second
+        klines, error = CACHE.get(symbol, timeframe, 2)
+        live = stream_rows(symbol, timeframe, klines)
+        rows = live if live is not klines else []
+    if not rows:
+        rows, error = (TICK_PERP_CACHE if perp else TICK_CACHE).get(symbol, timeframe, 2)
     if not rows:
         return {"symbol": symbol, "timeframe": timeframe, "error": error}
     last = rows[-1]
@@ -1345,6 +1362,7 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
         rows, error = cache.get(symbol, timeframe, VIEW_LIMIT)
         if error:
             model["notes"].append(error)
+        rows = stream_rows(symbol, timeframe, rows)
     if symbol in INDEX_SYMBOLS:
         from src.dashboard.index_data import PROVENANCE as KEYED
 

@@ -75,21 +75,37 @@ def fetch_snapshot() -> dict:
 
 
 class Trades:
-    """Traded quantity by price over the last ``TRADES_KEEP_S`` (monotonic time, price, qty)."""
+    """Trades of the last ``TRADES_KEEP_S``: (monotonic time, price, qty, exchange trade time in ms)."""
 
     def __init__(self) -> None:
-        self.rows: deque[tuple[float, float, float]] = deque()
+        self.rows: deque[tuple[float, float, float, int]] = deque()
         self.lock = threading.Lock()
+        self.cover_ms: int | None = None  # trade time from which no trade is missing (None after a lost connection)
 
-    def add(self, at: float, price: float, qty: float) -> None:
+    def add(self, at: float, price: float, qty: float, t_ms: int = 0) -> None:
         with self.lock:
-            self.rows.append((at, price, qty))
+            self.rows.append((at, price, qty, t_ms))
+            if self.cover_ms is None and t_ms:
+                self.cover_ms = t_ms
             while self.rows and at - self.rows[0][0] > TRADES_KEEP_S:
                 self.rows.popleft()
+                if self.rows and self.cover_ms is not None:
+                    self.cover_ms = max(self.cover_ms, self.rows[0][3])
+
+    def lost(self) -> None:
+        """Trades are missing from here until the stream is back: whole candles only from the next trade on."""
+        with self.lock:
+            self.cover_ms = None
 
     def qty(self, low: float, high: float, since: float) -> float:
         with self.lock:
-            return sum(q for t, p, q in self.rows if t >= since and low <= p <= high)
+            return sum(q for t, p, q, _ in self.rows if t >= since and low <= p <= high)
+
+    def since(self, start_ms: int) -> tuple[int | None, float | None, list[tuple[int, float, float]]]:
+        """(cover_ms, monotonic time of the newest trade, [(trade ms, price, qty)] from ``start_ms`` on)."""
+        with self.lock:
+            last = self.rows[-1][0] if self.rows else None
+            return self.cover_ms, last, [(t_ms, p, q) for _, p, q, t_ms in self.rows if t_ms >= start_ms]
 
 
 class DepthStream:
@@ -119,7 +135,7 @@ class DepthStream:
                 self.read_wall = datetime.now(timezone.utc)
         elif kind == "aggTrade":
             try:
-                self.trades.add(now, float(data["p"]), float(data["q"]))
+                self.trades.add(now, float(data["p"]), float(data["q"]), int(data.get("T") or 0))
             except (KeyError, TypeError, ValueError):
                 return
             self.counts["trades"] += 1
@@ -133,6 +149,7 @@ class DepthStream:
         with self.lock:
             self.sync.invalidate()
             self.counts["reconnects"] += 1
+        self.trades.lost()
 
     def book(self) -> tuple[float, dict[str, Any], datetime] | None:
         """(monotonic read time, book like the REST answer, wall-clock time) or None when not valid or stale."""
@@ -178,6 +195,56 @@ def tick(stream: DepthStream, cache: Any) -> None:
         cache.stream_view(SYMBOL, share, entry)
 
 
+def live_candles(rows: list[dict[str, Any]], interval_s: int, stream: DepthStream | None = None,
+                 now: datetime | None = None) -> list[dict[str, Any]]:
+    """Spot BTCUSDT klines with the newest candles from the stream's trades (Uzi 10.12.2026 "kurs live"); a new
+    list when the trades were used, else ``rows`` itself.
+
+    The klines are cached up to 10 s (chart_live.KlineCache), so the last candle lagged up to 15 s and a new minute
+    showed late. Candles that opened after ``cover_ms`` (no trade missing) are rebuilt from the trades, new candles
+    up to now are added, and an older open candle only gets its high, low and close moved (its volume stays the
+    exchange's). Without a fresh stream (no trade for ``FRESH_S``) the klines come back unchanged.
+    """
+    stream = stream if stream is not None else STREAM
+    if stream is None or not rows or interval_s <= 0:
+        return rows
+    now = now or datetime.now(timezone.utc)
+    now_ms = int(now.timestamp() * 1000)
+    step = interval_s * 1000
+    last_open = int(datetime.fromisoformat(str(rows[-1]["open_time"])).timestamp() * 1000)
+    cover, last_at, trades = stream.trades.since(last_open - step)
+    if cover is None or last_at is None or stream.clock() - last_at > FRESH_S or not trades:
+        return rows
+    out = [dict(r) for r in rows]
+    by_open = {int(datetime.fromisoformat(str(r["open_time"])).timestamp() * 1000): r for r in out}
+    buckets: dict[int, list[tuple[float, float]]] = {}
+    for t_ms, price, qty in trades:
+        buckets.setdefault(t_ms - t_ms % step, []).append((price, qty))
+    template = out[-1]
+    for opened in sorted(buckets):
+        ticks = buckets[opened]
+        prices = [p for p, _ in ticks]
+        row = by_open.get(opened)
+        if row is None:
+            if opened < last_open:
+                continue  # older than the klines shown: nothing to add
+            row = dict(template, open_time=datetime.fromtimestamp(opened / 1000, timezone.utc).isoformat(),
+                       close_time=datetime.fromtimestamp((opened + step) / 1000, timezone.utc).isoformat(),
+                       open=prices[0], volume=0.0, provenance=LIVE_PROVENANCE)
+            row["high"], row["low"] = prices[0], prices[0]
+            out.append(row)
+            by_open[opened] = row
+        if opened >= cover:  # every trade of this candle is known: the candle from the trades alone
+            row.update(open=prices[0], high=max(prices), low=min(prices), volume=sum(q for _, q in ticks))
+        else:
+            row.update(high=max(row["high"], *prices), low=min(row["low"], *prices))
+        row["close"] = prices[-1]
+        row["closed"] = opened + step <= now_ms
+    out.sort(key=lambda r: str(r["open_time"]))
+    return out
+
+
+LIVE_PROVENANCE = "BINANCE_PUBLIC_AGGTRADE_STREAM"
 STREAM: DepthStream | None = None
 
 
