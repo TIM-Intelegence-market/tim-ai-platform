@@ -33,15 +33,23 @@ DEFAULT_PORT = 8780
 PLAN_PATHS = frozenset({"/chart", "/api/chart/live"})  # open, but TIM's plans on them need the login
 PAGES = ("/chart", "/guide", "/journal", "/journal/trade", "/live", "/reading", "/analyses")
 # Query keys a public page or API may pass on; everything else is dropped before rendering.
-QUERY_KEYS = {"/chart": ("symbol", "tf"), "/guide": ("lang",), "/journal": ("rule",), "/journal/trade": ("rule", "id"), "/live": (), "/reading": ("tf", "lang"), "/analyses": ("tf", "lang"), "/api/chart/live": ("symbol", "tf", "market"), "/api/chart/depth": ("symbol", "market", "tf"), "/api/plan-journal": ("rule",)}
+QUERY_KEYS = {"/chart": ("symbol", "tf"), "/guide": ("lang",), "/journal": ("rule",), "/journal/trade": ("rule", "id"), "/live": (), "/reading": ("tf", "lang"), "/analyses": ("tf", "lang"), "/api/chart/live": ("symbol", "tf", "market"), "/api/chart/depth": ("symbol", "market", "tf"), "/api/chart/tick": ("symbol", "tf", "market"), "/api/plan-journal": ("rule",)}
 PAGE_TTL = 10.0        # seconds a rendered public page is reused
 API_TTL = 5.0          # seconds a data answer is reused
-RATE_PER_MINUTE = 120  # requests per client and minute
+# The live price and the order book are asked every second (Uzi 10.12.2026, "kurs live"): kept one second only.
+FAST_API_TTL = {"/api/chart/tick": 1.0, "/api/chart/depth": 1.0}
+RATE_PER_MINUTE = 600  # requests per client and minute: two charts asking price and book every second
+                       # need ~260 (Uzi 10.12.2026); logins have their own pause (login_gate)
 MAX_BUSY = 8           # renders running at the same time
 MAX_URL = 512
 # Written every few minutes by the local live trader (outside the repo, read-only key, no secrets inside).
 LIVE_STATUS_FILE = Path(os.environ.get("TIM_LIVE_STATUS_FILE", Path.home() / "Library/Application Support/TIM/live_status.json"))
 MAX_LIVE_STATUS_BYTES = 16_384
+
+
+def max_age(raw_path: str) -> str:
+    """Browser keep time: one second for the live price and the order book, else five."""
+    return "public, max-age=1" if urlparse(raw_path).path in FAST_API_TTL else "public, max-age=5"
 
 
 def path_is_private(raw_path: str) -> bool:
@@ -126,7 +134,7 @@ class PublicDashboardServer:
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(payload)))
-                self.send_header("Cache-Control", "no-store" if private or path_is_private(self.path) else "public, max-age=5" if status == 200 else "no-store")
+                self.send_header("Cache-Control", "no-store" if private or path_is_private(self.path) else max_age(self.path) if status == 200 else "no-store")
                 if challenge:
                     self.send_header("WWW-Authenticate", f'Basic realm="{public_auth.REALM}", charset="UTF-8"')
                 self.send_header("Content-Security-Policy", csp or _content_security_policy())
@@ -199,7 +207,7 @@ class PublicDashboardServer:
                         csp = CHART_CSP if path == "/chart" else reading_csp() if path == "/reading" else \
                             archive_csp() if path == "/analyses" else journal_csp()
                         return self.respond(200, page.encode(), "text/html; charset=utf-8", csp=csp, head=head, private=member)
-                    payload = outer.cache.get(key, API_TTL, lambda: outer.render_api(path, query, member))
+                    payload = outer.cache.get(key, FAST_API_TTL.get(path, API_TTL), lambda: outer.render_api(path, query, member))
                     return self.respond(200, payload, "application/json", head=head, private=member)
                 except Exception as exc:  # noqa: BLE001 - a visitor gets a short error, never a trace
                     return self.respond(500, json.dumps({"error": type(exc).__name__}).encode(), "application/json", head=head)
@@ -363,6 +371,10 @@ class PublicDashboardServer:
             from src.dashboard.depth_profile import CACHE as DEPTH_CACHE
 
             return json.dumps(DEPTH_CACHE.get(query.get("symbol"), query.get("market"), query.get("tf")), default=str).encode()
+        if path == "/api/chart/tick":  # newest candle of a Binance chart, every second (chart_live.latest_candle)
+            from src.dashboard.chart_live import latest_candle
+
+            return json.dumps(latest_candle(query.get("symbol"), query.get("tf"), query.get("market")), default=str).encode()
         if path == "/api/chart/live":
             model = self.chart_model(query, member)
             from src.dashboard.pages.chart import APP_VERSION
