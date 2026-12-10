@@ -325,6 +325,39 @@ def fetch_perp_klines(symbol: str, interval: str, limit: int) -> list[dict[str, 
 
 CACHE = KlineCache()
 PERP_CACHE = KlineCache(fetch_perp_klines)
+
+
+# Live price for the newest candle (Uzi 10.12.2026, "kurs live": TIM was up to 15 s behind MMT). The page asks
+# every second for the last two klines only (weight 1-2); the answer is kept one second, so many open pages cost
+# the exchange at most one request a second per symbol, timeframe and market.
+TICK_TTL = 1.0
+
+
+class TickCache(KlineCache):
+    @staticmethod
+    def ttl(interval: str) -> float:
+        return TICK_TTL
+
+
+TICK_CACHE = TickCache()
+TICK_PERP_CACHE = TickCache(fetch_perp_klines)
+
+
+def latest_candle(symbol: str | None, timeframe: str | None, market: str | None) -> dict[str, Any]:
+    """The open (or just closed) candle of one Binance symbol, for the page to move its last candle every second.
+
+    ``market`` is the candle market of the shown chart (``model["candle_market"]``). Index and USDT.D charts have
+    no exchange tick: an empty answer, the page keeps its 5 s refresh."""
+    if symbol not in SYMBOLS or timeframe not in INTERVAL_SECONDS or symbol in INDEX_SYMBOLS or symbol == "USDTD":
+        return {}
+    perp = market == "perp" or symbol in PERP_ONLY
+    rows, error = (TICK_PERP_CACHE if perp else TICK_CACHE).get(symbol, timeframe, 2)
+    if not rows:
+        return {"symbol": symbol, "timeframe": timeframe, "error": error}
+    last = rows[-1]
+    return {"symbol": symbol, "timeframe": timeframe, "market": "perp" if perp else "spot",
+            "time": _epoch(last["open_time"]), "open": last["open"], "high": last["high"],
+            "low": last["low"], "close": last["close"], "volume": last["volume"], "closed": bool(last["closed"])}
 class IndexCache(KlineCache):
     """Own failure pause (an index outage must not pause Binance) and longer keep times: the
     Twelve Data key allows 800 requests a day."""

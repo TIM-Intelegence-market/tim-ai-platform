@@ -2506,13 +2506,45 @@
     legend.textContent = `${head} · O ${fmt(bar.open)} H ${fmt(bar.high)} L ${fmt(bar.low)} C ${fmt(bar.close)} (${change >= 0 ? '+' : ''}${(EN ? change.toFixed(2) : change.toFixed(2).replace('.', ','))} %)`;
   }
 
+  let hovering = false;  // the legend shows the bar under the mouse: the live price must not overwrite it
   chart.subscribeCrosshairMove(param => {
     const bar = param && param.time ? param.seriesData.get(candles) : null;
+    hovering = !!bar;
     setLegend(bar || null);
   });
 
   // Candles every 5 s (Uzi 10.12.2026: "schneller die live data"); the server keeps klines up to 10 s (chart_live.KlineCache).
   const LIVE_EVERY_MS = 5000;
+  // Live price (Uzi 10.12.2026, "kurs live": TIM was up to 15 s behind MMT). The newest candle moves every second
+  // from /api/chart/tick (chart_live.latest_candle: the last two klines, kept one second on the server); the full
+  // model with all layers still comes every LIVE_EVERY_MS. Index and USDT.D answer empty and keep the 5 s refresh.
+  const TICK_EVERY_MS = 1000;
+  let tickTimer = null, tickBusy = false;
+  async function tick() {
+    clearTimeout(tickTimer);
+    if (!running || document.hidden) return;
+    if (model && model.candles && model.candles.length && !tickBusy) {
+      tickBusy = true;
+      const want = { symbol: model.symbol, tf: model.timeframe, market: model.candle_market || 'spot' };
+      try {
+        const response = await fetch(`/api/chart/tick?symbol=${encodeURIComponent(want.symbol)}&tf=${encodeURIComponent(want.tf)}&market=${encodeURIComponent(want.market)}`, { cache: 'no-store' });
+        const t = response.ok ? await response.json() : null;
+        const last = model && model.candles.length ? model.candles[model.candles.length - 1] : null;
+        if (t && t.time && last && model.symbol === want.symbol && model.timeframe === want.tf &&
+            (model.candle_market || 'spot') === want.market && t.time >= last.time) {
+          const bar = { time: t.time, open: t.open, high: t.high, low: t.low, close: t.close, volume: t.volume, closed: !!t.closed };
+          if (t.time === last.time) Object.assign(last, bar); else model.candles.push(bar);
+          candles.update({ time: local(t.time), open: t.open, high: t.high, low: t.low, close: t.close });
+          volume.update({ time: local(t.time), value: t.volume, color: t.close >= t.open ? 'rgba(38,166,154,0.35)' : 'rgba(239,83,80,0.35)' });
+          model.last = t.close;
+          if (!hovering) setLegend(null);
+        }
+      } catch (error) { /* offline or a switch in between: the next second or the full refresh tries again */ }
+      tickBusy = false;
+    }
+    if (running && !document.hidden) tickTimer = setTimeout(tick, TICK_EVERY_MS);
+  }
+
   async function load() {
     clearTimeout(timer);
     if (!running) return;
@@ -2633,12 +2665,15 @@
       layers.querySelectorAll('input').forEach(node => { node.checked = groups.has(node.value); });
       applyVisibility(groups); setActiveLayout('tim:standard'); buildLayouts(); }
   });
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) load(); else clearTimeout(timer); });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) { load(); tick(); } else { clearTimeout(timer); clearTimeout(tickTimer); }
+  });
   load();
+  tick();
   return {
     shown: () => running,
-    pause() { running = false; request += 1; clearTimeout(timer); depth.stop(); },
-    resume() { running = true; load(); },
+    pause() { running = false; request += 1; clearTimeout(timer); clearTimeout(tickTimer); depth.stop(); },
+    resume() { running = true; load(); tick(); },
   };
   }
   start('');
