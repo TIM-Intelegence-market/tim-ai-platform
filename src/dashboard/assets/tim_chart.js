@@ -1124,8 +1124,8 @@
   const DEPTH = { everyMs: 5000, maxShare: 0.22, maxPx: 200, labels: 6, gap: 15,
     symbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XMRUSDT', 'PAXGUSDT'], store: 'tim-chart-depth-filter-v1' };
   const DEPTH_T = EN
-    ? { important: 'Order book: important only', all: 'Order book: all', title: 'Important = several times the orders around it, standing for at least a minute (outlined: younger, may be pulled)', min: 'min', hour: 'h', fresh: 'new', least: '≥', sell: 'Sell', buy: 'Buy', spot: 'Spot book', perp: 'Perp book', moved: 'moved to perp', ends: 'book data ends', ago: 'as of', s: 's' }
-    : { important: 'Orderbuch: nur wichtige', all: 'Orderbuch: alle', title: 'Wichtig = ein Mehrfaches der Aufträge drumherum, steht seit mindestens einer Minute (nur Umriss: jünger, kann wieder verschwinden)', min: 'Min', hour: 'Std', fresh: 'neu', least: '≥', sell: 'Verkauf', buy: 'Kauf', spot: 'Spot-Orderbuch', perp: 'Perp-Orderbuch', moved: 'auf Perp-Kurs verschoben', ends: 'Ende der Buchdaten', ago: 'Stand vor', s: 's' };
+    ? { important: 'Order book: important only', all: 'Order book: all', title: 'Important = several times the orders around it, standing for at least a minute (outlined: younger, may be pulled)', min: 'min', hour: 'h', fresh: 'new', least: '≥', sell: 'Sell', buy: 'Buy', spot: 'Spot book', perp: 'Perp book', moved: 'moved to perp', ends: 'book data ends', ago: 'as of', s: 's', pulled: 'pulled', eaten: 'eaten', vanished: 'gone' }
+    : { important: 'Orderbuch: nur wichtige', all: 'Orderbuch: alle', title: 'Wichtig = ein Mehrfaches der Aufträge drumherum, steht seit mindestens einer Minute (nur Umriss: jünger, kann wieder verschwinden)', min: 'Min', hour: 'Std', fresh: 'neu', least: '≥', sell: 'Verkauf', buy: 'Kauf', spot: 'Spot-Orderbuch', perp: 'Perp-Orderbuch', moved: 'auf Perp-Kurs verschoben', ends: 'Ende der Buchdaten', ago: 'Stand vor', s: 's', pulled: 'weggezogen', eaten: 'gefressen', vanished: 'verschwunden', before: 'vor' };
   const standText = w => {
     const m = Math.floor((w.standing_s || 0) / 60);
     if (!w.confirmed) return DEPTH_T.fresh;
@@ -1272,6 +1272,29 @@
                   ctx.fillText(text, col - 4, at);
                   ctx.strokeStyle = b.ask ? 'rgba(255,138,135,0.55)' : 'rgba(94,224,168,0.55)'; ctx.lineWidth = 1;
                   ctx.beginPath(); ctx.moveTo(col, at); ctx.lineTo(right - b.w - 2, want); ctx.stroke();
+                }
+              }
+              // Vanished walls (Uzi 10.12.2026 "go wand", depth_profile.classify): a dashed outline where a standing wall
+              // was, with what happened to it: pulled (price came near, the wall left: the spoofing case), eaten (price
+              // reached it), gone (price far away). A hint only: the book is read every few seconds.
+              if (important) {
+                ctx.font = '600 9px ui-sans-serif, system-ui, sans-serif'; ctx.textBaseline = 'middle'; ctx.textAlign = 'right';
+                for (const g of book.gone || []) {
+                  const ask = g.side === 'ask';
+                  const ya = y(ask ? g.high : g.high + step), yb = y(ask ? g.low - step : g.low);
+                  if (ya === null || yb === null) continue;
+                  const top = Math.min(ya, yb), h = Math.max(3, Math.abs(yb - ya) - 0.5);
+                  if (top > H || top + h < 0) continue;
+                  const color = g.kind === 'pulled' ? '250,204,21' : g.kind === 'eaten' ? (ask ? '239,83,80' : '38,200,140') : '148,163,184';
+                  const w = 46;
+                  ctx.setLineDash([3, 2]); ctx.strokeStyle = `rgba(${color},0.8)`; ctx.lineWidth = 1;
+                  ctx.strokeRect(right - w + 0.5, top + 0.5, w - 1, Math.max(1, h - 1));
+                  ctx.setLineDash([]);
+                  const m = Math.round((g.ago_s || 0) / 60);
+                  const text = `${DEPTH_T[g.kind] || g.kind} · ${shortQty(g.qty)} ${unit}${EN ? ` · ${m} ${DEPTH_T.min} ago` : ` · ${DEPTH_T.before} ${m} ${DEPTH_T.min}`}`;
+                  const tw = ctx.measureText(text).width + 6;
+                  ctx.fillStyle = 'rgba(11,15,22,0.8)'; ctx.fillRect(right - w - tw - 2, top + h / 2 - 6, tw, 12);
+                  ctx.fillStyle = `rgba(${color},0.95)`; ctx.fillText(text, right - w - 5, top + h / 2);
                 }
               }
               // Where the book read ends: beyond it nothing is known, an empty space there is not an empty book.
