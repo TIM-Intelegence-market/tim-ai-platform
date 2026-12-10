@@ -20,7 +20,7 @@ nachgestellt):
 - Stop hinter dem weitesten Punkt des Besuchs (mit Dochten) plus 0,1 %, mindestens 0,25 % vom Einstieg. Ziel 1 bei 1,5 R
   (halbe Position, Stop auf Einstieg), Ziel 2 bei 3 R, höchstens 24 Stunden, Kosten wie im Zonen-Urteil (gleiche Funktionen).
 - Höchstens ein offener Trade je Richtung. Kein Filter für späten Einstieg oder Volumen; Abstand zur Zone, Zonenstärke
-  und die Orderflow-Zählung des Besuchs werden nur vermerkt.
+  und die Orderflow-Zählung des Besuchs (Spot, dazu Perp als ``perp_btc``) werden nur vermerkt.
 - Urteil über die Regel erst ab 30 geschlossenen Trades. LONG und SHORT werden getrennt ausgewiesen; Gruppen sind Hinweise,
   kein Beleg. Bekannte Grenze: der Trend wird beim Laufzeit-Schritt gemessen, der den Besuch auswertet (holt die Laufzeit
   einen ausgefallenen Schritt nach, ist er etwas später als das Besuchsende).
@@ -73,6 +73,7 @@ def eroeffnen(besuch: Mapping[str, Any], seite: str, kurs: float) -> dict[str, A
                  "staerke": besuch.get("strength"), "gewicht": besuch.get("weight")},
         "abstand_zone_r": round(vor * (kurs - rand) / abstand, 2),
         "grosse_orders_btc": {"kaeufe": flow.get("kaeufe_gross_btc"), "verkaeufe": flow.get("verkaeufe_gross_btc")},
+        **({"perp_btc": zu.perp_vermerk(besuch)} if "orderflow_perp" in besuch else {}),
         "status": "OFFEN", "ziel_1": None, "stop_aktiv": round(stop, 2),
     }
 

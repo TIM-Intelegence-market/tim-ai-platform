@@ -257,8 +257,13 @@ def test_level_watch_13_schreibt_band():
                        "strength": "stark", "pad": 30.0, "entry_price": 48000.0, "from": "unten", "absorption": False,
                        "bias": "", "hoch": 48090.0, "tief": 47990.0}], "visits": []}
     view = {"as_of": T0.isoformat(), "price": 47900.0, "here": None, "pad": 30.0, "bias": ""}
-    out = lo.track(state, view, trades=store)
+    perp = {"bubbles": {"2026-12-07": [[ms(10), 48000.0, 600.0, 1], [ms(10), 47950.0, 40.0, -1]]}, "days": {}}
+    out = lo.track(state, view, trades=store, perp=perp)
     v = out["visits"][0]
+    assert v["orderflow_perp"]["kaeufe_gross_btc"] == 600.0 and v["orderflow_perp_band"]["verkaeufe_gross_btc"] == 40.0
+    t = zu.eroeffnen(zu.mit_band({**v, "exit_price": 47900.0, "outcome": "abgelehnt"}))
+    assert t["perp_btc"]["zone"] == {"kaeufe": 600.0, "verkaeufe": 0.0}
+    assert "orderflow_perp" not in lo.track(state, view, trades=store)["visits"][0]
     assert v["band"] == 120.0
     assert v["orderflow"]["kaeufe_gross_btc"] == 7.0  # schmal wie bisher
     assert v["orderflow_band"]["kaeufe_gross_btc"] == 57.0

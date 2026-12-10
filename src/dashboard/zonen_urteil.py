@@ -39,6 +39,8 @@ Regel ``zonen-urteil/1`` (vorab festgelegt, nicht nachstellen):
   beobachtet, 73 BTC in der Zone, im Band viel mehr) und Linien-Zonen ohne Breite, die fast immer ``ohne_daten`` waren.
   Besuche ohne Band-Zählung (ältere Protokolle) werden wie bisher gewertet. Schwellen (2:1, 300 BTC) unverändert, also
   am Band nicht neu geeicht; die Bilanz weist 1.4 getrennt aus (``je_version``).
+  Dazu nur als Vermerk (Uzi 10.12. "go perp zonen"): große Orders vom Binance-Perp in Zone und Band (``perp_btc``),
+  weil TIMs Footprint vom Spot kommt und am Perp ein Vielfaches lief. Entscheidet nichts.
 - Signal-Akte (``signal_akte.py``): jeder Trade bekommt die gemessene Begründung und einen Verlauf (These wackelt / ungültig,
   Ziel, Ende). Die Akte beschreibt nur, sie ändert keinen Trade.
 """
@@ -174,7 +176,17 @@ def eroeffnen(besuch: Mapping[str, Any]) -> dict[str, Any] | None:
         "grosse_orders_btc": {"kaeufe": flow.get("kaeufe_gross_btc"), "verkaeufe": flow.get("verkaeufe_gross_btc")},
         "status": "OFFEN", "ziel_1": None, "stop_aktiv": round(stop, 2), "geprueft_bis": besuch.get("closed_at"),
         **({"band": besuch.get("band")} if "orderflow_eng" in besuch else {}),
+        **({"perp_btc": perp_vermerk(besuch)} if "orderflow_perp" in besuch else {}),
     }
+
+
+def perp_vermerk(besuch: Mapping[str, Any]) -> dict[str, Any]:
+    """Große Perp-Orders (Käufe/Verkäufe in BTC) schmal und im Band; nur Vermerk."""
+    out = {}
+    for name, key in (("zone", "orderflow_perp"), ("band", "orderflow_perp_band")):
+        flow = besuch.get(key) or {}
+        out[name] = {"kaeufe": flow.get("kaeufe_gross_btc"), "verkaeufe": flow.get("verkaeufe_gross_btc")}
+    return out
 
 
 def _r(trade: Mapping[str, Any], preis: float) -> float:

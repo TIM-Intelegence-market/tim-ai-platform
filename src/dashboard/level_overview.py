@@ -32,6 +32,9 @@ RULESET = "level-uebersicht/1.3"  # 1.2: the watch follows the fresh 1-minute pr
 # 1.3 (Uzi 10.12.2026 "go band"): a closed visit also counts the orderflow in a band of BAND_PCT around the zone
 # (``orderflow_band``). Exactly in the zone missed most orders: line zones (low = high) were almost always empty
 # (31 of 43 visits on 09.12. with 0 BTC, hundreds of BTC within ±0.25 %). ``orderflow`` keeps the narrow count.
+# Also 1.3 (Uzi 10.12. "go perp zonen"): the same two counts from the Binance perp store (``orderflow_perp``,
+# ``orderflow_perp_band``), as a note only. At 51.100 on 09.12. the perp showed ~679 BTC large orders in the zone,
+# the spot store 73. Nothing decides on the perp counts yet.
 ATR_PERIOD = 14
 ZONE_ATR = 0.5  # lines closer than this share of the 1h ATR(14) form one zone ...
 ZONE_PCT = 0.0025  # ... and never closer than 0.25 % of the price (1.0 used 0.25 ATR: 49 lines stayed 30 zones)
@@ -429,7 +432,7 @@ def reaction(trades: Mapping[str, Any] | None, low: float, high: float, start: A
 
 
 def track(state: Mapping[str, Any] | None, view: Mapping[str, Any], previous_price: float | None = None,
-          trades: Mapping[str, Any] | None = None) -> dict[str, Any]:
+          trades: Mapping[str, Any] | None = None, perp: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """One step of the shadow log, pure: close visits the price has left, open one when it stands in a zone.
 
     A visit starts when the price stands in a zone and it is known from which side it came (the price of the step
@@ -464,6 +467,14 @@ def track(state: Mapping[str, Any] | None, view: Mapping[str, Any], previous_pri
             except Exception:  # noqa: BLE001
                 closed.pop("band", None)
                 closed.pop("orderflow_band", None)
+            if perp:
+                try:  # note only: the same counts from the perp store (Uzi 10.12.2026 "go perp zonen")
+                    closed["orderflow_perp"] = reaction(perp, visit["low"], visit["high"], visit["opened_at"], view["as_of"])
+                    closed["orderflow_perp_band"] = reaction(perp, visit["low"] - closed["band"], visit["high"] + closed["band"],
+                                                             visit["opened_at"], view["as_of"])
+                except Exception:  # noqa: BLE001
+                    closed.pop("orderflow_perp", None)
+                    closed.pop("orderflow_perp_band", None)
             if flow:
                 closed["orderflow"] = flow
             # only when the visit clearly outlasted the first minutes (the exit is noticed one runtime step late)
@@ -503,7 +514,8 @@ def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], lage: 
     if not view:
         return None
     before = load(path)
-    state = track(before, view, trades=trades)
+    perp = (kontext or {}).get("perp_flow")
+    state = track(before, view, trades=trades, **({"perp": perp} if perp else {}))
     _save(state, Path(path))
     trend = _trend(series, view)
     try:  # Zonen-Urteil (Uzi 07.12.2026): paper decisions from the visits closed in this step; never stops the log
