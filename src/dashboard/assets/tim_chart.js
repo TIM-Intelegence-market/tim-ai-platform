@@ -1121,7 +1121,8 @@
   // them, touching rows merged) with their standing time, measured on the server across all visitors; a wall younger
   // than a minute may still be pulled (spoofing) and is only outlined. "all" shows every row. The choice stays here.
   // A spot book on perp candles is moved by the perp-spot difference (book.shift), so a wall sits where the perp is.
-  const DEPTH = { everyMs: 5000, maxShare: 0.22, maxPx: 200, labels: 6, gap: 15,
+  // Polled every second (Uzi 10.12.2026): BTC spot comes from the live stream; other books from the server cache (TTL).
+  const DEPTH = { everyMs: 1000, maxShare: 0.22, maxPx: 200, labels: 6, gap: 15,
     symbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XMRUSDT', 'PAXGUSDT'], store: 'tim-chart-depth-filter-v1' };
   const DEPTH_T = EN
     ? { important: 'Order book: important only', all: 'Order book: all', title: 'Important = several times the orders around it, standing for at least a minute (outlined: younger, may be pulled)', min: 'min', hour: 'h', fresh: 'new', least: '≥', sell: 'Sell', buy: 'Buy', spot: 'Spot book', perp: 'Perp book', moved: 'moved to perp', ends: 'book data ends', ago: 'as of', s: 's', pulled: 'pulled', eaten: 'eaten', vanished: 'gone', live: 'live stream' }
@@ -2510,10 +2511,13 @@
     setLegend(bar || null);
   });
 
+  // Candles every 5 s (Uzi 10.12.2026: "schneller die live data"); the server keeps klines up to 10 s (chart_live.KlineCache).
+  const LIVE_EVERY_MS = 5000;
   async function load() {
     clearTimeout(timer);
     if (!running) return;
-    status.textContent = T.loading;
+    // Only on the first load or a switch of coin/timeframe: the 5 s refresh must not flicker the status line.
+    if (first || !model || model.symbol !== symbol || model.timeframe !== timeframe) status.textContent = T.loading;
     try {
       const ticket = ++request;  // only the newest request may draw (a slow 1h answer must not overwrite 4h)
       const response = await fetch(`/api/chart/live?symbol=${encodeURIComponent(symbol)}&tf=${encodeURIComponent(timeframe)}&market=${encodeURIComponent(market)}`, { cache: 'no-store' });
@@ -2560,7 +2564,7 @@
     } catch (error) {
       status.textContent = T.failed(error.message);
     } finally {
-      if (running) timer = setTimeout(load, 30000);
+      if (running) timer = setTimeout(load, LIVE_EVERY_MS);
     }
   }
 
