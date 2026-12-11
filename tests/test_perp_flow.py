@@ -460,3 +460,29 @@ def test_unknown_side_count_survives_a_restart(tmp_path) -> None:
     collect(again)
     assert again.unknown_side == 1 and again.health()["unknown_side"] == 1
     assert {k: [list(r) for r in v] for k, v in again.store()["days"].items()} == rows_before
+
+
+def test_perp_keeps_one_minute_rows_of_the_last_day_across_a_restart(tmp_path) -> None:
+    """Uzi 11.12.2026 "go 1m": perp footprint on 1m from 1-minute rows, saved and resumed without double count."""
+    trades = make_trades()
+    early = NOW - timedelta(hours=3)
+    fake = FakeBinance([t for t in trades if t["T"] < early.timestamp() * 1000])
+    flow = PerpFlow(tmp_path, fetch=fake, clock=lambda: early.timestamp())
+    collect(flow)
+    flow.save()
+    assert (tmp_path / perp_flow.FINE_NAME).exists()
+
+    again = PerpFlow(tmp_path, fetch=FakeBinance(trades), clock=lambda: NOW.timestamp())
+    again.load()
+    again.next_id = trades[0]["a"]  # read everything again: trades already in the saved files must not count twice
+    collect(again)
+    store = again.store()
+    day_ago = NOW.timestamp() - 24 * 3600
+    recent = [t for t in trades if t["T"] >= YESTERDAY_MS and t["T"] // 1000 // 60 * 60 >= day_ago]
+    assert store["fine_seconds"] == 60 and min(r[0] for r in store["fine"]) >= day_ago
+    assert sum(r[2] + r[3] for r in store["fine"]) == pytest.approx(sum(float(t["q"]) for t in recent))
+    times = list(range(int(NOW.timestamp()) - 120 * 60, int(NOW.timestamp()), 60))
+    bars = footprint_bars(store, times, 60)["bars"]
+    assert len(bars) == 120 and all(b["total"] > 0 for b in bars)
+    assert sum(bar_deltas(store, times, 60).values()) == pytest.approx(
+        sum(float(t["q"]) * (-1 if t["m"] else 1) for t in trades if times[0] <= t["T"] / 1000 < times[-1] + 60))

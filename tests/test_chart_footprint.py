@@ -21,10 +21,11 @@ class FakeRepository:
 
     def __init__(self, levels=(100.0, 105.0, 110.0)):
         self.calls = []
+        self.fine_calls = []  # 1-minute reads for 1m/3m views, apart so the day-read tests stay as they were
         self.levels = levels
 
     async def agg_trade_levels(self, symbol, start, end, tick, bucket_seconds):
-        self.calls.append((symbol, start, end, tick, bucket_seconds))
+        (self.fine_calls if bucket_seconds == footprint_data.FINE_SECONDS else self.calls).append((symbol, start, end, tick, bucket_seconds))
         rows = []
         moment = start
         while moment < end:
@@ -168,9 +169,42 @@ def test_footprint_bars_sum_buckets_and_mark_imbalances() -> None:
     assert first["delta"] == pytest.approx(sum(l[2] - l[1] for l in first["levels"]))
     assert first["poc"] == 105.0
     assert [105.0, "ask"] in first["imbalances"]  # ask 54 against bid 6 one level below
-    # Views finer than the stored bucket get no footprint, only a note.
-    assert footprint_bars(state.footprint, times, 60)["note"].startswith("Footprint ab 5m")
+    # Views finer than the 1-minute rows get no footprint, only a note.
+    assert footprint_bars(state.footprint, times, 30)["note"].startswith("Footprint ab 5m")
     assert footprint_bars({}, times, 1800)["note"]
+
+
+def test_one_minute_views_use_the_fine_rows_of_the_last_day() -> None:
+    """Uzi 11.12.2026 "go 1m": footprint, delta and CVD on 1m from 1-minute rows of the last 24 hours."""
+    state, repo = DashboardState(), FakeRepository()
+    asyncio.run(refresh(repo, state, "BTCUSDT", NOW, days=1))
+    store = state.footprint
+    assert store["fine_seconds"] == 60 and len(repo.fine_calls) == 1
+    first_read = repo.fine_calls[0]
+    assert first_read[4] == 60 and first_read[2] == NOW and first_read[1] == NOW - timedelta(hours=24)
+    times = [int((NOW - timedelta(minutes=60 - i)).timestamp()) for i in range(60)]
+    result = footprint_bars(store, times, 60)
+    assert result["note"] is None and len(result["bars"]) == 60
+    by_price = {level[0]: level for level in result["bars"][0]["levels"]}
+    assert by_price[105.0][1] == pytest.approx(2.0) and by_price[105.0][2] == pytest.approx(9.0)  # one 1-minute bucket
+    assert footprint_data.bar_deltas(store, times, 60)[times[0]] == pytest.approx(2.0 + 9.0 + 2.0 - 1.0 - 2.0 - 3.0)
+    assert len(footprint_bars(store, times[::3], 180)["bars"]) == 20  # 3m sums three minutes
+    assert footprint_data.cvd_lines(store, None, times, 60)["spot"]
+    # 5m and up still sum the 5-minute day rows.
+    five = [int((DAY + timedelta(minutes=5 * i)).timestamp()) for i in range(12)]
+    assert footprint_bars(store, five, 300)["bars"][0]["levels"][1][2] == pytest.approx(9.0)
+
+    # Next pass: only the tail since the last read; three hours later all 24 hours again.
+    repo.fine_calls.clear()
+    later = NOW + timedelta(minutes=2)
+    asyncio.run(refresh(repo, state, "BTCUSDT", later, days=1))
+    assert [(c[1], c[2]) for c in repo.fine_calls] == [(NOW - timedelta(minutes=10), later)]
+    rows = state.footprint["fine"]
+    assert len(rows) == len({(r[0], r[1]) for r in rows})  # no minute twice
+    assert rows[0][0] >= int((later - timedelta(hours=24)).timestamp()) - 60  # older than a day drops out
+    repo.fine_calls.clear()
+    asyncio.run(refresh(repo, state, "BTCUSDT", NOW + timedelta(hours=3), days=1))
+    assert repo.fine_calls[0][1] == NOW + timedelta(hours=3) - timedelta(hours=24)
 
 
 def test_live_chart_carries_trades_only_for_the_collected_symbol() -> None:
@@ -187,6 +221,8 @@ def test_live_chart_carries_trades_only_for_the_collected_symbol() -> None:
     assert "Noch keine Trades" in none["footprint"]["note"]
     daily = build_live_chart("BTCUSDT", "1d", cache=KlineCache(fake_fetch()), now=NOW, footprint=state.footprint)
     assert daily["volume_profile"] == [] and daily["footprint"]["bars"] == []
+    minute = build_live_chart("BTCUSDT", "1m", cache=KlineCache(fake_fetch()), now=NOW, footprint=state.footprint)
+    assert minute["footprint"]["bars"] and minute["footprint"]["bar_seconds"] == 60 and minute["cvd"]["spot"]
 
 
 def test_repository_query_aggregates_per_bucket_level_and_side() -> None:

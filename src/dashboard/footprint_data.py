@@ -4,6 +4,7 @@ The runtime (main.py) refreshes ``DashboardState.footprint`` every couple of min
 through ``refresh``: PostgreSQL aggregates the trades per 5-minute bucket, price tick
 and aggressor side (``MarketRepository.agg_trade_levels``), so no raw trade reaches
 the dashboard. Finished days are kept as they are; only the running day is read again.
+The last ``FINE_HOURS`` are also kept per 1-minute bucket, for footprint, delta and CVD on 1m/3m.
 
 From that store the chart builds, per view:
 
@@ -19,13 +20,17 @@ collects (BTCUSDT) has data; other coins show nothing.
 from __future__ import annotations
 
 import math
+from itertools import chain
 from bisect import bisect_right
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from src.dashboard.chart_model import _nice_step
 
-BUCKET_SECONDS = 300  # finest time bucket kept; footprint bars from 5m upwards
+BUCKET_SECONDS = 300  # time bucket of the day rows (14 days); footprint bars from 5m upwards
+FINE_SECONDS = 60  # extra 1-minute rows for the last FINE_HOURS: footprint, delta and CVD on 1m/3m (Uzi "go 1m", 11.12.2026)
+FINE_HOURS = 24  # covers the ~1000 candles of a 1m view
+FINE_FULL_SECONDS = 3 * 3600  # the 1-minute rows are read in full this often (late trades from the gap filler)
 TICK_BY_SYMBOL = {"BTCUSDT": 5.0, "ETHUSDT": 0.5, "SOLUSDT": 0.05}  # finest price level kept
 DAYS_KEPT = 14  # finished days plus the running day: always covers the previous full week (Mon-Sun)
 RECHECK_SECONDS = 3600  # a finished day is aggregated again after this long (late inserts from catch-up or backfill)
@@ -101,6 +106,8 @@ async def refresh(repository: Any, state: Any, symbol: str, now: datetime | None
         # last TAIL_SECONDS before that point and what came after are read again.
         read_to = dict(current.get("read_to") or {})
         full_at = dict(current.get("full_at") or {})  # running day -> epoch of its last full read
+        fine = list(current.get("fine") or [])
+        fine_read_to, fine_full_at = current.get("fine_read_to"), current.get("fine_full_at")
     fetched: dict[str, int] = {}
     wanted = [today - timedelta(days=offset) for offset in range(days, -1, -1)]
 
@@ -152,8 +159,14 @@ async def refresh(repository: Any, state: Any, symbol: str, now: datetime | None
             read_to.pop(key, None)
             full_at.pop(key, None)
             complete[key] = int(now.timestamp())
+    if error is None:
+        try:
+            fine, fine_read_to, fine_full_at = await _refresh_fine(repository, symbol, tick, now, fine, fine_read_to, fine_full_at)
+        except Exception as exc:  # noqa: BLE001 - keep the 1-minute rows read so far
+            error = exc
     keys = sorted(kept)[-(days + 1):]
     store = {"symbol": symbol, "tick": tick, "bucket_seconds": BUCKET_SECONDS, "source": SOURCE,
+             "fine_seconds": FINE_SECONDS, "fine": fine, "fine_read_to": fine_read_to, "fine_full_at": fine_full_at,
              "updated_at": (current.get("updated_at") if error else None) or now.isoformat(),
              "days": {k: kept[k] for k in keys}, "bubbles": {k: bubbles[k] for k in keys if k in bubbles},
              "bubble_min_usd": BUBBLE_MIN_USD, "complete": {k: v for k, v in complete.items() if k in keys},
@@ -164,6 +177,35 @@ async def refresh(repository: Any, state: Any, symbol: str, now: datetime | None
     if error is not None:
         raise error
     return fetched
+
+
+async def _refresh_fine(repository: Any, symbol: str, tick: float, now: datetime, fine: list[list[float]],
+                        read_to: Any, full_at: Any) -> tuple[list[list[float]], int, int]:
+    """1-minute rows of the last ``FINE_HOURS``: the tail since the last read, in full every ``FINE_FULL_SECONDS``."""
+    end = int(now.timestamp())
+    oldest = end - FINE_HOURS * 3600
+    oldest -= oldest % FINE_SECONDS
+    full = not fine or not isinstance(read_to, (int, float)) or not isinstance(full_at, (int, float)) or end - full_at >= FINE_FULL_SECONDS
+    since = oldest
+    if not full:
+        since = max(oldest, int(read_to) - TAIL_SECONDS)
+        since -= since % FINE_SECONDS  # whole buckets only, as for the day rows
+    if since >= end:
+        return fine, end, int(full_at if not full else end)
+    records = await repository.agg_trade_levels(symbol, datetime.fromtimestamp(since, timezone.utc), now, tick, FINE_SECONDS)
+    kept = [] if full else [row for row in fine if oldest <= row[0] < since]
+    return kept + _rows(records), end, end if full else int(full_at)
+
+
+def _rows_for(store: Mapping[str, Any], timeframe_seconds: int) -> tuple[int, Iterable[Sequence[float]]] | None:
+    """Rows that sum up to whole candles of ``timeframe_seconds``: the day rows, else the 1-minute rows, else none."""
+    bucket = int(store.get("bucket_seconds") or BUCKET_SECONDS)
+    if store.get("days") and timeframe_seconds >= bucket and not timeframe_seconds % bucket:
+        return bucket, chain.from_iterable(store["days"][key] for key in sorted(store["days"]))
+    fine = int(store.get("fine_seconds") or 0)
+    if fine and store.get("fine") and timeframe_seconds >= fine and not timeframe_seconds % fine:
+        return fine, store["fine"]
+    return None
 
 
 def _value_area(volumes: Mapping[int, float], poc: int) -> tuple[int, int]:
@@ -285,15 +327,17 @@ def footprint_bars(store: Mapping[str, Any] | None, times: Sequence[int], timefr
     stacked imbalances and unfinished auctions at the candle's high and low.
 
     ``times`` are the candle open times (UTC epoch seconds) of the view. Bars coarser
-    than the stored bucket are sums of buckets; finer views get no footprint. The
+    than the stored bucket are sums of buckets; 1m/3m views use the 1-minute rows of the last
+    ``FINE_HOURS`` (older candles stay empty), other finer views get no footprint. The
     price step per view keeps about ``FOOTPRINT_ROWS`` rows per bar.
     """
     empty = {"step": None, "bars": [], "note": None}
     if not store or not store.get("days"):
         return {**empty, "note": "Keine Trades gespeichert."}
-    bucket = int(store["bucket_seconds"])
-    if timeframe_seconds < bucket or timeframe_seconds % bucket:
-        return {**empty, "note": f"Footprint ab {bucket // 60}m."}
+    found = _rows_for(store, timeframe_seconds)
+    if found is None:
+        return {**empty, "note": f"Footprint ab {int(store['bucket_seconds']) // 60}m."}
+    _, rows = found
     if len(times) < 2:
         return empty
     tick = float(store["tick"])
@@ -301,14 +345,13 @@ def footprint_bars(store: Mapping[str, Any] | None, times: Sequence[int], timefr
     shown = times[-MAX_FOOTPRINT_BARS:]
     first_time, last_time = shown[0], shown[-1] + timeframe_seconds
     by_bar: dict[int, dict[float, list[float]]] = {}
-    for key in sorted(store["days"]):
-        for bucket_time, level, bid, ask in store["days"][key]:
-            if bucket_time < first_time or bucket_time >= last_time:
-                continue
-            bar_time = first_time + (bucket_time - first_time) // timeframe_seconds * timeframe_seconds
-            entry = by_bar.setdefault(bar_time, {}).setdefault(level, [0.0, 0.0])
-            entry[0] += bid
-            entry[1] += ask
+    for bucket_time, level, bid, ask in rows:
+        if bucket_time < first_time or bucket_time >= last_time:
+            continue
+        bar_time = first_time + (bucket_time - first_time) // timeframe_seconds * timeframe_seconds
+        entry = by_bar.setdefault(bar_time, {}).setdefault(level, [0.0, 0.0])
+        entry[0] += bid
+        entry[1] += ask
     if not by_bar:
         return {**empty, "note": "Keine Trades im gezeigten Fenster."}
     ranges = sorted(max(levels) - min(levels) + tick for levels in by_bar.values())
@@ -370,16 +413,15 @@ def bar_deltas(store: Mapping[str, Any] | None, times: Sequence[int], timeframe_
     """Taker delta (ask - bid) per shown candle from the stored buckets; candles without trades are left out."""
     if not store or not store.get("days") or len(times) < 2:
         return {}
-    bucket = int(store["bucket_seconds"])
-    if timeframe_seconds < bucket or timeframe_seconds % bucket:
+    found = _rows_for(store, timeframe_seconds)
+    if found is None:
         return {}
     first_time, last_time = times[0], times[-1] + timeframe_seconds
     result: dict[int, float] = {}
-    for key in sorted(store["days"]):
-        for bucket_time, _, bid, ask in store["days"][key]:
-            if first_time <= bucket_time < last_time:
-                bar = times[max(0, bisect_right(times, bucket_time) - 1)]
-                result[bar] = result.get(bar, 0.0) + ask - bid
+    for bucket_time, _, bid, ask in found[1]:
+        if first_time <= bucket_time < last_time:
+            bar = times[max(0, bisect_right(times, bucket_time) - 1)]
+            result[bar] = result.get(bar, 0.0) + ask - bid
     return result
 
 
@@ -392,7 +434,9 @@ def cvd_lines(spot: Mapping[str, Any] | None, perp: Mapping[str, Any] | None, ti
     empty = {"spot": [], "perp": [], "start": None, "note": None}
     spot_bars, perp_bars = bar_deltas(spot, times, timeframe_seconds), bar_deltas(perp, times, timeframe_seconds)
     if not spot_bars and not perp_bars:
-        bucket = int((spot or perp or {}).get("bucket_seconds") or BUCKET_SECONDS)
+        source = spot or perp or {}
+        bucket = int(source.get("fine_seconds") or 0) if source.get("fine") else 0
+        bucket = bucket or int(source.get("bucket_seconds") or BUCKET_SECONDS)
         return {**empty, "note": f"CVD ab {bucket // 60}m." if timeframe_seconds < bucket else None}
     both = set(spot_bars) & set(perp_bars)
     start = min(both) if both else min(set(spot_bars) | set(perp_bars))

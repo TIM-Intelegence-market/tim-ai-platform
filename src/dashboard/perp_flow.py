@@ -52,6 +52,9 @@ FAPI = "https://fapi.binance.com"
 SYMBOL = "BTCUSDT"
 TICK = 5.0  # same price level as the spot store (footprint_data.TICK_BY_SYMBOL)
 BUCKET_SECONDS = 300
+FINE_SECONDS = 60  # extra 1-minute rows for the last FINE_HOURS: footprint, delta and CVD on 1m/3m (Uzi "go 1m", 11.12.2026)
+FINE_HOURS = 24
+FINE_NAME = "fine.json.gz"  # 1-minute rows of the last FINE_HOURS, saved with the day files
 DAYS_KEPT = 14
 BATCH = 1000  # aggTrades per call (Binance maximum), request weight 20
 BACKFILL_DAYS = 1  # a fresh start reads from 00:00 UTC of the previous day, so yesterday's profile is complete
@@ -194,6 +197,9 @@ class PerpFlow:
         self._order: list[float] | None = None  # running taker order [ms, side, quantity, notional]
         # Hour boundary (epoch seconds) -> [buy, sell] quantity of multi-fill aggTrades in the last EDGE_MS before it.
         self.edges: dict[int, list[float]] = {}
+        self.fine: dict[tuple[int, float], list[float]] = {}  # (1-minute bucket, level) -> [bid, ask], last FINE_HOURS
+        self.fine_upto = 0  # next id at the last save of the 1-minute rows: trades below it are in that file
+        self._fine_dirty = False
 
     # --- persistence -------------------------------------------------------------------------
 
@@ -220,6 +226,14 @@ class PerpFlow:
             self.days[key] = {(int(b), float(lv)): [float(bid), float(ask)] for b, lv, bid, ask in payload["rows"]}
             self.bubbles[key] = [list(map(float, row)) for row in payload.get("bubbles") or []]
             self.upto[key] = int(payload.get("upto") or 0)
+        fine_file = self.directory / FINE_NAME
+        if fine_file.exists():
+            try:
+                payload = json.loads(gzip.decompress(fine_file.read_bytes()))
+                self.fine = {(int(b), float(lv)): [float(bid), float(ask)] for b, lv, bid, ask in payload["rows"]}
+                self.fine_upto = int(payload.get("upto") or 0)
+            except (OSError, ValueError, KeyError, TypeError):
+                self.fine, self.fine_upto = {}, 0
 
     def save(self) -> None:
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -230,6 +244,12 @@ class PerpFlow:
                        "rows": self.rows(key), "bubbles": self.bubbles.get(key, []), "upto": self.next_id}
             self._write(self.directory / f"perp-{key}.json.gz", gzip.compress(json.dumps(payload).encode()))
         self._dirty.clear()
+        if self._fine_dirty:
+            self.prune_fine()
+            payload = {"symbol": self.symbol, "tick": self.spec.tick, "bucket_seconds": FINE_SECONDS,
+                       "rows": self.fine_rows(), "upto": self.next_id}
+            self._write(self.directory / FINE_NAME, gzip.compress(json.dumps(payload).encode()))
+            self._fine_dirty = False
         kept = set(self.days)
         archive = self.directory / ARCHIVE_NAME
         for path in self.directory.glob("perp-*.json.gz"):
@@ -322,6 +342,10 @@ class PerpFlow:
         cell = self.days.setdefault(key, {}).setdefault((bucket, level), [0.0, 0.0])
         cell[0 if seller_aggressive else 1] += quantity
         self._dirty.add(key)
+        if agg_id >= self.fine_upto:
+            fine = self.fine.setdefault((ms // 1000 // FINE_SECONDS * FINE_SECONDS, level), [0.0, 0.0])
+            fine[0 if seller_aggressive else 1] += quantity
+            self._fine_dirty = True
         boundary = (ms // 3_600_000 + 1) * 3600
         if boundary * 1000 - ms <= EDGE_MS and row.get("f") != row.get("l"):
             edge = self.edges.setdefault(boundary, [0.0, 0.0])
@@ -364,6 +388,14 @@ class PerpFlow:
 
     # --- reading -----------------------------------------------------------------------------
 
+    def prune_fine(self) -> None:
+        oldest = int(self.clock()) - FINE_HOURS * 3600
+        for cell in [c for c in self.fine if c[0] < oldest]:
+            del self.fine[cell]
+
+    def fine_rows(self) -> list[list[float]]:
+        return [[b, lv, round(v[0], 6), round(v[1], 6)] for (b, lv), v in sorted(self.fine.items())]
+
     def rows(self, key: str) -> list[list[float]]:
         return [[b, lv, round(v[0], 6), round(v[1], 6)] for (b, lv), v in sorted(self.days.get(key, {}).items())]
 
@@ -382,7 +414,9 @@ class PerpFlow:
         """Same shape as ``DashboardState.footprint`` (footprint_data.refresh), plus the record's health."""
         keys = sorted(self.days)
         bubbles = {k: sorted(sorted(self.bubbles.get(k, []), key=lambda b: b[1] * b[2], reverse=True)[:BUBBLES_PER_DAY]) for k in keys}
+        self.prune_fine()
         return {"symbol": self.symbol, "market": "perp", "tick": self.spec.tick, "bucket_seconds": BUCKET_SECONDS,
+                "fine_seconds": FINE_SECONDS, "fine": self.fine_rows(),
                 "source": SOURCE_TEMPLATE.format(symbol=self.symbol),
                 "updated_at": self.updated_at, "days": {k: self.rows(k) for k in keys}, "bubbles": bubbles,
                 "bubble_min_usd": self.spec.bubble_min_usd, "complete": self.complete_days(), "health": self.health()}
