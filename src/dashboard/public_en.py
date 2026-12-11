@@ -118,6 +118,9 @@ TEXT_EN: tuple[tuple[str, str], ...] = (
     (r"^größter offener (Call|Put)-Bestand unter dem Preis \((\d+) (\w+)\)$", r"largest \1 open interest below the price (\2 \3)"),
     (r"^Hauptverfall (\S+) \((\d+) % des OI\)$", r"main expiry \1 (\2 % of open interest)"),
     (r"^erwartete Bewegung bis Verfall, ATM-IV ([\d.]+) %$", r"expected move until expiry, ATM IV \1 %"),
+    (r"^Früherer Stand bis (\S+) (\S+) Uhr \(TIMs Deribit-Aufzeichnung\)$", r"Earlier position, stood here until \1 \2 (TIM's Deribit recording)"),
+    (r"^Früherer Stand bis (\S+) (\S+) Uhr \(Kaufmauer im Orderbuch, TIMs Aufzeichnung\)$", r"Earlier zone, stood here until \1 \2 (buy wall in the order book, TIM's recording)"),
+    (r"^Früherer Stand bis (\S+) (\S+) Uhr \(Verkaufsmauer im Orderbuch, TIMs Aufzeichnung\)$", r"Earlier zone, stood here until \1 \2 (sell wall in the order book, TIM's recording)"),
     # Gamma zones with an order book wall (gamma_zones.py).
     (r"^Gamma-Zone ", "Gamma zone "),
     (r"^Gamma-Level (.+?) bei ([\d.,]+) mit Kaufmauer im Orderbuch: ([\d.,]+) BTC \(([\d,]+) Mio \$\), ([\d,]+)-fach über üblich, steht seit (\S+) (\S+) Uhr\. Aufträge können jederzeit zurückgezogen werden\.$",

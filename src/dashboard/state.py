@@ -31,6 +31,8 @@ class DashboardState:
     # Gamma levels with a standing order book wall per symbol (src/dashboard/gamma_zones.py); display and shadow log.
     gamma_zones: dict[str, Any] = field(default_factory=dict)
     gamma_zone_watch_path: Path = field(default_factory=lambda: Path("data/journal/tim_gamma_zone_watch.json"))
+    # Every shown gamma zone, one line per change (gamma_zones.record_history), so the chart can draw earlier zones.
+    gamma_zone_history_path: Path | None = field(default_factory=lambda: Path("data/journal/tim_gamma_zone_history.jsonl"))
     # Estimated liquidation heatmap per symbol from Binance's public futures data (src/dashboard/liquidation_data.py).
     liquidation: dict[str, Any] = field(default_factory=dict)
     # Live-Orderflow-Lage: wave, levels, perp delta from the newest spot trades (src/orderflow/live_state.py).

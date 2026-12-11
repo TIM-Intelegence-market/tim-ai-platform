@@ -185,6 +185,8 @@ class DashboardServer:
                             return build_live_chart(query.get("symbol", [None])[0], tf, outer.state.chart_series(), footprint=footprint,
                                                     plan_journals=load_plan_journals(plan_journal_paths(outer.state)), gamma=gamma,
                                                     gamma_zones=gamma_zones, gamma_zone_watch=load_zone_watch(outer.state.gamma_zone_watch_path),
+                                                    gamma_log=getattr(outer.state, "gamma_log_path", None),
+                                                    gamma_zone_history=getattr(outer.state, "gamma_zone_history_path", None),
                                                     liquidation=liquidation, perp=perp, open_interest=open_interest, bybit=bybit,
                                                     market=query.get("market", [None])[0],
                                                     context=chart_context(query.get("symbol", [None])[0]))

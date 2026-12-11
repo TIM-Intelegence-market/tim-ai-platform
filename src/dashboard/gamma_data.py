@@ -12,6 +12,9 @@ in ``DashboardState.gamma``. Consumers:
 - a level log (``append_level_log``, one JSON line per snapshot) so a later study can
   ask how price reacted at the walls (reel DfTgoOTx6Qs, Uzi 04.11.2026). Deribit keeps
   no history of these levels, so the log only grows from the day it was switched on.
+- the chart's past levels (``history_drawings``, Uzi 11.12.2026 "abgelaufene Indikatoren wie Gamma-Zonen werden
+  nicht nachträglich gezeigt"): every earlier position of a level, read back from that log, as a finished segment
+  at the price where it stood, from when to when it stood there.
 
 Display and analysis context only: nothing here trades, writes a plan or
 changes a score. A failed read keeps the last snapshot, which then turns stale.
@@ -182,6 +185,141 @@ def since_from_log(snapshot: Mapping[str, Any], symbol: str, path: Path) -> dict
     return out
 
 
+# --- past levels for the chart (history_drawings) ------------------------------------------------------------------
+
+HISTORY_NAMES = {"flip": "Gamma Flip", "call_wall": "Call Wall", "put_wall": "Put Wall",
+                 "oi_call": "Call-OI-Wand", "oi_put": "Put-OI-Wand"}   # max pain carries its expiry: "Max Pain dd.mm."
+MIN_HOLD = timedelta(minutes=15)  # a level must stand this long at a new price before the old segment ends
+MAX_HISTORY = 120  # newest finished segments per chart; older ones lie far left of any shown window anyway
+_LOG_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _read_log(path: Path) -> dict[str, list[tuple[float, dict[str, Any], str | None]]]:
+    """The whole level log as ``{symbol: [(epoch, levels, main_expiry), ...]}`` in file order.
+
+    The chart asks every few seconds; the log grows by one line per symbol every five minutes. So the parse is
+    cached and only the bytes appended since the last read are parsed (a shorter file = rotated: read anew)."""
+    key = str(path)
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return {}
+    cache = _LOG_CACHE.get(key)
+    if cache is None or size < cache["offset"]:
+        cache = _LOG_CACHE[key] = {"offset": 0, "records": {}}
+    if size > cache["offset"]:
+        try:
+            with path.open("rb") as handle:
+                handle.seek(cache["offset"])
+                data = handle.read(size - cache["offset"])
+        except OSError:
+            return cache["records"]
+        end = data.rfind(b"\n") + 1   # a line still being written waits for the next read
+        for raw in data[:end].splitlines():
+            try:
+                record = json.loads(raw.decode("utf-8"))
+                if not isinstance(record, dict):
+                    continue
+                moment = datetime.fromisoformat(str(record["as_of"])).timestamp()
+                cache["records"].setdefault(str(record.get("symbol")), []).append(
+                    (moment, _logged_levels(record), record.get("main_expiry")))
+            except (ValueError, KeyError, TypeError, IndexError):
+                continue
+        cache["offset"] += end
+    return cache["records"]
+
+
+def _level_runs(records: Sequence[tuple[float, Mapping[str, Any], str | None]], key: str) -> list[dict[str, Any]]:
+    """Stretches where the level stood at the same price (``SAME_LEVEL`` of the stretch's first price).
+
+    A new price (or the level vanishing) only counts once it held for ``MIN_HOLD`` (max pain and the walls flip
+    back and forth between two strikes for minutes; without this the chart showed dozens of five-minute pieces).
+    The stretch then ends where the new price began. After a gap longer than ``STALE_AFTER`` (runtime off) it ends
+    one refresh after its last snapshot, so a line never bridges a time nobody looked."""
+    gap = STALE_AFTER.total_seconds()
+    hold = MIN_HOLD.total_seconds()
+    runs: list[dict[str, Any]] = []
+    run: dict[str, Any] | None = None
+    candidate: dict[str, Any] | None = None   # a different price (None = level gone) not yet held long enough
+    previous = None
+    for moment, levels, expiry in sorted(records, key=lambda item: item[0]):
+        price = levels.get(key)
+        price = float(price) if isinstance(price, (int, float)) and not isinstance(price, bool) and price > 0 else None
+        if previous is not None and moment - previous > gap:
+            if run is not None:
+                runs.append({**run, "end": run["last"] + REFRESH_SECONDS, "open": False})
+            run = candidate = None
+        previous = moment
+        if run is None:
+            if price is not None:
+                run = {"start": moment, "last": moment, "price": price, "expiry": expiry}
+            continue
+        if price is not None and _same_level(price, run["price"]):
+            run["last"], candidate = moment, None
+            continue
+        same = candidate is not None and ((price is None and candidate["price"] is None) or
+                                         (price is not None and candidate["price"] is not None and _same_level(price, candidate["price"])))
+        if not same:
+            candidate = {"start": moment, "last": moment, "price": price, "expiry": expiry}
+        else:
+            candidate["last"] = moment
+        if candidate["last"] - candidate["start"] >= hold:
+            runs.append({**run, "end": candidate["start"], "open": False})
+            run = dict(candidate) if candidate["price"] is not None else None
+            candidate = None
+    if run is not None:
+        runs.append({**run, "end": run["last"] + REFRESH_SECONDS, "open": True})
+    return runs
+
+
+def _local(moment: float) -> str:
+    from zoneinfo import ZoneInfo
+
+    return datetime.fromtimestamp(moment, ZoneInfo("Europe/Berlin")).strftime("%d.%m. %H:%M")
+
+
+def history_drawings(path: Path | None, symbol: str, window_start: float, now: datetime | None = None
+                     ) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Earlier positions of the gamma levels from the level log: finished segments (group "gamma") and the
+    start of each level's current run.
+
+    A segment stands at the price where the level stood, from the first to the last snapshot that saw it there,
+    and carries its own ``end``; segments that ended before ``window_start`` (epoch) are left out. The run still
+    going at the newest snapshot is the line ``chart_drawings`` draws; for it only the start is returned
+    (``{key: iso}``), because after a restart ``since_from_log`` reads back about a day only. Display only."""
+    if path is None:
+        return [], {}
+    records = _read_log(Path(path)).get(symbol) or []
+    if not records:
+        return [], {}
+    now = now or datetime.now(timezone.utc)
+    fresh = now.timestamp() - max(item[0] for item in records) <= STALE_AFTER.total_seconds()
+    drawings: list[dict[str, Any]] = []
+    open_since: dict[str, str] = {}
+    for key in ("flip", "call_wall", "put_wall", "max_pain", "oi_call", "oi_put"):
+        color, style = LEVEL_STYLE[key]
+        for run in _level_runs(records, key):
+            if run["open"] and fresh:
+                open_since[key] = datetime.fromtimestamp(run["start"], timezone.utc).isoformat()
+                continue
+            if run["end"] <= window_start:
+                continue
+            if key == "max_pain":
+                try:
+                    name = "Max Pain " + datetime.fromisoformat(str(run["expiry"])).strftime("%d.%m.")
+                except (TypeError, ValueError):
+                    name = "Max Pain"
+            else:
+                name = HISTORY_NAMES[key]
+            drawings.append({"group": "gamma", "tf": "Opt", "name": name, "label": f"Opt {name}", "key": key,
+                             "price": run["price"], "start": datetime.fromtimestamp(run["start"], timezone.utc).isoformat(),
+                             "end": datetime.fromtimestamp(run["end"], timezone.utc).isoformat(), "past": True,
+                             "note": f"Früherer Stand bis {_local(run['end'])} Uhr (TIMs Deribit-Aufzeichnung)",
+                             "color": color, "style": style})
+    drawings.sort(key=lambda item: item["end"])
+    return drawings[-MAX_HISTORY:], open_since
+
+
 def level_record(snapshot: Mapping[str, Any], symbol: str) -> dict[str, Any]:
     """The compact line of the level log: walls, flip, max pain and regime of one snapshot."""
     overall, main = snapshot["all_expiries"], snapshot["main_expiry"]
@@ -320,7 +458,7 @@ def chart_drawings(snapshot: Mapping[str, Any] | None, now: datetime | None = No
     notes = [note for note in (state_note(current),) if note]
     for item in current["levels"]:
         color, style = LEVEL_STYLE.get(item["key"], ("#ffb020", "dashed"))
-        drawings.append({"group": "gamma", "tf": "Opt", "name": item["name"], "label": f"Opt {item['name']}",
+        drawings.append({"group": "gamma", "tf": "Opt", "name": item["name"], "label": f"Opt {item['name']}", "key": item["key"],
                          "price": float(item["price"]), "start": (since.get(item["key"]) or {}).get("since", current["as_of"]), "note": item["note"],
                          "color": color, "style": style})
     return drawings, notes
