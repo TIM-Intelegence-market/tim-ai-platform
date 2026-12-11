@@ -34,7 +34,7 @@ Tagestrend auf = Vortagesschluss > Tages-EMA20 und EMA20 steigt; ab = umgekehrt.
 - Stop wie je Familie; Abstand nach Einstieg mindestens 0,1 %, sonst kein Trade.
 - Ziel 2 R, Zeitausstieg 48 h (192 Kerzen) zum Schluss. Liegen Stop und Ziel in derselben Kerze, zählt der Stop.
 - Je Familie höchstens ein offener Trade.
-- Kosten Protokoll 1.3 Taker: 0,13 % Rundreise, +0,05 % bei Stop-Ausgang; Funding 0,01 % je 8 h immer gegen die
+- Kosten Protokoll 1.3 Taker: 0,13 % Rundreise (Lesefehler, siehe Bericht: Protokoll = 0,16 %, korrigiert vor dem Merge), +0,05 % bei Stop-Ausgang; Funding 0,01 % je 8 h immer gegen die
   Position. Stress = Gebühr/Schlupf doppelt.
 
 ## Familien (je eine Hauptregel = ein Test)

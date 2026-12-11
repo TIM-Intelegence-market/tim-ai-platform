@@ -25,7 +25,7 @@ from typing import Any
 
 DAY_MS = 86_400_000
 H4_MS = 14_400_000
-FEE_RT = 0.0013  # Protokoll 1.3 Taker-Rundreise (Gebühr + Schlupf)
+FEE_RT = 0.0016  # Protokoll 1.3 Taker: je Seite 0,05 % Gebühr + 0,03 % Schlupf (protocol.BASE_COSTS)
 STOP_EXTRA = 0.0005  # zusätzlicher Schlupf bei Stop-Ausgang
 FUND_8H = 0.0001  # Funding je 8 h, immer gegen die Position
 TRAIN_END_YEAR = 2023
