@@ -45,6 +45,16 @@ def forward_step(root: Path) -> dict:
     return ForwardJournal(root / FOLDER).step(code_commit=commit)
 
 
+PUSH_SCRIPT = Path.home() / "Library/Application Support/TIM/alarm/karte_push.py"  # ntfy, topic stays on the Mac
+
+
+def phone_push(title: str, text: str) -> None:
+    """Morning report of the learning loop to Uzi's phone (Uzi 06.12.2026: cards also as push); missing script = no push."""
+    if not PUSH_SCRIPT.is_file():
+        raise FileNotFoundError("karte_push.py fehlt")
+    subprocess.run([sys.executable, str(PUSH_SCRIPT), title, text], check=True, capture_output=True, timeout=30)
+
+
 def install(home: Path) -> int:
     from src.v2_completion.mac_live import render_plist
     if sys.platform != "darwin":
@@ -70,10 +80,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-ki", action="store_true", help="weekly round without the AI ideas")
     parser.add_argument("--install", action="store_true")
     parser.add_argument("--no-forward", action="store_true", help="skip the S7b forward journal step")
+    parser.add_argument("--no-push", action="store_true", help="morning report without the phone push")
     args = parser.parse_args(argv)
     if args.install:
         return install(Path.home())
-    workshop = Workshop(ROOT, ask=None if args.no_ki else ask_claude, forward=None if args.no_forward else forward_step)
+    workshop = Workshop(ROOT, ask=None if args.no_ki else ask_claude, forward=None if args.no_forward else forward_step,
+                        push=None if args.no_push or args.dry_run else phone_push)
     workshop.state_dir.mkdir(parents=True, exist_ok=True)
     with open(workshop.state_dir / "run.lock", "w") as lock:
         try:

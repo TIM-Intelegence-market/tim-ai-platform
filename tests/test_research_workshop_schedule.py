@@ -51,19 +51,21 @@ def test_slots_follow_local_time() -> None:
 
 def test_due_tasks() -> None:
     now = _utc("2026-11-01T01:30:00Z")
-    assert due_tasks({}, now) == ["trades", "weekly", "monthly"]
-    state = {"trades": {"last_run": "2026-11-01T01:00:00Z"}, "weekly": {"last_run": "2026-11-01T01:10:00Z"},
+    assert due_tasks({}, now) == ["trades", "daily", "weekly", "monthly"]
+    state = {"trades": {"last_run": "2026-11-01T01:00:00Z"}, "daily": {"last_run": "2026-10-31T06:30:00Z"}, "weekly": {"last_run": "2026-11-01T01:10:00Z"},
              "monthly": {"last_run": "2026-10-01T05:00:00Z"}}
     assert due_tasks(state, now) == []
     assert due_tasks(state, _utc("2026-11-01T01:58:00Z")) == ["trades"]
     assert due_tasks(state, _utc("2026-11-01T02:30:00Z")) == ["trades", "monthly"]
+    assert due_tasks(state, _utc("2026-11-01T06:05:00Z")) == ["trades", "daily", "monthly"]  # 07:05 Berlin
 
 
 def test_one_wakeup_writes_only_under_data_research(tmp_path: Path) -> None:
     workshop = _workshop(tmp_path)
     before = {p for p in tmp_path.rglob("*") if p.is_file()}
     summary = workshop.run_once(_utc("2026-11-01T02:30:00Z"))
-    assert set(summary["ran"]) == {"trades", "weekly", "monthly"}
+    assert set(summary["ran"]) == {"trades", "daily", "weekly", "monthly"}
+    assert summary["ran"]["daily"]["push"] == "aus" and summary["ran"]["daily"]["report"] == "tag_2026-11-01"
     assert all(r["ok"] for r in summary["ran"].values()), summary
     assert summary["ran"]["trades"]["new_reflections"] == {"tim_plan_journal": 25, "tim_plan_journal_short": 1}
     assert summary["ran"]["trades"]["ideas"]  # costs ate the profit in every trade -> one idea

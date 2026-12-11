@@ -9,6 +9,10 @@ The agent wakes every 15 minutes and runs whatever is due:
   report for Uzi (``reports/woche_JJJJ-Www.md``, at most one yes/no question) and run the AI round (Claude Code CLI without tools, at most three ideas with a counterargument,
   source ``ki_runde``). The answer is untrusted: every idea is validated and goes through the queue's
   own limits. No study is drafted, approved or run here (stage 1: Uzi approves each study).
+- ``daily``   every morning from 07:00 local time: the learning loop's morning report (``reports/tag_JJJJ-MM-TT.md``,
+  Uzi 11.12.2026 "go schleife"): progress of every rule variant running as a paper shadow, numbers only once a
+  variant reached its pre-set sample size, a proposal only from a frozen verdict (``lernschleife``). With ``push`` set
+  (the LaunchAgent script sets it) a short text goes to Uzi's phone. Changes nothing in TIM.
 - ``monthly`` once per month, from the 1st 03:00 local time: monthly reflection of the previous month.
 
 Everything the agent writes lies under ``data/research/`` (not versioned), so the live checkout
@@ -57,7 +61,8 @@ WEEKLY_AT = (6, 2)                        # Sunday (isoweekday 7 -> weekday 6), 
 MONTHLY_AT = (1, 3)                       # 1st of the month, 03:00 local
 MAX_DEFER_MINUTES = 180
 BUSY_PATTERNS = {"ci_test_job": r"Runner\.Worker"}
-TASKS = ("trades", "weekly", "monthly")
+DAILY_AT = 7                              # every day, 07:00 local
+TASKS = ("trades", "daily", "weekly", "monthly")
 TEXT_LIMITS = {"title": 200, "hypothesis": 1500, "counterargument": 1500}
 
 Ask = Callable[[str], str]
@@ -79,6 +84,9 @@ def last_slot(task: str, now: datetime) -> datetime:
     local = now.astimezone(LOCAL)
     if task == "trades":
         return now - TRADES_EVERY
+    if task == "daily":
+        slot = local.replace(hour=DAILY_AT, minute=0, second=0, microsecond=0)
+        return slot if slot <= local else slot - timedelta(days=1)
     if task == "weekly":
         weekday, hour = WEEKLY_AT
         slot = (local - timedelta(days=(local.weekday() - weekday) % 7)).replace(hour=hour, minute=0, second=0, microsecond=0)
@@ -247,6 +255,7 @@ class Workshop:
     of_m8: Callable[[Path], Mapping[str, Any]] = _of_m8_step
     of_live_pull: Callable[[Path], Mapping[str, Any]] = _of_live_pull
     zonen_orderbuch: Callable[[Path], Mapping[str, Any]] = _zonen_orderbuch
+    push: Callable[[str, str], Any] | None = None   # (title, text) -> phone; None = no push (tests, dry use)
 
     @property
     def research(self) -> Path:
@@ -296,6 +305,28 @@ class Workshop:
                 counts[name] = len(reflect_journal(self.load_journal(path), log, name=name, at=_iso(now)))
         added = propose_ideas(log.records(), queue, at=_iso(now))
         return {"new_reflections": counts, "ideas": added}
+
+    def run_daily(self, now: datetime) -> dict[str, Any]:
+        """Morning report of the learning loop (read only on the shadows, writes under data/research/reports)."""
+        from src.research_lab.workshop import lernschleife
+        folder = self.research / "reports"
+        folder.mkdir(parents=True, exist_ok=True)
+        history = folder / lernschleife.HISTORY
+        report = lernschleife.build(lernschleife.collect(self.root), lernschleife.read_history(history), now.astimezone(LOCAL))
+        name = f"tag_{report['tag']}"
+        (folder / f"{name}.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        (folder / f"{name}.md").write_text(lernschleife.render(report), encoding="utf-8")
+        with history.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(lernschleife.history_row(report), ensure_ascii=False, sort_keys=True) + "\n")
+        result: dict[str, Any] = {"report": name, "varianten": len(report["varianten"]),
+                                  "vorschlaege": len(report["vorschlaege"]), "push": "aus"}
+        if self.push is not None:
+            try:
+                self.push(*lernschleife.push_text(report))
+                result["push"] = "ok"
+            except Exception as exc:  # the report is written; a failed push is only shown
+                result["push"] = f"Fehler: {type(exc).__name__}"[:120]
+        return result
 
     def run_weekly(self, now: datetime) -> dict[str, Any]:
         queue, logbook, at = self.queue(), self.logbook(), _iso(now)
