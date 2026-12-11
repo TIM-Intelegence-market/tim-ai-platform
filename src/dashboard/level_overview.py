@@ -545,4 +545,11 @@ def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], lage: 
                                      absorption_signal.perp_kerzen(), view, trend)
     except Exception:  # noqa: BLE001 - a paper shadow must not stop the level watch
         logging.getLogger(__name__).warning("absorption signal update failed", exc_info=True)
+    try:  # Uzi 11.12.2026 "go schatten": failed break / breakout retest (S55) with perp footprint, own file, paper only
+        from src.dashboard import setup_schatten
+        store = (kontext or {}).get("perp_flow")
+        if store:
+            setup_schatten.update(Path(path).parent / setup_schatten.DEFAULT_PATH.name, store)
+    except Exception:  # noqa: BLE001 - a paper shadow must not stop the level watch
+        logging.getLogger(__name__).warning("setup shadow update failed", exc_info=True)
     return state
