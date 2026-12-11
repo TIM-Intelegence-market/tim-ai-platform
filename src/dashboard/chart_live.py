@@ -1278,8 +1278,12 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
                      macro: Sequence[Mapping[str, Any]] | None = None, perp_cache: KlineCache | None = None,
                      liquidation_root: Any = None, bybit: Mapping[str, Any] | None = None,
                      gamma_zones: Mapping[str, Any] | None = None,
-                     gamma_zone_watch: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                     gamma_zone_watch: Mapping[str, Any] | None = None,
+                     gamma_log: Any = None, gamma_zone_history: Any = None) -> dict[str, Any]:
     """Everything the interactive chart draws, as JSON-ready data.
+
+    ``gamma_log`` (gamma_data's level log) and ``gamma_zone_history`` (gamma_zones' history) add the earlier
+    positions of the gamma levels and zones as finished segments (Uzi 11.12.2026: expired levels stay visible).
 
     ``gamma_zones`` is ``DashboardState.gamma_zones`` (gamma_zones.py): gamma levels with a standing order book
     wall as bands (group "gamma_ob"); ``gamma_zone_watch`` is its shadow log, for the count in the notes.
@@ -1421,13 +1425,28 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
     from src.dashboard.htf_levels import build_htf_levels
 
     drawings += vwap_drawings(build_htf_levels(level_source, now)["vwaps"], candles, timeframe, now)
+    window_start = float(model["candles"][0]["time"]) if model["candles"] else now.timestamp()
+    past_gamma, open_since = [], {}
+    if gamma_log is not None:
+        from src.dashboard.gamma_data import history_drawings as gamma_history
+
+        past_gamma, open_since = gamma_history(gamma_log, symbol, window_start, now)
+        drawings += past_gamma
     if gamma and gamma.get(symbol):
         from src.dashboard.gamma_data import chart_drawings as gamma_drawings
 
         gamma_items, gamma_notes = gamma_drawings(gamma[symbol], now)
+        for item in gamma_items:  # the level log knows the start of a level standing longer than the restart reach
+            since = open_since.get(item.get("key"))
+            if since and _epoch(since) < _epoch(item["start"]):
+                item["start"] = since
         model["gamma_as_of"] = gamma[symbol].get("as_of")  # when TIM fetched the Deribit book summary (P14/P18)
         drawings += gamma_items
         model["notes"].extend(gamma_notes)
+    if gamma_zone_history is not None:
+        from src.dashboard.gamma_zones import history_drawings as zone_history
+
+        drawings += zone_history(gamma_zone_history, symbol, window_start, now)
     if gamma_zones and gamma_zones.get(symbol):
         from src.dashboard.gamma_zones import chart_drawings as zone_drawings
 

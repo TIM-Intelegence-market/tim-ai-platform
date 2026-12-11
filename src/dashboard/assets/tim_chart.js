@@ -1411,12 +1411,20 @@
                 if (x0 === null) x0 = scale.timeToCoordinate(local(first));
                 const y0 = zoneFill.series.priceToCoordinate(zone.band[1]), y1 = zoneFill.series.priceToCoordinate(zone.band[0]);
                 if (x0 === null || y0 === null || y1 === null) continue;
+                // An earlier zone (Uzi 11.12.2026) ends where it stopped standing and is drawn fainter than a live one.
+                let right = mediaSize.width;
+                if (zone.end) {
+                  const x1 = scale.timeToCoordinate(local(zone.t2));
+                  if (x1 === null || x1 < 0) continue;
+                  right = Math.min(mediaSize.width, x1);
+                }
                 const left = Math.max(0, x0), height = Math.max(4, y1 - y0);
-                ctx.fillStyle = 'rgba(255,210,74,0.26)';
-                ctx.fillRect(left, y0, mediaSize.width - left, height);
-                ctx.strokeStyle = 'rgba(255,210,74,0.55)';
+                if (right - left < 1) continue;
+                ctx.fillStyle = zone.past ? 'rgba(255,210,74,0.13)' : 'rgba(255,210,74,0.26)';
+                ctx.fillRect(left, y0, right - left, height);
+                ctx.strokeStyle = zone.past ? 'rgba(255,210,74,0.35)' : 'rgba(255,210,74,0.55)';
                 ctx.lineWidth = 1;
-                ctx.strokeRect(left + 0.5, y0 + 0.5, mediaSize.width - left - 1, height - 1);
+                ctx.strokeRect(left + 0.5, y0 + 0.5, right - left - 1, height - 1);
               }
             });
           },
@@ -2458,6 +2466,7 @@
   // names lay on top of each other; "1D Low" and "1h BOS target" had two boxes with the same price).
   // Names at the line start: closer than 0.05 % counts as the same spot (the texts would cover each other).
   const near = (a, b) => Math.abs(a - b) <= Math.abs(b) * 0.0005;
+  const PAST_NAME_BARS = 24;  // candles an earlier gamma level must have stood to keep its name on the chart
   function labelLines(groups) {
     const shown = lines.filter(item => item.drawing && groups.has(item.group));
     for (const item of lines) {
@@ -2469,6 +2478,9 @@
     const markers = [];
     for (const item of shown) {
       const d = item.drawing;
+      // Earlier gamma levels and zones (Uzi 11.12.2026): only a stretch that stood a while carries its name, else
+      // the walls that flip between two strikes cover the chart with dots; the line itself always stays.
+      if (d.past && (d.bars || 0) < PAST_NAME_BARS) { item.series.setMarkers([]); continue; }
       const mid = d.tm != null && d.tm > d.t1 && d.tm < d.t2;
       const structure = d.group === 'structure';
       const position = structure ? (d.direction === 'UP' ? 'aboveBar' : 'belowBar') : (d.p2 >= model.last ? 'aboveBar' : 'belowBar');

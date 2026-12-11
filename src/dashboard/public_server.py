@@ -336,6 +336,8 @@ class PublicDashboardServer:
         model = build_live_chart(query.get("symbol"), query.get("tf"), self.state.chart_series(), footprint=footprint,
                                  plan_journals=load_plan_journals(self.journal_paths()) if member else None, gamma=gamma,
                                  gamma_zones=gamma_zones, gamma_zone_watch=load_zone_watch(zone_watch_path) if zone_watch_path else None,
+                                 gamma_log=getattr(self.state, "gamma_log_path", None),
+                                 gamma_zone_history=getattr(self.state, "gamma_zone_history_path", None),
                                  liquidation=liquidation, perp=perp, open_interest=open_interest, bybit=bybit,
                                  market=query.get("market"),
                                  context=chart_context(query.get("symbol")))

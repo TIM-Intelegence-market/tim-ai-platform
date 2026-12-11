@@ -14,6 +14,9 @@ Three parts:
 
 * ``refresh`` follows the recorder's archive and stores walls and zones in ``state.gamma_zones``.
 * ``chart_drawings`` draws each zone as a band (group "gamma_ob").
+* ``record_history`` / ``history_drawings`` keep every zone that was shown (one line per change, at least every
+  ``HISTORY_HEARTBEAT``) and draw the earlier ones as finished bands where and when they stood (Uzi 11.12.2026:
+  expired zones must stay visible afterwards). Starts with the day it was switched on; older zones are not known.
 * ``track`` / ``update`` keep a shadow log of every visit to a zone: gehalten (price left on the side
   it came from) or gebrochen (price went through), and whether the wall was pulled during the visit.
 
@@ -64,6 +67,11 @@ SIDE_DE = {"bid": "Kaufmauer", "ask": "Verkaufsmauer"}
 LOCAL = ZoneInfo("Europe/Berlin")
 
 _TAILS: dict[tuple[str, str], wall_rules.Tail] = {}
+HISTORY_PATH = Path("data/journal/tim_gamma_zone_history.jsonl")
+HISTORY_HEARTBEAT = timedelta(minutes=15)  # a line at least this often, so a gap in the log means the runtime was off
+MAX_HISTORY = 60
+_HISTORY_LAST: dict[tuple[str, str], tuple[Any, datetime]] = {}
+_HISTORY_CACHE: dict[str, dict[str, Any]] = {}
 
 
 def archive_root() -> Path:
@@ -185,7 +193,113 @@ def refresh(state: Any, symbol: str, root: Path | None = None, now: datetime | N
     view = build(gamma, tail.view(), now)
     with state.lock:
         state.gamma_zones = {**getattr(state, "gamma_zones", {}), symbol: view}
+    history = getattr(state, "gamma_zone_history_path", None)
+    if history is not None:
+        try:
+            record_history(Path(history), symbol, view, now)
+        except OSError:
+            pass  # the history is for the chart only; a full disk must not stop the zones
     return view
+
+
+# --- zone history for the chart -----------------------------------------------------------------------------------
+
+def _zone_id(zone: Mapping[str, Any]) -> tuple[Any, ...]:
+    return (zone.get("key"), zone.get("side"), zone.get("low"), zone.get("high"))
+
+
+def record_history(path: Path, symbol: str, view: Mapping[str, Any], now: datetime | None = None) -> bool:
+    """Append the shown zones when they changed (or the view turned valid/invalid), else every ``HISTORY_HEARTBEAT``.
+
+    Only ``ok`` views know the zones; any other status is written as ``ok: false`` (zones unknown, not gone)."""
+    now = now or datetime.now(timezone.utc)
+    ok = view.get("status") == "OK"
+    zones = [{k: z.get(k) for k in ("key", "name", "level", "low", "high", "side", "wall_qty")} for z in view.get("zones") or []] if ok else []
+    signature = (ok, sorted(_zone_id(z) for z in zones))
+    key = (str(path), symbol)
+    last = _HISTORY_LAST.get(key)
+    if last is not None and last[0] == signature and now - last[1] < HISTORY_HEARTBEAT:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"symbol": symbol, "as_of": now.isoformat(), "ok": ok, "zones": zones,
+                                 "ruleset": RULESET}, sort_keys=True) + "\n")
+    _HISTORY_LAST[key] = (signature, now)
+    return True
+
+
+def _read_history(path: Path) -> dict[str, list[dict[str, Any]]]:
+    """The zone history per symbol, parsed once and then only the appended bytes (like gamma_data._read_log)."""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return {}
+    cache = _HISTORY_CACHE.get(str(path))
+    if cache is None or size < cache["offset"]:
+        cache = _HISTORY_CACHE[str(path)] = {"offset": 0, "records": {}}
+    if size > cache["offset"]:
+        try:
+            with path.open("rb") as handle:
+                handle.seek(cache["offset"])
+                data = handle.read(size - cache["offset"])
+        except OSError:
+            return cache["records"]
+        end = data.rfind(b"\n") + 1
+        for raw in data[:end].splitlines():
+            try:
+                record = json.loads(raw.decode("utf-8"))
+                if isinstance(record, dict):
+                    record["_t"] = datetime.fromisoformat(str(record["as_of"])).timestamp()
+                    cache["records"].setdefault(str(record.get("symbol")), []).append(record)
+            except (ValueError, KeyError, TypeError):
+                continue
+        cache["offset"] += end
+    return cache["records"]
+
+
+def history_drawings(path: Path | None, symbol: str, window_start: float, now: datetime | None = None) -> list[dict[str, Any]]:
+    """Earlier zones as finished bands (group "gamma_ob" with ``band`` and ``end``), oldest first.
+
+    A zone runs from the first line that shows it to the first line without it (or with an invalid view). After a
+    gap longer than ``HISTORY_HEARTBEAT`` + ``STALE_AFTER`` (runtime off) it ends at the last line before the gap.
+    Zones still shown at the newest line are left to ``chart_drawings`` while that line is recent."""
+    if path is None:
+        return []
+    records = sorted(_read_history(Path(path)).get(symbol) or [], key=lambda r: r["_t"])
+    if not records:
+        return []
+    now = now or datetime.now(timezone.utc)
+    gap = (HISTORY_HEARTBEAT + STALE_AFTER).total_seconds()
+    finished: list[dict[str, Any]] = []
+    active: dict[tuple[Any, ...], dict[str, Any]] = {}
+    previous = None
+    for record in records:
+        moment = record["_t"]
+        if previous is not None and moment - previous > gap:
+            finished += [{**run, "end": previous} for run in active.values()]
+            active = {}
+        shown = {_zone_id(z): z for z in record.get("zones") or []} if record.get("ok") else {}
+        for ident in [i for i in active if i not in shown]:
+            finished.append({**active.pop(ident), "end": moment})
+        for ident, zone in shown.items():
+            active.setdefault(ident, {"zone": zone, "start": moment})
+        previous = moment
+    if now.timestamp() - previous > gap:
+        finished += [{**run, "end": previous} for run in active.values()]
+    out = []
+    for run in finished:
+        if run["end"] <= window_start or run["end"] <= run["start"]:
+            continue
+        zone = run["zone"]
+        until = datetime.fromtimestamp(run["end"], timezone.utc)
+        out.append({"group": "gamma_ob", "tf": "Opt", "name": f"Zone {zone['name']}", "label": f"Gamma-Zone {zone['name']}",
+                    "price": float(zone["level"]), "band": [float(zone["low"]), float(zone["high"])], "past": True,
+                    "start": datetime.fromtimestamp(run["start"], timezone.utc).isoformat(), "end": until.isoformat(),
+                    "note": f"Früherer Stand bis {until.astimezone(LOCAL).strftime('%d.%m. %H:%M')} Uhr "
+                            f"({SIDE_DE.get(zone.get('side'), 'Mauer')} im Orderbuch, TIMs Aufzeichnung)",
+                    "color": COLOR, "style": "dashed"})
+    out.sort(key=lambda item: item["end"])
+    return out[-MAX_HISTORY:]
 
 
 def _de(value: float, digits: int = 0) -> str:
