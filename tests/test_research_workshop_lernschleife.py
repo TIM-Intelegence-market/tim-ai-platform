@@ -88,3 +88,35 @@ def test_daily_task_writes_report_history_and_pushes(tmp_path: Path) -> None:
         raise OSError("kein Netz")
     workshop.push = broken
     assert workshop.run_daily(NOW)["push"].startswith("Fehler")
+
+
+def test_setup_between_30_and_40_shows_no_numbers() -> None:
+    group = {"n": 35, "summe_r": 3.5, "mittel_r": 0.1, "gewinner": 20}
+    fams = ls._setups({"urteil_ab": 40, "beendet": [], "FAV": {"mit_gegenspieler": group}, "AAR": {}})
+    fav = fams[0]
+    assert fav["status"] == "SAMMELT" and fav["target"] == 40 and fav["numbers"] is None
+    text = ls.render(ls.build(fams, [], NOW))
+    assert "3,5" not in text and "+0,10" not in text
+
+
+def test_numbers_never_rendered_while_collecting() -> None:
+    fam = ls._family("x", "Einstieg", "Test", 5, 30)
+    fam["numbers"] = {"summe_r": 9.99, "mittel_r": 2.0}
+    assert "9,99" not in ls.render(ls.build([fam], [], NOW))
+
+
+def test_report_never_moves_or_rewrites_shadow_files(tmp_path: Path) -> None:
+    from src.dashboard import (
+        exit_shadow,
+        pullback_schatten,
+        setup_schatten,
+        zonen_frueh,
+    )
+    (tmp_path / "data/journal").mkdir(parents=True)
+    paths = [tmp_path / m.DEFAULT_PATH for m in (exit_shadow, stop_shadow, zonen_frueh, pullback_schatten, setup_schatten)]
+    for path in paths:
+        path.write_text('{"schema": "falsch"}', encoding="utf-8")
+    rows = ls.collect(tmp_path)
+    assert {r["status"] for r in rows} == {"FEHLER"} and len(rows) == 5  # every broken file visible, none silent
+    assert all(p.read_text(encoding="utf-8") == '{"schema": "falsch"}' for p in paths)
+    assert sorted(x.name for x in (tmp_path / "data/journal").iterdir()) == sorted(p.name for p in paths)

@@ -79,11 +79,12 @@ def _stop(state: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     return [fam]
 
 
-def _simple(key: str, rule: str, label: str, b: Mapping[str, Any] | None, group: str = "alle") -> dict[str, Any] | None:
+def _simple(key: str, rule: str, label: str, b: Mapping[str, Any] | None, group: str = "alle",
+            target: int | None = None) -> dict[str, Any] | None:
     if not b:
         return None
     g = b.get(group) or {}
-    fam = _family(key, rule, label, g.get("n") or 0, b.get("urteil_ab") or 30)
+    fam = _family(key, rule, label, g.get("n") or 0, target or b.get("urteil_ab") or 30)
     if fam["status"] == "URTEIL_FAELLIG":
         fam["numbers"] = {"summe_r": g.get("summe_r"), "mittel_r": g.get("mittel_r"), "gewinner": g.get("gewinner")}
     return fam
@@ -95,11 +96,10 @@ def _setups(b: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     out = []
     labels = {"FAV": "Fehlausbruch am Vortagesrand", "AAR": "Ausbruch mit Rücktest"}
     for name in ("FAV", "AAR"):
-        fam = _simple(f"setup_{name.lower()}", "Neue Regel", labels[name], b.get(name) or {}, "mit_gegenspieler")
+        fam = _simple(f"setup_{name.lower()}", "Neue Regel", labels[name], b.get(name) or {}, "mit_gegenspieler",
+                      target=int(b.get("urteil_ab") or 40))
         if fam is None:
             continue
-        fam["target"] = int(b.get("urteil_ab") or 40)
-        fam["status"] = "SAMMELT" if fam["n"] < fam["target"] else fam["status"]
         if name in (b.get("beendet") or []):
             fam["status"] = "BEENDET"
         out.append(fam)
@@ -123,26 +123,32 @@ def collect(root: Path) -> list[dict[str, Any]]:
         except Exception as exc:  # noqa: BLE001 - sichtbar machen statt still verschwinden
             return [{"key": key, "status": "FEHLER", "fehler": f"{type(exc).__name__}: {exc}"[:160]}]
 
-    def file(path: Path) -> Path | None:
-        return journal / path if (journal / path).is_file() else None
+    def read(module: Any) -> dict[str, Any] | None:
+        """Nur lesen: die ``laden()`` der Schatten verschieben eine kaputte Datei nach .bak, das darf der Bericht nie."""
+        path = journal / module.DEFAULT_PATH
+        if not path.is_file():
+            return None
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(state, dict) or state.get("schema") != module.SCHEMA:
+            raise ValueError(f"{path.name}: kein {module.SCHEMA}")
+        return state
 
     def frueh() -> list[dict[str, Any]]:
-        p = file(zonen_frueh.DEFAULT_PATH)
+        state = read(zonen_frueh)
         return [_simple("einstieg_frueh", "Einstieg", "Früh-Einstieg bei Erschöpfung statt Zonen-Urteil",
-                        zonen_frueh.bilanz(zonen_frueh.laden(p))) if p else None]
+                        zonen_frueh.bilanz(state)) if state else None]
 
     def pullback() -> list[dict[str, Any]]:
-        p = file(pullback_schatten.DEFAULT_PATH)
-        return [_simple("pullback", "Neue Regel", "Rücksetzer mit dem Trend",
-                        pullback_schatten.bilanz(pullback_schatten.laden(p))) if p else None]
+        state = read(pullback_schatten)
+        return [_simple("pullback", "Neue Regel", "Rücksetzer mit dem Trend", pullback_schatten.bilanz(state)) if state else None]
 
     def setups() -> list[dict[str, Any]]:
-        p = file(setup_schatten.DEFAULT_PATH)
-        return _setups(setup_schatten.bilanz(setup_schatten.laden(p))) if p else []
+        state = read(setup_schatten)
+        return _setups(setup_schatten.bilanz(state)) if state else []
 
     out: list[dict[str, Any]] = []
-    out += guarded("ausstieg_laeufer", lambda: _exit(exit_shadow.load(p) if (p := file(exit_shadow.DEFAULT_PATH)) else None))
-    out += guarded("stop_15m", lambda: _stop(stop_shadow.load(p) if (p := file(stop_shadow.DEFAULT_PATH)) else None))
+    out += guarded("ausstieg_laeufer", lambda: _exit(read(exit_shadow)))
+    out += guarded("stop_15m", lambda: _stop(read(stop_shadow)))
     out += guarded("einstieg_frueh", frueh)
     out += guarded("pullback", pullback)
     out += guarded("setups", setups)
@@ -199,6 +205,9 @@ STATUS = {"SAMMELT": "sammelt", "URTEIL_FAELLIG": "Urteil fällig", "URTEIL_DA":
           "FEHLER": "Fehler"}
 
 
+SHOWS_NUMBERS = ("URTEIL_FAELLIG", "URTEIL_DA", "BEENDET")
+
+
 def render(report: Mapping[str, Any]) -> str:
     """Kurzer deutscher Text fürs Handy: Ergebnis, Problem, nächster Schritt."""
     rows = report["varianten"]
@@ -221,7 +230,7 @@ def render(report: Mapping[str, Any]) -> str:
             text += f", +{r['neu']} seit gestern"
         if r.get("wochen_bis_urteil") is not None:
             text += f", etwa {str(r['wochen_bis_urteil']).replace('.', ',')} Wochen bis zum Urteil"
-        if r.get("numbers"):
+        if r.get("numbers") and r["status"] in SHOWS_NUMBERS:  # Regel 1: nie Zahlen, solange gesammelt wird
             parts = []
             for name, got in r["numbers"].items():
                 if isinstance(got, Mapping):
