@@ -447,7 +447,9 @@
                   ctx.fillStyle = 'rgba(94,200,216,0.95)';
                   ctx.font = '11px ui-monospace, Menlo, monospace';
                   ctx.textBaseline = 'bottom';
-                  ctx.fillText(`TPO ${day.label}${day.running ? T.running : ''} · POC ${fmt(day.poc)}${anyLetters ? '' : ' · ' + day.periods + T.periods}`, x0 + 2, Math.max(12, yLabel - 2));
+                  const name = `TPO ${day.label}${day.running ? T.running : ''} · POC ${fmt(day.poc)}${anyLetters ? '' : ' · ' + day.periods + T.periods}`;
+                  // Uzi 11.12.2026 (zoomed out, every layer on): day names wider than their day lay over each other.
+                  if (ctx.measureText(name).width + 4 <= x1 - x0) ctx.fillText(name, x0 + 2, Math.max(12, yLabel - 2));
                 }
               }
             });
@@ -507,7 +509,8 @@
                   ctx.font = '11px ui-monospace, Menlo, monospace';
                   ctx.textBaseline = 'top';
                   ctx.textAlign = 'right';
-                  ctx.fillText(`VP ${day.label}${day.running ? T.running : ''} · POC ${fmt(day.poc)} · Δ ${day.delta >= 0 ? '+' : ''}${fmt(day.delta)}`, x1 - 4, Math.min(mediaSize.height - 14, yLabel + 3));
+                  const name = `VP ${day.label}${day.running ? T.running : ''} · POC ${fmt(day.poc)} · Δ ${day.delta >= 0 ? '+' : ''}${fmt(day.delta)}`;
+                  if (ctx.measureText(name).width + 8 <= x1 - Math.max(0, x0)) ctx.fillText(name, x1 - 4, Math.min(mediaSize.height - 14, yLabel + 3));
                   ctx.textAlign = 'left';
                 }
               }
@@ -1647,6 +1650,7 @@
               ctx.textBaseline = 'bottom';
               ctx.font = '10px ui-sans-serif, system-ui, sans-serif';
               ctx.lineWidth = 1.4;
+              const texts = [];  // amounts never over each other (Uzi 11.12.2026, zoomed out the "6.5M" piled up)
               for (const { item, x, y } of order) {
                 const r = Math.max(LIQEV.minR, LIQEV.maxR * Math.sqrt(item.usd / max));
                 const long = item.side === 'long';  // long liquidated = forced sell, drawn pointing down
@@ -1663,7 +1667,12 @@
                 if (item.usd >= LIQEV.labelUsd) {
                   ctx.fillStyle = '#e8edf5';
                   const usd = item.usd >= 1e6 ? `${(item.usd / 1e6).toFixed(1)}M` : `${Math.round(item.usd / 1e3)}k`;
-                  ctx.fillText(usd, x, y - dir * r - 2 * dir - (dir > 0 ? 0 : -12));
+                  const ty = y - dir * r - 2 * dir - (dir > 0 ? 0 : -12), w = ctx.measureText(usd).width + 2;
+                  const box = { x: x - w / 2, y: ty - 11, w, h: 11 };
+                  if (!texts.some(b => box.x < b.x + b.w && b.x < box.x + box.w && box.y < b.y + b.h && b.y < box.y + box.h)) {
+                    texts.push(box);
+                    ctx.fillText(usd, x, ty);
+                  }
                 }
               }
               ctx.textAlign = 'left';
@@ -2466,7 +2475,15 @@
   // names lay on top of each other; "1D Low" and "1h BOS target" had two boxes with the same price).
   // Names at the line start: closer than 0.05 % counts as the same spot (the texts would cover each other).
   const near = (a, b) => Math.abs(a - b) <= Math.abs(b) * 0.0005;
-  const PAST_NAME_BARS = 24;  // candles an earlier gamma level must have stood to keep its name on the chart
+  const PAST_NAME_BARS = 24;
+  const LINE_NAMES = 24;  // line names on the chart at most, the ones nearest to the price
+  const LINE_NAME_GAP = 16;  // pixels between two names, about one text line  // candles an earlier gamma level must have stood to keep its name on the chart
+  // The names depend on the zoom (pixel gap, visible range): pick them again shortly after a pan or zoom.
+  let relabelTimer = null;
+  chart.timeScale().subscribeVisibleLogicalRangeChange(() => {
+    clearTimeout(relabelTimer);
+    relabelTimer = setTimeout(() => { if (model && lines.length) labelLines(shownGroups()); }, 300);
+  });
   function labelLines(groups) {
     const shown = lines.filter(item => item.drawing && groups.has(item.group));
     for (const item of lines) {
@@ -2476,6 +2493,20 @@
     // short segments (a level from the last few candles) keep only the label on the price axis,
     // otherwise the texts pile up at the right edge.
     const markers = [];
+    // Uzi 11.12.2026 (1h, "Show all", every layer on): dozens of names covered the candles. Only the names of the
+    // LINE_NAMES lines nearest to the price stay; the other lines keep their dot and their line, without text.
+    // Names also keep LINE_NAME_GAP pixels between each other at the current zoom (the chart reloads every few
+    // seconds, so they follow a zoom); a line outside the visible price range gets no name.
+    const named = new Set(), rows = [];
+    for (const item of shown.filter(it => !(it.drawing.past && (it.drawing.bars || 0) < PAST_NAME_BARS))
+      .sort((a, b) => Math.abs(a.drawing.p2 - model.last) - Math.abs(b.drawing.p2 - model.last))) {
+      if (named.size >= LINE_NAMES) break;
+      const y = candles.priceToCoordinate(item.drawing.p2);
+      if (y === null || y < 0) continue;
+      if (rows.some(r => Math.abs(r - y) < LINE_NAME_GAP)) continue;
+      rows.push(y);
+      named.add(item);
+    }
     for (const item of shown) {
       const d = item.drawing;
       // Earlier gamma levels and zones (Uzi 11.12.2026): only a stretch that stood a while carries its name, else
@@ -2485,7 +2516,7 @@
       const structure = d.group === 'structure';
       const position = structure ? (d.direction === 'UP' ? 'aboveBar' : 'belowBar') : (d.p2 >= model.last ? 'aboveBar' : 'belowBar');
       // Uzi 21.11.2026: the names stand on the chart only; the price axis keeps the number without a name.
-      const text = d.label + (d.clipped ? ' ←' : '');
+      const text = named.has(item) ? d.label + (d.clipped ? ' ←' : '') : '';
       const marker = {
         time: local(mid ? d.tm : d.tl || d.t1), position,
         color: d.color, shape: structure ? (d.direction === 'UP' ? 'arrowUp' : 'arrowDown') : 'circle', size: structure ? 0.6 : 0.4,
