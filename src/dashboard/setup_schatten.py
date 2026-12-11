@@ -18,7 +18,10 @@ Regel ``setup-schatten/1`` (vorab festgelegt, gleich den S55-Regeln auf 15m; nic
 - **AAR Long:** ein 4h-Block schließt über dem höheren der beiden letzten Tageshochs, mit mehr Taker-Käufen als
   -Verkäufen im Block. Danach die erste 15m-Kerze binnen 16 Kerzen, deren Tief die Decke (+0,1 %) berührt: schließt sie
   darüber → Signal, Stop = ihr Tief − 0,25 ATR. Short spiegelbildlich am 2-Tage-Boden. Je Block höchstens ein Signal.
-- Einstieg = Schluss der Signalkerze, nur wenn sie die jüngste geschlossene Kerze ist (höchstens 3 Minuten alt).
+- Einstieg = Schluss der Signalkerze, nur wenn sie die jüngste geschlossene Kerze ist (höchstens 3 Minuten alt). Die
+  Studie nimmt die Eröffnung der nächsten Kerze; am Perp liegt sie fast immer am selben Kurs, kleine Abweichung bekannt.
+  Ohne Mitschrift für die Stich-Kerze bzw. den 4h-Block: kein Signal, einmal je Kennung als ``kein_footprint`` gezählt.
+  Lücke in den letzten 15m-Kerzen: kein Signal (``luecke``).
   Stop mindestens 0,1 % entfernt. Ziel 2 R, höchstens 48 Stunden, Stop zuerst, wenn beides in einer Kerze liegt.
   Höchstens ein offener Trade je Familie.
 - Kosten wie Protokoll 1.3 (``src/research_lab/protocol.py``): je Seite 0,05 % Gebühr + 0,03 % Schlupf, +0,05 % bei
@@ -26,7 +29,7 @@ Regel ``setup-schatten/1`` (vorab festgelegt, gleich den S55-Regeln auf 15m; nic
 - **Gegenspieler** (der eigentliche Test, Vermerk am Signal): FAV Short = Taker-Käufe über dem Vortageshoch in den
   Stich-Kerzen ≥ ``GEGEN_BTC`` (150 BTC, Startwert wie ``absorption_signal.MIN_BTC``): Käufer wurden aufgesaugt.
   AAR Long = Taker-Verkäufe auf oder unter der Decke (+0,1 %) in der Rücktest-Kerze ≥ ``GEGEN_BTC``. Spiegelbildlich.
-- Auswertung je Familie, getrennt "mit Gegenspieler" / "ohne". Urteil erst ab ``URTEIL_AB`` (40) geschlossenen Trades
+- Auswertung je Familie, getrennt "mit Gegenspieler" / "ohne" / "unbekannt" (Mitschrift deckt das Vermerk-Fenster nicht). Urteil erst ab ``URTEIL_AB`` (40) geschlossenen Trades
   "mit Gegenspieler" je Familie: liegt der Schnitt netto dann nicht über 0, wird die Familie beendet (``beendet``),
   neue Signale werden nur noch gezählt. Alles andere sind Hinweise, kein Beleg.
 """
@@ -35,7 +38,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import math
 import os
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
@@ -184,15 +186,17 @@ def fav_signal(m15: Sequence[Kerze], tage: Sequence[Kerze], store: Mapping[str, 
                 continue
             von, bis = m15[i]["t"], m15[i]["t"] + M15
             if not abgedeckt(store, von, bis):
+                genutzt.add(kennung)  # einmal zählen, dann nicht mehr prüfen
                 return None, "kein_footprint"
             br = kaeuferanteil(store, von, bis)
             if br is None or (br < BR_KAUF if seite < 0 else br > BR_VERKAUF):
                 continue
             extrem = max(m15[k]["h"] for k in range(i, j + 1)) if seite < 0 else min(m15[k]["l"] for k in range(i, j + 1))
             stop = extrem + a * ATR_TEIL if seite < 0 else extrem - a * ATR_TEIL
-            gegen = volumen_jenseits(store, von, m15[j]["t"], rand, ueber=seite < 0, kauf=seite < 0)
+            gegen = (volumen_jenseits(store, von, m15[j]["t"], rand, ueber=seite < 0, kauf=seite < 0)
+                     if abgedeckt(store, von, m15[j]["t"]) else None)
             return {"familie": "FAV", "kennung": kennung, "seite": seite, "stop": stop, "rand": round(rand, 2),
-                    "kaeuferanteil": round(br, 3), "gegen_btc": round(gegen, 1)}, None
+                    "kaeuferanteil": round(br, 3), "gegen_btc": None if gegen is None else round(gegen, 1)}, None
     return None, None
 
 
@@ -224,6 +228,7 @@ def aar_signal(m15: Sequence[Kerze], h4: Sequence[Kerze], tage: Sequence[Kerze],
                 if any(beruehrt(k) for k in nach[:-1]) or not beruehrt(m15[j]):
                     break  # nur der erste Rücktest zählt, und der ist jetzt
                 if not abgedeckt(store, block["t"], ende):
+                    genutzt.add(kennung)
                     return None, "kein_footprint"
                 d4 = delta(store, block["t"], ende)
                 if (d4 <= 0) if seite > 0 else (d4 >= 0):
@@ -233,9 +238,10 @@ def aar_signal(m15: Sequence[Kerze], h4: Sequence[Kerze], tage: Sequence[Kerze],
                     break
                 stop = m15[j]["l"] - a * ATR_TEIL if seite > 0 else m15[j]["h"] + a * ATR_TEIL
                 grenze = linie * (1 + AAR_TOL) if seite > 0 else linie * (1 - AAR_TOL)
-                gegen = volumen_jenseits(store, jetzt, jetzt + M15, grenze, ueber=seite < 0, kauf=seite < 0)
+                gegen = (volumen_jenseits(store, jetzt, jetzt + M15, grenze, ueber=seite < 0, kauf=seite < 0)
+                         if abgedeckt(store, jetzt, jetzt + M15) else None)
                 return {"familie": "AAR", "kennung": kennung, "seite": seite, "stop": stop, "rand": round(linie, 2),
-                        "block_delta": round(d4, 1), "gegen_btc": round(gegen, 1)}, None
+                        "block_delta": round(d4, 1), "gegen_btc": None if gegen is None else round(gegen, 1)}, None
             # Block hat diese Linie nicht angenommen: andere Seite prüfen
     return None, None
 
@@ -251,7 +257,8 @@ def eroeffnen(sig: Mapping[str, Any], einstieg: float, at: datetime) -> dict[str
             "familie": sig["familie"], "kennung": sig["kennung"], "richtung": "LONG" if seite > 0 else "SHORT",
             "einstieg": einstieg, "stop": stop, "risiko": risiko,
             "ziel": round(einstieg + seite * ZIEL_R * risiko, 2), "rand": sig["rand"],
-            "gegenspieler": sig["gegen_btc"] >= GEGEN_BTC, "gegen_btc": sig["gegen_btc"],
+            "gegenspieler": None if sig["gegen_btc"] is None else sig["gegen_btc"] >= GEGEN_BTC,
+            "gegen_btc": sig["gegen_btc"],
             **{k: sig[k] for k in ("kaeuferanteil", "block_delta") if k in sig},
             "eroeffnet": _iso(at), "geprueft_bis": _iso(at), "status": "OFFEN"}
 
@@ -296,8 +303,9 @@ def bilanz(stand: Mapping[str, Any] | None) -> dict[str, Any]:
                            "beendet": list((stand or {}).get("beendet") or [])}
     for f in FAMILIEN:
         ts = [t for t in zu if t["familie"] == f]
-        out[f] = {"alle": _gruppe(ts), "mit_gegenspieler": _gruppe([t for t in ts if t.get("gegenspieler")]),
-                  "ohne_gegenspieler": _gruppe([t for t in ts if not t.get("gegenspieler")]),
+        out[f] = {"alle": _gruppe(ts), "mit_gegenspieler": _gruppe([t for t in ts if t.get("gegenspieler") is True]),
+                  "ohne_gegenspieler": _gruppe([t for t in ts if t.get("gegenspieler") is False]),
+                  "gegenspieler_unbekannt": _gruppe([t for t in ts if t.get("gegenspieler") is None]),
                   "offen": sum(1 for t in (stand or {}).get("trades") or [] if t.get("status") == "OFFEN" and t["familie"] == f)}
     return out
 
@@ -341,13 +349,18 @@ def schritt(stand: dict[str, Any], rows15: Sequence[Mapping[str, Any]] | None, r
     for trade in stand["trades"]:
         folgen(trade, m15, at)
     for f in FAMILIEN:  # Abbruchregel: nach URTEIL_AB Trades "mit Gegenspieler" Schnitt nicht über 0 → beendet
-        mit = [t for t in stand["trades"] if t["familie"] == f and t.get("gegenspieler") and t["status"] == "GESCHLOSSEN"]
+        mit = [t for t in stand["trades"] if t["familie"] == f and t.get("gegenspieler") is True and t["status"] == "GESCHLOSSEN"]
         if len(mit) >= URTEIL_AB and f not in stand["beendet"] and sum(float(t["netto_r"]) for t in mit) <= 0:
             stand["beendet"].append(f)
     stand["updated_at"] = _iso(at)
     if not m15 or at - (m15[-1]["t"] + M15) > MAX_KURS_ALTER:
         return stand  # keine frische Kerze: kein Einstieg auf altem Kurs
+    fenster = m15[-(ATR_N + AAR_BINNEN + 2):]
+    if any(b["t"] - a["t"] != M15 for a, b in zip(fenster, fenster[1:])):
+        stand["zaehler"]["luecke"] = stand["zaehler"].get("luecke", 0) + 1
+        return stand  # Lücke in den 15m-Kerzen: ATR und "binnen n Kerzen" wären falsch
     genutzt = set(stand["genutzt"])
+    vorher = set(genutzt)
     zaehler = stand["zaehler"]
     for sig, grund in (fav_signal(m15, tage, store, genutzt), aar_signal(m15, h4, tage, store, genutzt)):
         if grund:
@@ -366,7 +379,7 @@ def schritt(stand: dict[str, Any], rows15: Sequence[Mapping[str, Any]] | None, r
         elif any(t["status"] == "OFFEN" and t["familie"] == f for t in stand["trades"]):
             neu.update(status="UEBERSPRUNGEN", grund="schon ein offener Trade dieser Familie")
         stand["trades"].append(neu)
-    stand["genutzt"] = sorted(genutzt)[-MAX_GENUTZT:]
+    stand["genutzt"] = (list(stand["genutzt"]) + sorted(genutzt - vorher))[-MAX_GENUTZT:]  # Reihenfolge = Zeit
     stand["trades"] = stand["trades"][-MAX_TRADES:]
     return stand
 
