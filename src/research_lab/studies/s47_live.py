@@ -29,14 +29,16 @@ from typing import Any
 from src.research_lab.ki_filter.decide import append_log, read_log
 from src.research_lab.studies import s47
 
-VERSION = "S47-live/1.0"
+VERSION = "S47-live/1.1"
 SYMBOL = "BTCUSDT"
 BIN_FRACTION = 0.0002
 M1_MS, M30_MS, DAY_MS = 60_000, 1_800_000, 86_400_000
 SETUPS = ("A", "B", "C", "BASE")
 VARIANTS: dict[str, dict[str, Any]] = {
     "HAUPT": {"model": "TAKER", "min_stop": 0.002},      # the frozen S47b rule: counts for the verdict
-    "V1_LIMIT": {"model": "MAKER", "min_stop": 0.002},   # limit entry: lower fees (S47b: fees ate the edge)
+    # limit entry for lower fees (S47b: fees ate the edge). 1.0 had "V1_LIMIT" with the limit at the range edge and
+    # 60 s: it never filled in week 1 (0 of 44). 1.1: passive limit one tick better than the last price, 5 min.
+    "V1_NAH": {"model": "MAKER", "min_stop": 0.002, "limit": "nah", "wait": 5},
     "V2_WEIT": {"model": "TAKER", "min_stop": 0.004},    # wider minimum stop: fees are a smaller share of 1 R
 }
 WARMUP_DAYS = 2
@@ -168,6 +170,16 @@ class LiveFootprint:
         tmp.replace(self.root / "state.json")
 
 
+def _variant_sig(m: s47.Market, sig: dict[str, Any], v: dict[str, Any]) -> dict[str, Any]:
+    """V1_NAH: the limit sits one tick on the passive side of the last closed minute before the signal ends."""
+    if v.get("limit") != "nah":
+        return sig
+    j = m.minute(sig["end"]) - 1
+    if j < 0 or j >= m.n or not m.mvalid[j]:
+        return {**sig, "limit": float("nan")}
+    return {**sig, "limit": m.mc[j] - sig["dir"] * s47.TICK}
+
+
 def _final(t: dict[str, Any], data_end_ms: int) -> bool:
     """A paper trade is final once it is skipped, has no time-exit leg, or the 4 h hold lies inside the data."""
     if "skip" in t:
@@ -202,11 +214,13 @@ def step(root: Path | str, now_ms: int, log: Path | str | None = None) -> dict[s
         x["kind"] == "ergebnis" and x["signal_hash"] == r["hash"] for x in records)]
     settled = 0
     for r in open_:
-        v = VARIANTS[r["variant"]]
-        sig = r["sig"]
-        if data_end < sig["end"] + M1_MS:
-            continue   # the entry minute is not closed yet
-        t = s47.simulate(m, sig, v["model"], v["min_stop"])
+        v = VARIANTS.get(r["variant"])
+        if v is None:
+            continue   # retired variant (V1_LIMIT of 1.0): left open, not in the report
+        sig = _variant_sig(m, r["sig"], v)
+        if data_end < sig["end"] + v.get("wait", 1) * M1_MS:
+            continue   # the entry minute (or the limit's waiting time) is not closed yet
+        t = s47.simulate(m, sig, v["model"], v["min_stop"], v.get("wait", 1))
         if _final(t, data_end):
             append_log(log, {"kind": "ergebnis", "version": VERSION, "setup": r["setup"], "variant": r["variant"],
                              "signal_hash": r["hash"], "trade": _costed(t), "at_ms": now_ms}, records)

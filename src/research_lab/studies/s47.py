@@ -439,8 +439,11 @@ def _bar_at_end(m: Market, end: int) -> int | None:
     return lo if lo < len(m.ends) and m.ends[lo] == end else None
 
 
-def simulate(m: Market, sig: dict[str, Any], model: str, min_stop: float = MIN_STOP_FRAC) -> dict[str, Any]:
-    """Play one signal on the minute grid. Returns a trade or a ``skip`` record with the reason."""
+def simulate(m: Market, sig: dict[str, Any], model: str, min_stop: float = MIN_STOP_FRAC,
+             maker_wait: int = MAKER_WAIT_MINUTES) -> dict[str, Any]:
+    """Play one signal on the minute grid. Returns a trade or a ``skip`` record with the reason.
+
+    ``maker_wait``: minutes a limit order lives (the frozen studies use 1; the live variant V1_NAH more)."""
     d = sig["dir"]
     i = m.minute(sig["end"])
     if i >= m.n or not m.mvalid[i]:
@@ -449,11 +452,20 @@ def simulate(m: Market, sig: dict[str, Any], model: str, min_stop: float = MIN_S
         entry = m.mo[i]
     else:
         limit = sig["limit"]
-        filled = (m.ml[i] < limit) if d == 1 else (m.mh[i] > limit)
-        if not filled:
+        if limit != limit:
+            return {"skip": "keine_minute"}   # no price to place the limit at (NaN)
+        fill = None
+        for q in range(i, min(m.n, i + max(1, maker_wait))):
+            if not m.mvalid[q]:
+                break
+            if (m.ml[q] < limit) if d == 1 else (m.mh[q] > limit):
+                fill = q
+                break
+        if fill is None:
             return {"skip": "maker_verpasst"}
         if (m.mo[i] <= limit) if d == 1 else (m.mo[i] >= limit):
             return {"skip": "maker_sofort_ausfuehrbar"}   # price already at or through the limit: no maker fill
+        i = fill
         entry = limit
     stop = sig["stop"]
     if d * (entry - stop) <= 0:

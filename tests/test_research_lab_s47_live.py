@@ -114,3 +114,17 @@ def test_restart_after_crash_between_day_file_and_state(tmp_path):
     assert again.next_id == 11
     again.add(5, t0 + 5000, 100.0, 1.0, False)   # an old id is not counted twice
     assert again.days["2026-12-07"]["n"] == 10
+
+
+def test_v1_nah_limit_one_tick_passive_from_last_close():
+    from array import array
+    m = s47.Market.__new__(s47.Market)
+    m.t0, m.n = 0, 3
+    m.mo, m.mh, m.ml, m.mc = (array("d", [100.0, 101.0, 102.0]) for _ in range(4))
+    m.mvalid = bytearray([1, 1, 1])
+    v = s47_live.VARIANTS["V1_NAH"]
+    sig = {"setup": "BASE", "dir": -1, "end": 2 * s47.M1_MS, "stop": 103.0, "limit": 105.0, "va": {}}
+    assert s47_live._variant_sig(m, sig, v)["limit"] == 101.0 + s47.TICK     # short: sell above the last close
+    assert s47_live._variant_sig(m, {**sig, "dir": 1}, v)["limit"] == 101.0 - s47.TICK
+    assert s47_live._variant_sig(m, sig, s47_live.VARIANTS["HAUPT"]) is sig
+    assert "V1_LIMIT" not in s47_live.VARIANTS

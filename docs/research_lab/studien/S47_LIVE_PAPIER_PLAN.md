@@ -1,4 +1,4 @@
-# S47 live – Vorwärts-Papierlauf Sniper-Einstiege mit aktiver Verbesserung (1.0)
+# S47 live – Vorwärts-Papierlauf Sniper-Einstiege mit aktiver Verbesserung (1.1)
 
 Uzi hat am 07.12.2026 geschrieben: „danach live test mit aktiver verbesserung“. Das folgt auf S47 und S47b. Dort hat
 kein Setup bestanden, aber A und C waren klar besser als die Basis. Code: `src/research_lab/studies/s47_live.py`.
@@ -12,7 +12,8 @@ Dieser Plan wurde eingefroren, bevor ein Live-Signal vorlag.
   Kosten. Die Range-Prüfung läuft alle 5 Minuten auf jeder neu geschlossenen 5-m-Kerze.
 - **Je Signal drei Varianten, vor dem Start festgelegt:**
   - `HAUPT`: S47b-Regel, Taker. **Nur diese zählt für das Urteil.**
-  - `V1_LIMIT`: Limit-Einstieg (Maker). In S47b haben die Gebühren den Vorteil aufgefressen.
+  - `V1_NAH` (ab 1.1, siehe Änderung unten): Limit-Einstieg (Maker). In S47b haben die Gebühren den Vorteil
+    aufgefressen.
   - `V2_WEIT`: Mindest-Stop 0,4 % statt 0,2 %. So sind die Gebühren ein kleinerer Teil eines Risikos.
 - **Je Setup und Variante höchstens eine Papierposition.** Ein neues Signal zählt erst, wenn das letzte abgerechnet
   ist. Das Abrechnen läuft im selben 5-Minuten-Schritt vor dem Suchen.
@@ -51,3 +52,17 @@ Dieser Plan wurde eingefroren, bevor ein Live-Signal vorlag.
 - **Start:** `python -m src.research_lab.studies.s47_live run --dir ~/tim-research/sniper-live`, gestartet per Cron-Wächter.
 - **Stopp:** Datei `STOP` im Ordner.
 - **Bericht:** `python -m src.research_lab.studies.s47_live report --dir …`
+
+
+## Änderung 1.1 (14.12.2026): Limit-Variante neu als `V1_NAH`
+
+- **Befund Woche 1:** `V1_LIMIT` (1.0) hat nie gefüllt, 0 Trades bei 46 Signalen (Basis 38 × verpasst). Der Limitpreis
+  lag am Range-Rand (bei A an der Rand-Linie) und galt nur 60 Sekunden. Der Preis war beim Signal aber meist schon
+  vom Rand weg. Das ist ein Aufbaufehler der Variante, kein Programmierfehler.
+- **Neu `V1_NAH`:** Das Limit liegt einen Tick auf der passiven Seite des letzten Minutenschlusses vor dem Signal (Kauf
+  darunter, Verkauf darüber) und gilt 5 Minuten. Ist es beim Start schon ausführbar, zählt das Signal nicht (kein
+  Maker möglich). Stop, Ziele und Kosten wie bei HAUPT, Maker-Gebühr beim Einstieg.
+- **Unverändert:** `HAUPT` (zählt allein für das Urteil) und `V2_WEIT`. Die eingefrorenen Studien S47 und S47b
+  rechnen wie bisher mit 1 Minute (`maker_wait` hat dort den alten Wert).
+- Alte `V1_LIMIT`-Zeilen bleiben im verketteten Protokoll, zählen aber im Bericht nicht mehr. `V1_NAH` zählt ab
+  dem ersten Signal nach dem Aufspielen von 1.1 neu.
