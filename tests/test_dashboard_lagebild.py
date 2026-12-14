@@ -189,3 +189,31 @@ def test_kaputte_struktur_nach_bak(tmp_path):
     pfad.write_text('{"schema": "tim_lagebild/1", "trades": null}', encoding="utf-8")
     assert lb.laden(pfad)["trades"] == []
     assert not pfad.exists() and any(p.name.endswith(".bak") for p in tmp_path.iterdir())
+
+
+# Codex-Prüfung 2 (14.12.)
+
+
+def test_sekundenbruchteile_runden_auf():
+    at = T0 + timedelta(milliseconds=500)
+    stand = lb.schritt(lb._leer(), [besuch(closed="2026-12-11T15:00:00Z")], EINSTIEG, at, AUF, VIEW)
+    t = stand["trades"][0]
+    assert zu._zeit(t["eroeffnet"]) >= at
+    lb.schritt(stand, [], [kerze(0, 46000.0, 40000.0, 45740.0)], T0 + timedelta(minutes=1, seconds=1), AUF, VIEW)
+    assert t["laeufer"]["status"] == "OFFEN"  # Kerze begann vor dem Einstieg
+
+
+def test_doppelte_minuten_fuellen_keinen_block():
+    rows = [kerze(m, 110.0, 90.0, 100.0) for m in (-60, -45, -30, -15) for _ in range(10)]
+    assert lb.session_spanne(zu._kerzen(rows), T0) is None
+
+
+def test_frist_nutzt_keinen_kurs_vor_dem_einstieg_und_nicht_das_fenster():
+    stand = neu()
+    lb.schritt(stand, [], [kerze(-5, 49000.0, 49000.0, 49000.0)], T0 + timedelta(hours=73), AUF, VIEW)
+    assert stand["trades"][0]["fest"]["grund"] == "ZEIT_OHNE_KURS"
+    stand = neu()
+    lb.schritt(stand, [], [kerze(1, 45810.0, 45790.0, 45800.0)], T0 + timedelta(minutes=3), AUF, VIEW)
+    lb.schritt(stand, [], [], T0 + timedelta(hours=25), AUF, VIEW)  # Kerze schon aus dem Fenster
+    fest = stand["trades"][0]["fest"]
+    assert fest["grund"] == "ZEIT" and fest["ausstieg"] == 45800.0
