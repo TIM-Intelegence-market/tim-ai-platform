@@ -164,6 +164,18 @@ def test_spread_cell_keeps_volume_and_splits_by_overlap():
     assert set(prof) == {500, 501} and prof[500] == pytest.approx(5.0, rel=1e-3)
 
 
+def test_maker_wait_fills_in_a_later_minute():
+    va = {"VAL": 100.0, "POC": 101.0, "VAH": 102.0}
+    # limit 100.1: minute 0 stays above, minute 1 trades through, minute 2 reaches T1
+    m = _toy_market([(100.3, 100.4, 100.2, 100.3), (100.3, 100.3, 100.0, 100.1), (100.2, 101.5, 100.2, 101.4),
+                     (101.4, 102.5, 101.3, 102.4)], va)
+    sig = {"setup": "BASE", "dir": 1, "end": 0, "stop": 99.0, "limit": 100.1, "va": va}
+    assert s47.simulate(m, sig, "MAKER") == {"skip": "maker_verpasst"}          # frozen studies: 1 minute
+    t = s47.simulate(m, sig, "MAKER", maker_wait=5)
+    assert t["entry"] == 100.1 and t["entry_ms"] == s47.M1_MS and t["legs"][0] == ("ZIEL", 101.0)
+    assert s47.simulate(m, {**sig, "limit": float("nan")}, "MAKER", maker_wait=5) == {"skip": "keine_minute"}
+
+
 def test_maker_not_filled_when_open_already_through_limit():
     va = {"VAL": 100.0, "POC": 101.0, "VAH": 102.0}
     m = _toy_market([(99.9, 100.1, 99.8, 100.0)] * 2, va)
