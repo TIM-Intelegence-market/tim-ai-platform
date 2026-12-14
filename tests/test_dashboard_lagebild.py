@@ -217,3 +217,9 @@ def test_frist_nutzt_keinen_kurs_vor_dem_einstieg_und_nicht_das_fenster():
     lb.schritt(stand, [], [], T0 + timedelta(hours=25), AUF, VIEW)  # Kerze schon aus dem Fenster
     fest = stand["trades"][0]["fest"]
     assert fest["grund"] == "ZEIT" and fest["ausstieg"] == 45800.0
+
+
+def test_sekunden_versatz_ist_dieselbe_minute():
+    rows = [{"open_time": T0 + timedelta(minutes=m, milliseconds=ms), "high": 110.0, "low": 90.0, "close": 100.0}
+            for m in (-60, -45, -30, -15) for ms in range(0, 10_000, 1000)]
+    assert lb.session_spanne(zu._kerzen(rows), T0) is None

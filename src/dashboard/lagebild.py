@@ -102,7 +102,7 @@ def session_spanne(kerzen: Sequence[tuple[datetime, float, float, float]], at: d
             continue
         b = bloecke.setdefault(start, [hoch, tief, set()])
         b[0], b[1] = max(b[0], hoch), min(b[1], tief)
-        b[2].add(beginn)  # verschiedene Minuten zählen, Doppelte nicht
+        b[2].add(beginn.replace(second=0, microsecond=0))  # verschiedene Minuten zählen, Doppelte nicht
     voll = {k: v for k, v in bloecke.items() if len(v[2]) >= MIN_MINUTEN_JE_BLOCK}
     letzte = [voll[k][:2] for k in sorted(voll)][-BLOECKE:]
     if len(letzte) < MIN_BLOECKE:
@@ -363,7 +363,7 @@ def schritt(stand: dict[str, Any], besuche: Sequence[Mapping[str, Any]], kerzen:
         stand["trades"].append(neu)
     stand["verarbeitet"] = fertig[-zu.MAX_VERARBEITET:]
     stand["trades"] = stand["trades"][-zu.MAX_TRADES:]
-    stand["updated_at"] = zu._iso(at)
+    stand["updated_at"] = zu._iso(schritt_zeit)
     return stand
 
 
