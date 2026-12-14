@@ -110,6 +110,7 @@ def collect(root: Path) -> list[dict[str, Any]]:
     """All variant shadows under ``root/data/journal``; a broken file becomes a visible error line, never a crash."""
     from src.dashboard import (
         exit_shadow,
+        lagebild,
         pullback_schatten,
         setup_schatten,
         stop_shadow,
@@ -142,6 +143,14 @@ def collect(root: Path) -> list[dict[str, Any]]:
         state = read(pullback_schatten)
         return [_simple("pullback", "Neue Regel", "Rücksetzer mit dem Trend", pullback_schatten.bilanz(state)) if state else None]
 
+    def lage() -> list[dict[str, Any]]:
+        state = read(lagebild)
+        if not state:
+            return []
+        b = lagebild.bilanz(state)
+        return [_simple("lagebild", "Ausstieg", "Lagebild: Läufer bis zur nächsten großen Zone statt fest 1,5/3 R",
+                        {**b, "alle": (b.get("vergleich") or {}).get("laeufer")})]
+
     def setups() -> list[dict[str, Any]]:
         state = read(setup_schatten)
         return _setups(setup_schatten.bilanz(state)) if state else []
@@ -151,6 +160,7 @@ def collect(root: Path) -> list[dict[str, Any]]:
     out += guarded("stop_15m", lambda: _stop(read(stop_shadow)))
     out += guarded("einstieg_frueh", frueh)
     out += guarded("pullback", pullback)
+    out += guarded("lagebild", lage)
     out += guarded("setups", setups)
     return out
 
