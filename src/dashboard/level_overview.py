@@ -537,6 +537,12 @@ def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], lage: 
                                  list(series.get("1m") or []), trend)
     except Exception:  # noqa: BLE001 - a paper shadow must not stop the level watch
         logging.getLogger(__name__).warning("pullback shadow update failed", exc_info=True)
+    try:  # Uzi 14.12.2026: Lagebild (one verdict from trend, zone, orderflow) and runner to the next big zone, paper only
+        from src.dashboard import lagebild
+        lagebild.update(Path(path).parent / lagebild.DEFAULT_PATH.name, state["visits"], view,
+                        list(series.get("1m") or []), trend)
+    except Exception:  # noqa: BLE001 - a paper shadow must not stop the level watch
+        logging.getLogger(__name__).warning("lagebild shadow update failed", exc_info=True)
     try:  # Uzi 09.12.2026: absorption (also "zurückgeholt") and nPOC as entry signal, own file, paper shadow only
         from src.dashboard import absorption_signal
         store = (kontext or {}).get("perp_flow")
