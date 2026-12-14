@@ -18,15 +18,21 @@ nachgestellt; der Rückblick vor dem Start ist kein Beleg):
   Gegenseite (``zonen_urteil.urteil`` == ``gescheitert``, große Orders der drückenden Seite mindestens doppelt so groß).
   A = 2-3 Punkte, B = 1, C = 0. Nur A und B handeln; C wird gezählt.
 - Einstiegskurs wie Pullback-Schatten: Schluss der letzten geschlossenen 1-Minuten-Kerze (höchstens 3 Minuten alt), der
-  frische Kurs muss das Ende des Besuchs bestätigen, kein veralteter Kurs; sonst ``UEBERSPRUNGEN``.
+  frische Kurs muss das Ende des Besuchs bestätigen, kein veralteter Kurs; sonst ``UEBERSPRUNGEN``. Einstiegszeit ist der
+  Schritt selbst (nicht die Kerzenzeit davor), verfolgt wird ab den Minuten, die danach beginnen (Codex-Prüfung 14.12.).
+  Docht des Besuchs und Session-Spanne nur aus Minuten, die beim Schritt fertig sind.
 - Session-Stop: hinter dem weitesten Punkt des Besuchs (mit Dochten) plus 0,1 %; mindestens 0,25 % vom Einstieg und
   mindestens die mittlere Spanne der letzten 16 geschlossenen 15-Minuten-Blöcke (aus 1-Minuten-Kerzen, also etwa die
-  letzten 4 Stunden: ruhige Asien-Session = enger Stop, laute US-Session = weiter Stop). Weniger als 4 Blöcke: nur 0,25 %.
+  letzten 4 Stunden: ruhige Asien-Session = enger Stop, laute US-Session = weiter Stop). Ein Block zählt nur mit mindestens
+  10 Minuten-Kerzen; weniger als 4 solche Blöcke: nur 0,25 %.
 - Zwei Ausstiege auf demselben Einstieg, damit nur der Ausstieg verglichen wird:
   ``FEST``: halbe Position bei 1,5 R, Stop auf Einstieg, Rest bei 3 R, höchstens 24 h (wie Zonen-Urteil).
   ``LAEUFER``: ein Drittel bei 1,5 R, Stop auf Einstand nach Kosten; der Rest läuft bis zum nahen Rand der nächsten großen
   Zone in Richtung, die mindestens 3 R entfernt ist (beim Einstieg festgehalten; keine solche Zone = kein festes Ziel),
   oder bis die Lage kippt (Tag und 4h nicht mehr beide in Richtung, Schluss zum Kurs des Schritts), oder höchstens 72 h.
+- Setzt Ziel 1 den Stop nach und schließt dieselbe Minute schon jenseits davon, endet das Bein dort (``EINSTAND``). Nach
+  Ablauf der Frist zählt keine Kerze mehr; fehlen Kerzen, schließt das Bein zum letzten Kurs bis zur Frist (``ZEIT``) oder,
+  ohne jeden Kurs, zum Einstieg (``ZEIT_OHNE_KURS``). "Lage kippt" schließt zur Zeit des Schritts.
 - Höchstens ein laufender Trade je Richtung (gemessen am Läufer). Kosten wie Zonen-Urteil (0,05 % + 0,02 % je Seite).
 - Urteil ab 30 geschlossenen Läufer-Trades: bestanden nur, wenn der Läufer nach Kosten mehr bringt als FEST und die
   Summe über 0 R liegt. Bekannte Grenze: Ziel-Zone und Lage werden zum Laufzeit-Schritt gemessen (bis zu einige Minuten
@@ -36,6 +42,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -52,6 +59,7 @@ LAEUFER_Z1_R, LAEUFER_MIN_ZIEL_R, LAEUFER_STUNDEN = 1.5, 3.0, 72
 DRITTEL = 1.0 / 3.0
 BLOCK = timedelta(minutes=15)
 BLOECKE, MIN_BLOECKE = 16, 4
+MIN_MINUTEN_JE_BLOCK = 10  # Block zählt nur mit so vielen 1-Minuten-Kerzen
 BILD_ABSTAND = timedelta(minutes=30)
 MAX_BILDER = 500
 GROSS = ("mittel", "stark")
@@ -92,9 +100,10 @@ def session_spanne(kerzen: Sequence[tuple[datetime, float, float, float]], at: d
         start = beginn - timedelta(minutes=beginn.minute % 15, seconds=beginn.second, microseconds=beginn.microsecond)
         if start + BLOCK > at:
             continue
-        b = bloecke.setdefault(start, [hoch, tief])
-        b[0], b[1] = max(b[0], hoch), min(b[1], tief)
-    letzte = [bloecke[k] for k in sorted(bloecke)][-BLOECKE:]
+        b = bloecke.setdefault(start, [hoch, tief, 0])
+        b[0], b[1], b[2] = max(b[0], hoch), min(b[1], tief), b[2] + 1
+    voll = {k: v for k, v in bloecke.items() if v[2] >= MIN_MINUTEN_JE_BLOCK}
+    letzte = [voll[k][:2] for k in sorted(voll)][-BLOECKE:]
     if len(letzte) < MIN_BLOECKE:
         return None
     return sum(h - t for h, t in letzte) / len(letzte)
@@ -161,7 +170,7 @@ def _zu(bein: dict[str, Any], brutto: float, preis: float, grund: str, at: datet
 
 
 def folgen_fest(bein: dict[str, Any], hoch: float, tief: float, schluss: float, at: datetime, start: datetime) -> None:
-    if bein["status"] != "OFFEN":
+    if bein["status"] != "OFFEN" or at - start > timedelta(hours=FEST_STUNDEN):  # nach der Frist zählt keine Kerze mehr
         return
     long = bein["richtung"] == "LONG"
     teil = 0.5 * FEST_Z1_R if bein.get("ziel_1") else 0.0
@@ -172,12 +181,19 @@ def folgen_fest(bein: dict[str, Any], hoch: float, tief: float, schluss: float, 
     erreicht = (lambda z: hoch >= z) if long else (lambda z: tief <= z)
     if not bein.get("ziel_1") and erreicht(bein["ziele"][0]):
         bein.update(ziel_1=zu._iso(at), stop_aktiv=bein["einstieg"])
+        if (schluss <= bein["stop_aktiv"]) if long else (schluss >= bein["stop_aktiv"]):  # neuer Stop in derselben Minute
+            _zu(bein, 0.5 * FEST_Z1_R + 0.5 * _r(bein, bein["stop_aktiv"]), bein["stop_aktiv"], "EINSTAND", at)
+            return
     if bein.get("ziel_1") and erreicht(bein["ziele"][1]):
         _zu(bein, 0.5 * FEST_Z1_R + 0.5 * FEST_Z2_R, bein["ziele"][1], "ZIEL_2", at)
         return
     if at - start >= timedelta(hours=FEST_STUNDEN):
         _zu(bein, (0.5 * FEST_Z1_R if bein.get("ziel_1") else 0.0) + (0.5 if bein.get("ziel_1") else 1.0) * _r(bein, schluss),
             schluss, "ZEIT", at)
+
+
+def _fest_brutto(bein: Mapping[str, Any], preis: float) -> float:
+    return 0.5 * FEST_Z1_R + 0.5 * _r(bein, preis) if bein.get("ziel_1") else _r(bein, preis)
 
 
 def _laeufer_brutto(bein: Mapping[str, Any], preis: float) -> float:
@@ -187,7 +203,7 @@ def _laeufer_brutto(bein: Mapping[str, Any], preis: float) -> float:
 
 
 def folgen_laeufer(bein: dict[str, Any], hoch: float, tief: float, schluss: float, at: datetime, start: datetime) -> None:
-    if bein["status"] != "OFFEN":
+    if bein["status"] != "OFFEN" or at - start > timedelta(hours=LAEUFER_STUNDEN):  # nach der Frist zählt keine Kerze mehr
         return
     long = bein["richtung"] == "LONG"
     stop = bein["stop_aktiv"]
@@ -197,6 +213,9 @@ def folgen_laeufer(bein: dict[str, Any], hoch: float, tief: float, schluss: floa
     erreicht = (lambda z: hoch >= z) if long else (lambda z: tief <= z)
     if not bein.get("ziel_1") and erreicht(bein["ziel_1_preis"]):
         bein.update(ziel_1=zu._iso(at), stop_aktiv=bein["einstand_kosten"])
+        if (schluss <= bein["stop_aktiv"]) if long else (schluss >= bein["stop_aktiv"]):  # neuer Stop in derselben Minute
+            _zu(bein, _laeufer_brutto(bein, bein["stop_aktiv"]), bein["stop_aktiv"], "EINSTAND", at)
+            return
     if bein.get("ziel_1") and bein.get("ziel_rest") is not None and erreicht(bein["ziel_rest"]):
         _zu(bein, _laeufer_brutto(bein, bein["ziel_rest"]), bein["ziel_rest"], "ZIEL_ZONE", at)
         return
@@ -204,11 +223,22 @@ def folgen_laeufer(bein: dict[str, Any], hoch: float, tief: float, schluss: floa
         _zu(bein, _laeufer_brutto(bein, schluss), schluss, "ZEIT", at)
 
 
-def lage_kippt(bein: dict[str, Any], jetzt: str, kurs: tuple[datetime, float] | None) -> None:
-    """Läufer schließen, wenn die Lage nicht mehr in seine Richtung zeigt (Schluss zum frischen Kurs des Schritts)."""
+def lage_kippt(bein: dict[str, Any], jetzt: str, kurs: tuple[datetime, float] | None, at: datetime) -> None:
+    """Läufer schließen, wenn die Lage nicht mehr in seine Richtung zeigt: frischer Kurs, Zeit des Schritts (nicht früher)."""
     if bein["status"] != "OFFEN" or jetzt == bein["richtung"] or kurs is None:
         return
-    _zu(bein, _laeufer_brutto(bein, kurs[1]), kurs[1], "LAGE_KIPPT", kurs[0])
+    _zu(bein, _laeufer_brutto(bein, kurs[1]), kurs[1], "LAGE_KIPPT", at)
+
+
+def frist(bein: dict[str, Any], start: datetime, stunden: int, liste: Sequence[tuple[datetime, float, float, float]],
+          at: datetime, brutto: Any) -> None:
+    """Frist abgelaufen ohne passende Kerze: Schluss zum letzten Kurs bis zur Frist (sonst Einstieg, als Grund vermerkt)."""
+    ende = start + timedelta(hours=stunden)
+    if bein["status"] != "OFFEN" or at < ende:
+        return
+    vorher = [c for b, _, _, c in liste if b + zu.MINUTE <= ende]
+    preis, grund = (vorher[-1], "ZEIT") if vorher else (bein["einstieg"], "ZEIT_OHNE_KURS")
+    _zu(bein, brutto(bein, preis), preis, grund, ende)
 
 
 def _leer() -> dict[str, Any]:
@@ -221,7 +251,18 @@ def laden(path: Path | str = DEFAULT_PATH) -> dict[str, Any]:
         stand = {**_leer(), **{k: v for k, v in stand.items() if k in ("seit",)}}
     for key, wert in _leer().items():
         stand.setdefault(key, wert)
+        if not isinstance(stand[key], type(wert)):
+            _sichern(Path(path))
+            return _leer()
     return stand
+
+
+def _sichern(ziel: Path) -> None:
+    """Strukturell kaputte Datei (z. B. trades null) nach .bak, nicht still überschreiben."""
+    try:
+        os.replace(ziel, ziel.with_suffix(ziel.suffix + f".{os.getpid()}.bak"))
+    except OSError:
+        pass
 
 
 def satz(jetzt: str, view: Mapping[str, Any] | None) -> str:
@@ -254,6 +295,7 @@ def schritt(stand: dict[str, Any], besuche: Sequence[Mapping[str, Any]], kerzen:
             at: datetime, trend: Mapping[str, Any] | None = None, view: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Rein: laufende Trades Minute für Minute weiterführen, Lage prüfen, dann neue Besuche werten."""
     liste = zu._kerzen(kerzen)
+    geschlossen = [k for k in liste if k[0] + zu.MINUTE <= at]  # nur fertige Minuten für Docht und Session-Spanne
     jetzt = lage(trend)
     kurs = zu.letzter_kurs(liste, at)
     _bild(stand, jetzt, view, at)
@@ -268,7 +310,9 @@ def schritt(stand: dict[str, Any], besuche: Sequence[Mapping[str, Any]], kerzen:
             folgen_laeufer(trade["laeufer"], hoch, tief, schluss, beginn + zu.MINUTE, start)
         if fenster:
             trade["geprueft_bis"] = zu._iso(fenster[-1][0] + zu.MINUTE)
-        lage_kippt(trade["laeufer"], jetzt, kurs)
+        frist(trade["fest"], start, FEST_STUNDEN, liste, at, _fest_brutto)
+        frist(trade["laeufer"], start, LAEUFER_STUNDEN, liste, at, _laeufer_brutto)
+        lage_kippt(trade["laeufer"], jetzt, kurs, at)
         if trade["fest"]["status"] != "OFFEN" and trade["laeufer"]["status"] != "OFFEN":
             trade["status"] = "GESCHLOSSEN"
     fertig = list(stand.get("verarbeitet") or [])
@@ -290,13 +334,14 @@ def schritt(stand: dict[str, Any], besuche: Sequence[Mapping[str, Any]], kerzen:
             zaehler["note_c"] = zaehler.get("note_c", 0) + 1
             continue
         zaehler[seite] = zaehler.get(seite, 0) + 1
-        voll = zu.mit_dochten(besuch, liste)
+        voll = zu.mit_dochten(besuch, geschlossen)
         neu = eroeffnen(voll, seite, kurs[1] if kurs else float(besuch.get("exit_price") or 0),
-                        session_spanne(liste, at), zonen)
+                        session_spanne(geschlossen, at), zonen)
         if not neu:
             continue
-        neu.update(eroeffnet=zu._iso(kurs[0]) if kurs else besuch.get("closed_at"), signal_zeit=besuch.get("closed_at"),
-                   lage=jetzt)
+        # Einstieg zur Zeit des Schritts, der Besuchsende, Lage und Ziel-Zone kennt; Kurs = letzter fertiger 1m-Schluss
+        neu.update(eroeffnet=zu._iso(at), kurs_zeit=zu._iso(kurs[0]) if kurs else None,
+                   signal_zeit=besuch.get("closed_at"), lage=jetzt)
         neu["geprueft_bis"] = neu["eroeffnet"]
         grund = None
         if kurs is None:

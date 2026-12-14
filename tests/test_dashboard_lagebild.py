@@ -131,3 +131,61 @@ def test_lage_kippt_wird_gespeichert(tmp_path):
     spaeter = {**VIEW, "as_of": (T0 + timedelta(minutes=1, seconds=30)).isoformat()}
     lb.update(pfad, [], spaeter, [kerze(0, 45760.0, 45730.0, 45750.0)], GEMISCHT)
     assert lb.laden(pfad)["trades"][0]["laeufer"]["grund"] == "LAGE_KIPPT"
+
+
+# Codex-Prüfung 14.12.: Regressionstests zu den bestätigten Befunden
+
+
+def test_einstieg_zur_schrittzeit_nicht_rueckdatiert():
+    at = T0 + timedelta(seconds=30)
+    stand = lb.schritt(lb._leer(), [besuch(closed=at.isoformat())], EINSTIEG, at, AUF, VIEW)
+    t = stand["trades"][0]
+    assert zu._zeit(t["eroeffnet"]) == at and t["kurs_zeit"] == "2026-12-11T15:00:00Z"
+
+
+def test_docht_nicht_aus_offener_minute():
+    at = T0 + timedelta(seconds=30)
+
+    def stop(rows):
+        return lb.schritt(lb._leer(), [besuch(closed=at.isoformat())], rows, at, AUF, VIEW)["trades"][0]["stop"]
+
+    assert stop(EINSTIEG) == stop(EINSTIEG + [kerze(0, 46000.0, 40000.0, 44000.0)])
+
+
+def test_luecken_bloecke_zaehlen_nicht():
+    rows = [kerze(i, 110.0, 90.0, 100.0) for i in (-60, -45, -30, -15)]
+    assert lb.session_spanne(zu._kerzen(rows), T0) is None
+
+
+def test_lage_kippt_zur_schrittzeit():
+    stand = neu()
+    at = T0 + timedelta(minutes=1, seconds=30)
+    lb.schritt(stand, [], [kerze(0, 45760.0, 45730.0, 45750.0)], at, GEMISCHT, VIEW)
+    laeufer = stand["trades"][0]["laeufer"]
+    assert laeufer["grund"] == "LAGE_KIPPT" and zu._zeit(laeufer["geschlossen"]) == at
+
+
+def test_neuer_stop_nach_ziel_1_in_derselben_minute():
+    stand = neu()
+    t = stand["trades"][0]
+    hoch = t["laeufer"]["ziel_1_preis"] + 1
+    lb.schritt(stand, [], [kerze(1, hoch, 45738.0, 45739.0)], T0 + timedelta(minutes=2), AUF, VIEW)
+    assert [t[v].get("grund") for v in ("fest", "laeufer")] == ["EINSTAND", "EINSTAND"]
+
+
+def test_frist_ohne_kerzen_und_keine_spaeten_ziele():
+    stand = neu()
+    lb.schritt(stand, [], [], T0 + timedelta(hours=73), AUF, VIEW)
+    t = stand["trades"][0]
+    assert t["status"] == "GESCHLOSSEN" and t["laeufer"]["grund"] == "ZEIT_OHNE_KURS"
+    stand = neu()
+    lb.schritt(stand, [], [kerze(73 * 60, 50000.0, 45740.0, 49000.0)], T0 + timedelta(hours=73, minutes=1), AUF, VIEW)
+    t = stand["trades"][0]
+    assert all(not t[v].get("ziel_1") for v in ("fest", "laeufer"))
+
+
+def test_kaputte_struktur_nach_bak(tmp_path):
+    pfad = tmp_path / "tim_lagebild.json"
+    pfad.write_text('{"schema": "tim_lagebild/1", "trades": null}', encoding="utf-8")
+    assert lb.laden(pfad)["trades"] == []
+    assert not pfad.exists() and any(p.name.endswith(".bak") for p in tmp_path.iterdir())
