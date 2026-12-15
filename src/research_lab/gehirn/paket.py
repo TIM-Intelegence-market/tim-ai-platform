@@ -38,7 +38,8 @@ def _zahl(wert: Any) -> float | None:
     return zahl if math.isfinite(zahl) and zahl > 0 else None
 
 
-def linien(charts: Mapping[str, Mapping[str, Any]], depth: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+def linien(charts: Mapping[str, Mapping[str, Any]], depth: Mapping[str, Any] | None = None,
+           kurs: float | None = None) -> list[dict[str, Any]]:
     """Jede aktuelle Linie aller Zeitrahmen-Antworten plus Orderbuch-Wände und Bubble-Häufungen, ohne Doppelte."""
     out: dict[tuple[str, float], dict[str, Any]] = {}
 
@@ -54,9 +55,11 @@ def linien(charts: Mapping[str, Mapping[str, Any]], depth: Mapping[str, Any] | N
                 continue
             band = item.get("band") or [item.get("price"), item.get("price")]
             dazu(str(item.get("label") or item.get("name") or art), art, _zahl(band[0]), _zahl(band[-1]))
-        # die Heatmap selbst: nur offene Bänder (noch nicht abgeholt), die größten je Antwort
+        # die Heatmap selbst: nur offene Bänder (noch nicht abgeholt) im Umkreis des Kurses, davon die größten.
+        # Erst die Nähe, dann die Größe: sonst verdrängen ferne Riesenbänder die nahen (erster Lauf am Mac, 15.12.2026).
         heat = model.get("liquidation") or {}
-        offen = [c for c in heat.get("cells") or [] if c.get("end") is None and _zahl(c.get("price")) and _zahl(c.get("usd"))]
+        offen = [c for c in heat.get("cells") or [] if c.get("end") is None and _zahl(c.get("price")) and _zahl(c.get("usd"))
+                 and (kurs is None or abs(float(c["price"]) - kurs) <= UMKREIS_PCT * kurs)]
         for zelle in sorted(offen, key=lambda c: -float(c["usd"]))[:MAX_LIQ_BAENDER]:
             preis = float(zelle["price"])
             dazu(f"Liquidations-Band {zelle.get('side') or ''} {float(zelle['usd']) / 1e6:.1f} Mio $ (Modell)".replace("  ", " "),
@@ -166,7 +169,7 @@ def bauen(charts: Mapping[str, Mapping[str, Any]], depth: Mapping[str, Any] | No
         return None
     return {"schema": SCHEMA, "zeit_s": round(jetzt_s), "kurs": kurs,
             "verlauf": {tf: v for tf in charts if (v := verlauf(charts[tf]))},
-            "zonen": zonen(linien(charts, depth), kurs),
+            "zonen": zonen(linien(charts, depth, kurs), kurs),
             "grosse_orders": grosse_orders(charts[fein], jetzt_s),
             "cvd_veraenderung_btc": _cvd(charts[fein]),
             "hinweise": [str(n)[:200] for n in (charts[fein].get("notes") or [])[:6]],

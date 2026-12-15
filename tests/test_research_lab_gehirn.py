@@ -42,7 +42,8 @@ def test_zonen_buendeln_alle_arten_an_einem_preis():
 
 def test_offene_baender_der_liquidations_heatmap_zaehlen():
     heat = {"step": 50.0, "cells": [{"side": "long", "price": 44750.0, "usd": 7.2e6, "start": 1, "end": None},
-                                     {"side": "long", "price": 44900.0, "usd": 5.2e6, "start": 1, "end": T0 - 5}]}
+                                     {"side": "long", "price": 44900.0, "usd": 5.2e6, "start": 1, "end": T0 - 5}]
+            + [{"side": "short", "price": 62000.0 + i * 50, "usd": 5e7, "start": 1, "end": None} for i in range(20)]}  # fern, riesig
     belege = [b for z in pk.bauen({"1m": {**chart(), "liquidation": heat}}, None, T0)["zonen"] for b in z["belege"]]
     assert belege == ["Liquidations-Band long 7.2 Mio $ (Modell)"]  # das abgeholte Band (end gesetzt) zählt nicht
 
