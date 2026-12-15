@@ -18,7 +18,8 @@ from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
 from src.dashboard.ai_trades import CSS as AI_TRADES_CSS
-from src.dashboard.ai_trades import section as ai_trades_section
+from src.dashboard.journal_active import CSS as JOURNAL_ACTIVE_CSS
+from src.dashboard.journal_active import page_body as active_page_body
 from src.dashboard.chart_live import SYMBOL_NAMES, SYMBOLS, VIEW_TIMEFRAMES, tab_label
 from src.dashboard.chart_model import _time
 from src.dashboard.helpers import _safe
@@ -484,13 +485,14 @@ JOURNAL_CSS += (
     ".pj-trades .pj-c-res{order:2}.pj-trades .pj-c-net{order:3;text-align:right}.pj-trades .pj-c-more{order:5;grid-column:1/-1;padding:0 12px 10px}"
     ".pj-trades .pj-day td{grid-column:1/-1;padding:7px 12px}}"
 )
-JOURNAL_CSS += AI_TRADES_CSS
+JOURNAL_CSS += AI_TRADES_CSS + JOURNAL_ACTIVE_CSS
 JOURNAL_STYLE = CSS + EXTRA_CSS + JOURNAL_CSS
 NEVER_TRIGGERED = ("INVALIDATED", "REPLACED", "EXPIRED")
 
 
 def journal_href(key: str) -> str:
-    return "/journal" if key == DEFAULT_JOURNAL else f"/journal?rule={key}"
+    # Since 16.12.2026 bare /journal is the start page with the active methods; every rule journal has its own link.
+    return f"/journal?rule={key}"
 
 
 def journal_csp() -> str:
@@ -691,12 +693,34 @@ def _normal(journals: Mapping[str, Mapping[str, Any]], shown: str) -> tuple[dict
     return keyed, shown
 
 
-def journal_page(journals: Mapping[str, Mapping[str, Any]], shown: str = DEFAULT_JOURNAL,
-                 ai: tuple[Mapping[str, Any] | None, Mapping[str, Any] | None] | None = None) -> str:
-    """One journal at a time: headline numbers, result curve, open plans, closed trades explained in a sentence;
-    the rest folded away. Every trade links to its detail page. ``ai`` = (Lagebild state, KI-Gehirn state): the
-    TIM AI trades with their explanation come first."""
-    journals, shown = _normal(journals, shown)
+def _archive(journals: Mapping[str, Mapping[str, Any]], shown: str | None = None) -> str:
+    """The old rule journals (Uzi 16.12.2026: no longer active methods). Some still write plans in the background."""
+    tabs = "".join(_tab(key, name, text, journals.get(key), key == shown, small=True) for key, name, text in HORIZONS_EN + EARLIER_EN
+                   if key in journals or key == shown)
+    if not tabs:
+        return ""
+    return ("<section class='cc-section ja-archive'>" + _more(
+        "Archive: older methods", "TIM's first rule-based plans (15 minutes, 1 hour, 1 day and three 30-minute versions). They are "
+        "not part of TIM's active tests any more and are not shown on the chart. Some still write plans in the background "
+        "so that nothing is lost. Open one to see all its trades.", f"<nav class='pj-tabs pj-tabs--small' aria-label='Archive'>{tabs}</nav>",
+        sum(1 for key, _, _ in HORIZONS_EN + EARLIER_EN if key in journals)) + "</section>")
+
+
+def journal_page(journals: Mapping[str, Mapping[str, Any]], shown: str | None = None,
+                 ai: tuple[Mapping[str, Any] | None, Mapping[str, Any] | None] | None = None,
+                 active: Mapping[str, Any] | None = None) -> str:
+    """Start page (``active`` given, no known ``shown``): the methods TIM tests right now, their open trades and
+    finished trades, the old rule journals folded into an archive (Uzi 16.12.2026). With a known ``shown`` (or without
+    ``active``): one rule journal with headline numbers, result curve, open plans and closed trades.
+    ``ai`` = (Lagebild state, KI-Gehirn state), the older way to hand over the AI trades."""
+    if active is None and ai is not None:
+        active = {"lagebild": ai[0], "gehirn": ai[1]}
+    known = ALIASES.get(shown, shown) in JOURNAL_KEYS if shown else False
+    if active is not None and not known:
+        keyed, _ = _normal(journals, DEFAULT_JOURNAL)
+        body = _hero("Paper journal", "TIM's paper trades: the methods running now first, older methods in the archive.")
+        return shell("Paper journal", "/journal", body + active_page_body(active, _archive(keyed)), extra_css=JOURNAL_CSS)
+    journals, shown = _normal(journals, shown or DEFAULT_JOURNAL)
     horizon_tabs = "".join(_tab(key, name, text, journals.get(key), key == shown) for key, name, text in HORIZONS_EN
                            if key in journals or key == shown)
     earlier_tabs = "".join(_tab(key, name, text, journals.get(key), key == shown, small=True) for key, name, text in EARLIER_EN
@@ -706,8 +730,9 @@ def journal_page(journals: Mapping[str, Mapping[str, Any]], shown: str = DEFAULT
     body = _hero("Paper journal", "TIM writes down long and short plans by itself and follows each one on 1-minute candles, "
                  "in three timeframes. Paper only, no orders. 1 R = distance from entry to stop; net = after 0.05 % fees and "
                  "0.03 % slippage per side.")
-    if ai is not None:
-        body += ai_trades_section(*ai)
+    if active is not None:  # a rule journal opened from the archive
+        body += ("<p class='ja-banner'><b>Archive.</b> This is an older rule-based method, no longer one of TIM's active "
+                 "tests. <a href='/journal'>← Back to the active methods</a></p>")
     if horizon_tabs:
         body += f"<p class='pj-label'>Timeframes</p><nav class='pj-tabs' aria-label='Timeframe'>{horizon_tabs}</nav>"
     if earlier_tabs:
@@ -884,7 +909,7 @@ def _usd(value: Any) -> str:
 # Which paper journals the live trader may open trades from (Uzi 03.11.2026: only MID 1h). The status file may
 # name them in "entry_timeframes" (or "timeframes"); without that field the page shows the current setting.
 LIVE_TIMEFRAMES = ("1h",)
-LIVE_JOURNAL_LINK = {"15m": "/journal?rule=short", "1h": "/journal", "1d": "/journal?rule=long"}
+LIVE_JOURNAL_LINK = {"15m": "/journal?rule=short", "1h": "/journal?rule=mid", "1d": "/journal?rule=long"}
 
 
 def _live_timeframes(status: Mapping[str, Any] | None) -> tuple[str, ...]:

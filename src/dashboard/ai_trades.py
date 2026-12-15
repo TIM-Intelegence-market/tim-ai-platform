@@ -197,7 +197,8 @@ def _thesis(trade: Mapping[str, Any], found: list[dict[str, Any]], now: str | No
     rows = "".join(
         f"<li>{_safe(_when(c.get('zeit')))}: {'confirms' if c.get('art') == 'bestaetigt' else 'against'}, "
         f"zone {_safe(_zone(c.get('zone')))}, price {_safe(_price(c.get('kurs')))}</li>" for c in found[-CHECKS_SHOWN:])
-    return verdict + count + (f"<ul>{rows}</ul>" if rows else "")
+    shown = min(len(found), CHECKS_SHOWN)
+    return verdict + count + (f"<details><summary>Show the latest {shown} check(s)</summary><ul>{rows}</ul></details>" if rows else "")
 
 
 def _lagebild_card(trade: Mapping[str, Any], trades: list[Mapping[str, Any]], now: str | None) -> str:
@@ -230,7 +231,7 @@ def _list(items: Any) -> str:
     return f"<ul>{rows}</ul>" if rows else "<p>–</p>"
 
 
-def _gehirn_card(trade: Mapping[str, Any]) -> str:
+def _gehirn_card(trade: Mapping[str, Any], label: str = "AI judgement") -> str:
     leg = _ai_leg(trade) or {}
     side = str(leg.get("richtung") or "")
     if leg.get("status") == "OFFEN":
@@ -240,7 +241,7 @@ def _gehirn_card(trade: Mapping[str, Any]) -> str:
                   f"{_r(leg.get('netto_r'))} after costs")
     sure_text = _sure(trade.get("sicherheit"))
     return (f"<article class='ai-card ai-card--{_safe(side.lower())}'><header>{_side(side)}"
-            f"<span class='cc-note'>AI judgement · since {_safe(_when(trade.get('zeit_s')))}{_safe(sure_text)}</span></header>"
+            f"<span class='cc-note'>{_safe(label)} · since {_safe(_when(trade.get('zeit_s')))}{_safe(sure_text)}</span></header>"
             f"<h3>In one sentence (the AI's own words, German)</h3><p>{_safe(str(trade.get('satz') or '–'))}</p>"
             f"<h3>For the trade</h3>{_list(trade.get('dafuer'))}<h3>Against the trade</h3>{_list(trade.get('dagegen'))}"
             f"<h3>The plan</h3><dl><dt>Entry</dt><dd>{_safe(_price(leg.get('einstieg')))}</dd>"
@@ -254,7 +255,7 @@ def _sure(value: Any) -> str:
     return f" · confidence {value * 100:.0f} %" if 0 <= value <= 1 else f" · confidence {value}"
 
 
-def _latest_view(gehirn: Mapping[str, Any]) -> str:
+def _latest_view(gehirn: Mapping[str, Any], label: str = "Latest AI view") -> str:
     """The AI's latest judgement at a zone, also when it decided to wait (most of the time)."""
     asked = [q for q in gehirn.get("fragen") or [] if isinstance(q, Mapping) and isinstance(q.get("urteil"), Mapping)
              and (q["urteil"].get("satz") or "").strip()]
@@ -265,7 +266,7 @@ def _latest_view(gehirn: Mapping[str, Any]) -> str:
     decision = {"WARTEN": "wait, no trade"}.get(str(view.get("richtung")), str(view.get("richtung") or "–"))
     zone = latest.get("zone") or []
     where = f"zone {_price(zone[0])} to {_price(zone[1])}" if len(zone) == 2 else "a zone"
-    return (f"<article class='ai-card'><header><b>Latest AI view</b><span class='cc-note'>{_safe(_when(latest.get('zeit_s')))}"
+    return (f"<article class='ai-card'><header><b>{_safe(label)}</b><span class='cc-note'>{_safe(_when(latest.get('zeit_s')))}"
             f"{_safe(_sure(view.get('sicherheit')))}</span></header>"
             f"<p>At {_safe(where)}, price {_safe(_price(latest.get('kurs')))}. Decision: <b>{_safe(decision)}</b>.</p>"
             f"<h3>In one sentence (the AI's own words, German)</h3><p>{_safe(str(view['satz']))}</p>"
@@ -286,22 +287,26 @@ def _lagebild_row(trade: Mapping[str, Any]) -> tuple[datetime | None, str] | Non
             f"<td>{_safe(EXIT_EN.get(str(runner.get('grund')), str(runner.get('grund') or '').lower()))}</td></tr>"))
 
 
-def _gehirn_row(trade: Mapping[str, Any]) -> tuple[datetime | None, str] | None:
+def _gehirn_row(trade: Mapping[str, Any], label: str = "AI judgement") -> tuple[datetime | None, str] | None:
     leg = _ai_leg(trade)
     if not leg or leg.get("status") == "OFFEN":
         return None
     return (_time(leg.get("ende_s")),
-            (f"<tr><td>{_safe(_when(trade.get('zeit_s')))}</td><td>AI judgement</td><td>{_side(leg.get('richtung'))}</td>"
+            (f"<tr><td>{_safe(_when(trade.get('zeit_s')))}</td><td>{_safe(label)}</td><td>{_side(leg.get('richtung'))}</td>"
             f"<td><b class='{_tone(leg.get('netto_r'))}'>{_safe(_r(leg.get('netto_r')))}</b></td>"
             f"<td>{_safe(EXIT_EN.get(str(leg.get('grund')), str(leg.get('grund') or '').lower()))}</td></tr>"))
 
 
-def _closed_rows(lagebild: Mapping[str, Any], gehirn: Mapping[str, Any]) -> list[tuple[datetime | None, str]]:
+def _closed_rows(lagebild: Mapping[str, Any], gehirn: Mapping[str, Any],
+                 gehirn_v2: Mapping[str, Any] | None = None) -> list[tuple[datetime | None, str]]:
     rows = []
-    for render, items in ((_lagebild_row, lagebild.get("trades")), (_gehirn_row, gehirn.get("trades"))):
+    v2_label = "AI judge · new cards"
+    for render, items, label in ((_lagebild_row, lagebild.get("trades"), None),
+                                 (_gehirn_row, gehirn.get("trades"), "AI judgement" if gehirn_v2 is None else "AI judge · first cards"),
+                                 (_gehirn_row, (gehirn_v2 or {}).get("trades"), v2_label)):
         for trade in items if isinstance(items, list) else []:
             try:
-                row = render(trade) if isinstance(trade, Mapping) else None
+                row = (render(trade) if label is None else render(trade, label)) if isinstance(trade, Mapping) else None
             except Exception:  # noqa: BLE001 - one broken record hides only itself
                 row = None
             if row:
@@ -318,25 +323,46 @@ def _guard(render: Any, *args: Any) -> Any:
         return "<p class='pj-empty'>One entry could not be shown (unreadable data).</p>" if render is not _closed_rows else None
 
 
-def section(lagebild: Mapping[str, Any] | None, gehirn: Mapping[str, Any] | None) -> str:
+def closed_rows(lagebild: Mapping[str, Any] | None, gehirn: Mapping[str, Any] | None,
+                gehirn_v2: Mapping[str, Any] | None = None) -> list[tuple[datetime | None, str]]:
+    """Finished trades of the trend trade and both AI judge tracks as (end time, table row); never raises."""
+    try:
+        return _closed_rows(lagebild or {}, gehirn or {}, gehirn_v2)
+    except Exception:  # noqa: BLE001 - files come from other processes
+        return []
+
+
+def section(lagebild: Mapping[str, Any] | None, gehirn: Mapping[str, Any] | None,
+            gehirn_v2: Mapping[str, Any] | None = None, with_closed: bool = True) -> str:
     """The "TIM AI trades" section: running trades explained as cards, then the latest closed ones."""
     try:
-        return _section(lagebild, gehirn)
+        return _section(lagebild, gehirn, gehirn_v2, with_closed)
     except Exception:  # noqa: BLE001 - files come from other processes; never break /journal
         return ("<section class='cc-section'><h2>TIM AI trades</h2>"
                 "<p class='pj-empty'>The TIM AI trades could not be read right now.</p></section>")
 
 
-def _section(lagebild: Mapping[str, Any] | None, gehirn: Mapping[str, Any] | None) -> str:
+def _section(lagebild: Mapping[str, Any] | None, gehirn: Mapping[str, Any] | None,
+             gehirn_v2: Mapping[str, Any] | None = None, with_closed: bool = True) -> str:
     lagebild, gehirn = lagebild or {}, gehirn or {}
     trades = [t for t in lagebild.get("trades") or [] if isinstance(t, Mapping)]
     now = _now(lagebild)
     cards = [_guard(_lagebild_card, t, trades, now) for t in reversed(trades) if t.get("status") == "OFFEN"]
-    cards += [_guard(_gehirn_card, t) for t in reversed(gehirn.get("trades") or [])
-              if isinstance(t, Mapping) and isinstance(_ai_leg(t), Mapping) and _ai_leg(t).get("status") == "OFFEN"]
-    cards.append(_guard(_latest_view, gehirn))
+    tracks = [(gehirn, "AI judgement", "Latest AI view")] if gehirn_v2 is None else [
+        (gehirn, "AI judge · first cards", "Latest AI view · first cards"), (gehirn_v2, "AI judge · new cards", "Latest AI view · new cards")]
+    for state, label, _ in tracks:
+        cards += [_guard(_gehirn_card, t, label) for t in reversed(state.get("trades") or [])
+                  if isinstance(t, Mapping) and isinstance(_ai_leg(t), Mapping) and _ai_leg(t).get("status") == "OFFEN"]
+    for state, _, view in tracks:
+        cards.append(_guard(_latest_view, state, view))
     cards = [c for c in cards if c]
     picture = f" Current trend picture: <b>{_safe(now)}</b>." if now else ""
+    if not with_closed:  # the journal start page (Uzi 16.12.2026): short, plain heading; the methods are explained above
+        head = ("<section class='cc-section'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>Right now</p>"
+                "<h2>Open trades and the AI's latest view</h2><p class='cc-section__note'>Every open trade explained: why TIM "
+                "went in, the plan, and whether the idea still holds. Times in Central European time.</p></div></div>")
+        body = head + (f"<div class='ai-grid'>{''.join(cards)}</div>" if cards else "<p class='pj-empty'>No trade open right now.</p>")
+        return body + "</section>"
     body = ("<section class='cc-section'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>TIM AI</p>"
             "<h2>TIM AI trades</h2><p class='cc-section__note'>The trades TIM's own judgement takes: the <b>trend trade</b> "
             "combines daily trend, 4h trend, zones and order flow into one view and lets winners run; the <b>AI judgement</b> "
@@ -344,7 +370,7 @@ def _section(lagebild: Mapping[str, Any] | None, gehirn: Mapping[str, Any] | Non
             "AI judgement = last price when it was asked; costs 0.07 % per side. Times in Central European time."
             f"{picture}</p></div></div>")
     body += f"<div class='ai-grid'>{''.join(cards)}</div>" if cards else "<p class='pj-empty'>No TIM AI trade running right now.</p>"
-    closed = (_guard(_closed_rows, lagebild, gehirn) or [])[:CLOSED_SHOWN]
+    closed = (_guard(_closed_rows, lagebild, gehirn, gehirn_v2) or [])[:CLOSED_SHOWN] if with_closed else []
     if closed:
         body += ("<h3 class='pj-label ai-closed'>Latest closed</h3><div class='table-wrap pj-table'><table><thead><tr>"
                  "<th>Opened</th><th>Kind</th><th>Side</th><th>Result</th><th>Why it ended</th></tr></thead><tbody>"

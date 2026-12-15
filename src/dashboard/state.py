@@ -488,6 +488,16 @@ class DashboardState:
         return ResearchInsightsEngine().analyze(observations, validations, cases, manifest, quality)
 
 
+def active_method_paths() -> dict[str, Path]:
+    """Files of the methods TIM tests right now that live outside the journal folder (journal start page, Uzi 16.12.2026):
+    the second KI-Gehirn track (new strategy cards), a copy of the Sniper live journal pulled from the PS5, and the
+    coin follow-up of the group analyses."""
+    support = Path.home() / "Library" / "Application Support" / "TIM"
+    return {"gehirn_v2": Path(os.environ.get("TIM_GEHIRN_V2_DIR") or support / "gehirn-v2") / "tim_gehirn.json",
+            "sniper": Path(os.environ.get("TIM_SNIPER_JOURNAL") or support / "sniper-live" / "journal.jsonl"),
+            "coins": Path(os.environ.get("TIM_COIN_TRACK") or support / "setups" / "coin_track.json")}
+
+
 def plan_journal_paths(state: Any) -> dict[str, Path]:
     """Journal key -> file of TIM's paper journals: the three horizons, then the earlier 30m versions."""
     paths = {"short": getattr(state, "plan_journal_short_path", None), "mid": getattr(state, "plan_journal_mid_path", None),

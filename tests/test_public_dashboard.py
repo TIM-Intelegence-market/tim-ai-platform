@@ -106,9 +106,11 @@ def test_chart_api_is_english(server):
 
 def test_journal_page_english_and_empty_journals(server):
     _, base = server
-    status, _, body = _get(base + "/journal?rule=level")  # retired rule (Uzi 30.10.2026): falls back to the default journal
+    status, _, body = _get(base + "/journal?rule=level")  # retired rule (Uzi 30.10.2026): falls back to the start page
     assert status == 200 and "Paper journal" in body and "Level rule" not in body and "MID · 1h" in body and "Research, not financial advice. Observation and paper tracking only" in body
-    assert "No plans yet." in body
+    assert "Methods running now" in body and "Archive: older methods" in body  # Uzi 16.12.2026: active methods first
+    status, _, body = _get(base + "/journal?rule=mid")  # an old rule journal, opened from the archive
+    assert status == 200 and "No plans yet." in body and "<b>Archive.</b>" in body and "Methods running now" not in body
     status, _, body = _get(base + "/api/plan-journal?rule=struct")
     assert status == 200 and "entries" in json.loads(body)
 
@@ -219,7 +221,7 @@ def test_journal_page_shows_the_three_timeframes_first():
                          "tim": {"entries": [_entry(100, "CLOSED", -1.0)]}}, "")
     tabs = page.split("aria-label='Timeframe'>", 1)[1].split("</nav>", 1)[0]
     assert [n in tabs for n in ("SHORT · 15m", "MID · 1h", "LONG · 1D")] == [True, True, True]
-    assert "pj-tab pj-tab--active' href='/journal' aria-current='page'><b>MID · 1h" in tabs  # MID is the default
+    assert "pj-tab pj-tab--active' href='/journal?rule=mid' aria-current='page'><b>MID · 1h" in tabs  # MID is the default
     assert "TIM rule 30m" in page.split("Earlier test versions", 1)[1] and "no plan yet" in tabs
     assert "+1.21 R" in page and "/journal/trade?rule=mid&amp;id=" in page and "/chart?tf=1h" in page
 
@@ -379,7 +381,7 @@ def test_live_page_names_the_traded_timeframes():
     now = datetime(2026, 11, 2, 9, 5, tzinfo=timezone.utc)
     page = live_page(_live_status(), now=now)
     assert "15m" not in page and "fresh 1h plan" in page and "trades new 1h plans" in page
-    assert "href='/journal'>1h paper journal" in page
+    assert "href='/journal?rule=mid'>1h paper journal" in page
     both = live_page(_live_status(timeframes=["1h", "15m", "<x>"]), now=now)
     assert "15m and 1h paper plans" in both and "href='/journal?rule=short'>15m paper journal" in both
     assert "<x>" not in both
