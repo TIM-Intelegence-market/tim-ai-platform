@@ -86,3 +86,23 @@ im Fenster erreicht hat. Trefferquote der hellen Bänder (mindestens 20 % des st
 Der Chart nutzt seitdem die geeichten Annahmen (`DISPLAY_LEVERAGE_MIX`, `DISPLAY_MAINTENANCE_MARGIN`) und schreibt die
 Trefferquote unten links an die Heatmap. Ehrlich: das Modell bleibt schwach, die Fenster überlappen, Binance meldet
 höchstens eine Liquidation je Sekunde (Untergrenze).
+
+## Kurzfrist-Karte 5 Min (15.12.2026, Uzi: "die beste Heatmap kopieren")
+
+Vorbild ist CoinGlass "Model 1": gleiche Grundidee wie TIM (Open Interest plus übliche Hebel), aber in 5-Minuten-Schritten
+und mit kurzem Gedächtnis. TIM rechnet sie jetzt zusätzlich: 5m-Open-Interest und 5m-Kerzen der letzten 3 Tage
+(`liquidation_data.fetch_short_heatmap`, Schlüssel `BTCUSDT:5m`). Der Chart zeigt sie auf 1m bis 1h; ab 2h bleibt die 4h-Karte.
+Farben wie CoinGlass (dunkellila = wenig, gelb = viel).
+
+Messung 15.12. am Mac, 99 Fenster zu je 6 h (20.11.–14.12.) gegen 84.353 echte Binance-Liquidationen:
+
+| Karte | helle Bänder trafen x-mal so oft wie Zufall (Hälften) | Anteil der Liquidations-Dollar in hellen Bändern |
+|---|---|---|
+| 4h, 30 Tage (bisher) | 1,83 (2,10 / 1,23) | 1,5 % |
+| 5m, 1 Tag | 1,47 (1,23 / 1,64) | 14 % |
+| 5m, 3 Tage (neu) | 1,53 (1,46 / 1,58) | 16 % |
+| 5m, 7 Tage | 1,40 (1,50 / 1,28) | 12 % |
+
+Auf 24 h: 4h 1,93 (2,53 / 0,92), 5m/3 Tage 1,21 (1,27 / 1,15). Lesart: Die 4h-Karte ist selten hell und schwankt stark,
+die 5m-Karte zeigt die Zonen nahe am Kurs und ist in beiden Hälften gleich gut, aber auch nur schwach besser als Zufall.
+Beides bleibt eine Schätzung. Messskript: Projektdateien `liq-heatmap-2026-12-15/vergleich_5m_4h.py`.

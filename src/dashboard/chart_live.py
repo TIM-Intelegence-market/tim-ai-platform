@@ -1513,8 +1513,10 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
         model["notes"].extend(zone_notes)
     if liquidation and liquidation.get(symbol):
         from src.dashboard.liquidation_data import chart_layer as liquidation_layer
+        from src.dashboard.liquidation_data import for_timeframe as liquidation_for_timeframe
 
-        model["liquidation"], liq_items, liq_notes = liquidation_layer(liquidation[symbol], model["candles"][0]["time"], now)
+        chosen = liquidation_for_timeframe(liquidation, symbol, INTERVAL_SECONDS.get(timeframe or ""), now)
+        model["liquidation"], liq_items, liq_notes = liquidation_layer(chosen, model["candles"][0]["time"], now)
         drawings += liq_items
         model["notes"].extend(liq_notes)
     times = [c["time"] for c in model["candles"]]

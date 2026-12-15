@@ -161,6 +161,7 @@ LAYERS: dict[str, list[Mark]] = {
         (("line", "#ffd24a", "solid"), "Mauer = Preisstufe mit mindestens 5-fach so viel wartenden Aufträgen wie üblich; Aufträge können jederzeit zurückgezogen werden. Nur BTC, nur Anzeige; ob die Zonen halten, wird mitgezählt (Urteil ab 30 Berührungen)", "Wall = price step with at least 5 times the usual resting orders; orders can be pulled at any time. BTC only, display only; whether the zones hold is being counted (verdict from 30 visits)"),
     ],
     "liq": [
+        (("box", "rgba(253,231,37,0.8)", "rgba(68,1,84,0.8)"), "Heatmap-Bänder: dunkellila = wenig, türkis/grün = mittel, gelb = viel geschätzte Liquidation; bis 1h Kurzfrist-Karte (5 Min, 3 Tage), darüber 4h-Karte", "Heatmap bands: dark purple = little, teal/green = medium, yellow = much estimated liquidation; up to 1h the short-term map (5 min, 3 days), above it the 4h map"),
         (("line", LIQ["above"], "dashed"), "Schätzung: Liquidations-Cluster über dem Kurs (Shorts), orange", "Estimate: liquidation cluster above price (shorts), orange"),
         (("line", LIQ["below"], "dashed"), "Schätzung: Cluster unter dem Kurs (Longs), blau; Modell, keine echten Ereignisse", "Estimate: cluster below price (longs), blue; a model, not real events"),
     ],
