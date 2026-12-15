@@ -2060,6 +2060,7 @@
   function saveGroups(groups) {
     try {
       localStorage.setItem(STORE, JSON.stringify([...groups]));
+      localStorage.setItem(PLANS_V2, '1');  // a choice saved from now on already knows the new plan layers: never migrated again
       if (model) localStorage.setItem(KNOWN, JSON.stringify(Object.keys(model.groups)));
     } catch (error) { /* ignore */ }
   }

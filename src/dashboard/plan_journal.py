@@ -834,6 +834,9 @@ def evaluate(journal: dict[str, Any], minute_candles: Sequence[Mapping[str, Any]
                 ran = first is not None and (candle["high"] >= first if long else candle["low"] <= first)
                 if ran and not touched:
                     # Missed (Uzi 15.12.2026): the move reached the first target without the entry; no late fill after it.
+                    # A candle that touches the entry decides by the fill rule (inside a NY-open window it stays OPEN and the
+                    # next candle at target 1 without the entry ends it). Once missed, the direction is free again: the same
+                    # levels can be recorded at a later close, but only while that close is still short of target 1.
                     entry.update(status="EXPIRED", missed=True, closed_at=_iso(candle["open_time"]),
                                  note=f"Verpasst: Ziel {first:.2f} ohne Einstieg erreicht.")
                     break

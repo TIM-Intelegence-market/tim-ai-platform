@@ -1139,3 +1139,24 @@ def test_plan_whose_close_is_already_at_target_1_is_not_recorded() -> None:
     assert "schon am Ziel" in pj.invalid_on_arrival(long, 101.6)
     assert pj.invalid_on_arrival(long, 101.4) is None
     assert "schon am Ziel" in pj.invalid_on_arrival(_plan("SHORT", entry=100.0, stop=101.0, invalid=100.5), 98.5)
+
+
+def test_missed_edge_cases_no_targets_invalidation_first_and_no_event_after_the_end() -> None:
+    # Without targets nothing can be missed: the plan keeps waiting.
+    journal = _journal_with({**_plan(), "targets": []})
+    pj.evaluate(journal, [_m(0, 100.2, 105.0)], [], T0 + timedelta(minutes=2))
+    assert journal["entries"][0]["status"] == "OPEN"
+    # A 30m close beyond the invalidation that completed before the minute wins over the missed move.
+    journal = _journal_with(_plan("SHORT", entry=103.0, stop=106.0, invalid=101.0))
+    minutes = [_m(i, 101.2, 101.6, 101.4) for i in range(30)] + [_m(30, 98.0, 101.3)]  # minute 30 also reaches target 1 (98.5)
+    pj.evaluate(journal, minutes, [_q(0, 101.2, 101.6, 101.4)], T0 + timedelta(minutes=32))
+    assert journal["entries"][0]["status"] == "INVALIDATED"
+    # A missed plan is final: the event log refuses any later update.
+    journal = _journal_with(_plan())
+    pj.evaluate(journal, [_m(0, 100.2, 101.6)], [], T0 + timedelta(minutes=2))
+    entry = journal["entries"][0]
+    events = [{"kind": pj.PLAN_RECORDED, "payload": {"entry": {**entry, "status": "OPEN"}}},
+              {"kind": pj.PLAN_UPDATED, "payload": {"id": entry["id"], "changes": {"status": "EXPIRED", "missed": True}}},
+              {"kind": pj.PLAN_UPDATED, "payload": {"id": entry["id"], "changes": {"status": "FILLED"}}}]
+    with pytest.raises(pj.journal_log.LogError):
+        pj.fold(events)
