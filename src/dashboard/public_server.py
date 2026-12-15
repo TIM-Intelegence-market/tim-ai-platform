@@ -33,7 +33,7 @@ DEFAULT_PORT = 8780
 PLAN_PATHS = frozenset({"/chart", "/api/chart/live"})  # open, but TIM's plans on them need the login
 PAGES = ("/chart", "/guide", "/journal", "/journal/trade", "/live", "/reading", "/analyses")
 # Query keys a public page or API may pass on; everything else is dropped before rendering.
-QUERY_KEYS = {"/chart": ("symbol", "tf"), "/guide": ("lang",), "/journal": ("rule",), "/journal/trade": ("rule", "id"), "/live": (), "/reading": ("tf", "lang"), "/analyses": ("tf", "lang"), "/api/chart/live": ("symbol", "tf", "market"), "/api/chart/depth": ("symbol", "market", "tf"), "/api/chart/tick": ("symbol", "tf", "market"), "/api/plan-journal": ("rule",)}
+QUERY_KEYS = {"/chart": ("symbol", "tf"), "/guide": ("lang",), "/journal": ("rule",), "/journal/trade": ("rule", "id"), "/live": (), "/reading": ("tf", "lang"), "/analyses": ("m", "lang"), "/api/chart/live": ("symbol", "tf", "market"), "/api/chart/depth": ("symbol", "market", "tf"), "/api/chart/tick": ("symbol", "tf", "market"), "/api/plan-journal": ("rule",)}
 PAGE_TTL = 10.0        # seconds a rendered public page is reused
 API_TTL = 5.0          # seconds a data answer is reused
 # The live price and the order book are asked every second (Uzi 10.12.2026, "kurs live"): kept one second only.
@@ -42,6 +42,7 @@ RATE_PER_MINUTE = 600  # requests per client and minute: two charts asking price
                        # need ~260 (Uzi 10.12.2026); logins have their own pause (login_gate)
 MAX_BUSY = 8           # renders running at the same time
 MAX_URL = 512
+BOARD_IMAGES = "/analyses/img/"  # pictures of the watch board, file name after it
 # Written every few minutes by the local live trader (outside the repo, read-only key, no secrets inside).
 LIVE_STATUS_FILE = Path(os.environ.get("TIM_LIVE_STATUS_FILE", Path.home() / "Library/Application Support/TIM/live_status.json"))
 MAX_LIVE_STATUS_BYTES = 16_384
@@ -118,7 +119,10 @@ class PublicDashboardServer:
         self.busy = threading.BoundedSemaphore(MAX_BUSY)
         from src.dashboard.reading_archive import ReadingArchive
 
-        self.archive = ReadingArchive()  # TIM's readings per closed candle (Uzi 07.12.2026), shown on /analyses
+        self.archive = ReadingArchive()  # TIM's readings per closed candle (Uzi 07.12.2026); kept, no longer shown
+        from src.dashboard.watch_board import board_dir
+
+        self.watch_board_dir = board_dir()  # pictures and observations per market for /analyses (Uzi 15.12.2026)
         self.recorder = None
         outer = self
 
@@ -177,6 +181,18 @@ class PublicDashboardServer:
                 if path in pwa_assets():
                     body, kind = pwa_assets()[path]
                     return self.respond(200, body, kind, head=head)
+
+                if path.startswith(BOARD_IMAGES):  # the chart pictures of /analyses, behind the same login
+                    denied = outer.login_gate(self.client(), self.headers.get("Authorization"))
+                    if denied:
+                        return self.respond(denied, b'{"error":"login required"}', "application/json", head=head,
+                                            challenge=denied == 401)
+                    from src.dashboard.watch_board import image
+
+                    picture = image(path[len(BOARD_IMAGES):], outer.watch_board_dir)
+                    if picture is None:
+                        return self.respond(404, b'{"error":"not found"}', "application/json", head=head)
+                    return self.respond(200, picture, "image/png", head=head, private=True)
 
                 if path in CHART_SCRIPTS:
                     return self.respond(200, CHART_SCRIPTS[path], "text/javascript; charset=utf-8", head=head)
@@ -312,12 +328,11 @@ class PublicDashboardServer:
             return public_en.live_page(self.live_status())
         if path == "/reading":
             return self.reading_page(query)
-        if path == "/analyses":
-            from src.dashboard.reading_archive import TIMEFRAMES, load
+        if path == "/analyses":  # Uzi 15.12.2026: one place per market; the reading archive keeps writing, unshown
+            from src.dashboard import watch_board
 
             lang = query.get("lang") if query.get("lang") in ("en", "de") else "en"
-            entries = {tf: load(self.archive.directory, tf, limit=public_en.ARCHIVE_LIMIT) for tf in TIMEFRAMES}
-            return public_en.archive_page(entries, query.get("tf", TIMEFRAMES[0]), lang)
+            return public_en.board_page(watch_board.load(self.watch_board_dir), query.get("m"), lang)
         if path == "/journal/trade":
             return public_en.trade_page(self.journals(), query.get("rule", ""), query.get("id", ""))
         return public_en.journal_page(self.journals(), query.get("rule", public_en.DEFAULT_JOURNAL), self.ai_trades())

@@ -1,0 +1,53 @@
+"""Watch board for /analyses (Uzi 15.12.2026): read only what the local job wrote, refuse anything else."""
+
+import json
+
+from src.dashboard import public_en, watch_board
+
+
+def _market(key="BTC", lean="down", **extra):
+    text = {lang: {"look": f"{lang} look {key}", "struct": "s.", "lean": "A.", "a": "A path", "b": "B path", "warn": "", "bg": ""} for lang in ("en", "de")}
+    return {"market": key, "name": {"en": "Bitcoin", "de": "Bitcoin"}, "price": "45,330", "floor": "45,030", "ceil": "46,169",
+            "lean": lean, "text": text, "follow": None, "images": [f"{key.lower()}-1.png", f"{key.lower()}-2.png"],
+            "as_of": "2026-12-15T19:38+01:00", **extra}
+
+
+def write_board(path, markets=None):
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "board.json").write_text(json.dumps({"built": 1797360000, "every_h": 3, "markets": markets or [_market()]}))
+    for name in ("btc-1.png", "btc-2.png"):
+        (path / name).write_bytes(b"PNGDATA")
+    return path
+
+
+def test_load_keeps_valid_markets_and_drops_bad_ones(tmp_path):
+    bad = [{"market": "evil<"}, "x", _market("ETH", lean="sideways", images=["../x.png", "eth-2.png", "ETH-1.png"])]
+    board = watch_board.load(write_board(tmp_path, [_market(), *bad]))
+    assert [m["market"] for m in board["markets"]] == ["BTC", "ETH"]
+    eth = board["markets"][1]
+    assert eth["lean"] is None and eth["images"] == ["eth-2.png"]
+
+
+def test_missing_or_broken_board_is_empty(tmp_path):
+    assert watch_board.load(tmp_path)["markets"] == []
+    (tmp_path / "board.json").write_text("{nope")
+    assert watch_board.load(tmp_path)["markets"] == []
+
+
+def test_image_only_by_plain_name(tmp_path):
+    write_board(tmp_path)
+    assert watch_board.image("btc-2.png", tmp_path) == b"PNGDATA"
+    for name in ("../board.json", "board.json", "btc-2.PNG", "btc-9.png", "/etc/passwd"):
+        assert watch_board.image(name, tmp_path) is None
+
+
+def test_page_shows_one_card_per_market_and_the_deeper_view(tmp_path):
+    board = watch_board.load(write_board(tmp_path, [_market(), _market("GOLD", lean=None, images=["gold-2.png"])]))
+    html = public_en.board_page(board, None, "de")
+    assert "TIM beobachtet gerade" in html and html.count("class='wb-card'") == 2 and "<script" not in html
+    assert "src='/analyses/img/btc-2.png'" in html and "href='/analyses?m=GOLD&amp;lang=de'" in html
+    assert "Keine Tendenz" in html and "Tendenz runter" in html
+    deep = public_en.board_page(board, "BTC", "en")
+    assert "deeper analysis" in deep and "src='/analyses/img/btc-1.png'" in deep and "All markets" in deep
+    assert "wb-card" not in public_en.board_page(board, "evil<", "en").split("wb-grid")[0]
+    assert "No observation prepared" in public_en.board_page(watch_board.load(tmp_path / "none"), None, "en")

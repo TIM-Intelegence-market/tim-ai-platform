@@ -959,90 +959,99 @@ def reading_page(card: str, timeframe: str, lang: str) -> str:
 
 
 ARCHIVE_CSS = READING_CSS + (
-    ".ar-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px}"
-    ".ar-card{padding:14px 16px;border:1px solid var(--line);border-radius:10px;background:var(--surface)}"
-    ".ar-card h3{margin:0 0 4px;font-size:1.05rem}.ar-meta{margin:0 0 10px;color:var(--text-soft);font-size:.9rem}"
-    ".ar-card .rd-list{margin:0;padding:0;list-style:none;display:grid;gap:6px}.ar-card .rd-item{font-size:.92rem}"
-    ".ar-log details{border-bottom:1px solid var(--line);padding:8px 0}.ar-log summary{cursor:pointer;font-family:var(--font-mono)}"
-    ".ar-log .rd-list{margin:8px 0 0;padding:0;list-style:none;display:grid;gap:6px}"
+    ".wb-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:14px}"
+    ".wb-card{display:flex;flex-direction:column;gap:8px;padding:14px 16px;border:1px solid var(--line);border-radius:12px;background:var(--surface)}"
+    ".wb-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px}"
+    ".wb-head h3{margin:0;font-size:1.1rem}.wb-price{font-family:var(--font-mono);color:var(--text-soft);font-size:.9rem}"
+    ".wb-img{display:block;width:100%;height:auto;border-radius:8px;border:1px solid var(--line)}"
+    ".wb-look{margin:0;font-weight:600}.wb-p{margin:0;line-height:1.45}.wb-soft{margin:0;color:var(--text-soft);font-size:.88rem}"
+    ".wb-lean{display:inline-block;padding:2px 8px;border-radius:999px;font-size:.82rem;font-weight:600;border:1px solid var(--line)}"
+    ".wb-up{color:#3ddc97;border-color:#3ddc97}.wb-down{color:#ff6b6b;border-color:#ff6b6b}.wb-none{color:#9aa4b2}"
+    ".wb-paths{margin:0;padding:0;list-style:none;display:grid;gap:6px}"
+    ".wb-paths li{padding:8px 10px;border:1px solid var(--line);border-left-width:4px;border-radius:8px;font-size:.92rem}"
+    ".wb-a{border-left-color:#ff6b6b}.wb-b{border-left-color:#3ddc97}.wb-warn{border-left-color:#ffc53d}"
+    ".wb-more{align-self:flex-start;margin-top:auto;padding:6px 12px;border:1px solid var(--line);border-radius:8px;text-decoration:none}"
+    ".wb-deep .wb-img{margin:0 0 12px}"
 )
 ARCHIVE_STYLE = CSS + EXTRA_CSS + ARCHIVE_CSS
-ARCHIVE_LIMIT = 200  # entries listed per timeframe on the page (the file keeps more)
 
 
 def archive_csp() -> str:
-    """The analysis log is plain HTML (no script), with its own style block."""
+    """The analysis page is plain HTML (no script) with its own style block; pictures come from this server."""
     style_hash = base64.b64encode(hashlib.sha256(ARCHIVE_STYLE.encode()).digest()).decode()
     return (f"default-src 'none'; style-src 'sha256-{style_hash}'; script-src 'none'; connect-src 'none'; img-src 'self' data:; "
             "font-src 'none'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
 
-def _archive_items(entry: Mapping[str, Any], lang: str) -> str:
-    text = (entry.get("text") or {}).get(lang) or {}
-    items = "".join(
-        f"<li class='rd-item rd-{_safe(s.get('tone'))}'>"
-        + ("" if str(s.get("text", "")).startswith(str(s.get("title", ""))) else f"<b>{_safe(s.get('title'))}:</b> ")
-        + f"{_safe(s.get('text'))}</li>" for s in text.get("sentences") or [])
-    now = f"<li class='rd-item rd-level'><b>{_safe(text.get('now'))}</b></li>" if text.get("now") else ""
-    return f"<ol class='rd-list'>{items}{now}</ol>"
-
-
-def _px(value: Any) -> str:
-    return f"{float(value):,.0f}" if isinstance(value, (int, float)) else "–"
-
-
-def _pct_text(value: Any) -> str:
-    return f"{float(value):+.2f} %" if isinstance(value, (int, float)) else "–"
-
-
-def _archive_stamp(entry: Mapping[str, Any]) -> str:
+def _board_stamp(value: str) -> str:
     try:
-        return _safe(datetime.fromisoformat(str(entry["closed_at"])).astimezone(ZoneInfo("Europe/Berlin")).strftime("%d.%m.%Y %H:%M"))
-    except (KeyError, ValueError):
+        return _safe(datetime.fromisoformat(value).astimezone(ZoneInfo("Europe/Berlin")).strftime("%d.%m. %H:%M"))
+    except (TypeError, ValueError):
         return "–"
 
 
-def archive_page(entries: Mapping[str, list[Mapping[str, Any]]], timeframe: str, lang: str) -> str:
-    """TIM's analysis log (Uzi 07.12.2026): the newest reading per timeframe on top, the log of one timeframe below."""
+def _board_lean(lean: str | None, de: bool) -> str:
+    label = {"up": ("Tendenz hoch", "Leaning up"), "down": ("Tendenz runter", "Leaning down")}.get(lean or "", ("Keine Tendenz", "No lean"))
+    return f"<span class='wb-lean wb-{_safe(lean or 'none')}'>{label[0] if de else label[1]}</span>"
+
+
+def _board_paths(text: Mapping[str, str]) -> str:
+    rows = [f"<li class='wb-a'>{_safe(text['a'])}</li>", f"<li class='wb-b'>{_safe(text['b'])}</li>"]
+    if text.get("warn"):
+        rows.append(f"<li class='wb-warn'>{_safe(text['warn'])}</li>")
+    return "<ul class='wb-paths'>" + "".join(rows) + "</ul>"
+
+
+def board_page(board: Mapping[str, Any], market: str | None, lang: str) -> str:
+    """TIM's watch board (Uzi 15.12.2026): one place per market with the chart and TIM's current observation;
+    a click opens the deeper version (all pictures, background, what happened since) that the local job prepared."""
     de = lang == "de"
-    tfs = list(entries)
-    timeframe = timeframe if timeframe in tfs else (tfs[0] if tfs else "30m")
-    title = "TIM-Analyse-Protokoll" if de else "TIM analysis log"
-    intro = ("Nach jeder geschlossenen Kerze (30m, 1h, 4h, 1d, 1w) schreibt TIM seine Chart-Deutung für BTC hier fest. "
-             "Oben die neueste je Zeitrahmen, darunter das Protokoll." if de else
-             "After every closed candle (30m, 1h, 4h, 1d, 1w) TIM writes its BTC chart reading down here. "
-             "The newest per timeframe on top, the log below.")
-    closed, price_word = ("Kerze geschlossen", "Preis") if de else ("Candle closed", "Price")
+    markets = list(board.get("markets") or [])
+    title = "TIM beobachtet gerade" if de else "What TIM is watching"
+    every = board.get("every_h")
+    when = _board_stamp(datetime.fromtimestamp(board["built"], ZoneInfo("Europe/Berlin")).isoformat()) if board.get("built") else "–"
+    intro = ((f"Je Markt ein Chart und TIMs aktuelle Beobachtung: worauf TIM schaut, wohin es tendiert und die zwei Wege. "
+              f"Ein Klick zeigt die tiefere Analyse. Neu alle {every:g} Stunden, zuletzt {when}." if every else
+              "Je Markt ein Chart und TIMs aktuelle Beobachtung.") if de else
+             (f"One place per market: a chart and TIM's current observation, what TIM looks at, where it leans and the two paths. "
+              f"Click for the deeper analysis. Refreshed every {every:g} hours, last {when}." if every else
+              "One place per market: a chart and TIM's current observation."))
+    current = next((m for m in markets if m["market"] == market), None)
 
-    def link(tf: str, lg: str, label: str, current: bool) -> str:
-        return f"<a href='/analyses?tf={_safe(tf)}&amp;lang={lg}'" + (" aria-current='page'" if current else "") + f">{_safe(label)}</a>"
+    def link(lg: str, label: str, on: bool) -> str:
+        extra = f"m={_safe(current['market'])}&amp;" if current else ""
+        return f"<a href='/analyses?{extra}lang={lg}'" + (" aria-current='page'" if on else "") + f">{_safe(label)}</a>"
 
-    bar = "<div class='rd-bar'>" + link(timeframe, "en", "English", not de) + link(timeframe, "de", "Deutsch", de) + "</div>"
+    bar = "<div class='rd-bar'>" + link("en", "English", not de) + link("de", "Deutsch", de) + "</div>"
+    img = lambda name, alt: f"<img class='wb-img' src='/analyses/img/{_safe(name)}' alt='{_safe(alt)}' loading='lazy'>"
+    if current:  # the deeper analysis of one market
+        m, t = current, current["text"]["de" if de else "en"]
+        name = m["name"]["de" if de else "en"]
+        pics = "".join(img(n, name) for n in m["images"])
+        follow = f"<p class='wb-p'>{_safe(m['follow']['de' if de else 'en'])}</p>" if m.get("follow") else ""
+        bg = f"<p class='wb-soft'>{_safe(t['bg'])}</p>" if t.get("bg") else ""
+        back = f"<a class='wb-more' href='/analyses?lang={'de' if de else 'en'}'>{'← Alle Märkte' if de else '← All markets'}</a>"
+        body = (_hero(f"{name} · {'tiefere Analyse' if de else 'deeper analysis'}", intro) + f"<section class='cc-section'>{bar}{back}</section>"
+                f"<section class='cc-section wb-deep'><div class='wb-head'><h3>{_safe(name)} {_board_lean(m['lean'], de)}</h3>"
+                f"<span class='wb-price'>{_safe(m['price'])} · {_board_stamp(m['as_of'])}</span></div>"
+                f"<p class='wb-look'>{_safe(t['look'])}</p><p class='wb-p'>{_safe(t['struct'])} {_safe(t['lean'])}</p>{_board_paths(t)}"
+                f"{follow}{bg}<p class='wb-soft'>{'Boden' if de else 'Floor'} {_safe(m['floor'])} · {'Decke' if de else 'Ceiling'} {_safe(m['ceil'])}</p>"
+                f"{pics}</section>")
+        return shell(title, "/analyses", body, extra_css=ARCHIVE_CSS, disclaimer=READING_DISCLAIMER)
     cards = []
-    for tf in tfs:
-        newest = entries[tf][0] if entries[tf] else None
-        if newest is None:
-            body = f"<p class='pj-empty'>{'Noch keine Analyse.' if de else 'No reading yet.'}</p>"
-            meta = ""
-        else:
-            meta = (f"<p class='ar-meta'>{closed} {_archive_stamp(newest)} · {price_word} "
-                    f"{_px(newest.get('price'))}</p>")
-            body = _archive_items(newest, lang)
-        cards.append(f"<article class='ar-card'><h3>BTC {_safe(tf)}</h3>{meta}{body}</article>")
-    newest_title = "Neueste Analyse je Zeitrahmen" if de else "Newest reading per timeframe"
-    tabs = "<div class='rd-bar'>" + "".join(link(tf, lang, tf, tf == timeframe) for tf in tfs) + "</div>"
-    log = entries.get(timeframe) or []
-    rows = "".join(
-        f"<details><summary>{_archive_stamp(e)} · {_px(e.get('price'))} · "
-        f"{_pct_text(e.get('change_pct'))}</summary>{_archive_items(e, lang)}</details>"
-        for e in log[:ARCHIVE_LIMIT])
-    if not rows:
-        rows = f"<p class='pj-empty'>{'Noch keine Einträge.' if de else 'No entries yet.'}</p>"
-    log_title = f"Protokoll BTC {timeframe}" if de else f"Log BTC {timeframe}"
-    note = (f"Die neuesten {ARCHIVE_LIMIT} Einträge; Zeiten in deutscher Zeit. Regeln wie beim Layout TIM AI overlay im Chart."
-            if de else f"The newest {ARCHIVE_LIMIT} entries; times in Central European time. Same rules as the TIM AI overlay layout on the chart.")
-    body = (_hero(title, intro) + f"<section class='cc-section'>{bar}<h2>{newest_title}</h2><div class='ar-grid'>{''.join(cards)}</div></section>"
-            f"<section class='cc-section ar-log'><h2>{_safe(log_title)}</h2>{tabs}{rows}<p class='rd-stamp'>{note}</p></section>")
+    for m in markets:
+        t = m["text"]["de" if de else "en"]
+        name = m["name"]["de" if de else "en"]
+        pic = img(m["images"][1] if len(m["images"]) > 1 else m["images"][0], name) if m["images"] else ""
+        follow = f"<p class='wb-soft'>{_safe(m['follow']['de' if de else 'en'])}</p>" if m.get("follow") else ""
+        cards.append(
+            f"<article class='wb-card'><div class='wb-head'><h3>{_safe(name)}</h3><span class='wb-price'>{_safe(m['price'])}</span></div>"
+            f"{pic}<p class='wb-look'>{_safe(t['look'])}</p><p class='wb-p'>{_board_lean(m['lean'], de)} {_safe(t['lean'])}</p>"
+            f"{_board_paths(t)}{follow}"
+            f"<a class='wb-more' href='/analyses?m={_safe(m['market'])}&amp;lang={'de' if de else 'en'}'>{'Tiefere Analyse →' if de else 'Deeper analysis →'}</a></article>")
+    if not cards:
+        cards.append(f"<p class='pj-empty'>{'Gerade keine Beobachtung vorbereitet.' if de else 'No observation prepared right now.'}</p>")
+    body = _hero(title, intro) + f"<section class='cc-section'>{bar}<div class='wb-grid'>{''.join(cards)}</div></section>"
     return shell(title, "/analyses", body, extra_css=ARCHIVE_CSS, disclaimer=READING_DISCLAIMER)
 
 
