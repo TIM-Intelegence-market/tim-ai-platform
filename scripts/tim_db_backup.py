@@ -550,6 +550,7 @@ RECORDER_ALTERNATES = {
 SHARED_RECORDERS = {
     "options_flow": "options-flow/rec",
     "bitunix": "bitunix/rec",
+    "depth": "orderbook/binance",
 }
 SHARED_DATA_DIR = "Shared/TIM-daten"
 

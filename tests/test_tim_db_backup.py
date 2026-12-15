@@ -621,6 +621,10 @@ def test_own_data_sources_names_the_tim_gate_recorder_folder_beside_the_homes(tm
     assert sources["bitunix@shared"] == tmp_path / "Users/Shared/TIM-daten/bitunix/rec"
     assert sources["bitunix@documents"] == home / "Documents/TIM/bitunix-check/rec"
     assert backup.is_recorder("bitunix@shared")
+    # the order book recorder too; the chart reads it through TIM_ORDERBOOK_ROOT, so both folders stay in the backup
+    assert sources["depth@shared"] == tmp_path / "Users/Shared/TIM-daten/orderbook/binance"
+    assert sources["depth@documents"] == home / "Documents/TIM/orderbook/binance"
+    assert backup.is_recorder("depth@shared")
     monkeypatch.setenv("TIM_SHARED_DATA_DIR", str(tmp_path / "elsewhere"))
     assert backup.own_data_sources(root=tmp_path, home=home)["options_flow@shared"] == tmp_path / "elsewhere/options-flow/rec"
 
