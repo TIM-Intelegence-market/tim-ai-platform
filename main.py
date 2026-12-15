@@ -42,6 +42,7 @@ from src.orderflow.validation import OrderflowValidationEngine
 from src.data_ingestion.derived_candles import DERIVE_INTERVAL_SECONDS, DERIVED_TIMEFRAMES, derive_candles, derive_from, source_timeframe
 from src.orderflow.validation_long import CANDLE_TIMEFRAME as LONG_CANDLE_TIMEFRAME, LONG_HORIZONS, OrderflowLongValidationEngine
 from src.operational.logging import StructuredLog
+from src.operational.stack_sampler import start_from_env as start_stack_sampler
 from src.operational.live_evidence import atomic_write_json, check_listener, compute_rolling_liveness
 from src.research.case_builder import ACTIVE_STATUSES, is_builder_case, refresh_case
 from src.research.case_engine import ResearchCaseEngine
@@ -1092,6 +1093,9 @@ class TIMApplication:
         from src.dashboard.usdt_dominance import RECORDER as usdt_dominance_recorder
 
         usdt_dominance_recorder.start()
+        # Which part of the runtime uses the CPU (Uzi 15.12.2026 "go rust"): a few stack samples per second, a summary
+        # every 10 minutes in data/ops/runtime_profile.json; reads only, off with TIM_STACK_SAMPLER=0.
+        sampler = start_stack_sampler()
         worker_task = asyncio.create_task(self._worker_loop(), name="tim-durable-enrichment-worker")
         evidence_task = asyncio.create_task(self._live_evidence_loop(), name="tim-live-evidence")
         journal_task = asyncio.create_task(self._plan_journal_loop(), name="tim-plan-journal")
@@ -1136,6 +1140,8 @@ class TIMApplication:
                     await worker_task
                 except asyncio.CancelledError:
                     pass
+            if sampler is not None:
+                sampler.stop()
             self.dashboard.stop()
             if self.public_dashboard is not None:
                 self.public_dashboard.stop()
