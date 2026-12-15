@@ -189,3 +189,19 @@ def test_parallel_readers_end_on_the_newest_state(tmp_path) -> None:  # Codex PR
     got = le.chart_items(tmp_path, "BTCUSDT", first, NOW)
     assert got == _fresh(tmp_path, first, NOW) and got["counts"]["binance"] == 11
     assert le._cache[path][0] == path.stat().st_size
+
+
+def test_same_length_edit_far_before_the_end_is_read_again(tmp_path) -> None:  # Codex PR525 Nachprüfung
+    first = int((NOW - timedelta(hours=3)).timestamp())
+    t1 = int((NOW - timedelta(hours=2)).timestamp() * 1000)
+    rows = [(t1 + k, _binance(t1 + k, "SELL", "74000" if k else "74001", "1")) for k in range(80)]   # > 4 KB
+    _write(tmp_path, "binance", rows)
+    (tmp_path / "raw" / "bybit").mkdir(parents=True)
+    path = store.raw_path(tmp_path, "binance", store.utc_day(t1 * 1_000_000))
+    assert path.stat().st_size > 2 * le._FINGERPRINT
+    before = le.chart_items(tmp_path, "BTCUSDT", first, NOW)
+    raw = path.read_bytes()
+    path.write_bytes(raw.replace(b"74001", b"75001"))   # first record only, same length, same inode
+    after = le.chart_items(tmp_path, "BTCUSDT", first, NOW)
+    assert after == _fresh(tmp_path, first, NOW) and after != before
+

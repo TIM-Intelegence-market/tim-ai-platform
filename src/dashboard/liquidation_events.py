@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import os
 import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -36,9 +37,12 @@ SOURCE = "Binance forceOrder + Bybit allLiquidation (öffentlich, S12-Sammler, n
 
 _FINGERPRINT = 4096  # bytes before the parsed offset that must stay the same, else the file is read from the start
 _MAX_FILES = 256
-# Per day file: offset, events, latest event time (ms), file identity (device, inode, hash of the last parsed bytes),
-# generation. The generation changes whenever the entry changes, so a stored chart part can tell it is still current.
-_cache: dict[Path, tuple[int, list[liq_events.LiquidationEvent], int, tuple[int, int, str], int]] = {}
+# Per day file: offset, events, latest event time (ms), file identity (device, inode, hash of the last parsed bytes,
+# mtime_ns), generation. Assumption (Codex PR525): the S12 collector only appends (O_APPEND, store.py); a change deep
+# inside the already parsed part of a file that also grows is not seen until the file is replaced or the runtime
+# restarts. Same length with a new mtime, a new inode, a cut or a changed last 4 KB are all seen.
+# The generation changes whenever the entry changes, so a stored chart part can tell it is still current.
+_cache: dict[Path, tuple[int, list[liq_events.LiquidationEvent], int, tuple[int, int, str, int], int]] = {}
 _generation = itertools.count(1)
 _lock = threading.RLock()  # parallel HTTP threads and the move context share both caches (Codex PR525)
 # Finished chart parts per (root, first candle): the runtime's stack sampler (15.12.2026, "go rust") showed the public
@@ -91,10 +95,11 @@ def events_of(path: Path, venue: str) -> list[liq_events.LiquidationEvent]:
     with _lock:
         try:
             with path.open("rb") as handle:
-                st = path.stat()
+                st = os.fstat(handle.fileno())   # the opened file itself, not whatever the path names a moment later
                 size = st.st_size
-                offset, found, latest, ident, gen = _cache.get(path, (0, [], -1, (0, 0, ""), 0))
-                if size < offset or ident[:2] != (st.st_dev, st.st_ino) or \
+                offset, found, latest, ident, gen = _cache.get(path, (0, [], -1, (0, 0, "", 0), 0))
+                rewritten = size == offset and st.st_mtime_ns != ident[3]   # same length but written again
+                if size < offset or rewritten or ident[:2] != (st.st_dev, st.st_ino) or \
                         (offset and _tail_hash(handle, offset) != ident[2]):
                     offset, found, latest, gen = 0, [], -1, 0
                 if size > offset:
@@ -111,7 +116,7 @@ def events_of(path: Path, venue: str) -> list[liq_events.LiquidationEvent]:
                     if len(_cache) >= _MAX_FILES and path not in _cache:
                         _cache.clear()
                     gen = next(_generation)
-                    _cache[path] = (offset, found, latest, (st.st_dev, st.st_ino, _tail_hash(handle, offset)), gen)
+                    _cache[path] = (offset, found, latest, (st.st_dev, st.st_ino, _tail_hash(handle, offset), st.st_mtime_ns), gen)
                 return found
         except OSError:
             _cache.pop(path, None)
