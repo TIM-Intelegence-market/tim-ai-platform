@@ -128,3 +128,64 @@ def test_caller_cannot_change_the_stored_part(tmp_path) -> None:
     part["counts"]["binance"] = 99
     again = le.chart_items(tmp_path, "BTCUSDT", first, NOW)
     assert again["items"][0]["usd"] == 74000 and again["counts"]["binance"] == 1
+
+
+def _one_file(tmp_path, price: str):
+    first = int((NOW - timedelta(hours=3)).timestamp())
+    t1 = int((NOW - timedelta(hours=1)).timestamp() * 1000)
+    _write(tmp_path, "binance", [(t1, _binance(t1, "SELL", price, "1"))])
+    (tmp_path / "raw" / "bybit").mkdir(parents=True, exist_ok=True)
+    return first, store.raw_path(tmp_path, "binance", store.utc_day(t1 * 1_000_000))
+
+
+def test_file_cut_to_zero_is_read_again(tmp_path) -> None:  # Codex PR525 finding 1
+    first, path = _one_file(tmp_path, "74000")
+    assert le.chart_items(tmp_path, "BTCUSDT", first, NOW)["counts"]["binance"] == 1
+    path.write_bytes(b"")
+    assert le.chart_items(tmp_path, "BTCUSDT", first, NOW) == _fresh(tmp_path, first, NOW)
+    assert le.chart_items(tmp_path, "BTCUSDT", first, NOW)["counts"]["binance"] == 0
+
+
+def test_same_length_rewrite_is_read_again(tmp_path) -> None:  # Codex PR525 finding 2
+    first, path = _one_file(tmp_path, "74000")
+    assert le.chart_items(tmp_path, "BTCUSDT", first, NOW)["items"][0]["usd"] == 74000
+    raw = path.read_bytes()
+    path.write_bytes(raw.replace(b"74000", b"75000"))   # same length, same inode
+    assert len(path.read_bytes()) == len(raw)
+    assert le.chart_items(tmp_path, "BTCUSDT", first, NOW)["items"][0]["usd"] == 75000
+
+
+def test_replaced_file_is_read_again(tmp_path) -> None:
+    first, path = _one_file(tmp_path, "74000")
+    le.chart_items(tmp_path, "BTCUSDT", first, NOW)
+    raw = path.read_bytes().replace(b"74000", b"76000")
+    path.unlink()
+    path.write_bytes(raw)
+    assert le.chart_items(tmp_path, "BTCUSDT", first, NOW)["items"][0]["usd"] == 76000
+
+
+def test_parallel_readers_end_on_the_newest_state(tmp_path) -> None:  # Codex PR525 finding 3
+    import threading
+
+    first, path = _one_file(tmp_path, "74000")
+    t2 = int((NOW - timedelta(minutes=30)).timestamp() * 1000)
+    errors: list[BaseException] = []
+
+    def reader():
+        try:
+            for _ in range(30):
+                le.chart_items(tmp_path, "BTCUSDT", first, NOW)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=reader) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for k in range(10):
+        _write(tmp_path, "binance", [(t2 + k, _binance(t2 + k, "BUY", "74100", "1"))])
+    for t in threads:
+        t.join()
+    assert not errors
+    got = le.chart_items(tmp_path, "BTCUSDT", first, NOW)
+    assert got == _fresh(tmp_path, first, NOW) and got["counts"]["binance"] == 11
+    assert le._cache[path][0] == path.stat().st_size

@@ -16,7 +16,10 @@ Issue #162 (Master-Analyse 09.11.2026): "echte Liquidationen statt Modell" as it
 
 from __future__ import annotations
 
+import hashlib
+import itertools
 import json
+import threading
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -31,12 +34,19 @@ MAX_ITEMS = 300  # largest liquidations of the window carried to the browser
 MIN_USD = 5_000.0  # smaller ones are counted, not drawn
 SOURCE = "Binance forceOrder + Bybit allLiquidation (öffentlich, S12-Sammler, nur Anzeige)"
 
-_cache: dict[Path, tuple[int, list[liq_events.LiquidationEvent], int]] = {}  # offset, events, latest event time (ms)
+_FINGERPRINT = 4096  # bytes before the parsed offset that must stay the same, else the file is read from the start
+_MAX_FILES = 256
+# Per day file: offset, events, latest event time (ms), file identity (device, inode, hash of the last parsed bytes),
+# generation. The generation changes whenever the entry changes, so a stored chart part can tell it is still current.
+_cache: dict[Path, tuple[int, list[liq_events.LiquidationEvent], int, tuple[int, int, str], int]] = {}
+_generation = itertools.count(1)
+_lock = threading.RLock()  # parallel HTTP threads and the move context share both caches (Codex PR525)
 # Finished chart parts per (root, first candle): the runtime's stack sampler (15.12.2026, "go rust") showed the public
 # chart rebuilding this part on every request, ~0.12 of a core. A part is reused only when no day file changed and every
 # event in the files was already before the "now" of the stored part, so a later "now" cannot add an event: the
 # answer is the same as a fresh build.
 _parts: dict[tuple[str, int], tuple[tuple[tuple[str, int], ...], int, int, dict[str, Any]]] = {}
+
 
 
 def default_root() -> Path:
@@ -68,41 +78,57 @@ def _parse_lines(venue: str, text: str) -> list[liq_events.LiquidationEvent]:
     return found
 
 
+def _tail_hash(handle: Any, offset: int) -> str:
+    handle.seek(max(0, offset - _FINGERPRINT))
+    return hashlib.sha256(handle.read(min(offset, _FINGERPRINT))).hexdigest()
+
+
 def events_of(path: Path, venue: str) -> list[liq_events.LiquidationEvent]:
-    """Events of one day file; only the bytes appended since the last call are parsed."""
-    try:
-        size = path.stat().st_size
-    except OSError:
-        _cache.pop(path, None)
-        return []
-    offset, found, latest = _cache.get(path, (0, [], -1))
-    if size < offset:  # file replaced or truncated: start over
-        offset, found, latest = 0, [], -1
-    if size > offset:
-        with path.open("rb") as handle:
-            handle.seek(offset)
-            chunk = handle.read(size - offset)
-        complete = chunk.rfind(b"\n") + 1  # a partial last line waits for the next request
-        if complete:
-            new = _parse_lines(venue, chunk[:complete].decode("utf-8", "replace"))
-            found = found + new
-            latest = max([latest, *(e.time_ms for e in new)])
-            offset += complete
-        _cache[path] = (offset, found, latest)
-    return found
+    """Events of one day file; only the bytes appended since the last call are parsed.
+
+    The file is read from the start again when it is a different file (device, inode), shorter than what was parsed,
+    or when the last parsed bytes changed (rewritten in place); the collector only appends, so this is rare."""
+    with _lock:
+        try:
+            with path.open("rb") as handle:
+                st = path.stat()
+                size = st.st_size
+                offset, found, latest, ident, gen = _cache.get(path, (0, [], -1, (0, 0, ""), 0))
+                if size < offset or ident[:2] != (st.st_dev, st.st_ino) or \
+                        (offset and _tail_hash(handle, offset) != ident[2]):
+                    offset, found, latest, gen = 0, [], -1, 0
+                if size > offset:
+                    handle.seek(offset)
+                    chunk = handle.read(size - offset)
+                    complete = chunk.rfind(b"\n") + 1  # a partial last line waits for the next request
+                    if complete:
+                        new = _parse_lines(venue, chunk[:complete].decode("utf-8", "replace"))
+                        found = found + new
+                        latest = max([latest, *(e.time_ms for e in new)])
+                        offset += complete
+                        gen = 0
+                if gen == 0:
+                    if len(_cache) >= _MAX_FILES and path not in _cache:
+                        _cache.clear()
+                    gen = next(_generation)
+                    _cache[path] = (offset, found, latest, (st.st_dev, st.st_ino, _tail_hash(handle, offset)), gen)
+                return found
+        except OSError:
+            _cache.pop(path, None)
+            return []
 
 
 def _files_state(root: Path, start: datetime, end: datetime) -> tuple[tuple[tuple[str, int], ...], int]:
-    """Read every day file of the window up to date; (path, parsed offset) per file and the latest event time."""
+    """Read every day file of the window up to date; (path, generation) per file and the latest event time."""
     state, latest = [], -1
     for venue in VENUES:
         for day in _days(start, end):
             path = raw_path(root, venue, day)
-            if path.exists():
-                events_of(path, venue)
-                offset, _, newest = _cache.get(path, (0, [], -1))
-                state.append((str(path), offset))
-                latest = max(latest, newest)
+            events_of(path, venue)
+            entry = _cache.get(path)
+            if entry is not None:
+                state.append((str(path), entry[4]))
+                latest = max(latest, entry[2])
     return tuple(state), latest
 
 
@@ -115,13 +141,13 @@ def window_events(root: Path, start: datetime, end: datetime) -> dict[str, list[
     """Events per venue with ``start <= time < end``, duplicates removed."""
     start_ms, end_ms = int(start.timestamp() * 1000), int(end.timestamp() * 1000)
     result = {}
-    for venue in VENUES:
-        found = []
-        for day in _days(start, end):
-            path = raw_path(root, venue, day)
-            if path.exists():
+    with _lock:
+        for venue in VENUES:
+            found = []
+            for day in _days(start, end):
+                path = raw_path(root, venue, day)
                 found.extend(e for e in events_of(path, venue) if start_ms <= e.time_ms < end_ms)
-        result[venue] = liq_events.dedupe(found)
+            result[venue] = liq_events.dedupe(found)
     return result
 
 
@@ -141,6 +167,11 @@ def chart_items(root: Path | None, symbol: str, first_time: int, now: datetime |
         return {**empty, "note": "Liquidationen: kein Mitschnitt des S12-Sammlers gefunden, Ebene leer."}
     start = datetime.fromtimestamp(first_time, tz=timezone.utc)
     now_ms = int(now.timestamp() * 1000)
+    with _lock:   # one consistent view: file state, stored part and build under the same lock
+        return _part(root, first_time, start, now, now_ms)
+
+
+def _part(root: Path, first_time: int, start: datetime, now: datetime, now_ms: int) -> dict[str, Any]:
     files, latest = _files_state(root, start, now)
     files += tuple((f"dir:{v}", int((root / "raw" / v).is_dir())) for v in VENUES)  # the "fehlt" note
     key = (str(root), int(first_time))
