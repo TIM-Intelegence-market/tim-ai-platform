@@ -77,8 +77,8 @@ def test_legacy_journal_plan_keeps_its_own_invalidation_timeframe():
     from src.dashboard import plan_journal as pj
     from tests.test_plan_journal import _plan, T0
     journal = pj.empty_journal()
-    pj.record_plans(journal, [_plan("SHORT", entry=103, stop=104, invalid=101)], T0, timeframe="15m")
-    pj.record_plans(journal, [_plan("SHORT", entry=103, stop=104, invalid=101)], T0, timeframe="30m")
+    pj.record_plans(journal, [_plan("SHORT", entry=103, stop=106, invalid=101)], T0, timeframe="15m")
+    pj.record_plans(journal, [_plan("SHORT", entry=103, stop=106, invalid=101)], T0, timeframe="30m")
     legacy = bar(T0, "15m", 900, high=102, low=100, close=101.5)
     minute = bar(T0 + timedelta(minutes=15), "1m", 60, high=102, low=100, close=101.5)
     pj.evaluate(journal, [minute], [legacy], T0 + timedelta(minutes=16))
