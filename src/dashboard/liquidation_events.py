@@ -97,8 +97,9 @@ def events_of(path: Path, venue: str) -> list[liq_events.LiquidationEvent]:
             with path.open("rb") as handle:
                 st = os.fstat(handle.fileno())   # the opened file itself, not whatever the path names a moment later
                 size = st.st_size
-                offset, found, latest, ident, gen = _cache.get(path, (0, [], -1, (0, 0, "", 0), 0))
-                rewritten = size == offset and st.st_mtime_ns != ident[3]   # same length but written again
+                offset, found, latest, ident, gen = _cache.get(path, (0, [], -1, (0, 0, "", 0, -1), 0))
+                # same length as last seen (a partial last line included) but written again: an in-place edit
+                rewritten = size == ident[4] and st.st_mtime_ns != ident[3]
                 if size < offset or rewritten or ident[:2] != (st.st_dev, st.st_ino) or \
                         (offset and _tail_hash(handle, offset) != ident[2]):
                     offset, found, latest, gen = 0, [], -1, 0
@@ -116,7 +117,10 @@ def events_of(path: Path, venue: str) -> list[liq_events.LiquidationEvent]:
                     if len(_cache) >= _MAX_FILES and path not in _cache:
                         _cache.clear()
                     gen = next(_generation)
-                    _cache[path] = (offset, found, latest, (st.st_dev, st.st_ino, _tail_hash(handle, offset), st.st_mtime_ns), gen)
+                    ident = (st.st_dev, st.st_ino, _tail_hash(handle, offset), st.st_mtime_ns, size)
+                elif ident[3:] != (st.st_mtime_ns, size):   # only a partial line grew: remember what was seen, same events
+                    ident = (*ident[:3], st.st_mtime_ns, size)
+                _cache[path] = (offset, found, latest, ident, gen)
                 return found
         except OSError:
             _cache.pop(path, None)

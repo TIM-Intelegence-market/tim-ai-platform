@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timedelta, timezone
 
 from src.dashboard import liquidation_events as le
@@ -205,3 +206,21 @@ def test_same_length_edit_far_before_the_end_is_read_again(tmp_path) -> None:  #
     after = le.chart_items(tmp_path, "BTCUSDT", first, NOW)
     assert after == _fresh(tmp_path, first, NOW) and after != before
 
+
+
+def test_same_length_edit_with_partial_last_line_is_read_again(tmp_path) -> None:  # Codex PR525 Prüfung 3
+    first = int((NOW - timedelta(hours=3)).timestamp())
+    t1 = int((NOW - timedelta(hours=2)).timestamp() * 1000)
+    rows = [(t1 + k, _binance(t1 + k, "SELL", "74000" if k else "74001", "1")) for k in range(80)]   # > 4 KB
+    _write(tmp_path, "binance", rows)
+    (tmp_path / "raw" / "bybit").mkdir(parents=True)
+    path = store.raw_path(tmp_path, "binance", store.utc_day(t1 * 1_000_000))
+    with path.open("ab") as handle:
+        handle.write(b'{"partial"')   # the collector is in the middle of a line
+    before = le.chart_items(tmp_path, "BTCUSDT", first, NOW)
+    raw = path.read_bytes()
+    stat = path.stat()
+    path.write_bytes(raw.replace(b"74001", b"75001"))   # same length, same inode, early record
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))   # written again
+    after = le.chart_items(tmp_path, "BTCUSDT", first, NOW)
+    assert after == _fresh(tmp_path, first, NOW) and after != before
