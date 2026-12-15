@@ -50,7 +50,8 @@ GROUPS_EN = {
     "depth": "Live order book at the right edge (limit orders: red sell, green buy)",
     "vp_range": "Volume profile range (240 candles, 130 rows, VA 70 %, nodes)",
     "vpoc": "VPOC per candle (delta side, 50 % threshold, trapped)",
-    "plans_short": "TIM plans SHORT 15m", "plans_mid": "TIM plans MID 1h", "plans_long": "TIM plans LONG 1D",
+    "plans_lagebild": "Market picture trades (one overall verdict, paper)", "plans_gehirn": "AI brain trades (paper)",
+    "plans_short": "Old rule plans 15m", "plans_mid": "Old rule plans 1h", "plans_long": "Old rule plans 1D",
     "plans_old": "TIM plans, test versions 30m",
     "gamma": "Options gamma (Deribit)",
     "gamma_ob": "Gamma levels with an order book wall nearby",
@@ -227,8 +228,16 @@ def english_chart_model(model: Mapping[str, Any]) -> dict[str, Any]:
     out["drawings"] = [{**d, "name": english_text(d.get("name")), "label": english_text(d.get("label")), "note": english_text(d.get("note"))}
                        for d in model.get("drawings") or []]
     out["notes"] = [english_note(n) for n in model.get("notes") or []]
-    plan_labels = {"Struktur 30m": "Structure 30m", "Struktur 30m (Spot)": "Structure 30m (spot)"}
-    out["plans"] = [{**p, "label": plan_labels.get(p.get("label"), (p.get("label") or "").replace(" (Spot)", " (spot)") or p.get("label"))}
+    plan_labels = {"Struktur 30m": "Structure 30m", "Lagebild": "Market picture", "KI-Gehirn": "AI brain", "Regel": "Rule"}
+
+    def plan_label(text: Any) -> Any:
+        base, spot = (text[:-7], " (spot)") if isinstance(text, str) and text.endswith(" (Spot)") else (text, "")
+        if not isinstance(base, str):
+            return text
+        head, _, tail = base.partition(" ")
+        name = plan_labels.get(base) or (f"{plan_labels[head]} {tail}" if head in plan_labels and tail else base)
+        return name + spot
+    out["plans"] = [{**p, "label": plan_label(p.get("label"))}
                     for p in model.get("plans") or []]
     if isinstance(model.get("footprint"), dict):
         out["footprint"] = {**model["footprint"], "note": english_note(model["footprint"].get("note"))}

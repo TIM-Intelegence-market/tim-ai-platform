@@ -9,7 +9,11 @@ TradePlanBuilder. Afterwards every plan is followed on 1m candles:
   retest. Plans already beyond their stop or invalidation are not recorded. Ends as FILLED, INVALIDATED (30m close
   beyond the invalidation level first), REPLACED (TIM now proposes other
   levels in the same direction) or EXPIRED (24 h without fill). A plan that
-  TIM stops showing stays OPEN like a resting limit order.
+  TIM stops showing stays OPEN like a resting limit order. Missed move (Uzi
+  15.12.2026): when price reaches the first target before the entry filled, the
+  move ran without the plan; it ends as EXPIRED with ``missed`` and is no longer
+  drawn as waiting. A plan whose first target the close has already passed is
+  not recorded at all.
 - FILLED: followed with TIM's management plan: one third out at each target,
   the last third at target 3 (the structural trailing stop is not modelled).
   Stop rule be_cost/1 (Uzi, 25.10.2026, every plan recorded from then on):
@@ -524,7 +528,18 @@ def invalid_on_arrival(plan: Mapping[str, Any], close: float) -> str | None:
     level, side = plan.get("invalidation_level"), plan.get("invalidation_side")
     if level is not None and ((side == "<" and close < float(level)) or (side == ">" and close > float(level))):
         return f"{plan.get('direction')}: Plan {plan.get('scenario_id')}: Schlusskurs {close:.2f} schon jenseits der Ungültigkeitsmarke {float(level):.2f}"
+    first = first_target(plan)
+    if first is not None and ((long and close >= first) or (not long and close <= first)):
+        return f"{plan.get('direction')}: Plan {plan.get('scenario_id')}: Schlusskurs {close:.2f} schon am Ziel {first:.2f}"
     return None
+
+
+def first_target(plan: Mapping[str, Any]) -> float | None:
+    """The target nearest to the entry (None without targets)."""
+    values = [float(t) for t in plan.get("targets") or [] if t is not None]
+    if not values:
+        return None
+    return min(values) if plan.get("direction") == "LONG" else max(values)
 
 
 def drop_invalid_on_arrival(plans: Sequence[Mapping[str, Any]], close: float | None) -> tuple[list[dict[str, Any]], list[str]]:
@@ -813,12 +828,20 @@ def evaluate(journal: dict[str, Any], minute_candles: Sequence[Mapping[str, Any]
                 if candle["open_time"] >= _time(entry["created_at"]) + timedelta(hours=pending):
                     entry.update(status="EXPIRED", closed_at=_iso(candle["open_time"]), note=f"{pending} h ohne Einstieg.")
                     break
-                if not entry.get("armed", True):
+                armed = entry.get("armed", True)
+                touched = armed and (candle["low"] <= entry["entry"] if long else candle["high"] >= entry["entry"])
+                first = first_target(entry)
+                ran = first is not None and (candle["high"] >= first if long else candle["low"] <= first)
+                if ran and not touched:
+                    # Missed (Uzi 15.12.2026): the move reached the first target without the entry; no late fill after it.
+                    entry.update(status="EXPIRED", missed=True, closed_at=_iso(candle["open_time"]),
+                                 note=f"Verpasst: Ziel {first:.2f} ohne Einstieg erreicht.")
+                    break
+                if not armed:
                     # Breakout first: a 1m close beyond the entry arms the limit for the retest.
                     if (long and candle["close"] > entry["entry"]) or (not long and candle["close"] < entry["entry"]):
                         entry.update(armed=True, armed_at=_iso(candle["close_time"]))
                     continue
-                touched = candle["low"] <= entry["entry"] if long else candle["high"] >= entry["entry"]
                 if touched and not _blocked(candle["open_time"], windows):
                     entry.update(status=FILLED, filled_at=_iso(candle["open_time"]), fill_price=tick_fill(entry))
                     # Fill candle: only the stop can trigger (order inside the candle is unknown).

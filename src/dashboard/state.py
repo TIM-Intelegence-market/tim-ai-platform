@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -493,4 +494,9 @@ def plan_journal_paths(state: Any) -> dict[str, Path]:
              "long": getattr(state, "plan_journal_long_path", None), "tim": getattr(state, "plan_journal_path", None),
              "struct": getattr(state, "plan_journal_struct_path", None), "vp": getattr(state, "plan_journal_vp_path", None)}
     # The level rule (level/1) is retired (Uzi 30.10.2026): no new plans, hidden from journals and chart; its file stays.
+    # Lagebild (next to the horizon journals) and KI-Gehirn (its own folder on the Mac, TIM_GEHIRN_DIR) on the chart (Uzi 15.12.2026).
+    short = paths.get("short")
+    if short is not None:
+        paths["lagebild"] = Path(short).parent / "tim_lagebild.json"
+    paths["gehirn"] = Path(os.environ.get("TIM_GEHIRN_DIR") or Path.home() / "Library" / "Application Support" / "TIM" / "gehirn") / "tim_gehirn.json"
     return {key: Path(path) for key, path in paths.items() if path is not None}

@@ -24,6 +24,7 @@ import threading
 import time
 from bisect import bisect_right
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urlencode
 from urllib.request import urlopen
@@ -124,7 +125,8 @@ GROUP_NAMES = {
     "depth": "Orderbuch live am rechten Rand (Limit-Orders: rot Verkauf, grün Kauf)",
     "vp_range": "Volume Profile Range (240 Kerzen, 130 Zeilen, VA 70 %, Nodes)",
     "vpoc": "VPOC je Kerze (Delta-Seite, Schwelle 50 %, Trapped)",
-    "plans_short": "TIM-Pläne SHORT 15m", "plans_mid": "TIM-Pläne MID 1h", "plans_long": "TIM-Pläne LONG 1D",
+    "plans_lagebild": "Lagebild-Trades (ein Gesamturteil, Papier)", "plans_gehirn": "KI-Gehirn-Trades (Papier)",
+    "plans_short": "Alte Regel-Pläne 15m", "plans_mid": "Alte Regel-Pläne 1h", "plans_long": "Alte Regel-Pläne 1D",
     "plans_old": "TIM-Pläne Testversionen 30m",
     "gamma": "Options-Gamma (Deribit)",
     "gamma_ob": "Gamma-Level mit Orderbuch-Mauer",
@@ -157,10 +159,14 @@ MONTH_TPO_PEAK_SHARE = 0.9  # ... and has at least 90 % of the POC's blocks
 MONTH_TPO_ROW_SHARE = 0.0005  # rounded up to a nice number: 50 USDT for BTC between 50k and 100k
 # The earlier 30m test versions start hidden: their many closed trades crowd the candles (Uzi 27.10.2026).
 DEFAULT_GROUPS = ("day", "week", "month", "naked", "absorb", "vwap", "vwap_bands", "structure", "trend", "tpo", "tpo_month", "vp", "fp", "bubbles",
-                  "plans_short", "plans_mid", "plans_long", "gamma", "gamma_ob", "liq", "liqev", "cvd", "oi", "macro", "usdtd_swing", "usdtd_sr", "usdtd_ema")
+                  "plans_lagebild", "plans_gehirn", "gamma", "gamma_ob", "liq", "liqev", "cvd", "oi", "macro", "usdtd_swing", "usdtd_sr", "usdtd_ema")
 # TIM's paper plans on the chart (Uzi 27.10.2026: "man kann nicht richtig sehen wo die Entrys von TIM waren").
 # Journal key -> (layer, short label); the earlier 30m test versions share one layer.
-PLAN_JOURNALS = {"short": ("plans_short", "SHORT"), "mid": ("plans_mid", "MID"), "long": ("plans_long", "LONG"),
+# Uzi 15.12.2026: the chart shows the Lagebild (one overall verdict) and the KI-Gehirn by default. The old rule journals
+# (15m / 1h / 1D horizons) keep counting in the background for the comparison, their layers start hidden. Their label
+# names the rule, not the direction: "SHORT" stood for the 15m horizon and read like a short trade on a long.
+PLAN_JOURNALS = {"lagebild": ("plans_lagebild", "Lagebild"), "gehirn": ("plans_gehirn", "KI-Gehirn"),
+                 "short": ("plans_short", "Regel 15m"), "mid": ("plans_mid", "Regel 1h"), "long": ("plans_long", "Regel 1D"),
                  "tim": ("plans_old", "TIM 30m"), "struct": ("plans_old", "Struktur 30m"), "level": ("plans_old", "Level 30m"),
                  "vp": ("plans_old", "VP 30m")}
 PLAN_LIMIT = 40  # newest plans drawn per chart
@@ -1144,6 +1150,46 @@ def _level_series(symbol: str, runtime_series: Mapping[str, Sequence[Mapping[str
             for tf, rows in series.items() if rows}, (("Twelve-Data-Kerzen (nur Anzeige)" if any(r.get("provenance") == "TWELVEDATA_API_CHART_DISPLAY" for rows in raw.values() for r in rows[-1:]) else "Yahoo-Finance-Kerzen (nur Anzeige)") if symbol in INDEX_SYMBOLS else "Binance-Perp-Klines (nur Anzeige)" if perp else "Binance-Klines (nur Anzeige)"), notes
 
 
+def _utc_text(seconds: Any) -> str | None:
+    return datetime.fromtimestamp(float(seconds), tz=timezone.utc).isoformat() if seconds else None
+
+
+def lagebild_entries(state: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Lagebild trades (src.dashboard.lagebild) as plan entries: the runner leg, target 1 and the target zone."""
+    out = []
+    for trade in state.get("trades") or []:
+        leg = trade.get("laeufer") or {}
+        if leg.get("status") not in {"OFFEN", "GESCHLOSSEN"} or trade.get("einstieg") is None or trade.get("stop") is None:
+            continue
+        targets = [t for t in (leg.get("ziel_1_preis"), leg.get("ziel_rest")) if t is not None]
+        running = leg["status"] == "OFFEN"
+        out.append({"id": trade.get("id"), "direction": trade.get("richtung"), "status": "FILLED" if running else "CLOSED",
+                    "entry": trade["einstieg"], "stop": trade["stop"], "targets": targets,
+                    "created_at": trade.get("eroeffnet"), "filled_at": trade.get("eroeffnet"),
+                    "closed_at": None if running else leg.get("geschlossen"), "net_r": leg.get("netto_r"), "exit_reason": leg.get("grund"),
+                    "stop_path": [[leg["ziel_1"], leg["stop_aktiv"], "BREAK_EVEN_COSTS"]] if leg.get("ziel_1") else []})
+    return out
+
+
+def gehirn_entries(state: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """KI-Gehirn trades (src.research_lab.gehirn.papier) as plan entries: only the model's own leg, not the random twin."""
+    out = []
+    for trade in state.get("trades") or []:
+        leg = next((b for b in trade.get("beine") or [] if b.get("gruppe") == "KI"), None)
+        if not leg or leg.get("einstieg") is None or leg.get("stop") is None:
+            continue
+        running = leg.get("status") == "OFFEN"
+        start = _utc_text(trade.get("zeit_s"))
+        out.append({"id": trade.get("id"), "direction": leg.get("richtung"), "status": "FILLED" if running else "CLOSED",
+                    "entry": leg["einstieg"], "stop": leg["stop"], "targets": [leg["ziel"]] if leg.get("ziel") is not None else [],
+                    "created_at": start, "filled_at": start, "closed_at": None if running else _utc_text(leg.get("ende_s")),
+                    "net_r": leg.get("netto_r"), "exit_reason": leg.get("grund")})
+    return out
+
+
+PLAIN_JOURNALS = {"lagebild": lagebild_entries, "gehirn": gehirn_entries}  # plain JSON files, no event log
+
+
 def load_plan_journals(paths: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
     """Entries of TIM's paper journals by journal key (missing or locked journals: none)."""
     from src.dashboard.plan_journal import load_view
@@ -1152,7 +1198,10 @@ def load_plan_journals(paths: Mapping[str, Any]) -> dict[str, list[dict[str, Any
     for key, path in paths.items():
         if key in PLAN_JOURNALS and path is not None:
             try:
-                result[key] = list(load_view(path).get("entries") or [])
+                if key in PLAIN_JOURNALS:
+                    result[key] = PLAIN_JOURNALS[key](json.loads(Path(path).read_text(encoding="utf-8"))) if Path(path).exists() else []
+                else:
+                    result[key] = list(load_view(path).get("entries") or [])
             except Exception:  # noqa: BLE001 - a journal must never break the chart
                 result[key] = []
     return result
