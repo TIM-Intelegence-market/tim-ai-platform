@@ -1469,7 +1469,7 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
         basis = (float(spot_rows[-1]["close"]) - candles[-1]["close"]) if spot_rows else None
         model["basis"] = round(basis, 2) if basis is not None else None
         basis_text = f" (Spot liegt {basis:+.0f} USDT daneben)" if basis is not None else ""
-        model["notes"].append("Kerzen, Footprint, Bubbles, Level, VP und TPO aus dem Perp; TIM-Pläne bleiben auf Spot-Preisen" + basis_text + ".")
+        model["notes"].append("Kerzen, Footprint, Bubbles, Level, VP und TPO aus dem Perp; TIM-Pläne bleiben auf Spot-Preisen (KI-Gehirn: Perp)" + basis_text + ".")
     tpo_series = None
     if trades:
         # Longer 30m history for the naked tPOC check than the runtime keeps (same Binance candles, cached).

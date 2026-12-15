@@ -172,9 +172,9 @@ NOTES_EN: tuple[tuple[str, str], ...] = (
     (r"^Keine großen Market Orders", "No large market orders in the shown window."),
     (r"^Noch keine Trades", "No trades from the TIM database yet (the runtime delivers them every 2 minutes)."),
     (r"^(Level \S+: )?Börse nicht erreichbar", r"\1Exchange not reachable, retrying shortly."),
-    (r"^Kerzen, Footprint, Bubbles, Level, VP und TPO aus dem Perp; TIM-Pläne bleiben auf Spot-Preisen \(Spot liegt ([+-]\d+) USDT daneben\)\.",
-     r"Candles, footprint, bubbles, levels, VP and TPO from the perp; TIM's plans stay on spot prices (spot sits \1 USDT away)."),
-    (r"^Kerzen, Footprint, Bubbles, Level, VP und TPO aus dem Perp.*", "Candles, footprint, bubbles, levels, VP and TPO from the perp; TIM's plans stay on spot prices."),
+    (r"^Kerzen, Footprint, Bubbles, Level, VP und TPO aus dem Perp; TIM-Pläne bleiben auf Spot-Preisen \(KI-Gehirn: Perp\) \(Spot liegt ([+-]\d+) USDT daneben\)\.",
+     r"Candles, footprint, bubbles, levels, VP and TPO from the perp; TIM's plans stay on spot prices (AI brain: perp) (spot sits \1 USDT away)."),
+    (r"^Kerzen, Footprint, Bubbles, Level, VP und TPO aus dem Perp.*", "Candles, footprint, bubbles, levels, VP and TPO from the perp; TIM's plans stay on spot prices (AI brain: perp)."),
     (r"^Perp-Kerzen nicht erreichbar.*", "Perp candles unreachable: spot candles with spot trades shown."),
     (r"^Perp-Trades noch nicht da", "Perp trades not there yet (the collector starts with the previous day): showing spot."),
     (r"^Open Interest: Binance-Stand älter", "Open interest: Binance data older than 3 h, hidden."),
@@ -231,7 +231,8 @@ def english_chart_model(model: Mapping[str, Any]) -> dict[str, Any]:
     plan_labels = {"Struktur 30m": "Structure 30m", "Lagebild": "Market picture", "KI-Gehirn": "AI brain", "Regel": "Rule"}
 
     def plan_label(text: Any) -> Any:
-        base, spot = (text[:-7], " (spot)") if isinstance(text, str) and text.endswith(" (Spot)") else (text, "")
+        suffix = next((s for s in (" (Spot)", " (Perp)") if isinstance(text, str) and text.endswith(s)), "")
+        base, spot = (text[:-len(suffix)], suffix.lower()) if suffix else (text, "")
         if not isinstance(base, str):
             return text
         head, _, tail = base.partition(" ")

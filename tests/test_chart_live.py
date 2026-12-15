@@ -548,3 +548,10 @@ def test_plan_limit_is_per_layer_and_gehirn_says_perp() -> None:
     assert {"plans_lagebild", "plans_gehirn"} <= {p["group"] for p in plans}
     assert next(p for p in plans if p["journal"] == "gehirn")["market"] == "perp"
     assert next(p for p in plans if p["journal"] == "lagebild")["market"] == "spot"
+
+
+def test_english_plan_labels_keep_the_market() -> None:
+    from src.dashboard.public_en import english_chart_model
+
+    model = {"plans": [{"label": "KI-Gehirn (Perp)"}, {"label": "Lagebild (Spot)"}, {"label": "Regel 15m"}, {"label": "Struktur 30m (Spot)"}]}
+    assert [p["label"] for p in english_chart_model(model)["plans"]] == ["AI brain (perp)", "Market picture (spot)", "Rule 15m", "Structure 30m (spot)"]
