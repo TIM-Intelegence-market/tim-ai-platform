@@ -31,7 +31,7 @@ def test_running_trend_trade_is_explained_with_why_plan_and_thesis() -> None:
     assert "target 2 reached" in html and "+2.15 R" in html
     assert "moved to 46,622.11 (entry plus costs)" in html and "not a guarantee" in html
     # old file (no thesis field): the skipped repeat signal counts as a confirmation, the other skip does not
-    assert "1 new signal(s) in the same direction, 0 against" in html and "were not recorded yet" in html
+    assert "1 new signal(s) in the same direction, 0 against" in html and "only recorded from 15 Dec" in html
     assert "The idea still holds" in html
 
 
@@ -49,7 +49,7 @@ SAME = {"zeit": "2026-12-15T10:00:00Z", "art": "bestaetigt", "richtung": "SHORT"
 def test_latest_signal_against_the_trade_warns_in_processing_order() -> None:
     html = ai_trades.section(_new_format(SAME, AGAINST), None)  # same second: the stored order decides
     assert "Careful: the latest signal points against the trade" in html
-    assert "1 new signal(s) in the same direction, 1 against" in html and "not recorded" not in html
+    assert "2 new signal(s) in the same direction, 1 against" in html  # the old skip plus the new check
     assert "The idea still holds" in ai_trades.section(_new_format(AGAINST, SAME), None)
 
 
@@ -127,3 +127,21 @@ def test_direction_text_cannot_break_out_of_the_class_attribute() -> None:
     gehirn = {"trades": [{"zeit_s": 1765800000, "beine": [{"gruppe": "KI", "richtung": "x' onmouseover='y", "status": "OFFEN"}]}]}
     html = ai_trades.section(None, gehirn)
     assert "onmouseover='y" not in html
+
+
+def test_old_trade_keeps_its_history_after_the_first_new_check() -> None:
+    state = _new_format(AGAINST)
+    html = ai_trades.section(state, None)
+    assert "1 new signal(s) in the same direction, 1 against" in html and "only recorded from 15 Dec" in html
+
+
+def test_new_skip_records_are_not_counted_twice() -> None:
+    state = _new_format(SAME)
+    state["trades"][1]["these"] = []  # skip written by the new code: its signal is already in the thesis list
+    assert "1 new signal(s) in the same direction, 0 against" in ai_trades.section(state, None)
+
+
+def test_wrong_types_never_break_the_page() -> None:
+    for lagebild, gehirn in (({"trades": 1, "bilder": {"x": 1}}, None), (None, {"trades": [{"beine": 1}], "fragen": 3}),
+                             ({"trades": [{"status": "GESCHLOSSEN", "fest": 1}]}, None)):
+        assert "TIM AI trades" in ai_trades.section(lagebild, gehirn)

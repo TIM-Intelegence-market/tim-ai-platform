@@ -252,12 +252,17 @@ def frist(bein: dict[str, Any], start: datetime, stunden: int, at: datetime, bru
 
 def _these(trade: dict[str, Any], art: str, besuch: Mapping[str, Any], seite: str, kurs: tuple[datetime, float] | None,
            at: datetime) -> None:
-    """Neues Signal am laufenden Trade vermerken (nur Erklärung, keine Handlung)."""
-    stufe, gruende = note(besuch)
+    """Neues Signal am laufenden Trade vermerken (nur Erklärung, keine Handlung; ein kaputter Besuch darf den Schritt
+    nie abbrechen, Codex-Prüfung 15.12. Runde 2)."""
+    try:
+        stufe, gruende = note(besuch)
+        eintrag = {"zeit": zu._iso(at), "art": art, "richtung": seite, "kurs": None if kurs is None else round(kurs[1], 2),
+                   "note": stufe, "gruende": gruende, "zone": {"low": besuch.get("low"), "high": besuch.get("high"),
+                                                              "labels": list(besuch.get("labels") or [])[:4]}}
+    except Exception:  # noqa: BLE001 - nur Erklärung
+        return
     liste = trade.setdefault("these", [])
-    liste.append({"zeit": zu._iso(at), "art": art, "richtung": seite, "kurs": None if kurs is None else round(kurs[1], 2),
-                  "note": stufe, "gruende": gruende, "zone": {"low": besuch.get("low"), "high": besuch.get("high"),
-                                                             "labels": list(besuch.get("labels") or [])[:4]}})
+    liste.append(eintrag)
     del liste[:-MAX_THESE]
 
 

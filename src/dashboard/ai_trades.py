@@ -99,22 +99,26 @@ def _zone(zone: Mapping[str, Any] | None) -> str:
 # --- Lagebild ---------------------------------------------------------------------
 
 def checks(trade: Mapping[str, Any], trades: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Thesis checks of one trade in time order. Trades from before the thesis check (no ``these`` field): same-side
-    signals stored as skipped while it ran, after its entry, while its runner was open."""
-    if "these" in trade:
-        return [dict(c) for c in trade.get("these") or [] if isinstance(c, Mapping)]
+    """Thesis checks of one trade in processing order: its ``these`` list plus older same-side repeat signals that were
+    stored as skipped before the thesis check existed (skip records without a ``these`` field), after its entry and
+    while its runner was open. Older ones come first on equal times."""
     found: list[dict[str, Any]] = []
     start = _time(trade.get("eroeffnet"))
     end = _time((trade.get("laeufer") or {}).get("geschlossen"))
     for other in trades:
-        if other is trade or other.get("status") != "UEBERSPRUNGEN" or other.get("grund") != SKIPPED_RUNNING:
+        if (other is trade or not isinstance(other, Mapping) or "these" in other or other.get("status") != "UEBERSPRUNGEN"
+                or other.get("grund") != SKIPPED_RUNNING):
             continue
         at = _time(other.get("eroeffnet"))
         if other.get("richtung") != trade.get("richtung") or not at or not start or at <= start or (end and at >= end):
             continue
         found.append({"zeit": other.get("eroeffnet"), "art": "bestaetigt", "richtung": other.get("richtung"),
-                      "kurs": other.get("einstieg"), "note": other.get("note"), "gruende": other.get("gruende"), "zone": other.get("zone")})
-    return found
+                      "kurs": other.get("einstieg"), "note": other.get("note"), "gruende": other.get("gruende"), "zone": other.get("zone"),
+                      "alt": True})
+    floor = datetime.min.replace(tzinfo=timezone.utc)
+    found.sort(key=lambda c: _time(c.get("zeit")) or floor)  # stable: same time keeps the order above
+    own = [dict(c) for c in trade.get("these") or [] if isinstance(c, Mapping)] if isinstance(trade.get("these"), list) else []
+    return found + own
 
 
 def _why(trade: Mapping[str, Any]) -> str:
@@ -184,7 +188,7 @@ def _thesis(trade: Mapping[str, Any], found: list[dict[str, Any]], now: str | No
     capped = " (latest checks kept)" if "these" in trade and len(found) >= 50 else ""
     count = (f"<p>Since entry{capped}: {len(same)} new signal(s) in the same direction, {len(against)} against. "
              "A new signal in the same direction is not a second trade; it is a check that the idea still holds."
-             + ("" if "these" in trade else " Signals against this trade were not recorded yet when it was opened.") + "</p>")
+             + (" Signals against the trade were only recorded from 15 Dec on." if any(c.get("alt") for c in found) else "") + "</p>")
     rows = "".join(
         f"<li>{_safe(_when(c.get('zeit')))}: {'confirms' if c.get('art') == 'bestaetigt' else 'against'}, "
         f"zone {_safe(_zone(c.get('zone')))}, price {_safe(_price(c.get('kurs')))}</li>" for c in found[-CHECKS_SHOWN:])
@@ -265,24 +269,37 @@ def _latest_view(gehirn: Mapping[str, Any]) -> str:
 
 # --- section ----------------------------------------------------------------------
 
-def _closed_rows(lagebild: Mapping[str, Any], gehirn: Mapping[str, Any]) -> list[tuple[datetime, str]]:
+def _lagebild_row(trade: Mapping[str, Any]) -> tuple[datetime | None, str] | None:
+    if trade.get("status") != "GESCHLOSSEN":
+        return None
+    fixed, runner = trade.get("fest") or {}, trade.get("laeufer") or {}
+    return (_time(runner.get("geschlossen") or fixed.get("geschlossen")),
+            (f"<tr><td>{_safe(_when(trade.get('eroeffnet')))}</td><td>Trend trade</td><td>{_side(trade.get('richtung'))}</td>"
+            f"<td>fixed <b class='{_tone(fixed.get('netto_r'))}'>{_safe(_r(fixed.get('netto_r')))}</b> · runner "
+            f"<b class='{_tone(runner.get('netto_r'))}'>{_safe(_r(runner.get('netto_r')))}</b></td>"
+            f"<td>{_safe(EXIT_EN.get(str(runner.get('grund')), str(runner.get('grund') or '').lower()))}</td></tr>"))
+
+
+def _gehirn_row(trade: Mapping[str, Any]) -> tuple[datetime | None, str] | None:
+    leg = _ai_leg(trade)
+    if not leg or leg.get("status") == "OFFEN":
+        return None
+    return (_time(leg.get("ende_s")),
+            (f"<tr><td>{_safe(_when(trade.get('zeit_s')))}</td><td>AI judgement</td><td>{_side(leg.get('richtung'))}</td>"
+            f"<td><b class='{_tone(leg.get('netto_r'))}'>{_safe(_r(leg.get('netto_r')))}</b></td>"
+            f"<td>{_safe(EXIT_EN.get(str(leg.get('grund')), str(leg.get('grund') or '').lower()))}</td></tr>"))
+
+
+def _closed_rows(lagebild: Mapping[str, Any], gehirn: Mapping[str, Any]) -> list[tuple[datetime | None, str]]:
     rows = []
-    for trade in lagebild.get("trades") or []:
-        if not isinstance(trade, Mapping) or trade.get("status") != "GESCHLOSSEN":
-            continue
-        fixed, runner = trade.get("fest") or {}, trade.get("laeufer") or {}
-        moment = _time(runner.get("geschlossen") or fixed.get("geschlossen"))
-        rows.append((moment, (f"<tr><td>{_safe(_when(trade.get('eroeffnet')))}</td><td>Trend trade</td><td>{_side(trade.get('richtung'))}</td>"
-                     f"<td>fixed <b class='{_tone(fixed.get('netto_r'))}'>{_safe(_r(fixed.get('netto_r')))}</b> · runner "
-                     f"<b class='{_tone(runner.get('netto_r'))}'>{_safe(_r(runner.get('netto_r')))}</b></td>"
-                     f"<td>{_safe(EXIT_EN.get(str(runner.get('grund')), str(runner.get('grund') or '').lower()))}</td></tr>")))
-    for trade in gehirn.get("trades") or []:
-        leg = _ai_leg(trade) if isinstance(trade, Mapping) else None
-        if not leg or leg.get("status") == "OFFEN":
-            continue
-        rows.append((_time(leg.get("ende_s")), (f"<tr><td>{_safe(_when(trade.get('zeit_s')))}</td><td>AI judgement</td><td>{_side(leg.get('richtung'))}</td>"
-                     f"<td><b class='{_tone(leg.get('netto_r'))}'>{_safe(_r(leg.get('netto_r')))}</b></td>"
-                     f"<td>{_safe(EXIT_EN.get(str(leg.get('grund')), str(leg.get('grund') or '').lower()))}</td></tr>")))
+    for render, items in ((_lagebild_row, lagebild.get("trades")), (_gehirn_row, gehirn.get("trades"))):
+        for trade in items if isinstance(items, list) else []:
+            try:
+                row = render(trade) if isinstance(trade, Mapping) else None
+            except Exception:  # noqa: BLE001 - one broken record hides only itself
+                row = None
+            if row:
+                rows.append(row)
     floor = datetime.min.replace(tzinfo=timezone.utc)
     return sorted(rows, key=lambda r: r[0] or floor, reverse=True)
 
@@ -297,6 +314,14 @@ def _guard(render: Any, *args: Any) -> Any:
 
 def section(lagebild: Mapping[str, Any] | None, gehirn: Mapping[str, Any] | None) -> str:
     """The "TIM AI trades" section: running trades explained as cards, then the latest closed ones."""
+    try:
+        return _section(lagebild, gehirn)
+    except Exception:  # noqa: BLE001 - files come from other processes; never break /journal
+        return ("<section class='cc-section'><h2>TIM AI trades</h2>"
+                "<p class='pj-empty'>The TIM AI trades could not be read right now.</p></section>")
+
+
+def _section(lagebild: Mapping[str, Any] | None, gehirn: Mapping[str, Any] | None) -> str:
     lagebild, gehirn = lagebild or {}, gehirn or {}
     trades = [t for t in lagebild.get("trades") or [] if isinstance(t, Mapping)]
     now = _now(lagebild)

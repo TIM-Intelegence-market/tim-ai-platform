@@ -262,3 +262,10 @@ def test_trade_liste_bleibt_wie_ohne_these():
         lb.schritt(stand, [besuch(closed=f"2026-12-11T15:00:3{i}Z")], EINSTIEG, T0, AUF, VIEW)
     assert [t["status"] for t in stand["trades"]] == ["OFFEN"] + ["UEBERSPRUNGEN"] * 3
     assert len(stand["trades"][0]["these"]) == 3
+
+
+def test_kaputter_gegenbesuch_bricht_den_schritt_nicht_ab():
+    stand = neu()
+    kaputt = {**besuch(von="unten", closed="2026-12-11T15:00:40Z"), "labels": 1}
+    lb.schritt(stand, [kaputt], EINSTIEG, T0, AUF, VIEW)
+    assert stand["zaehler"]["gegen_lage"] == 1 and stand["trades"][0]["these"] == []
