@@ -1115,6 +1115,8 @@ class TIMApplication:
                 self.dashboard_state.system_health["stream"] = "running"
             await self.stream.run()
         finally:
+            if sampler is not None:
+                sampler.stop()
             self.worker_stop.set()
             evidence_task.cancel()
             journal_task.cancel()
@@ -1140,8 +1142,6 @@ class TIMApplication:
                     await worker_task
                 except asyncio.CancelledError:
                     pass
-            if sampler is not None:
-                sampler.stop()
             self.dashboard.stop()
             if self.public_dashboard is not None:
                 self.public_dashboard.stop()

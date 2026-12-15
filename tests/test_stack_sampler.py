@@ -4,7 +4,7 @@ import threading
 import time
 
 from src.operational import stack_sampler
-from src.operational.stack_sampler import StackSampler, classify, start_from_env
+from src.operational.stack_sampler import StackSampler, classify, start_from_env, thread_cpu_reader
 
 
 def _busy(stop: threading.Event) -> None:
@@ -55,7 +55,7 @@ def test_non_tim_stack_is_ignored():
 
 
 def test_summary_and_flush_write_json(tmp_path):
-    s = StackSampler(tmp_path / "p.json", hz=10, interval=999)
+    s = StackSampler(tmp_path / "p.json", hz=10, interval=999, cpu_reader=None)
     s.samples, s.busy = 10, 7
     s.entries.update({"main:_orderflow_live_loop": 5, "x": 2})
     s.hot.update({"src.a:f": 7})
@@ -78,4 +78,74 @@ def test_runs_in_background_and_stops(monkeypatch, tmp_path):
     assert s is not None
     time.sleep(0.5)
     s.stop()
-    assert s.samples >= 1
+    assert not s._thread.is_alive()
+
+
+def _load_fake_module(monkeypatch, tmp_path, source: str) -> dict:
+    """A module that lives under a fake TIM root ``src/``, so the sampler counts it as TIM code."""
+    (tmp_path / "src").mkdir(exist_ok=True)
+    mod = tmp_path / "src" / "fake_work.py"
+    mod.write_text(source)
+    monkeypatch.setattr(stack_sampler, "_ROOT", tmp_path.resolve())
+    stack_sampler._MODULES.clear()
+    ns: dict = {}
+    exec(compile(source, str(mod), "exec"), ns)
+    return ns
+
+
+FAKE = """
+import time
+
+def pause(stop):
+    while not stop.is_set():
+        time.sleep(0.01)
+
+def spin(stop):
+    x = 0
+    while not stop.is_set():
+        x += 1
+"""
+
+
+def test_thread_cpu_reader_available_on_this_system():
+    assert thread_cpu_reader() is not None  # Linux CI and macOS both offer per-thread CPU time
+
+
+def test_sleeping_tim_thread_gets_no_cpu_but_spinning_one_does(monkeypatch, tmp_path):
+    # Codex P-neu PR519 finding 2: time.sleep has no Python frame of its own; frames alone would count it as work.
+    ns = _load_fake_module(monkeypatch, tmp_path, FAKE)
+    stop = threading.Event()
+    sleeper = threading.Thread(target=ns["pause"], args=(stop,), daemon=True)
+    spinner = threading.Thread(target=ns["spin"], args=(stop,), daemon=True)
+    sleeper.start(), spinner.start()
+    s = StackSampler(tmp_path / "p.json")
+    assert s.method == "thread_cpu"
+    try:
+        for _ in range(15):
+            s.sample_once()
+            time.sleep(0.05)
+    finally:
+        stop.set()
+    assert s.hot["src.fake_work:spin"] > 0.2
+    assert s.hot.get("src.fake_work:pause", 0.0) < 0.05
+
+
+def test_start_failure_never_raises(monkeypatch, tmp_path):
+    # Codex P-neu PR519 finding 1: a thread that cannot start must not abort the runtime start.
+    monkeypatch.delenv("TIM_STACK_SAMPLER", raising=False)
+
+    def broken(self):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", broken)
+    assert start_from_env(tmp_path / "p.json") is None
+
+
+def test_stop_writes_a_last_report(monkeypatch, tmp_path):
+    monkeypatch.delenv("TIM_STACK_SAMPLER", raising=False)
+    s = start_from_env(tmp_path / "p.json")
+    assert s is not None
+    time.sleep(0.5)
+    s.stop()
+    data = json.loads((tmp_path / "p.json").read_text())
+    assert data["version"] == "stack-sampler/2" and data["samples"] >= 1
