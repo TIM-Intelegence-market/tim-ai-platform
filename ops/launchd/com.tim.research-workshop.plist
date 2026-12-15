@@ -14,6 +14,7 @@
     <key>HOME</key><string>/Users/tim</string>
     <key>PATH</key><string>/opt/homebrew/bin:/Users/tim/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
     <key>PYTHONDONTWRITEBYTECODE</key><string>1</string>
+    <key>TIM_ORDERBOOK_ROOT</key><string>/Users/Shared/TIM-daten/orderbook/binance</string>
   </dict>
   <key>RunAtLoad</key><true/>
   <key>StartInterval</key><integer>900</integer>
