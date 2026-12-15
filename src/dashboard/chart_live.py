@@ -1188,6 +1188,7 @@ def gehirn_entries(state: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 PLAIN_JOURNALS = {"lagebild": lagebild_entries, "gehirn": gehirn_entries}  # plain JSON files, no event log
+PLAN_MARKET = {"gehirn": "perp"}  # the KI-Gehirn trades BTCUSDT perp prices; every other journal prices on spot
 
 
 def load_plan_journals(paths: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
@@ -1251,7 +1252,8 @@ def plan_overlays(journals: Mapping[str, Sequence[Mapping[str, Any]]], times: Se
                     else:
                         steps.append([when, price, kind])
             plans.append({
-                "id": entry.get("id"), "journal": key, "group": layer, "label": label, "direction": entry.get("direction"),
+                "id": entry.get("id"), "journal": key, "group": layer, "label": label, "market": PLAN_MARKET.get(key, "spot"),
+                "direction": entry.get("direction"),
                 "status": entry.get("status"), "entry": float(entry.get("fill_price") or entry["entry"]), "stop": float(entry["stop"]),
                 "targets": [float(t) for t in entry.get("targets") or [] if t is not None], "t1": t1, "t2": t2,
                 "fill_t": snap(entry.get("filled_at")), "close_t": snap(entry.get("closed_at")),
@@ -1259,7 +1261,14 @@ def plan_overlays(journals: Mapping[str, Sequence[Mapping[str, Any]]], times: Se
                 "stop_steps": steps, "stop_now": steps[-1][1] if steps else float(entry["stop"]),
             })
     plans.sort(key=lambda item: item["t1"])
-    return plans[-PLAN_LIMIT:]
+    # The newest PLAN_LIMIT per layer: hidden old rule layers must not push Lagebild or KI-Gehirn trades out (Codex 15.12.2026).
+    kept: dict[str, int] = {}
+    newest = []
+    for plan in reversed(plans):
+        if kept.get(plan["group"], 0) < PLAN_LIMIT:
+            kept[plan["group"]] = kept.get(plan["group"], 0) + 1
+            newest.append(plan)
+    return newest[::-1]
 
 
 def merge_bubbles(first: dict[str, Any], second: dict[str, Any] | None, second_venue_present: bool) -> dict[str, Any]:
@@ -1547,10 +1556,11 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
     model["drawings"] = place_drawings(drawings, times)
     model["fib"] = fib_retracement(candles, timeframe)
     model["plans"] = plan_overlays(plan_journals, times) if plan_journals and symbol == "BTCUSDT" else []
-    model["plans_market"] = "spot"  # the paper journals price on Binance spot, whatever the chart shows
-    if level_perp:
-        for plan in model["plans"]:
-            plan["label"] = f"{plan['label']} (Spot)"
+    model["plans_market"] = "spot"  # the paper journals price on Binance spot (KI-Gehirn: perp, its label says so on a spot chart)
+    chart_market = "perp" if level_perp else "spot"
+    for plan in model["plans"]:  # a plan priced on the other market says so
+        if plan["market"] != chart_market:
+            plan["label"] = f"{plan['label']} ({'Spot' if plan['market'] == 'spot' else 'Perp'})"
     from src.dashboard.macro_calendar import chart_markers, load_calendar, upcoming_markers
 
     calendar = load_calendar() if macro is None else macro

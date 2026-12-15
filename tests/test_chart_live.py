@@ -533,3 +533,18 @@ def test_lagebild_and_gehirn_trades_become_chart_plans(tmp_path) -> None:
     plans = chart_live.plan_overlays(journals, times)
     assert {p["group"] for p in plans} == {"plans_lagebild", "plans_gehirn"}
     assert next(p for p in plans if p["id"] == "l1")["stop_now"] == 100.14
+
+
+def test_plan_limit_is_per_layer_and_gehirn_says_perp() -> None:
+    """Codex 15.12.2026: hidden old rule plans must not push Lagebild trades out; the KI-Gehirn trades perp prices."""
+    times = [1797314400 + 60 * i for i in range(200)]
+    def entry(i):
+        at = datetime.fromtimestamp(times[i], tz=timezone.utc).isoformat()
+        return {"id": f"x{i}", "direction": "LONG", "status": "CLOSED", "entry": 100.0, "stop": 99.0, "targets": [101.0],
+                "created_at": at, "filled_at": at, "closed_at": at, "net_r": 0.0}
+    journals = {"short": [entry(i) for i in range(10, 60)], "lagebild": [entry(1)], "gehirn": [entry(2)]}
+    plans = chart_live.plan_overlays(journals, times)
+    assert sum(p["group"] == "plans_short" for p in plans) == chart_live.PLAN_LIMIT
+    assert {"plans_lagebild", "plans_gehirn"} <= {p["group"] for p in plans}
+    assert next(p for p in plans if p["journal"] == "gehirn")["market"] == "perp"
+    assert next(p for p in plans if p["journal"] == "lagebild")["market"] == "spot"
