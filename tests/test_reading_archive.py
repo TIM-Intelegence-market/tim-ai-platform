@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from datetime import timedelta
 
-from src.dashboard import public_en
 from src.dashboard.reading_archive import ReadingArchive, ReadingRecorder, closed_candles, load
 from tests.test_chart_reading import NOW, _model, _pump_then_sell
 
@@ -63,18 +62,6 @@ def test_recorder_keeps_going_when_one_timeframe_fails(tmp_path):
     # The test bars are 30m apart, so on 1d too few of them count as closed; 1w failed, the rest were written.
     assert {e["timeframe"] for e in written} == {"30m", "1h", "4h"}
     assert load(tmp_path, "1w") == []
-
-
-def test_page_shows_newest_per_timeframe_and_the_log(tmp_path):
-    archive = ReadingArchive(tmp_path)
-    entry = archive.record(_btc(), "30m", NOW)
-    entries = {"30m": [entry], "1h": [], "4h": [], "1d": [], "1w": []}
-    html = public_en.archive_page(entries, "30m", "de")
-    assert "TIM-Analyse-Protokoll" in html and "Neueste Analyse je Zeitrahmen" in html and "Protokoll BTC 30m" in html
-    assert "23.11.2026 17:30" in html  # 16:30 UTC = 17:30 German time
-    assert html.count("Noch keine Analyse.") == 4 and "<script" not in html
-    english = public_en.archive_page(entries, "evil<", "en")
-    assert "TIM analysis log" in english and "evil<" not in english
 
 
 def test_recorder_builds_a_chart_only_when_a_new_candle_can_have_closed(tmp_path):

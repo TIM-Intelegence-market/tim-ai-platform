@@ -545,15 +545,18 @@ def test_chart_overlay_is_sent_only_after_login(server):
     assert {"reading", "reading_de"} <= set(member["groups"]) and "reading" not in member["default_groups"]
 
 
-def test_analysis_log_needs_login_and_reads_the_archive(server, tmp_path):
+def test_analysis_page_needs_login_and_shows_the_watch_board(server, tmp_path):
     public, base = server
-    from tests.test_chart_reading import NOW, _model, _pump_then_sell
-    from src.dashboard.reading_archive import ReadingArchive
+    from tests.test_watch_board import write_board
 
-    public.archive = ReadingArchive(tmp_path / "archive")
-    public.archive.record(_model(*_pump_then_sell()), "4h", NOW)
+    public.watch_board_dir = write_board(tmp_path)
     assert _get(base + "/analyses", headers={"Authorization": ""})[0] == 401
-    status, headers, body = _get(base + "/analyses?tf=4h&lang=de")
-    assert status == 200 and "TIM-Analyse-Protokoll" in body and "Protokoll BTC 4h" in body
+    assert _get(base + "/analyses/img/btc-2.png", headers={"Authorization": ""})[0] == 401
+    status, headers, body = _get(base + "/analyses?lang=de")
+    assert status == 200 and "TIM beobachtet gerade" in body and "Tiefere Analyse" in body and "Bitcoin" in body
     assert "script-src 'none'" in headers["Content-Security-Policy"] and headers["Cache-Control"] == "no-store"
+    status, headers, picture = _get(base + "/analyses/img/btc-2.png")
+    assert status == 200 and headers["Content-Type"] == "image/png" and headers["Cache-Control"] == "no-store"
+    assert _get(base + "/analyses/img/..%2Fboard.json")[0] == 404
+    assert "tiefere Analyse" in _get(base + "/analyses?m=BTC&lang=de")[2]
     assert "href='/analyses'" in _get(base + "/chart")[2]
