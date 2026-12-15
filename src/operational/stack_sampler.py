@@ -214,7 +214,7 @@ class StackSampler:
                 "written_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "window_s": round(span, 1), "samples": self.samples,
                 "process_cpu_core_share": round((cpu - self.started_cpu) / span, 3),
-                "tim_busy_core_share": round(self.busy / scale, 3),
+                "attributed_core_share": round(self.busy / scale, 3),
                 "by_entry": table(self.entries), "by_hot_function": table(self.hot), "note": note}
 
     def flush(self) -> dict[str, Any]:
@@ -229,8 +229,8 @@ class StackSampler:
         except OSError as error:
             log.warning("stack sampler write failed: %s", type(error).__name__)
         top = ", ".join(f"{e['name']} {e['core_share']:.2f}" for e in report["by_entry"][:5])
-        log.info("stack sampler (%s): process %.2f cores, TIM %.2f; top: %s", report["method"],
-                 report["process_cpu_core_share"], report["tim_busy_core_share"], top)
+        log.info("stack sampler (%s): process %.2f cores, attributed %.2f; top: %s", report["method"],
+                 report["process_cpu_core_share"], report["attributed_core_share"], top)
         return report
 
     def _run(self) -> None:
@@ -242,26 +242,32 @@ class StackSampler:
                     next_flush = time.monotonic() + self.interval
                     self.flush()
             except Exception as error:  # noqa: BLE001 - a measurement must never stop the runtime
-                try:
-                    log.warning("stack sampler failed: %s", type(error).__name__)
-                except Exception:  # noqa: BLE001
-                    pass
+                _quiet_warning("stack sampler failed: %s", type(error).__name__)
+        # The last report is written here, by the sampler thread itself: counters are only ever touched by this
+        # thread, and the runtime's shutdown never waits on this file (Codex PR519 Nachprüfung).
+        if self.samples:
+            try:
+                self.flush()
+            except Exception as error:  # noqa: BLE001
+                _quiet_warning("stack sampler last report failed: %s", type(error).__name__)
 
     def start(self) -> None:
         if self._thread is None:
             self._thread = threading.Thread(target=self._run, name="tim-stack-sampler", daemon=True)
             self._thread.start()
 
-    def stop(self, timeout: float = 2.0) -> None:
-        """Stop sampling and write a last summary, so a short run also leaves a report."""
+    def stop(self, timeout: float = 0.5) -> None:
+        """Ask the sampler to end; it writes its last report itself. Waits at most ``timeout`` and never writes here."""
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout)
-            if self.samples:
-                try:
-                    self.flush()
-                except Exception:  # noqa: BLE001 - shutdown must go on
-                    pass
+
+
+def _quiet_warning(message: str, *args: Any) -> None:
+    try:
+        log.warning(message, *args)
+    except Exception:  # noqa: BLE001 - logging must not end the sampler
+        pass
 
 
 def start_from_env(path: Path = DEFAULT_PATH) -> StackSampler | None:
@@ -276,8 +282,5 @@ def start_from_env(path: Path = DEFAULT_PATH) -> StackSampler | None:
         sampler.start()
         return sampler
     except Exception as error:  # noqa: BLE001 - a measurement must never stop the runtime start
-        try:
-            log.warning("stack sampler not started: %s", type(error).__name__)
-        except Exception:  # noqa: BLE001
-            pass
+        _quiet_warning("stack sampler not started: %s", type(error).__name__)
         return None

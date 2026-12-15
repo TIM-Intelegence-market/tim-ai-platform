@@ -62,7 +62,7 @@ def test_summary_and_flush_write_json(tmp_path):
     report = s.flush()
     data = json.loads((tmp_path / "p.json").read_text())
     assert data == report
-    assert data["tim_busy_core_share"] == 0.7
+    assert data["attributed_core_share"] == 0.7
     assert data["by_entry"][0] == {"name": "main:_orderflow_live_loop", "core_share": 0.5}
     assert s.samples == 0 and not s.entries  # window starts fresh
 
@@ -149,3 +149,30 @@ def test_stop_writes_a_last_report(monkeypatch, tmp_path):
     s.stop()
     data = json.loads((tmp_path / "p.json").read_text())
     assert data["version"] == "stack-sampler/2" and data["samples"] >= 1
+
+
+def test_stop_on_timeout_never_flushes_from_the_caller(monkeypatch, tmp_path):
+    # Codex P-neu PR519 Nachprüfung: stop() must not touch counters or the file while the sampler thread still runs.
+    monkeypatch.delenv("TIM_STACK_SAMPLER", raising=False)
+    s = StackSampler(tmp_path / "p.json", hz=50, interval=999)
+    gate = threading.Event()
+    callers: list[str] = []
+    real_flush = s.flush
+
+    def slow_sample():
+        s.samples += 1
+        gate.wait(2)
+
+    def tracking_flush():
+        callers.append(threading.current_thread().name)
+        return real_flush()
+
+    monkeypatch.setattr(s, "sample_once", slow_sample)
+    monkeypatch.setattr(s, "flush", tracking_flush)
+    s.start()
+    time.sleep(0.1)
+    s.stop(timeout=0.01)   # the sampler is stuck in sample_once
+    assert callers == []
+    gate.set()
+    s._thread.join(2)
+    assert callers == ["tim-stack-sampler"]   # the last report came from the sampler thread itself
