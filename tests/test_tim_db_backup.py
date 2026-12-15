@@ -607,6 +607,20 @@ def test_own_data_sources_also_names_the_recorder_folders_below_documents(tmp_pa
     assert home / "Documents" not in sources.values()                   # never the whole Documents folder
 
 
+def test_own_data_sources_names_the_tim_gate_recorder_folder_beside_the_homes(tmp_path: Path, monkeypatch) -> None:
+    """Options-flow moved to the tim-gate account (15.12.2026): new day files in /Users/Shared/TIM-daten, old ones stay."""
+    monkeypatch.delenv("TIM_RECORDER_ROOTS", raising=False)
+    monkeypatch.delenv("TIM_SHARED_DATA_DIR", raising=False)
+    monkeypatch.setenv("TIM_S12_DATA_DIR", str(tmp_path / "liq"))
+    home = tmp_path / "Users/uzi61"
+    sources = backup.own_data_sources(root=tmp_path, home=home)
+    assert sources["options_flow@shared"] == tmp_path / "Users/Shared/TIM-daten/options-flow/rec"
+    assert sources["options_flow@documents"] == home / "Documents/TIM/options-flow/rec"   # old folder still backed up
+    assert backup.is_recorder("options_flow@shared")
+    monkeypatch.setenv("TIM_SHARED_DATA_DIR", str(tmp_path / "elsewhere"))
+    assert backup.own_data_sources(root=tmp_path, home=home)["options_flow@shared"] == tmp_path / "elsewhere/options-flow/rec"
+
+
 def test_recorder_roots_are_configurable_but_never_a_whole_home_or_documents(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("TIM_S12_DATA_DIR", str(tmp_path / "liq"))
     home = tmp_path / "home"

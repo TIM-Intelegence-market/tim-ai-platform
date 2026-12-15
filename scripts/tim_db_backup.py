@@ -545,6 +545,20 @@ RECORDER_ALTERNATES = {
     "bitunix": "Documents/TIM/bitunix-check/rec",
     "options_flow": "Documents/TIM/options-flow/rec",
 }
+# Recorders moved to the hidden service account tim-gate (15.12.2026) write below /Users/Shared/TIM-daten, beside the
+# homes (home.parent / "Shared"), so the backup still finds them while it runs as uzi61. Relative to that folder.
+SHARED_RECORDERS = {
+    "options_flow": "options-flow/rec",
+}
+SHARED_DATA_DIR = "Shared/TIM-daten"
+
+
+def shared_data_root(home: Path) -> Path:
+    """Folder of the tim-gate recorders: ``TIM_SHARED_DATA_DIR`` or ``<home>/../Shared/TIM-daten``."""
+    env = os.environ.get("TIM_SHARED_DATA_DIR")
+    return Path(env) if env else home.parent / SHARED_DATA_DIR
+
+
 # More recorder folders without a code change: "name=/absolute/folder" entries separated by os.pathsep.
 RECORDER_ROOTS_ENV = "TIM_RECORDER_ROOTS"
 # Archive name "group@variant": every variant is copied; a group is missing when none of its folders exists.
@@ -600,6 +614,7 @@ def own_data_sources(root: Path = ROOT, home: Path | None = None) -> dict[str, P
         "options_flow": home / "TIM-research/options-flow",
         "options_raw": options_raw_root(home),
         **{f"{name}{VARIANT}documents": home / rel for name, rel in RECORDER_ALTERNATES.items()},
+        **{f"{name}{VARIANT}shared": shared_data_root(home) / rel for name, rel in SHARED_RECORDERS.items()},
         **_configured_roots(home),
     }
 
@@ -607,7 +622,7 @@ def own_data_sources(root: Path = ROOT, home: Path | None = None) -> dict[str, P
 def is_recorder(name: str) -> bool:
     """Recorder raw folders (growing day files) go to ``recorder_copy``, not into the daily full archive (P34-I)."""
     group = name.split(VARIANT)[0]
-    return group in RECORDER_ALTERNATES or f"{VARIANT}env" in name
+    return group in RECORDER_ALTERNATES or group in SHARED_RECORDERS or f"{VARIANT}env" in name
 
 
 def _missing(sources: dict[str, Path], filled: set[str]) -> dict[str, list[str]]:
