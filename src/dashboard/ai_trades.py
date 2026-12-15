@@ -1,0 +1,297 @@
+"""TIM AI trades for the paper journal page: the Lagebild trades and the KI-Gehirn trades, each explained in plain
+English (why TIM entered, the plan, what happened since, and whether new signals still back the idea).
+
+Read-only view of two plain JSON files (``src.dashboard.lagebild`` and ``src.research_lab.gehirn.papier``); a missing
+or broken file only hides its part. Paper only, no orders.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from src.dashboard.helpers import _safe
+
+LOCAL = ZoneInfo("Europe/Berlin")
+MAX_FILE_BYTES = 5_000_000
+CLOSED_SHOWN = 10
+CHECKS_SHOWN = 6
+SKIPPED_RUNNING = "schon ein laufender Lagebild-Trade in dieser Richtung"  # older files: a repeat signal stored as skipped
+
+GRADE_EN = {"Tages-/Wochenlinie in der Zone": "a daily or weekly line sits in the zone",
+            "starke Zone": "it is a strong zone",
+            "Gegenseite mit großen Orders gescheitert": "the other side pushed with big orders there and failed"}
+EXIT_EN = {"STOP": "stop hit", "EINSTAND": "stopped at break-even", "ZIEL_2": "target 2 reached", "ZIEL_ZONE": "target zone reached",
+           "LAGE_KIPPT": "closed because the trend turned", "ZEIT": "time limit reached", "ZEIT_OHNE_KURS": "time limit (no price)",
+           "ZIEL": "target reached", "LUECKE": "data gap, not counted"}
+TREND_EN = {"AUF": "up", "AB": "down"}
+CSS = (
+    ".ai-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:10px}"
+    ".ai-card{padding:14px 16px;border:1px solid var(--line);border-left:3px solid var(--blue);border-radius:10px;background:var(--surface)}"
+    ".ai-card--short{border-left-color:var(--red)}.ai-card--long{border-left-color:var(--green)}"
+    ".ai-card header{display:flex;justify-content:space-between;gap:8px;align-items:center;margin-bottom:8px}"
+    ".ai-card h3{margin:12px 0 4px;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}"
+    ".ai-card p{margin:0 0 6px;font-size:13px;color:var(--text-soft)}.ai-card ul{margin:0 0 6px;padding-left:18px;font-size:13px}"
+    ".ai-card dl{display:grid;grid-template-columns:auto 1fr;gap:3px 12px;margin:0;font-size:13px}.ai-card dt{color:var(--muted)}"
+    ".ai-card dd{margin:0;font-family:var(--font-mono)}"
+    ".ai-ok{color:var(--green)}.ai-warn{color:var(--red)}.ai-closed{margin-top:16px}"
+)
+
+
+def load(path: Any) -> dict[str, Any] | None:
+    """A plain JSON state file, or None when missing, too big or broken."""
+    try:
+        file = Path(path)
+        if file.stat().st_size > MAX_FILE_BYTES:
+            return None
+        data = json.loads(file.read_text(encoding="utf-8"))
+    except (OSError, TypeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _time(value: Any) -> datetime | None:
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(value, tz=timezone.utc)
+    try:
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def _when(value: Any) -> str:
+    moment = _time(value) if value not in (None, "") else None
+    return moment.astimezone(LOCAL).strftime("%d %b %H:%M") if moment else "–"
+
+
+def _price(value: Any) -> str:
+    return f"{value:,.2f}" if isinstance(value, (int, float)) else "–"
+
+
+def _r(value: Any) -> str:
+    return f"{value:+.2f} R" if isinstance(value, (int, float)) else "–"
+
+
+def _tone(value: Any) -> str:
+    return "" if not isinstance(value, (int, float)) else "pj-pos" if value > 0.005 else "pj-neg" if value < -0.005 else "pj-flat"
+
+
+def _side(direction: Any) -> str:
+    text = str(direction or "–")
+    return f"<span class='pj-dir pj-dir--{_safe(text.lower())}'>{_safe(text)}</span>"
+
+
+def _zone(zone: Mapping[str, Any] | None) -> str:
+    zone = zone or {}
+    span = f"{_price(zone.get('low'))} to {_price(zone.get('high'))}"
+    labels = ", ".join(str(x) for x in (zone.get("labels") or [])[:3])
+    return span + (f" ({labels})" if labels else "")
+
+
+# --- Lagebild ---------------------------------------------------------------------
+
+def checks(trade: Mapping[str, Any], trades: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Thesis checks of one trade in time order: its own list plus, from older files, same-side signals that were stored
+    as skipped while it ran."""
+    found = [dict(c) for c in trade.get("these") or []]
+    start = _time(trade.get("eroeffnet"))
+    end = _time((trade.get("laeufer") or {}).get("geschlossen"))
+    for other in trades:
+        if other is trade or other.get("status") != "UEBERSPRUNGEN" or other.get("grund") != SKIPPED_RUNNING:
+            continue
+        at = _time(other.get("eroeffnet"))
+        if other.get("richtung") != trade.get("richtung") or not at or not start or at < start or (end and at > end):
+            continue
+        found.append({"zeit": other.get("eroeffnet"), "art": "bestaetigt", "richtung": other.get("richtung"),
+                      "kurs": other.get("einstieg"), "note": other.get("note"), "gruende": other.get("gruende"), "zone": other.get("zone")})
+    return sorted(found, key=lambda c: _time(c.get("zeit")) or datetime.min.replace(tzinfo=timezone.utc))
+
+
+def _why(trade: Mapping[str, Any]) -> str:
+    side = trade.get("richtung")
+    word = "down" if side == "SHORT" else "up"
+    trend = trade.get("trend") or {}
+    parts = []
+    for key, name, line in (("tag", "daily", "EMA 20"), ("h4", "4h", "EMA 50")):
+        item = trend.get(key) or {}
+        if item.get("richtung"):
+            ema = f" ({line} at {_price(item.get('ema'))})" if item.get("ema") is not None else ""
+            parts.append(f"{name} trend {TREND_EN.get(item['richtung'], str(item['richtung']).lower())}{ema}")
+    text = ("Both trends point " + word + ": " + " and ".join(parts) + ".") if parts else f"Daily and 4h trend both point {word}."
+    came = (trade.get("besuch") or {}).get("von")
+    visit = ("Price came up into the zone " if came == "unten" or (not came and side == "SHORT") else "Price came down into the zone ")
+    text += " " + visit + _zone(trade.get("zone")) + (" and was pushed back down." if side == "SHORT" else " and bounced back up.")
+    reasons = [GRADE_EN.get(str(g), str(g)) for g in trade.get("gruende") or []]
+    if reasons:
+        text += f" Grade {trade.get('note') or '–'}: " + " and ".join(reasons) + "."
+    return text
+
+
+def _plan(trade: Mapping[str, Any]) -> str:
+    fixed, runner = trade.get("fest") or {}, trade.get("laeufer") or {}
+    rest = runner.get("ziel_rest")
+    rest_text = (f"the rest runs to the next big zone at {_price(rest)}" if rest is not None
+                 else "no big zone far enough away, so the rest runs")
+    return (f"<dl><dt>Entry</dt><dd>{_safe(_price(trade.get('einstieg')))}</dd><dt>Stop</dt><dd>{_safe(_price(trade.get('stop')))}</dd>"
+            f"<dt>Risk</dt><dd>{_safe(_price(trade.get('risiko')))} = 1 R</dd></dl>"
+            "<p>The stop sits beyond the zone's wick or one normal 15-minute swing of this session, whichever is wider. "
+            f"TIM follows two versions side by side: <b>fixed</b> takes half at {_safe(_price((fixed.get('ziele') or [None])[0]))} "
+            f"and the rest at {_safe(_price((fixed.get('ziele') or [None, None])[1]))} (max 24 h); "
+            f"<b>runner</b> takes a third at {_safe(_price(runner.get('ziel_1_preis')))}, then moves the stop to break-even and "
+            f"{_safe(rest_text)} until the trend turns (max 72 h).</p>")
+
+
+def _leg_line(name: str, leg: Mapping[str, Any]) -> str:
+    if leg.get("status") == "GESCHLOSSEN":
+        return (f"<li>{name}: {_safe(EXIT_EN.get(str(leg.get('grund')), str(leg.get('grund') or '').lower()))} at "
+                f"{_safe(_price(leg.get('ausstieg')))}, {_safe(_when(leg.get('geschlossen')))}, "
+                f"<b class='{_tone(leg.get('netto_r'))}'>{_safe(_r(leg.get('netto_r')))}</b> after costs</li>")
+    if leg.get("ziel_1"):
+        return (f"<li>{name}: first part taken {_safe(_when(leg.get('ziel_1')))}, stop now at {_safe(_price(leg.get('stop_aktiv')))} "
+                "(no loss possible any more), still running</li>")
+    return f"<li>{name}: running, stop {_safe(_price(leg.get('stop_aktiv')))}</li>"
+
+
+def _thesis(trade: Mapping[str, Any], found: list[dict[str, Any]], now: str | None) -> str:
+    side = trade.get("richtung")
+    same = [c for c in found if c.get("art") == "bestaetigt"]
+    against = [c for c in found if c.get("art") == "gegensignal"]
+    if now and now != side:
+        verdict = f"<p class='ai-warn'>Warning: the trend picture is now {_safe(now)}, not {_safe(side)} any more.</p>"
+    elif against and (not same or _time(against[-1].get("zeit")) > _time(same[-1].get("zeit"))):
+        verdict = (f"<p class='ai-warn'>Careful: the latest signal points against the trade "
+                   f"({_safe(_when(against[-1].get('zeit')))}).</p>")
+    else:
+        verdict = "<p class='ai-ok'>The idea still holds: the trend still points the same way.</p>"
+    count = (f"<p>Since entry: {len(same)} new signal(s) in the same direction, {len(against)} against. "
+             "A new signal in the same direction is not a second trade; it is a check that the idea still holds.</p>")
+    rows = "".join(
+        f"<li>{_safe(_when(c.get('zeit')))}: {'confirms' if c.get('art') == 'bestaetigt' else 'against'}, "
+        f"zone {_safe(_zone(c.get('zone')))}, price {_safe(_price(c.get('kurs')))}</li>" for c in found[-CHECKS_SHOWN:])
+    return verdict + count + (f"<ul>{rows}</ul>" if rows else "")
+
+
+def _lagebild_card(trade: Mapping[str, Any], trades: list[Mapping[str, Any]], now: str | None) -> str:
+    side = str(trade.get("richtung") or "")
+    running = trade.get("status") == "OFFEN"
+    found = checks(trade, trades)
+    state = "running" if running else "closed"
+    return (f"<article class='ai-card ai-card--{_safe(side.lower())}'><header>{_side(side)}"
+            f"<span class='cc-note'>Trend trade · {state} · since {_safe(_when(trade.get('eroeffnet')))}</span></header>"
+            f"<h3>Why TIM entered</h3><p>{_safe(_why(trade))}</p>"
+            f"<h3>The plan</h3>{_plan(trade)}"
+            f"<h3>What happened since</h3><ul>{_leg_line('Fixed', trade.get('fest') or {})}{_leg_line('Runner', trade.get('laeufer') or {})}</ul>"
+            f"<h3>Does the idea still hold?</h3>{_thesis(trade, found, now if running else None)}</article>")
+
+
+def _now(state: Mapping[str, Any]) -> str | None:
+    pictures = state.get("bilder") or []
+    return pictures[-1].get("lage") if pictures and isinstance(pictures[-1], Mapping) else None
+
+
+# --- KI-Gehirn --------------------------------------------------------------------
+
+def _ai_leg(trade: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    return next((b for b in trade.get("beine") or [] if isinstance(b, Mapping) and b.get("gruppe") == "KI"), None)
+
+
+def _list(items: Any) -> str:
+    rows = "".join(f"<li>{_safe(str(x))}</li>" for x in (items or [])[:6])
+    return f"<ul>{rows}</ul>" if rows else "<p>–</p>"
+
+
+def _gehirn_card(trade: Mapping[str, Any]) -> str:
+    leg = _ai_leg(trade) or {}
+    side = str(leg.get("richtung") or "")
+    if leg.get("status") == "OFFEN":
+        result = "running"
+    else:
+        result = (f"{EXIT_EN.get(str(leg.get('grund')), str(leg.get('grund') or '').lower())} at {_price(leg.get('ende_preis'))}, "
+                  f"{_r(leg.get('netto_r'))} after costs")
+    sure_text = _sure(trade.get("sicherheit"))
+    return (f"<article class='ai-card ai-card--{_safe(side.lower())}'><header>{_side(side)}"
+            f"<span class='cc-note'>AI judgement · since {_safe(_when(trade.get('zeit_s')))}{_safe(sure_text)}</span></header>"
+            f"<h3>In one sentence (the AI's own words, German)</h3><p>{_safe(str(trade.get('satz') or '–'))}</p>"
+            f"<h3>For the trade</h3>{_list(trade.get('dafuer'))}<h3>Against the trade</h3>{_list(trade.get('dagegen'))}"
+            f"<h3>The plan</h3><dl><dt>Entry</dt><dd>{_safe(_price(leg.get('einstieg')))}</dd>"
+            f"<dt>Stop</dt><dd>{_safe(_price(leg.get('stop')))}</dd><dt>Target</dt><dd>{_safe(_price(leg.get('ziel')))}</dd>"
+            f"<dt>Status</dt><dd>{_safe(result)}</dd></dl></article>")
+
+
+def _sure(value: Any) -> str:
+    if not isinstance(value, (int, float)):
+        return ""
+    return f" · confidence {value * 100:.0f} %" if 0 <= value <= 1 else f" · confidence {value}"
+
+
+def _latest_view(gehirn: Mapping[str, Any]) -> str:
+    """The AI's latest judgement at a zone, also when it decided to wait (most of the time)."""
+    asked = [q for q in gehirn.get("fragen") or [] if isinstance(q, Mapping) and isinstance(q.get("urteil"), Mapping)
+             and (q["urteil"].get("satz") or "").strip()]
+    if not asked:
+        return ""
+    latest = asked[-1]
+    view = latest["urteil"]
+    decision = {"WARTEN": "wait, no trade"}.get(str(view.get("richtung")), str(view.get("richtung") or "–"))
+    zone = latest.get("zone") or []
+    where = f"zone {_price(zone[0])} to {_price(zone[1])}" if len(zone) == 2 else "a zone"
+    return (f"<article class='ai-card'><header><b>Latest AI view</b><span class='cc-note'>{_safe(_when(latest.get('zeit_s')))}"
+            f"{_safe(_sure(view.get('sicherheit')))}</span></header>"
+            f"<p>At {_safe(where)}, price {_safe(_price(latest.get('kurs')))}. Decision: <b>{_safe(decision)}</b>.</p>"
+            f"<h3>In one sentence (the AI's own words, German)</h3><p>{_safe(str(view['satz']))}</p>"
+            f"<h3>For</h3>{_list(view.get('dafuer'))}<h3>Against</h3>{_list(view.get('dagegen'))}"
+            f"<p class='cc-note'>{len(asked)} zone check(s) so far, {len(gehirn.get('trades') or [])} trade(s).</p></article>")
+
+
+# --- section ----------------------------------------------------------------------
+
+def _closed_rows(lagebild: Mapping[str, Any], gehirn: Mapping[str, Any]) -> list[tuple[datetime, str]]:
+    rows = []
+    for trade in lagebild.get("trades") or []:
+        if not isinstance(trade, Mapping) or trade.get("status") != "GESCHLOSSEN":
+            continue
+        fixed, runner = trade.get("fest") or {}, trade.get("laeufer") or {}
+        moment = _time(runner.get("geschlossen") or fixed.get("geschlossen"))
+        rows.append((moment, (f"<tr><td>{_safe(_when(trade.get('eroeffnet')))}</td><td>Trend trade</td><td>{_side(trade.get('richtung'))}</td>"
+                     f"<td>fixed <b class='{_tone(fixed.get('netto_r'))}'>{_safe(_r(fixed.get('netto_r')))}</b> · runner "
+                     f"<b class='{_tone(runner.get('netto_r'))}'>{_safe(_r(runner.get('netto_r')))}</b></td>"
+                     f"<td>{_safe(EXIT_EN.get(str(runner.get('grund')), str(runner.get('grund') or '').lower()))}</td></tr>")))
+    for trade in gehirn.get("trades") or []:
+        leg = _ai_leg(trade) if isinstance(trade, Mapping) else None
+        if not leg or leg.get("status") == "OFFEN":
+            continue
+        rows.append((_time(leg.get("ende_s")), (f"<tr><td>{_safe(_when(trade.get('zeit_s')))}</td><td>AI judgement</td><td>{_side(leg.get('richtung'))}</td>"
+                     f"<td><b class='{_tone(leg.get('netto_r'))}'>{_safe(_r(leg.get('netto_r')))}</b></td>"
+                     f"<td>{_safe(EXIT_EN.get(str(leg.get('grund')), str(leg.get('grund') or '').lower()))}</td></tr>")))
+    floor = datetime.min.replace(tzinfo=timezone.utc)
+    return sorted(rows, key=lambda r: r[0] or floor, reverse=True)
+
+
+def section(lagebild: Mapping[str, Any] | None, gehirn: Mapping[str, Any] | None) -> str:
+    """The "TIM AI trades" section: running trades explained as cards, then the latest closed ones."""
+    lagebild, gehirn = lagebild or {}, gehirn or {}
+    trades = [t for t in lagebild.get("trades") or [] if isinstance(t, Mapping)]
+    now = _now(lagebild)
+    cards = [_lagebild_card(t, trades, now) for t in reversed(trades) if t.get("status") == "OFFEN"]
+    cards += [_gehirn_card(t) for t in reversed(gehirn.get("trades") or [])
+              if isinstance(t, Mapping) and (_ai_leg(t) or {}).get("status") == "OFFEN"]
+    cards.append(_latest_view(gehirn))
+    cards = [c for c in cards if c]
+    picture = f" Current trend picture: <b>{_safe(now)}</b>." if now else ""
+    body = ("<section class='cc-section'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>TIM AI</p>"
+            "<h2>TIM AI trades</h2><p class='cc-section__note'>The trades TIM's own judgement takes: the <b>trend trade</b> "
+            "combines daily trend, 4h trend, zones and order flow into one view and lets winners run; the <b>AI judgement</b> "
+            "weighs every indicator at strong zones. Paper only, no orders; fill = last finished 1-minute close, costs 0.07 % "
+            f"per side.{picture}</p></div></div>")
+    body += f"<div class='ai-grid'>{''.join(cards)}</div>" if cards else "<p class='pj-empty'>No TIM AI trade running right now.</p>"
+    closed = _closed_rows(lagebild, gehirn)[:CLOSED_SHOWN]
+    if closed:
+        body += ("<h3 class='pj-label ai-closed'>Latest closed</h3><div class='table-wrap pj-table'><table><thead><tr>"
+                 "<th>Opened</th><th>Kind</th><th>Side</th><th>Result</th><th>Why it ended</th></tr></thead><tbody>"
+                 + "".join(row for _, row in closed) + "</tbody></table></div>")
+    return body + "</section>"

@@ -33,7 +33,10 @@ nachgestellt; der Rückblick vor dem Start ist kein Beleg):
 - Setzt Ziel 1 den Stop nach und schließt dieselbe Minute schon jenseits davon, endet das Bein dort (``EINSTAND``). Nach
   Ablauf der Frist zählt keine Kerze mehr; fehlen Kerzen, schließt das Bein zum letzten Kurs bis zur Frist (``ZEIT``) oder,
   ohne jeden Kurs, zum Einstieg (``ZEIT_OHNE_KURS``). "Lage kippt" schließt zur Zeit des Schritts.
-- Höchstens ein laufender Trade je Richtung (gemessen am Läufer). Kosten wie Zonen-Urteil (0,05 % + 0,02 % je Seite).
+- Höchstens ein laufender Trade je Richtung (gemessen am Läufer). These-Prüfung (1.1, Uzi 15.12.: "nicht einfach
+  auslassen, sondern weiter analysieren, ob die These noch stimmt"): ein neues Signal, solange ein Trade läuft, wird am
+  laufenden Trade unter ``these`` vermerkt: in seine Richtung als ``bestaetigt``, gegen ihn als ``gegensignal`` (mit Zeit,
+  Kurs, Note, Gründen, Zone). Das ändert nichts an Einstieg, Stop, Zielen oder Ausstieg; nur Erklärung. Kosten wie Zonen-Urteil (0,05 % + 0,02 % je Seite).
 - Urteil ab 30 geschlossenen Läufer-Trades: bestanden nur, wenn der Läufer nach Kosten mehr bringt als FEST und die
   Summe über 0 R liegt. Bekannte Grenze: Ziel-Zone und Lage werden zum Laufzeit-Schritt gemessen (bis zu einige Minuten
   nach dem Besuchsende); der Läufer sieht die Lage nur zu Schritten, nicht jede Minute.
@@ -62,6 +65,7 @@ BLOECKE, MIN_BLOECKE = 16, 4
 MIN_MINUTEN_JE_BLOCK = 10  # Block zählt nur mit so vielen 1-Minuten-Kerzen
 BILD_ABSTAND = timedelta(minutes=30)
 MAX_BILDER = 500
+MAX_THESE = 50
 GROSS = ("mittel", "stark")
 
 
@@ -244,6 +248,24 @@ def frist(bein: dict[str, Any], start: datetime, stunden: int, at: datetime, bru
     _zu(bein, brutto(bein, preis), preis, grund, ende)
 
 
+def _these(trade: dict[str, Any], art: str, besuch: Mapping[str, Any], seite: str, kurs: tuple[datetime, float] | None,
+           at: datetime) -> None:
+    """Neues Signal am laufenden Trade vermerken (nur Erklärung, keine Handlung)."""
+    stufe, gruende = note(besuch)
+    liste = trade.setdefault("these", [])
+    liste.append({"zeit": zu._iso(at), "art": art, "richtung": seite, "kurs": None if kurs is None else round(kurs[1], 2),
+                  "note": stufe, "gruende": gruende, "zone": {"low": besuch.get("low"), "high": besuch.get("high"),
+                                                             "labels": list(besuch.get("labels") or [])[:4]}})
+    del liste[:-MAX_THESE]
+
+
+def _laufend(stand: Mapping[str, Any], seite: str | None = None) -> dict[str, Any] | None:
+    for t in reversed(stand.get("trades") or []):
+        if t.get("status") == "OFFEN" and (t.get("laeufer") or {}).get("status") == "OFFEN" and (seite is None or t["richtung"] == seite):
+            return t
+    return None
+
+
 def _leer() -> dict[str, Any]:
     return {"schema": SCHEMA, "ruleset": RULESET, "trades": [], "bilder": [], "zaehler": {}, "verarbeitet": []}
 
@@ -333,12 +355,20 @@ def schritt(stand: dict[str, Any], besuche: Sequence[Mapping[str, Any]], kerzen:
             continue
         if seite != jetzt:
             zaehler["gegen_lage"] = zaehler.get("gegen_lage", 0) + 1
+            gegen = _laufend(stand, jetzt)
+            if gegen is not None:
+                _these(gegen, "gegensignal", besuch, seite, kurs, schritt_zeit)
             continue
         stufe, _ = note(besuch)
         if stufe == "C":
             zaehler["note_c"] = zaehler.get("note_c", 0) + 1
             continue
         zaehler[seite] = zaehler.get(seite, 0) + 1
+        laufend = _laufend(stand, seite)
+        if laufend is not None and kurs is not None:  # These prüfen statt eines übersprungenen Eintrags
+            _these(laufend, "bestaetigt", besuch, seite, kurs, schritt_zeit)
+            zaehler["these_bestaetigt"] = zaehler.get("these_bestaetigt", 0) + 1
+            continue
         voll = zu.mit_dochten(besuch, geschlossen)
         neu = eroeffnen(voll, seite, kurs[1] if kurs else float(besuch.get("exit_price") or 0),
                         session_spanne(geschlossen, at), zonen)
@@ -346,7 +376,9 @@ def schritt(stand: dict[str, Any], besuche: Sequence[Mapping[str, Any]], kerzen:
             continue
         # Einstieg zur Zeit des Schritts, der Besuchsende, Lage und Ziel-Zone kennt; Kurs = letzter fertiger 1m-Schluss
         neu.update(eroeffnet=zu._iso(schritt_zeit), kurs_zeit=zu._iso(kurs[0]) if kurs else None,
-                   signal_zeit=besuch.get("closed_at"), lage=jetzt)
+                   signal_zeit=besuch.get("closed_at"), lage=jetzt, these=[],
+                   trend={k: {"richtung": ((trend or {}).get(k) or {}).get("richtung"), "ema": ((trend or {}).get(k) or {}).get("ema")}
+                          for k in ("tag", "h4")}, besuch={"von": besuch.get("from"), "hoch": voll.get("hoch"), "tief": voll.get("tief")})
         neu["geprueft_bis"] = neu["eroeffnet"]
         grund = None
         if kurs is None:
