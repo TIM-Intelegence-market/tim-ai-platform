@@ -78,7 +78,7 @@ def _q(index: int, low: float, high: float, close: float) -> dict:
 
 def test_30m_close_beyond_invalidation_ends_the_plan_before_and_after_fill() -> None:
     # Short with entry far above: the 30m close above the level comes first.
-    journal = _journal_with(_plan("SHORT", entry=103.0, stop=104.0, invalid=101.0))
+    journal = _journal_with(_plan("SHORT", entry=103.0, stop=106.0, invalid=101.0))  # target 1 (98.5) never reached
     minutes = [_m(i, 100.5, 101.5, 101.4) for i in range(30)] + [_m(30, 101.2, 101.6)]
     pj.evaluate(journal, minutes, [_q(0, 100.5, 101.5, 101.4)], T0 + timedelta(minutes=32))
     assert journal["entries"][0]["status"] == "INVALIDATED"
@@ -405,7 +405,7 @@ def test_cursor_only_progress_is_written_at_checkpoints_material_changes_at_once
     events_path = pj.events_path_for(path)
     count = len(pj.journal_log.read(events_path).events)
     entry = first["entries"][0]
-    far = entry["entry"] * (1.5 if entry["direction"] == "LONG" else 0.5)  # never touches entry or invalidation
+    far = (entry["entry"] + pj.first_target(entry)) / 2  # between entry and target 1: no fill, no missed move
 
     def minute(i: int, low: float, high: float) -> dict:
         opened = now + timedelta(minutes=i)
@@ -423,7 +423,7 @@ def test_cursor_only_progress_is_written_at_checkpoints_material_changes_at_once
         assert len(pj.journal_log.read(events_path).events) == count
         first = armed
     # Minutes without a fill: only evaluated_through moves; nothing is written, the view still advances.
-    series["1m"] += [minute(k + i, far * 0.999, far * 1.001) for i in range(5)]
+    series["1m"] += [minute(k + i, far, far) for i in range(5)]
     step = pj.update(path, series, now + timedelta(minutes=k + 6))
     assert len(pj.journal_log.read(events_path).events) == count
     assert step["entries"][0]["evaluated_through"] == first["entries"][0]["evaluated_through"]  # the fold is the view
@@ -435,7 +435,7 @@ def test_cursor_only_progress_is_written_at_checkpoints_material_changes_at_once
     assert events[-1]["payload"]["changes"]["status"] == "FILLED" and "evaluated_through" in events[-1]["payload"]["changes"]
     assert filled["entries"][0]["status"] == "FILLED"
     # The next 30m close is a checkpoint: cursor-only progress since the fill is written then.
-    series["1m"] += [minute(i, far * 0.999, far * 1.001) for i in range(k + 6, 31)]
+    series["1m"] += [minute(i, far, far) for i in range(k + 6, 31)]
     opened = now
     series["30m"].append({"timeframe": "30m", "open_time": opened.isoformat(), "close_time": (opened + timedelta(minutes=29, seconds=59.999)).isoformat(),
                           "open": far, "high": far * 1.001, "low": far * 0.999, "close": far, "volume": 10.0})
@@ -1107,3 +1107,56 @@ def test_a_series_stuck_behind_the_journal_is_noted_once(tmp_path: Path, caplog)
     behind = [r for r in rows if r["kind"] == pj.CANDLE_CLOSE_SKIPPED and r["payload"].get("reason") == "series_behind"]
     assert len(behind) == 1
     assert any("behind the journal" in message for message in caplog.messages)
+
+
+def test_missed_move_ends_a_waiting_plan_and_no_late_fill_follows() -> None:
+    # Uzi 15.12.2026: LONG waits at 100, price runs from 100.2 to target 1 (101.5) without the entry: "verpasst".
+    journal = _journal_with(_plan())
+    pj.evaluate(journal, [_m(0, 100.2, 100.8), _m(1, 100.6, 101.6), _m(2, 99.9, 100.3)], [], T0 + timedelta(minutes=4))
+    entry = journal["entries"][0]
+    assert entry["status"] == "EXPIRED" and entry["missed"] is True and "Verpasst" in entry["note"]
+    assert entry["closed_at"] == pj._iso(T0 + timedelta(minutes=1)) and entry.get("filled_at") is None  # the retest at minute 2 is no fill
+    # Short mirrors: target 1 at 98.5 reached from above without the entry at 100.
+    journal = _journal_with(_plan("SHORT", entry=100.0, stop=101.0, invalid=100.5))
+    pj.evaluate(journal, [_m(0, 98.4, 99.8)], [], T0 + timedelta(minutes=2))
+    assert journal["entries"][0]["status"] == "EXPIRED" and journal["entries"][0]["missed"] is True
+
+
+def test_entry_and_target_in_one_candle_fill_first_and_unarmed_plans_miss_too() -> None:
+    journal = _journal_with(_plan())
+    pj.evaluate(journal, [_m(0, 99.95, 101.6)], [], T0 + timedelta(minutes=2))
+    assert journal["entries"][0]["status"] != "EXPIRED"  # touched: the existing fill rule decides, not "missed"
+    # Unarmed LONG above the close: the breakout itself runs to target 1, the retest never comes.
+    journal = pj.empty_journal()
+    pj.record_plans(journal, [{**_plan(), "close_at_record": 99.5}], T0 - timedelta(milliseconds=1))
+    assert journal["entries"][0]["armed"] is False
+    pj.evaluate(journal, [_m(0, 99.6, 101.7, 101.5)], [], T0 + timedelta(minutes=2))
+    assert journal["entries"][0]["status"] == "EXPIRED" and journal["entries"][0]["missed"] is True
+
+
+def test_plan_whose_close_is_already_at_target_1_is_not_recorded() -> None:
+    long = _plan()  # target 1 at 101.5
+    assert "schon am Ziel" in pj.invalid_on_arrival(long, 101.6)
+    assert pj.invalid_on_arrival(long, 101.4) is None
+    assert "schon am Ziel" in pj.invalid_on_arrival(_plan("SHORT", entry=100.0, stop=101.0, invalid=100.5), 98.5)
+
+
+def test_missed_edge_cases_no_targets_invalidation_first_and_no_event_after_the_end() -> None:
+    # Without targets nothing can be missed: the plan keeps waiting.
+    journal = _journal_with({**_plan(), "targets": []})
+    pj.evaluate(journal, [_m(0, 100.2, 105.0)], [], T0 + timedelta(minutes=2))
+    assert journal["entries"][0]["status"] == "OPEN"
+    # A 30m close beyond the invalidation that completed before the minute wins over the missed move.
+    journal = _journal_with(_plan("SHORT", entry=103.0, stop=106.0, invalid=101.0))
+    minutes = [_m(i, 101.2, 101.6, 101.4) for i in range(30)] + [_m(30, 98.0, 101.3)]  # minute 30 also reaches target 1 (98.5)
+    pj.evaluate(journal, minutes, [_q(0, 101.2, 101.6, 101.4)], T0 + timedelta(minutes=32))
+    assert journal["entries"][0]["status"] == "INVALIDATED"
+    # A missed plan is final: the event log refuses any later update.
+    journal = _journal_with(_plan())
+    pj.evaluate(journal, [_m(0, 100.2, 101.6)], [], T0 + timedelta(minutes=2))
+    entry = journal["entries"][0]
+    events = [{"kind": pj.PLAN_RECORDED, "payload": {"entry": {**entry, "status": "OPEN"}}},
+              {"kind": pj.PLAN_UPDATED, "payload": {"id": entry["id"], "changes": {"status": "EXPIRED", "missed": True}}},
+              {"kind": pj.PLAN_UPDATED, "payload": {"id": entry["id"], "changes": {"status": "FILLED"}}}]
+    with pytest.raises(pj.journal_log.LogError):
+        pj.fold(events)

@@ -2026,6 +2026,9 @@
   // neither the plans nor volume profile and footprint.
   const KNOWN = 'tim-chart-layers-known-v1' + PANE + SPACE;
   const LEGACY_NEW = ['vp', 'fp'];
+  const PLANS_V2 = 'tim-chart-plans-v2' + PANE + SPACE;
+  const OLD_PLANS = ['plans_short', 'plans_mid', 'plans_long', 'plans_old'];
+  const NEW_PLANS = ['plans_lagebild', 'plans_gehirn'];
   function shownGroups() {
     try {
       const saved = JSON.parse(localStorage.getItem(STORE) || 'null');
@@ -2036,6 +2039,14 @@
         // VWAP became a default layer together with its bands (Beirat 29.10.2026): switch the line on with them once.
         if (known.size && !known.has('vwap_bands') && groups.has('vwap_bands')) groups.add('vwap');
         if (!known.size) for (const key of (model ? model.default_groups : [])) if (key.startsWith('plans_') || LEGACY_NEW.includes(key)) groups.add(key);
+        // Uzi 15.12.2026: the old rule plans leave the chart once (they keep counting in the background); Lagebild and
+        // KI-Gehirn take their place. A visitor can tick the old ones on again afterwards.
+        if (!localStorage.getItem(PLANS_V2)) {
+          for (const key of OLD_PLANS) groups.delete(key);
+          for (const key of NEW_PLANS) groups.add(key);
+          localStorage.setItem(STORE, JSON.stringify([...groups]));
+          localStorage.setItem(PLANS_V2, '1');
+        }
         return groups;
       }
     } catch (error) { /* private window: defaults */ }
@@ -2049,6 +2060,7 @@
   function saveGroups(groups) {
     try {
       localStorage.setItem(STORE, JSON.stringify([...groups]));
+      localStorage.setItem(PLANS_V2, '1');  // a choice saved from now on already knows the new plan layers: never migrated again
       if (model) localStorage.setItem(KNOWN, JSON.stringify(Object.keys(model.groups)));
     } catch (error) { /* ignore */ }
   }
@@ -2082,7 +2094,7 @@
     { name: L.structure, groups: ['structure', 'trend', 'fib'] },
     { name: L.positioning, groups: ['oi', 'funding', 'premium', 'liq', 'liqev', 'gamma', 'gamma_ob'] },
     { name: L.macro, groups: ['dominance', 'macro'] },
-    { name: L.trades, groups: ['plans_short', 'plans_mid', 'plans_long', 'plans_old', 'reading', 'reading_de'] },
+    { name: L.trades, groups: ['plans_lagebild', 'plans_gehirn', 'plans_short', 'plans_mid', 'plans_long', 'plans_old', 'reading', 'reading_de'] },
     { name: L.usdtd, groups: ['usdtd_swing', 'usdtd_sr', 'usdtd_ema'] },
   ];
   // The layouts are working views (Uzi 09.11.2026: one click for everything orderflow, TPO, footprint or
@@ -2092,7 +2104,7 @@
   const BASE = ['day', 'week', 'month', 'naked', 'structure', 'trend'];
   // Lesen (Hermes 17.11.2026: 21 of 35 layers were on at the first visit): the base levels, sessions, VWAP and
   // TIM's mid-term plans, about nine layers. A first visit starts here; "TIM Standard" keeps every default layer.
-  const READ = ['session', 'vwap', 'plans_mid'];
+  const READ = ['vwap', 'plans_lagebild', 'plans_gehirn'];  // Uzi 15.12.2026: Lagebild and KI-Gehirn instead of the old 1h rule
   const TIM_LAYOUTS = [
     { id: 'tim:read', name: L.read, groups: READ },
     { id: 'tim:orderflow', name: L.orderflow, market: 'perp', groups: ['fp', 'bubbles', 'absorb', 'cvd', 'oi', 'liqev', 'vwap'] },
@@ -2101,7 +2113,7 @@
     { id: 'tim:vp', name: L.vp, groups: ['vp', 'running', 'vwap', 'vwap_bands'] },
     { id: 'tim:positioning', name: L.positioning, groups: ['oi', 'funding', 'premium', 'liq', 'liqev', 'gamma', 'gamma_ob'] },
     { id: 'tim:macro', name: L.macro, groups: ['dominance', 'macro', 'quarter', 'year'] },
-    { id: 'tim:trades', name: L.trades, groups: ['plans_short', 'plans_mid', 'plans_long'] },
+    { id: 'tim:trades', name: L.trades, groups: ['plans_lagebild', 'plans_gehirn'] },
     { id: 'tim:pro', name: L.pro, symbol: 'BTCUSDT', tf: '15m', market: 'perp', fp: 'profile', groups: ['fp', 'bubbles', 'absorb', 'vp', 'cvd', 'oi'] },
     // The three Exo layouts copy the PDF's workspaces (Uzi 15.11.2026: "1 zu 1"). clean: no TIM base levels, like the PDF.
     { id: 'tim:exo', name: L.exo, symbol: 'BTCUSDT', tf: '15m', market: 'perp', clean: true, groups: ['vwap', 'vwap_bands', 'bubbles_exo', 'liqev', 'oi', 'delta', 'cvd'] },
@@ -2119,12 +2131,12 @@
     // Tape and order book (Uzi 06.12.2026, an orderflow reel: "genau so ein Chart"): plain candles, big order bubbles,
     // big order zones with count and buy share, the live order book at the right edge and TIM's short plans (entry,
     // stop, target, logged-in only). BTC perp 1m, the shortest view Binance offers. Display, no signal.
-    { id: 'tim:tape', name: L.tape, symbol: 'BTCUSDT', tf: '1m', market: 'perp', clean: true, groups: ['bubbles', 'tape', 'depth', 'plans_short'] },
+    { id: 'tim:tape', name: L.tape, symbol: 'BTCUSDT', tf: '1m', market: 'perp', clean: true, groups: ['bubbles', 'tape', 'depth', 'plans_lagebild', 'plans_gehirn'] },
     // Mein Trading (Uzi 06.12.2026, after comparing all layouts: "perfektes neues Layout, überschaubar für mein
     // Trading"): his way to trade in one view. Day levels and gamma zones as the zones of the day, big order zones and
     // the order book (only important orders) as the trigger, delta per candle for the reaction, TIM's short plans.
     // No footprint, bubbles, VWAP or week levels: a phone screen stays readable. 15m, 4h via the tab. Display, no signal.
-    { id: 'tim:mine', name: L.mine, symbol: 'BTCUSDT', tf: '15m', market: 'perp', clean: true, groups: ['day', 'gamma_ob', 'tape', 'depth', 'delta', 'vp_range', 'plans_short'] },
+    { id: 'tim:mine', name: L.mine, symbol: 'BTCUSDT', tf: '15m', market: 'perp', clean: true, groups: ['day', 'gamma_ob', 'tape', 'depth', 'delta', 'vp_range', 'plans_lagebild', 'plans_gehirn'] },
     // Nasdaq (Uzi 07.12.2026: "nasdaq orderflow optionflow gamma layout"): only what TIM has real data for. Nasdaq-100
     // candles (QQQ via Twelve Data scaled to index points, else Yahoo), day/week levels, sessions with the initial balance,
     // VWAP, the day's volume profile and delta per candle. Profile and delta are an approximation from 1m candles (the chart
@@ -2682,8 +2694,8 @@
     }
     if (action.dataset.action === 'fit') { autoPrice(); chart.timeScale().fitContent(); }
     if (action.dataset.action === 'plans') {
-      // Only TIM's current paper plans (SHORT, MID, LONG) on the candles: levels and the 30m test versions off.
-      const groups = new Set(Object.keys(model ? model.groups : {}).filter(key => key.startsWith('plans_') && key !== 'plans_old'));
+      // Only TIM's current paper trades (Lagebild, KI-Gehirn) on the candles: levels and the old rule plans off (Uzi 15.12.2026).
+      const groups = new Set(Object.keys(model ? model.groups : {}).filter(key => NEW_PLANS.includes(key)));
       layers.querySelectorAll('input').forEach(node => { node.checked = groups.has(node.value); });
       saveGroups(groups); applyVisibility(groups); layoutChanged();
     }

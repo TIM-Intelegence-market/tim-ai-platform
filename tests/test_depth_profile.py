@@ -94,7 +94,7 @@ def test_chart_script_draws_tape_and_depth_layers():
     script = (Path(__file__).resolve().parents[1] / "src/dashboard/assets/tim_chart.js").read_text(encoding="utf-8")
     assert "fetch(`/api/chart/depth?symbol=" in script
     assert "tape.visible = groups.has('tape');" in script and "depth.visible = depthOn;" in script
-    assert "id: 'tim:tape', name: L.tape, symbol: 'BTCUSDT', tf: '1m', market: 'perp', clean: true, groups: ['bubbles', 'tape', 'depth', 'plans_short']" in script
+    assert "id: 'tim:tape', name: L.tape, symbol: 'BTCUSDT', tf: '1m', market: 'perp', clean: true, groups: ['bubbles', 'tape', 'depth', 'plans_lagebild', 'plans_gehirn']" in script
 
 
 def test_crossed_or_locked_book_is_not_drawn():

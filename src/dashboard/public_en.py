@@ -50,7 +50,8 @@ GROUPS_EN = {
     "depth": "Live order book at the right edge (limit orders: red sell, green buy)",
     "vp_range": "Volume profile range (240 candles, 130 rows, VA 70 %, nodes)",
     "vpoc": "VPOC per candle (delta side, 50 % threshold, trapped)",
-    "plans_short": "TIM plans SHORT 15m", "plans_mid": "TIM plans MID 1h", "plans_long": "TIM plans LONG 1D",
+    "plans_lagebild": "Market picture trades (one overall verdict, paper)", "plans_gehirn": "AI brain trades (paper)",
+    "plans_short": "Old rule plans 15m", "plans_mid": "Old rule plans 1h", "plans_long": "Old rule plans 1D",
     "plans_old": "TIM plans, test versions 30m",
     "gamma": "Options gamma (Deribit)",
     "gamma_ob": "Gamma levels with an order book wall nearby",
@@ -171,9 +172,9 @@ NOTES_EN: tuple[tuple[str, str], ...] = (
     (r"^Keine großen Market Orders", "No large market orders in the shown window."),
     (r"^Noch keine Trades", "No trades from the TIM database yet (the runtime delivers them every 2 minutes)."),
     (r"^(Level \S+: )?Börse nicht erreichbar", r"\1Exchange not reachable, retrying shortly."),
-    (r"^Kerzen, Footprint, Bubbles, Level, VP und TPO aus dem Perp; TIM-Pläne bleiben auf Spot-Preisen \(Spot liegt ([+-]\d+) USDT daneben\)\.",
-     r"Candles, footprint, bubbles, levels, VP and TPO from the perp; TIM's plans stay on spot prices (spot sits \1 USDT away)."),
-    (r"^Kerzen, Footprint, Bubbles, Level, VP und TPO aus dem Perp.*", "Candles, footprint, bubbles, levels, VP and TPO from the perp; TIM's plans stay on spot prices."),
+    (r"^Kerzen, Footprint, Bubbles, Level, VP und TPO aus dem Perp; TIM-Pläne bleiben auf Spot-Preisen \(KI-Gehirn: Perp\) \(Spot liegt ([+-]\d+) USDT daneben\)\.",
+     r"Candles, footprint, bubbles, levels, VP and TPO from the perp; TIM's plans stay on spot prices (AI brain: perp) (spot sits \1 USDT away)."),
+    (r"^Kerzen, Footprint, Bubbles, Level, VP und TPO aus dem Perp.*", "Candles, footprint, bubbles, levels, VP and TPO from the perp; TIM's plans stay on spot prices (AI brain: perp)."),
     (r"^Perp-Kerzen nicht erreichbar.*", "Perp candles unreachable: spot candles with spot trades shown."),
     (r"^Perp-Trades noch nicht da", "Perp trades not there yet (the collector starts with the previous day): showing spot."),
     (r"^Open Interest: Binance-Stand älter", "Open interest: Binance data older than 3 h, hidden."),
@@ -227,8 +228,17 @@ def english_chart_model(model: Mapping[str, Any]) -> dict[str, Any]:
     out["drawings"] = [{**d, "name": english_text(d.get("name")), "label": english_text(d.get("label")), "note": english_text(d.get("note"))}
                        for d in model.get("drawings") or []]
     out["notes"] = [english_note(n) for n in model.get("notes") or []]
-    plan_labels = {"Struktur 30m": "Structure 30m", "Struktur 30m (Spot)": "Structure 30m (spot)"}
-    out["plans"] = [{**p, "label": plan_labels.get(p.get("label"), (p.get("label") or "").replace(" (Spot)", " (spot)") or p.get("label"))}
+    plan_labels = {"Struktur 30m": "Structure 30m", "Lagebild": "Market picture", "KI-Gehirn": "AI brain", "Regel": "Rule"}
+
+    def plan_label(text: Any) -> Any:
+        suffix = next((s for s in (" (Spot)", " (Perp)") if isinstance(text, str) and text.endswith(s)), "")
+        base, spot = (text[:-len(suffix)], suffix.lower()) if suffix else (text, "")
+        if not isinstance(base, str):
+            return text
+        head, _, tail = base.partition(" ")
+        name = plan_labels.get(base) or (f"{plan_labels[head]} {tail}" if head in plan_labels and tail else base)
+        return name + spot
+    out["plans"] = [{**p, "label": plan_label(p.get("label"))}
                     for p in model.get("plans") or []]
     if isinstance(model.get("footprint"), dict):
         out["footprint"] = {**model["footprint"], "note": english_note(model["footprint"].get("note"))}

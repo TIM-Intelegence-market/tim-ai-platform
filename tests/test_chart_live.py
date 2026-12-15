@@ -498,3 +498,60 @@ def test_the_reading_page_keeps_its_own_browser_memory() -> None:
     for key in ("tim-chart-layers-v1", "tim-chart-market-v1", "tim-chart-layers-known-v1", "tim-chart-layout-active-v1", "tim-chart-fp-style-v1"):
         assert f"'{key}' + PANE + SPACE" in script, key
     assert "viewRange(activeLayout() === 'tim:ai' ? 34 : 168)" in script
+
+
+def test_lagebild_and_gehirn_trades_become_chart_plans(tmp_path) -> None:
+    """Uzi 15.12.2026: Lagebild and KI-Gehirn on the chart, the old rule journals start hidden."""
+    import json
+
+    lage = {"trades": [
+        {"id": "l1", "richtung": "LONG", "einstieg": 100.0, "stop": 99.0, "eroeffnet": "2026-12-15T10:00:00+00:00",
+         "laeufer": {"status": "OFFEN", "ziel_1_preis": 101.5, "ziel_rest": 104.0, "ziel_1": "2026-12-15T10:30:00+00:00", "stop_aktiv": 100.14}},
+        {"id": "l2", "richtung": "SHORT", "einstieg": 100.0, "stop": 101.0, "eroeffnet": "2026-12-15T08:00:00+00:00",
+         "laeufer": {"status": "GESCHLOSSEN", "ziel_1_preis": 98.5, "ziel_rest": None, "geschlossen": "2026-12-15T09:00:00+00:00",
+                     "netto_r": -1.1, "grund": "STOP"}},
+        {"id": "l3", "richtung": "LONG", "einstieg": 100.0, "stop": 99.0, "eroeffnet": "2026-12-15T11:00:00+00:00",
+         "laeufer": {"status": "UEBERSPRUNGEN"}}]}
+    gehirn = {"schema": "tim_gehirn_papier/1", "trades": [{"id": "g1", "zeit_s": 1797328800, "beine": [
+        {"gruppe": "KI", "richtung": "SHORT", "einstieg": 100.0, "stop": 101.0, "ziel": 97.0, "status": "ZU", "ende_s": 1797332400,
+         "netto_r": 2.8, "grund": "ZIEL"},
+        {"gruppe": "ZUFALL", "richtung": "LONG", "einstieg": 100.0, "stop": 99.0, "ziel": 103.0, "status": "OFFEN"}]}]}
+    (tmp_path / "lage.json").write_text(json.dumps(lage))
+    (tmp_path / "gehirn.json").write_text(json.dumps(gehirn))
+    journals = chart_live.load_plan_journals({"lagebild": tmp_path / "lage.json", "gehirn": tmp_path / "gehirn.json",
+                                              "short": tmp_path / "missing.json"})
+    assert [e["id"] for e in journals["lagebild"]] == ["l1", "l2"]  # skipped trades are not drawn
+    running = journals["lagebild"][0]
+    assert running["status"] == "FILLED" and running["targets"] == [101.5, 104.0] and running["stop_path"][0][1] == 100.14
+    assert journals["lagebild"][1]["status"] == "CLOSED" and journals["lagebild"][1]["net_r"] == -1.1
+    assert len(journals["gehirn"]) == 1 and journals["gehirn"][0]["direction"] == "SHORT"  # only the model's leg, not the random twin
+    assert journals["gehirn"][0]["closed_at"].startswith("2026-12-15T11:00")
+    assert {"plans_lagebild", "plans_gehirn"} <= set(chart_live.DEFAULT_GROUPS)
+    assert not {"plans_short", "plans_mid", "plans_long"} & set(chart_live.DEFAULT_GROUPS)
+    assert chart_live.PLAN_JOURNALS["short"] == ("plans_short", "Regel 15m")  # names the rule, not a direction
+    times = [1797314400 + 1800 * i for i in range(20)]
+    plans = chart_live.plan_overlays(journals, times)
+    assert {p["group"] for p in plans} == {"plans_lagebild", "plans_gehirn"}
+    assert next(p for p in plans if p["id"] == "l1")["stop_now"] == 100.14
+
+
+def test_plan_limit_is_per_layer_and_gehirn_says_perp() -> None:
+    """Codex 15.12.2026: hidden old rule plans must not push Lagebild trades out; the KI-Gehirn trades perp prices."""
+    times = [1797314400 + 60 * i for i in range(200)]
+    def entry(i):
+        at = datetime.fromtimestamp(times[i], tz=timezone.utc).isoformat()
+        return {"id": f"x{i}", "direction": "LONG", "status": "CLOSED", "entry": 100.0, "stop": 99.0, "targets": [101.0],
+                "created_at": at, "filled_at": at, "closed_at": at, "net_r": 0.0}
+    journals = {"short": [entry(i) for i in range(10, 60)], "lagebild": [entry(1)], "gehirn": [entry(2)]}
+    plans = chart_live.plan_overlays(journals, times)
+    assert sum(p["group"] == "plans_short" for p in plans) == chart_live.PLAN_LIMIT
+    assert {"plans_lagebild", "plans_gehirn"} <= {p["group"] for p in plans}
+    assert next(p for p in plans if p["journal"] == "gehirn")["market"] == "perp"
+    assert next(p for p in plans if p["journal"] == "lagebild")["market"] == "spot"
+
+
+def test_english_plan_labels_keep_the_market() -> None:
+    from src.dashboard.public_en import english_chart_model
+
+    model = {"plans": [{"label": "KI-Gehirn (Perp)"}, {"label": "Lagebild (Spot)"}, {"label": "Regel 15m"}, {"label": "Struktur 30m (Spot)"}]}
+    assert [p["label"] for p in english_chart_model(model)["plans"]] == ["AI brain (perp)", "Market picture (spot)", "Rule 15m", "Structure 30m (spot)"]
