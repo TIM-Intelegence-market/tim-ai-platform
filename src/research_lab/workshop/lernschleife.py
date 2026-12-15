@@ -111,6 +111,7 @@ def collect(root: Path) -> list[dict[str, Any]]:
     from src.dashboard import (
         exit_shadow,
         lagebild,
+        lsob_schatten,
         pullback_schatten,
         setup_schatten,
         stop_shadow,
@@ -151,6 +152,11 @@ def collect(root: Path) -> list[dict[str, Any]]:
         return [_simple("lagebild", "Ausstieg", "Lagebild: Läufer bis zur nächsten großen Zone statt fest 1,5/3 R",
                         {**b, "alle": (b.get("vergleich") or {}).get("laeufer")})]
 
+    def lsob() -> list[dict[str, Any]]:
+        state = read(lsob_schatten)
+        return [_simple("lsob", "Neue Regel", "LSOB: Liquidity Sweep + Order Block (Claudius Vertesi)",
+                        lsob_schatten.bilanz(state)) if state else None]
+
     def setups() -> list[dict[str, Any]]:
         state = read(setup_schatten)
         return _setups(setup_schatten.bilanz(state)) if state else []
@@ -161,6 +167,7 @@ def collect(root: Path) -> list[dict[str, Any]]:
     out += guarded("einstieg_frueh", frueh)
     out += guarded("pullback", pullback)
     out += guarded("lagebild", lage)
+    out += guarded("lsob", lsob)
     out += guarded("setups", setups)
     return out
 

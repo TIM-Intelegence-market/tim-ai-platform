@@ -537,6 +537,11 @@ def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], lage: 
                                  list(series.get("1m") or []), trend)
     except Exception:  # noqa: BLE001 - a paper shadow must not stop the level watch
         logging.getLogger(__name__).warning("pullback shadow update failed", exc_info=True)
+    try:  # Uzi 15.12.2026 "go lsob": Liquidity Sweep + Order Block (Claudius Vertesi) on 3m bars, own file, paper only
+        from src.dashboard import lsob_schatten
+        lsob_schatten.update(Path(path).parent / lsob_schatten.DEFAULT_PATH.name, view, list(series.get("1m") or []))
+    except Exception:  # noqa: BLE001 - a paper shadow must not stop the level watch
+        logging.getLogger(__name__).warning("lsob shadow update failed", exc_info=True)
     try:  # Uzi 14.12.2026: Lagebild (one verdict from trend, zone, orderflow) and runner to the next big zone, paper only
         from src.dashboard import lagebild
         lagebild.update(Path(path).parent / lagebild.DEFAULT_PATH.name, state["visits"], view,
