@@ -55,6 +55,8 @@ def load(path: Any) -> dict[str, Any] | None:
 
 
 def _time(value: Any) -> datetime | None:
+    if isinstance(value, bool) or value is None:
+        return None
     if isinstance(value, (int, float)):
         try:
             return datetime.fromtimestamp(value, tz=timezone.utc)
@@ -108,7 +110,9 @@ def checks(trade: Mapping[str, Any], trades: list[Mapping[str, Any]]) -> list[di
         if not isinstance(other, Mapping):
             continue
         if other.get("status") != "UEBERSPRUNGEN":
-            if other.get("status") in ("OFFEN", "GESCHLOSSEN") and other.get("richtung") == trade.get("richtung") and _time(other.get("eroeffnet")):
+            if (other.get("status") in ("OFFEN", "GESCHLOSSEN") and other.get("richtung") == trade.get("richtung")
+                    and _time(other.get("eroeffnet")) and isinstance(other.get("laeufer"), Mapping)
+                    and isinstance(other.get("einstieg"), (int, float))):
                 owner = other  # only real, readable trades own later skips
             continue
         if owner is not trade or "these" in other or other.get("grund") != SKIPPED_RUNNING or other.get("richtung") != trade.get("richtung"):

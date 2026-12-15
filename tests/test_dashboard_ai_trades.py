@@ -171,7 +171,9 @@ def test_broken_ai_leg_does_not_hide_the_trend_card() -> None:
 
 def test_broken_records_do_not_steal_or_add_confirmations() -> None:
     state = _lagebild()
-    trades = [state["trades"][0], {"richtung": "SHORT"}, state["trades"][1]]
-    assert len(ai_trades.checks(trades[0], trades)) == 1
-    no_time = {**state["trades"][1], "eroeffnet": None}
-    assert ai_trades.checks(trades[0], [trades[0], no_time]) == []
+    for broken in ({"richtung": "SHORT"}, {"richtung": "SHORT", "status": "GESCHLOSSEN", "eroeffnet": "2026-12-15T11:00:00Z"}):
+        trades = [state["trades"][0], broken, state["trades"][1]]
+        assert len(ai_trades.checks(trades[0], trades)) == 1
+    for bad in (None, False):
+        no_time = {**state["trades"][1], "eroeffnet": bad}
+        assert ai_trades.checks(trades[0], [trades[0], no_time]) == []
