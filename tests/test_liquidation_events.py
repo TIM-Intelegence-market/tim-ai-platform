@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timedelta, timezone
 
 from src.dashboard import liquidation_events as le
@@ -86,3 +87,156 @@ def test_live_chart_carries_real_liquidations_and_translates_the_note(tmp_path) 
     assert skipped["liquidations"] is None
     eth = build_live_chart("ETHUSDT", "1h", cache=KlineCache(fake_fetch()), now=CHART_NOW, liquidation_root=tmp_path)
     assert eth["liquidations"] is None
+
+
+def _fresh(root, first, now):
+    le._parts.clear()
+    return le.chart_items(root, "BTCUSDT", first, now)
+
+
+def test_reused_part_equals_a_fresh_build_while_files_grow_and_now_moves(tmp_path) -> None:
+    # Stack sampler 15.12.2026: the chart rebuilt this part per request. A stored part may only be reused when a fresh
+    # build would give the very same answer.
+    import random
+
+    rng = random.Random(7)
+    first = int((NOW - timedelta(hours=6)).timestamp())
+    (tmp_path / "raw" / "bybit").mkdir(parents=True)
+    now = NOW - timedelta(hours=4)
+    reused = 0
+    for step in range(60):
+        if rng.random() < 0.4:   # sometimes a new line, also one stamped after "now" (clock skew)
+            ms = int(now.timestamp() * 1000) + rng.choice([-60_000, -1, 0, 1, 90_000])
+            venue = rng.choice(["binance", "bybit"])
+            payload = _binance(ms, rng.choice(["BUY", "SELL"]), str(74000 + step), "1") if venue == "binance" else \
+                _bybit(ms, rng.choice(["Buy", "Sell"]), str(74000 + step), "1")
+            _write(tmp_path, venue, [(ms, payload)])
+        now += timedelta(seconds=rng.choice([0, 1, 30, 120]))
+        before = dict(le._parts)
+        got = le.chart_items(tmp_path, "BTCUSDT", first, now)
+        reused += before.get((str(tmp_path), first)) is not None and le._parts.get((str(tmp_path), first)) is before.get((str(tmp_path), first))
+        assert got == _fresh(tmp_path, first, now), step
+    assert reused > 5   # the cache was really used, not rebuilt every time
+
+
+def test_caller_cannot_change_the_stored_part(tmp_path) -> None:
+    first = int((NOW - timedelta(hours=3)).timestamp())
+    t1 = int((NOW - timedelta(hours=1)).timestamp() * 1000)
+    _write(tmp_path, "binance", [(t1, _binance(t1, "SELL", "74000", "1"))])
+    (tmp_path / "raw" / "bybit").mkdir(parents=True)
+    part = le.chart_items(tmp_path, "BTCUSDT", first, NOW)
+    part["items"][0]["usd"] = -1
+    part["counts"]["binance"] = 99
+    again = le.chart_items(tmp_path, "BTCUSDT", first, NOW)
+    assert again["items"][0]["usd"] == 74000 and again["counts"]["binance"] == 1
+
+
+def _one_file(tmp_path, price: str):
+    first = int((NOW - timedelta(hours=3)).timestamp())
+    t1 = int((NOW - timedelta(hours=1)).timestamp() * 1000)
+    _write(tmp_path, "binance", [(t1, _binance(t1, "SELL", price, "1"))])
+    (tmp_path / "raw" / "bybit").mkdir(parents=True, exist_ok=True)
+    return first, store.raw_path(tmp_path, "binance", store.utc_day(t1 * 1_000_000))
+
+
+def test_file_cut_to_zero_is_read_again(tmp_path) -> None:  # Codex PR525 finding 1
+    first, path = _one_file(tmp_path, "74000")
+    assert le.chart_items(tmp_path, "BTCUSDT", first, NOW)["counts"]["binance"] == 1
+    path.write_bytes(b"")
+    assert le.chart_items(tmp_path, "BTCUSDT", first, NOW) == _fresh(tmp_path, first, NOW)
+    assert le.chart_items(tmp_path, "BTCUSDT", first, NOW)["counts"]["binance"] == 0
+
+
+def test_same_length_rewrite_is_read_again(tmp_path) -> None:  # Codex PR525 finding 2
+    first, path = _one_file(tmp_path, "74000")
+    assert le.chart_items(tmp_path, "BTCUSDT", first, NOW)["items"][0]["usd"] == 74000
+    raw = path.read_bytes()
+    path.write_bytes(raw.replace(b"74000", b"75000"))   # same length, same inode
+    assert len(path.read_bytes()) == len(raw)
+    assert le.chart_items(tmp_path, "BTCUSDT", first, NOW)["items"][0]["usd"] == 75000
+
+
+def test_replaced_file_is_read_again(tmp_path) -> None:
+    first, path = _one_file(tmp_path, "74000")
+    le.chart_items(tmp_path, "BTCUSDT", first, NOW)
+    raw = path.read_bytes().replace(b"74000", b"76000")
+    path.unlink()
+    path.write_bytes(raw)
+    assert le.chart_items(tmp_path, "BTCUSDT", first, NOW)["items"][0]["usd"] == 76000
+
+
+def test_parallel_readers_end_on_the_newest_state(tmp_path) -> None:  # Codex PR525 finding 3
+    import threading
+
+    first, path = _one_file(tmp_path, "74000")
+    t2 = int((NOW - timedelta(minutes=30)).timestamp() * 1000)
+    errors: list[BaseException] = []
+
+    def reader():
+        try:
+            for _ in range(30):
+                le.chart_items(tmp_path, "BTCUSDT", first, NOW)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=reader) for _ in range(6)]
+    for t in threads:
+        t.start()
+    for k in range(10):
+        _write(tmp_path, "binance", [(t2 + k, _binance(t2 + k, "BUY", "74100", "1"))])
+    for t in threads:
+        t.join()
+    assert not errors
+    got = le.chart_items(tmp_path, "BTCUSDT", first, NOW)
+    assert got == _fresh(tmp_path, first, NOW) and got["counts"]["binance"] == 11
+    assert le._cache[path][0] == path.stat().st_size
+
+
+def test_same_length_edit_far_before_the_end_is_read_again(tmp_path) -> None:  # Codex PR525 Nachprüfung
+    first = int((NOW - timedelta(hours=3)).timestamp())
+    t1 = int((NOW - timedelta(hours=2)).timestamp() * 1000)
+    rows = [(t1 + k, _binance(t1 + k, "SELL", "74000" if k else "74001", "1")) for k in range(80)]   # > 4 KB
+    _write(tmp_path, "binance", rows)
+    (tmp_path / "raw" / "bybit").mkdir(parents=True)
+    path = store.raw_path(tmp_path, "binance", store.utc_day(t1 * 1_000_000))
+    assert path.stat().st_size > 2 * le._FINGERPRINT
+    before = le.chart_items(tmp_path, "BTCUSDT", first, NOW)
+    raw = path.read_bytes()
+    path.write_bytes(raw.replace(b"74001", b"75001"))   # first record only, same length, same inode
+    after = le.chart_items(tmp_path, "BTCUSDT", first, NOW)
+    assert after == _fresh(tmp_path, first, NOW) and after != before
+
+
+
+def test_same_length_edit_with_partial_last_line_is_read_again(tmp_path) -> None:  # Codex PR525 Prüfung 3
+    first = int((NOW - timedelta(hours=3)).timestamp())
+    t1 = int((NOW - timedelta(hours=2)).timestamp() * 1000)
+    rows = [(t1 + k, _binance(t1 + k, "SELL", "74000" if k else "74001", "1")) for k in range(80)]   # > 4 KB
+    _write(tmp_path, "binance", rows)
+    (tmp_path / "raw" / "bybit").mkdir(parents=True)
+    path = store.raw_path(tmp_path, "binance", store.utc_day(t1 * 1_000_000))
+    with path.open("ab") as handle:
+        handle.write(b'{"partial"')   # the collector is in the middle of a line
+    before = le.chart_items(tmp_path, "BTCUSDT", first, NOW)
+    raw = path.read_bytes()
+    stat = path.stat()
+    path.write_bytes(raw.replace(b"74001", b"75001"))   # same length, same inode, early record
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))   # written again
+    after = le.chart_items(tmp_path, "BTCUSDT", first, NOW)
+    assert after == _fresh(tmp_path, first, NOW) and after != before
+
+
+def test_line_without_event_keeps_the_generation(tmp_path) -> None:  # Codex PR525 Prüfung 4
+    t1 = int((NOW - timedelta(hours=2)).timestamp() * 1000)
+    _write(tmp_path, "binance", [(t1, _binance(t1, "SELL", "74000", "1"))])
+    path = store.raw_path(tmp_path, "binance", store.utc_day(t1 * 1_000_000))
+    le._cache.clear()
+    assert len(le.events_of(path, "binance")) == 1
+    gen = le._cache[path][4]
+    with path.open("ab") as handle:
+        handle.write(b'{"kind":"heartbeat"}\n')
+    assert len(le.events_of(path, "binance")) == 1 and le._cache[path][4] == gen
+    assert le._cache[path][0] == path.stat().st_size
+    t2 = t1 + 1000
+    _write(tmp_path, "binance", [(t2, _binance(t2, "BUY", "74100", "2"))])
+    assert len(le.events_of(path, "binance")) == 2 and le._cache[path][4] != gen
