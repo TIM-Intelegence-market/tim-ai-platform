@@ -105,7 +105,10 @@ def test_stop_vor_ziel_und_kein_blick_nach_vorn():
 def test_ein_laufender_je_richtung_und_ohne_frischen_kurs():
     stand = neu()
     lb.schritt(stand, [besuch(closed="2026-12-11T15:00:30Z")], EINSTIEG, T0, AUF, VIEW)
-    assert stand["trades"][1]["status"] == "UEBERSPRUNGEN"
+    assert stand["trades"][1]["status"] == "UEBERSPRUNGEN" and stand["trades"][1]["grund"].startswith("schon ein laufender")
+    these = stand["trades"][0]["these"]  # das Signal prüft zusätzlich die These des laufenden Trades
+    assert these[0]["art"] == "bestaetigt" and these[0]["kurs"] == 45740.0 and these[0]["note"] == "B"
+    assert "these_bestaetigt" not in stand["zaehler"] and stand["zaehler"]["LONG"] == 2
     alt = neu(kerzen=[kerze(-30, 45745.0, 45735.0, 45740.0)])
     assert alt["trades"][0]["grund"].startswith("kein frischer")
 
@@ -223,3 +226,53 @@ def test_sekunden_versatz_ist_dieselbe_minute():
     rows = [{"open_time": T0 + timedelta(minutes=m, milliseconds=ms), "high": 110.0, "low": 90.0, "close": 100.0}
             for m in (-60, -45, -30, -15) for ms in range(0, 10_000, 1000)]
     assert lb.session_spanne(zu._kerzen(rows), T0) is None
+
+
+def test_gegensignal_wird_am_laufenden_trade_vermerkt_und_aendert_nichts():
+    stand = neu()
+    t = stand["trades"][0]
+    vorher = {k: dict(t[k]) for k in ("fest", "laeufer")}
+    lb.schritt(stand, [besuch(von="unten", closed="2026-12-11T15:00:40Z")], EINSTIEG, T0, AUF, VIEW)
+    assert t["these"][-1]["art"] == "gegensignal" and t["these"][-1]["richtung"] == "SHORT"
+    assert {k: t[k] for k in ("fest", "laeufer")} == vorher and len(stand["trades"]) == 1
+
+
+def test_einstieg_haelt_trend_und_besuch_fuer_die_erklaerung():
+    t = neu()["trades"][0]
+    assert t["trend"]["tag"]["richtung"] == "AUF" and t["besuch"]["von"] == "oben" and t["besuch"]["tief"] == 45600.0
+
+
+def test_veralteter_kurs_ist_keine_bestaetigung():
+    stand = neu()
+    lb.schritt(stand, [besuch(closed="2026-12-11T15:00:30Z")], EINSTIEG, T0, AUF, {**VIEW, "price_stale": True})
+    assert stand["trades"][1]["grund"].startswith("Level-Übersicht") and stand["trades"][0]["these"] == []
+
+
+def test_gegensignal_auch_ohne_lage_und_an_jedem_offenen_trade():
+    stand = neu()
+    lb.schritt(stand, [besuch(von="unten", closed="2026-12-11T15:00:40Z")], EINSTIEG, T0, {}, VIEW)  # Lage NEUTRAL
+    assert stand["trades"][0]["these"][-1]["art"] == "gegensignal"
+    assert stand["zaehler"].get("ohne_lage") == 1 and len(stand["trades"]) == 1
+
+
+def test_trade_liste_bleibt_wie_ohne_these():
+    """Die These ist nur Zusatz: ohne these-Felder ist die Liste dieselbe wie vor 1.1 (Aufbewahrung, Bilanz)."""
+    stand = neu()
+    for i in range(3):
+        lb.schritt(stand, [besuch(closed=f"2026-12-11T15:00:3{i}Z")], EINSTIEG, T0, AUF, VIEW)
+    assert [t["status"] for t in stand["trades"]] == ["OFFEN"] + ["UEBERSPRUNGEN"] * 3
+    assert len(stand["trades"][0]["these"]) == 3
+
+
+def test_kaputter_gegenbesuch_bricht_den_schritt_nicht_ab():
+    stand = neu()
+    kaputt = {**besuch(von="unten", closed="2026-12-11T15:00:40Z"), "labels": 1}
+    lb.schritt(stand, [kaputt], EINSTIEG, T0, AUF, VIEW)
+    assert stand["zaehler"]["gegen_lage"] == 1 and stand["trades"][0]["these"] == []
+
+
+def test_kaputte_these_bricht_den_schritt_nicht_ab():
+    stand = neu()
+    stand["trades"][0]["these"] = None
+    lb.schritt(stand, [besuch(closed="2026-12-11T15:00:30Z")], EINSTIEG, T0, AUF, VIEW)
+    assert stand["trades"][0]["these"][0]["art"] == "bestaetigt" and stand["trades"][1]["status"] == "UEBERSPRUNGEN"

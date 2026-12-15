@@ -262,6 +262,13 @@ class PublicDashboardServer:
         # A horizon journal that has not started yet (no file) still gets its tab.
         return {key: load_view(path) for key, path in self.journal_paths().items()}
 
+    def ai_trades(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """Lagebild and KI-Gehirn state for the journal page; a missing or broken file only hides its part."""
+        from src.dashboard.ai_trades import load
+
+        paths = self.journal_paths()
+        return tuple(load(paths[key]) if paths.get(key) is not None else None for key in ("lagebild", "gehirn"))  # type: ignore[return-value]
+
     def summary_html(self, member: bool = False) -> str:
         """English text of what TIM's analysis says now (BTC); a failure only hides it."""
         from src.dashboard.analysis_summary import build_summary, render_en
@@ -313,7 +320,7 @@ class PublicDashboardServer:
             return public_en.archive_page(entries, query.get("tf", TIMEFRAMES[0]), lang)
         if path == "/journal/trade":
             return public_en.trade_page(self.journals(), query.get("rule", ""), query.get("id", ""))
-        return public_en.journal_page(self.journals(), query.get("rule", public_en.DEFAULT_JOURNAL))
+        return public_en.journal_page(self.journals(), query.get("rule", public_en.DEFAULT_JOURNAL), self.ai_trades())
 
     def chart_model(self, query: dict[str, str], member: bool = False) -> dict[str, Any]:
         """The interactive chart's data (German labels; ``english_chart_model`` translates them)."""

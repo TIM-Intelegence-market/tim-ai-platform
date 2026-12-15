@@ -17,6 +17,8 @@ from datetime import datetime
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
+from src.dashboard.ai_trades import CSS as AI_TRADES_CSS
+from src.dashboard.ai_trades import section as ai_trades_section
 from src.dashboard.chart_live import SYMBOL_NAMES, SYMBOLS, VIEW_TIMEFRAMES, tab_label
 from src.dashboard.chart_model import _time
 from src.dashboard.helpers import _safe
@@ -481,6 +483,7 @@ JOURNAL_CSS += (
     ".pj-trades .pj-c-res{order:2}.pj-trades .pj-c-net{order:3;text-align:right}.pj-trades .pj-c-more{order:5;grid-column:1/-1;padding:0 12px 10px}"
     ".pj-trades .pj-day td{grid-column:1/-1;padding:7px 12px}}"
 )
+JOURNAL_CSS += AI_TRADES_CSS
 JOURNAL_STYLE = CSS + EXTRA_CSS + JOURNAL_CSS
 NEVER_TRIGGERED = ("INVALIDATED", "REPLACED", "EXPIRED")
 
@@ -687,9 +690,11 @@ def _normal(journals: Mapping[str, Mapping[str, Any]], shown: str) -> tuple[dict
     return keyed, shown
 
 
-def journal_page(journals: Mapping[str, Mapping[str, Any]], shown: str = DEFAULT_JOURNAL) -> str:
+def journal_page(journals: Mapping[str, Mapping[str, Any]], shown: str = DEFAULT_JOURNAL,
+                 ai: tuple[Mapping[str, Any] | None, Mapping[str, Any] | None] | None = None) -> str:
     """One journal at a time: headline numbers, result curve, open plans, closed trades explained in a sentence;
-    the rest folded away. Every trade links to its detail page."""
+    the rest folded away. Every trade links to its detail page. ``ai`` = (Lagebild state, KI-Gehirn state): the
+    TIM AI trades with their explanation come first."""
     journals, shown = _normal(journals, shown)
     horizon_tabs = "".join(_tab(key, name, text, journals.get(key), key == shown) for key, name, text in HORIZONS_EN
                            if key in journals or key == shown)
@@ -700,6 +705,8 @@ def journal_page(journals: Mapping[str, Mapping[str, Any]], shown: str = DEFAULT
     body = _hero("Paper journal", "TIM writes down long and short plans by itself and follows each one on 1-minute candles, "
                  "in three timeframes. Paper only, no orders. 1 R = distance from entry to stop; net = after 0.05 % fees and "
                  "0.03 % slippage per side.")
+    if ai is not None:
+        body += ai_trades_section(*ai)
     if horizon_tabs:
         body += f"<p class='pj-label'>Timeframes</p><nav class='pj-tabs' aria-label='Timeframe'>{horizon_tabs}</nav>"
     if earlier_tabs:
