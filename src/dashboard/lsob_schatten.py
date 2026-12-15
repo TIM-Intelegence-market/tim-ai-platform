@@ -23,6 +23,7 @@ Beschrieben für Long, Short gilt gespiegelt (Hoch statt Tief):
   Ausbruch. Schließt eine Kerze mehr als 10 % der Boxhöhe in die Box, ist der Orderblock ungültig (Claudius im Live).
 - 6. Ablehnung: die Rücktest-Kerze schließt bullisch, mit Docht nach unten, nicht mehr als 10 % in der Box. Sonst wird auf
   die nächste Berührung gewartet. Ein Signal je Orderblock.
+- Lücken: fehlt zwischen Swing-Tief und Rücktest eine 3-Minuten-Kerze, gibt es kein Signal.
 - Einstieg: Schluss der letzten geschlossenen 1-Minuten-Kerze (höchstens 3 Minuten alt) beim Laufzeit-Schritt, höchstens
   ``MAX_VERSPAETUNG`` nach dem Ende der Rücktest-Kerze; sonst ``UEBERSPRUNGEN``. Stop unter dem Docht der
   Ablehnungskerze, Ziel fest 2 R, ganze Position. Bei 1 R Stop auf den Einstieg. Höchstens ``MAX_STUNDEN`` Stunden.
@@ -113,13 +114,10 @@ def _long_setups(bars: Sequence[Balken]) -> list[dict[str, Any]]:
     gesehen: set[int] = set()
     out = []
     for s in range(len(bars)):
-        bestaetigt = [j for j in swings if j + PIVOT < s]
-        if not bestaetigt:
-            continue
-        j = bestaetigt[-1]
-        swing = bars[j][3]
-        if any(b[3] < swing for b in bars[j + 1:s]) or bars[s][3] >= swing:
-            continue   # schon vorher abgeholt oder hier kein Sweep
+        # jüngstes bestätigtes Swing-Tief, das bis vor dieser Kerze nicht unterschritten wurde
+        j = next((j for j in reversed(swings) if j + PIVOT < s and all(b[3] >= bars[j][3] for b in bars[j + 1:s])), None)
+        if j is None or bars[s][3] >= bars[j][3]:
+            continue   # kein offenes Swing-Tief oder hier kein Sweep
         r = next((i for i in range(s, min(s + 3, len(bars))) if bars[i][4] > bars[i][1]), None)
         if r is None:
             continue
@@ -139,6 +137,8 @@ def _long_setups(bars: Sequence[Balken]) -> list[dict[str, Any]]:
         if ausbruch is None:
             continue
         for t in range(ausbruch + 1, min(ausbruch + MAX_RUECKTEST + 1, len(bars))):
+            if bars[t][0] - bars[j][0] != (t - j) * BALKEN:
+                break   # Lücke in den Kerzen zwischen Swing und hier: Fenster nicht mehr verlässlich
             _, o, _h, lo, c = bars[t]
             if c < grenze:
                 break   # zu tief in die Box geschlossen: Orderblock ungültig
@@ -260,6 +260,8 @@ def schritt(stand: dict[str, Any], kerzen: Sequence[Mapping[str, Any]] | None, a
         neu["eroeffnet"] = zu._iso(kurs[0]) if kurs else zu._iso(at)
         neu["geprueft_bis"] = neu["eroeffnet"]
         grund = None
+        if 0 < neu["risiko"] < MIN_STOP * neu["einstieg"]:
+            zaehler["stop_zu_klein"] = zaehler.get("stop_zu_klein", 0) + 1
         if kurs is None:
             grund = "kein frischer 1-Minuten-Kurs zum Einstieg"
         elif kurs_veraltet:
@@ -270,7 +272,6 @@ def schritt(stand: dict[str, Any], kerzen: Sequence[Mapping[str, Any]] | None, a
             grund = "Kurs schon jenseits des Stops"
         elif neu["risiko"] < MIN_STOP * neu["einstieg"]:
             grund = "Stop zu klein (Ziel unter 0,5 %)"
-            zaehler["stop_zu_klein"] = zaehler.get("stop_zu_klein", 0) + 1
         elif any(t["status"] == "OFFEN" and t["richtung"] == setup["richtung"] for t in stand["trades"]):
             grund = "schon ein offener LSOB-Trade in dieser Richtung"
         if grund:

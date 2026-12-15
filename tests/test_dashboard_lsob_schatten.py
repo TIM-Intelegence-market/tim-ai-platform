@@ -153,3 +153,18 @@ def test_lernschleife_sieht_lsob(tmp_path):
     ls.update(pfad, {"as_of": ls.zu._iso(ende(11))}, minuten(LONG[:11]))
     fams = {f["key"]: f for f in lernschleife.collect(tmp_path)}
     assert "lsob" in fams and fams["lsob"]["status"] != "FEHLER"
+
+
+def test_aelteres_offenes_swing_tief_zaehlt():
+    # ein jüngeres Swing-Tief bei 99,2, das vor dem Sweep schon unterschritten wurde: das ältere bei 98 gilt
+    hoch = (100.0, 101.0, 99.5, 100.5)
+    bars = LONG[:4] + [hoch, hoch, hoch, (100.0, 101.0, 99.2, 100.5), hoch, hoch, hoch,
+                       (100.0, 101.0, 99.0, 100.2)] + LONG[7:]
+    assert 7 in ls._swing_tiefs(ls.balken_3m(minuten(bars), ende(len(bars))))
+    gefunden = ls.setups(ls.balken_3m(minuten(bars), ende(len(bars))))
+    assert [s["swing"] for s in gefunden] == [98.0]
+
+
+def test_luecke_in_den_kerzen_kein_signal():
+    kerzen = [k for k in minuten(LONG) if not (ende(10) <= k["open_time"] < ende(11))]
+    assert ls.setups(ls.balken_3m(kerzen, ende(len(LONG)))) == []
