@@ -135,8 +135,8 @@ def _why(trade: Mapping[str, Any]) -> str:
 def _plan(trade: Mapping[str, Any]) -> str:
     fixed, runner = trade.get("fest") or {}, trade.get("laeufer") or {}
     rest = runner.get("ziel_rest")
-    rest_text = (f"the rest runs to the next big zone at {_price(rest)}" if rest is not None
-                 else "no big zone far enough away, so the rest runs")
+    rest_text = (f"lets the rest run to the next big zone at {_price(rest)} or" if rest is not None
+                 else "lets the rest run (no big zone far enough away)")
     return (f"<dl><dt>Entry</dt><dd>{_safe(_price(trade.get('einstieg')))}</dd><dt>Stop</dt><dd>{_safe(_price(trade.get('stop')))}</dd>"
             f"<dt>Risk</dt><dd>{_safe(_price(trade.get('risiko')))} = 1 R</dd></dl>"
             "<p>The stop sits beyond the zone's wick or one normal 15-minute swing of this session, whichever is wider. "
@@ -169,7 +169,8 @@ def _thesis(trade: Mapping[str, Any], found: list[dict[str, Any]], now: str | No
     else:
         verdict = "<p class='ai-ok'>The idea still holds: the trend still points the same way.</p>"
     count = (f"<p>Since entry: {len(same)} new signal(s) in the same direction, {len(against)} against. "
-             "A new signal in the same direction is not a second trade; it is a check that the idea still holds.</p>")
+             "A new signal in the same direction is not a second trade; it is a check that the idea still holds."
+             + ("" if "these" in trade else " Signals against this trade were not recorded yet when it was opened.") + "</p>")
     rows = "".join(
         f"<li>{_safe(_when(c.get('zeit')))}: {'confirms' if c.get('art') == 'bestaetigt' else 'against'}, "
         f"zone {_safe(_zone(c.get('zone')))}, price {_safe(_price(c.get('kurs')))}</li>" for c in found[-CHECKS_SHOWN:])
