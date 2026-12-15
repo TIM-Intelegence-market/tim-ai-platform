@@ -278,12 +278,20 @@ class PublicDashboardServer:
         # A horizon journal that has not started yet (no file) still gets its tab.
         return {key: load_view(path) for key, path in self.journal_paths().items()}
 
-    def ai_trades(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        """Lagebild and KI-Gehirn state for the journal page; a missing or broken file only hides its part."""
-        from src.dashboard.ai_trades import load
+    def active_methods(self) -> dict[str, Any]:
+        """State of the methods TIM tests right now (journal start page); a missing or broken file only hides its part."""
+        from src.dashboard import journal_active
+        from src.dashboard.state import active_method_paths
 
-        paths = self.journal_paths()
-        return tuple(load(paths[key]) if paths.get(key) is not None else None for key in ("lagebild", "gehirn"))  # type: ignore[return-value]
+        paths, journal = active_method_paths(), self.journal_paths()
+        found: dict[str, Any] = {}
+        for key, loader, path in (("lagebild", journal_active.load_json, journal.get("lagebild")),
+                                  ("gehirn", journal_active.load_json, journal.get("gehirn")),
+                                  ("gehirn_v2", journal_active.load_json, paths["gehirn_v2"]),
+                                  ("sniper", journal_active.load_sniper, paths["sniper"]),
+                                  ("coins", journal_active.load_json, paths["coins"])):
+            found[key] = loader(path) if path is not None else None
+        return found
 
     def summary_html(self, member: bool = False) -> str:
         """English text of what TIM's analysis says now (BTC); a failure only hides it."""
@@ -335,7 +343,7 @@ class PublicDashboardServer:
             return public_en.board_page(watch_board.load(self.watch_board_dir), query.get("m"), lang)
         if path == "/journal/trade":
             return public_en.trade_page(self.journals(), query.get("rule", ""), query.get("id", ""))
-        return public_en.journal_page(self.journals(), query.get("rule", public_en.DEFAULT_JOURNAL), self.ai_trades())
+        return public_en.journal_page(self.journals(), query.get("rule"), active=self.active_methods())
 
     def chart_model(self, query: dict[str, str], member: bool = False) -> dict[str, Any]:
         """The interactive chart's data (German labels; ``english_chart_model`` translates them)."""
