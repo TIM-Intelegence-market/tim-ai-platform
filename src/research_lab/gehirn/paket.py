@@ -19,6 +19,7 @@ ZONE_MAX_PCT = 0.006   # eine Zone wird nie breiter (Kette von Linien darf den C
 UMKREIS_PCT = 0.05     # nur Zonen bis 5 % um den Kurs
 MAX_ZONEN = 14
 MAX_BELEGE = 8
+MAX_LIQ_BAENDER = 8    # so viele offene Bänder der Liquidations-Heatmap (nach Größe) zählen als Linien
 BUBBLE_FENSTER_S = 4 * 3600
 MAX_ALTER_S = 180      # letzte geschlossene 1-Minuten-Kerze darf höchstens so alt sein, sonst gilt der Kurs als veraltet
 # Ebene des Charts -> Familie. Gezählt werden Familien, nicht Linien: Tag, Woche und Monat am selben Preis sind eine
@@ -53,6 +54,13 @@ def linien(charts: Mapping[str, Mapping[str, Any]], depth: Mapping[str, Any] | N
                 continue
             band = item.get("band") or [item.get("price"), item.get("price")]
             dazu(str(item.get("label") or item.get("name") or art), art, _zahl(band[0]), _zahl(band[-1]))
+        # die Heatmap selbst: nur offene Bänder (noch nicht abgeholt), die größten je Antwort
+        heat = model.get("liquidation") or {}
+        offen = [c for c in heat.get("cells") or [] if c.get("end") is None and _zahl(c.get("price")) and _zahl(c.get("usd"))]
+        for zelle in sorted(offen, key=lambda c: -float(c["usd"]))[:MAX_LIQ_BAENDER]:
+            preis = float(zelle["price"])
+            dazu(f"Liquidations-Band {zelle.get('side') or ''} {float(zelle['usd']) / 1e6:.1f} Mio $ (Modell)".replace("  ", " "),
+                 "Liquidations-Band", preis, preis + (_zahl(heat.get("step")) or 0.0))
     for wand in (depth or {}).get("walls") or []:
         preis, menge = _zahl(wand.get("price")), _zahl(wand.get("qty"))
         if preis and menge:

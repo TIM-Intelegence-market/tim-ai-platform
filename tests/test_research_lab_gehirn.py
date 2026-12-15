@@ -40,6 +40,13 @@ def test_zonen_buendeln_alle_arten_an_einem_preis():
     assert pk.anlass(paket) == zone
 
 
+def test_offene_baender_der_liquidations_heatmap_zaehlen():
+    heat = {"step": 50.0, "cells": [{"side": "long", "price": 44750.0, "usd": 7.2e6, "start": 1, "end": None},
+                                     {"side": "long", "price": 44900.0, "usd": 5.2e6, "start": 1, "end": T0 - 5}]}
+    belege = [b for z in pk.bauen({"1m": {**chart(), "liquidation": heat}}, None, T0)["zonen"] for b in z["belege"]]
+    assert belege == ["Liquidations-Band long 7.2 Mio $ (Modell)"]  # das abgeholte Band (end gesetzt) zählt nicht
+
+
 def test_kein_anlass_ohne_mehrere_arten_oder_fern_vom_kurs():
     eine = [{"group": "week", "label": "1W Low", "price": 45040.0}, {"group": "day", "label": "1D Low", "price": 45045.0},
             {"group": "month", "label": "1M VAL", "price": 45050.0}]  # drei Linien, aber eine Familie
