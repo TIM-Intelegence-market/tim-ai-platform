@@ -35,8 +35,10 @@ nachgestellt; der Rückblick vor dem Start ist kein Beleg):
   ohne jeden Kurs, zum Einstieg (``ZEIT_OHNE_KURS``). "Lage kippt" schließt zur Zeit des Schritts.
 - Höchstens ein laufender Trade je Richtung (gemessen am Läufer). These-Prüfung (1.1, Uzi 15.12.: "nicht einfach
   auslassen, sondern weiter analysieren, ob die These noch stimmt"): ein neues Signal, solange ein Trade läuft, wird am
-  laufenden Trade unter ``these`` vermerkt: in seine Richtung als ``bestaetigt``, gegen ihn als ``gegensignal`` (mit Zeit,
-  Kurs, Note, Gründen, Zone). Das ändert nichts an Einstieg, Stop, Zielen oder Ausstieg; nur Erklärung. Kosten wie Zonen-Urteil (0,05 % + 0,02 % je Seite).
+  laufenden Trade unter ``these`` vermerkt: ein gültiges Signal in seine Richtung, das sonst als "schon ein laufender
+  Trade" übersprungen würde, als ``bestaetigt``; jedes abgelehnte Signal in die Gegenrichtung (egal welche Lage) an jedem
+  offenen Trade als ``gegensignal`` (mit Zeit, Kurs, Note, Gründen, Zone). Nur Erklärung: Einstieg, Stop, Ziele, Ausstieg,
+  Zähler und die gespeicherte Trade-Liste (auch der übersprungene Eintrag) bleiben genau wie vorher (Codex-Prüfung 15.12.). Kosten wie Zonen-Urteil (0,05 % + 0,02 % je Seite).
 - Urteil ab 30 geschlossenen Läufer-Trades: bestanden nur, wenn der Läufer nach Kosten mehr bringt als FEST und die
   Summe über 0 R liegt. Bekannte Grenze: Ziel-Zone und Lage werden zum Laufzeit-Schritt gemessen (bis zu einige Minuten
   nach dem Besuchsende); der Läufer sieht die Lage nur zu Schritten, nicht jede Minute.
@@ -259,11 +261,6 @@ def _these(trade: dict[str, Any], art: str, besuch: Mapping[str, Any], seite: st
     del liste[:-MAX_THESE]
 
 
-def _laufend(stand: Mapping[str, Any], seite: str | None = None) -> dict[str, Any] | None:
-    for t in reversed(stand.get("trades") or []):
-        if t.get("status") == "OFFEN" and (t.get("laeufer") or {}).get("status") == "OFFEN" and (seite is None or t["richtung"] == seite):
-            return t
-    return None
 
 
 def _leer() -> dict[str, Any]:
@@ -350,25 +347,20 @@ def schritt(stand: dict[str, Any], besuche: Sequence[Mapping[str, Any]], kerzen:
         seite = richtung(besuch)
         if not seite:
             continue
+        for offen in stand["trades"]:  # Gegensignal an jedem offenen Trade der anderen Richtung (nur Erklärung)
+            if offen.get("status") == "OFFEN" and offen.get("richtung") != seite:
+                _these(offen, "gegensignal", besuch, seite, kurs, schritt_zeit)
         if jetzt == "NEUTRAL":
             zaehler["ohne_lage"] = zaehler.get("ohne_lage", 0) + 1
             continue
         if seite != jetzt:
             zaehler["gegen_lage"] = zaehler.get("gegen_lage", 0) + 1
-            gegen = _laufend(stand, jetzt)
-            if gegen is not None:
-                _these(gegen, "gegensignal", besuch, seite, kurs, schritt_zeit)
             continue
         stufe, _ = note(besuch)
         if stufe == "C":
             zaehler["note_c"] = zaehler.get("note_c", 0) + 1
             continue
         zaehler[seite] = zaehler.get(seite, 0) + 1
-        laufend = _laufend(stand, seite)
-        if laufend is not None and kurs is not None:  # These prüfen statt eines übersprungenen Eintrags
-            _these(laufend, "bestaetigt", besuch, seite, kurs, schritt_zeit)
-            zaehler["these_bestaetigt"] = zaehler.get("these_bestaetigt", 0) + 1
-            continue
         voll = zu.mit_dochten(besuch, geschlossen)
         neu = eroeffnen(voll, seite, kurs[1] if kurs else float(besuch.get("exit_price") or 0),
                         session_spanne(geschlossen, at), zonen)
@@ -387,8 +379,11 @@ def schritt(stand: dict[str, Any], besuche: Sequence[Mapping[str, Any]], kerzen:
             grund = "Level-Übersicht meldet veralteten Kurs"
         elif not zu.ende_bestaetigt(besuch, kurs[1]):
             grund = "frischer Kurs bestätigt das Ende des Besuchs nicht"
-        elif any(t["status"] == "OFFEN" and t["richtung"] == seite and t["laeufer"]["status"] == "OFFEN" for t in stand["trades"]):
-            grund = "schon ein laufender Lagebild-Trade in dieser Richtung"
+        else:
+            laufend = [t for t in stand["trades"] if t["status"] == "OFFEN" and t["richtung"] == seite and t["laeufer"]["status"] == "OFFEN"]
+            if laufend:
+                grund = "schon ein laufender Lagebild-Trade in dieser Richtung"
+                _these(laufend[-1], "bestaetigt", besuch, seite, kurs, schritt_zeit)  # These prüfen, Eintrag bleibt wie bisher
         if grund:
             neu.update(status="UEBERSPRUNGEN", grund=grund)
             neu["fest"]["status"] = neu["laeufer"]["status"] = "UEBERSPRUNGEN"

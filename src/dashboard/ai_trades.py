@@ -56,7 +56,10 @@ def load(path: Any) -> dict[str, Any] | None:
 
 def _time(value: Any) -> datetime | None:
     if isinstance(value, (int, float)):
-        return datetime.fromtimestamp(value, tz=timezone.utc)
+        try:
+            return datetime.fromtimestamp(value, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
     try:
         moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError:
@@ -96,20 +99,22 @@ def _zone(zone: Mapping[str, Any] | None) -> str:
 # --- Lagebild ---------------------------------------------------------------------
 
 def checks(trade: Mapping[str, Any], trades: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Thesis checks of one trade in time order: its own list plus, from older files, same-side signals that were stored
-    as skipped while it ran."""
-    found = [dict(c) for c in trade.get("these") or []]
+    """Thesis checks of one trade in time order. Trades from before the thesis check (no ``these`` field): same-side
+    signals stored as skipped while it ran, after its entry, while its runner was open."""
+    if "these" in trade:
+        return [dict(c) for c in trade.get("these") or [] if isinstance(c, Mapping)]
+    found: list[dict[str, Any]] = []
     start = _time(trade.get("eroeffnet"))
     end = _time((trade.get("laeufer") or {}).get("geschlossen"))
     for other in trades:
         if other is trade or other.get("status") != "UEBERSPRUNGEN" or other.get("grund") != SKIPPED_RUNNING:
             continue
         at = _time(other.get("eroeffnet"))
-        if other.get("richtung") != trade.get("richtung") or not at or not start or at < start or (end and at > end):
+        if other.get("richtung") != trade.get("richtung") or not at or not start or at <= start or (end and at >= end):
             continue
         found.append({"zeit": other.get("eroeffnet"), "art": "bestaetigt", "richtung": other.get("richtung"),
                       "kurs": other.get("einstieg"), "note": other.get("note"), "gruende": other.get("gruende"), "zone": other.get("zone")})
-    return sorted(found, key=lambda c: _time(c.get("zeit")) or datetime.min.replace(tzinfo=timezone.utc))
+    return found
 
 
 def _why(trade: Mapping[str, Any]) -> str:
@@ -139,7 +144,8 @@ def _plan(trade: Mapping[str, Any]) -> str:
                  else "lets the rest run (no big zone far enough away)")
     return (f"<dl><dt>Entry</dt><dd>{_safe(_price(trade.get('einstieg')))}</dd><dt>Stop</dt><dd>{_safe(_price(trade.get('stop')))}</dd>"
             f"<dt>Risk</dt><dd>{_safe(_price(trade.get('risiko')))} = 1 R</dd></dl>"
-            "<p>The stop sits beyond the zone's wick or one normal 15-minute swing of this session, whichever is wider. "
+            "<p>The stop sits beyond the zone's wick (plus 0.1 %), at least 0.25 % away and at least one normal 15-minute swing "
+            "of this session, whichever is widest. "
             f"TIM follows two versions side by side: <b>fixed</b> takes half at {_safe(_price((fixed.get('ziele') or [None])[0]))} "
             f"and the rest at {_safe(_price((fixed.get('ziele') or [None, None])[1]))} (max 24 h); "
             f"<b>runner</b> takes a third at {_safe(_price(runner.get('ziel_1_preis')))}, then moves the stop to break-even and "
@@ -152,23 +158,31 @@ def _leg_line(name: str, leg: Mapping[str, Any]) -> str:
                 f"{_safe(_price(leg.get('ausstieg')))}, {_safe(_when(leg.get('geschlossen')))}, "
                 f"<b class='{_tone(leg.get('netto_r'))}'>{_safe(_r(leg.get('netto_r')))}</b> after costs</li>")
     if leg.get("ziel_1"):
-        return (f"<li>{name}: first part taken {_safe(_when(leg.get('ziel_1')))}, stop now at {_safe(_price(leg.get('stop_aktiv')))} "
-                "(no loss possible any more), still running</li>")
+        return _leg_line_open(name, leg, "half" if name == "Fixed" else "a third")
     return f"<li>{name}: running, stop {_safe(_price(leg.get('stop_aktiv')))}</li>"
+
+
+def _leg_line_open(name: str, leg: Mapping[str, Any], part: str) -> str:
+    return (f"<li>{name}: {part} taken {_safe(_when(leg.get('ziel_1')))}; the stop for the rest moved to "
+            f"{_safe(_price(leg.get('stop_aktiv')))} (entry{' plus costs' if name == 'Runner' else ''}), still running. "
+            "A paper stop is a plan, not a guarantee: a fast move can fill worse.</li>")
 
 
 def _thesis(trade: Mapping[str, Any], found: list[dict[str, Any]], now: str | None) -> str:
     side = trade.get("richtung")
     same = [c for c in found if c.get("art") == "bestaetigt"]
     against = [c for c in found if c.get("art") == "gegensignal"]
-    if now and now != side:
+    if not now:
+        verdict = "<p>Current trend picture unknown, so no verdict.</p>"
+    elif now != side:
         verdict = f"<p class='ai-warn'>Warning: the trend picture is now {_safe(now)}, not {_safe(side)} any more.</p>"
-    elif against and (not same or _time(against[-1].get("zeit")) > _time(same[-1].get("zeit"))):
+    elif found and found[-1].get("art") == "gegensignal":  # stored in processing order: the last one is the newest
         verdict = (f"<p class='ai-warn'>Careful: the latest signal points against the trade "
-                   f"({_safe(_when(against[-1].get('zeit')))}).</p>")
+                   f"({_safe(_when(found[-1].get('zeit')))}).</p>")
     else:
         verdict = "<p class='ai-ok'>The idea still holds: the trend still points the same way.</p>"
-    count = (f"<p>Since entry: {len(same)} new signal(s) in the same direction, {len(against)} against. "
+    capped = " (latest checks kept)" if "these" in trade and len(found) >= 50 else ""
+    count = (f"<p>Since entry{capped}: {len(same)} new signal(s) in the same direction, {len(against)} against. "
              "A new signal in the same direction is not a second trade; it is a check that the idea still holds."
              + ("" if "these" in trade else " Signals against this trade were not recorded yet when it was opened.") + "</p>")
     rows = "".join(
@@ -273,24 +287,33 @@ def _closed_rows(lagebild: Mapping[str, Any], gehirn: Mapping[str, Any]) -> list
     return sorted(rows, key=lambda r: r[0] or floor, reverse=True)
 
 
+def _guard(render: Any, *args: Any) -> Any:
+    """One broken record only hides itself, never the whole journal page."""
+    try:
+        return render(*args)
+    except Exception:  # noqa: BLE001 - files come from other processes; a bad field must not break /journal
+        return "<p class='pj-empty'>One entry could not be shown (unreadable data).</p>" if render is not _closed_rows else None
+
+
 def section(lagebild: Mapping[str, Any] | None, gehirn: Mapping[str, Any] | None) -> str:
     """The "TIM AI trades" section: running trades explained as cards, then the latest closed ones."""
     lagebild, gehirn = lagebild or {}, gehirn or {}
     trades = [t for t in lagebild.get("trades") or [] if isinstance(t, Mapping)]
     now = _now(lagebild)
-    cards = [_lagebild_card(t, trades, now) for t in reversed(trades) if t.get("status") == "OFFEN"]
-    cards += [_gehirn_card(t) for t in reversed(gehirn.get("trades") or [])
-              if isinstance(t, Mapping) and (_ai_leg(t) or {}).get("status") == "OFFEN"]
-    cards.append(_latest_view(gehirn))
+    cards = [_guard(_lagebild_card, t, trades, now) for t in reversed(trades) if t.get("status") == "OFFEN"]
+    cards += [_guard(_gehirn_card, t) for t in reversed(gehirn.get("trades") or [])
+              if isinstance(t, Mapping) and isinstance(_ai_leg(t), Mapping) and _ai_leg(t).get("status") == "OFFEN"]
+    cards.append(_guard(_latest_view, gehirn))
     cards = [c for c in cards if c]
     picture = f" Current trend picture: <b>{_safe(now)}</b>." if now else ""
     body = ("<section class='cc-section'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>TIM AI</p>"
             "<h2>TIM AI trades</h2><p class='cc-section__note'>The trades TIM's own judgement takes: the <b>trend trade</b> "
             "combines daily trend, 4h trend, zones and order flow into one view and lets winners run; the <b>AI judgement</b> "
-            "weighs every indicator at strong zones. Paper only, no orders; fill = last finished 1-minute close, costs 0.07 % "
-            f"per side.{picture}</p></div></div>")
+            "weighs every indicator at strong zones. Paper only, no orders. Fill: trend trade = last finished 1-minute close, "
+            "AI judgement = last price when it was asked; costs 0.07 % per side. Times in Central European time."
+            f"{picture}</p></div></div>")
     body += f"<div class='ai-grid'>{''.join(cards)}</div>" if cards else "<p class='pj-empty'>No TIM AI trade running right now.</p>"
-    closed = _closed_rows(lagebild, gehirn)[:CLOSED_SHOWN]
+    closed = (_guard(_closed_rows, lagebild, gehirn) or [])[:CLOSED_SHOWN]
     if closed:
         body += ("<h3 class='pj-label ai-closed'>Latest closed</h3><div class='table-wrap pj-table'><table><thead><tr>"
                  "<th>Opened</th><th>Kind</th><th>Side</th><th>Result</th><th>Why it ended</th></tr></thead><tbody>"

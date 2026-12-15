@@ -105,10 +105,10 @@ def test_stop_vor_ziel_und_kein_blick_nach_vorn():
 def test_ein_laufender_je_richtung_und_ohne_frischen_kurs():
     stand = neu()
     lb.schritt(stand, [besuch(closed="2026-12-11T15:00:30Z")], EINSTIEG, T0, AUF, VIEW)
-    assert len(stand["trades"]) == 1  # kein zweiter Trade: das Signal prüft die These des laufenden
-    these = stand["trades"][0]["these"]
+    assert stand["trades"][1]["status"] == "UEBERSPRUNGEN" and stand["trades"][1]["grund"].startswith("schon ein laufender")
+    these = stand["trades"][0]["these"]  # das Signal prüft zusätzlich die These des laufenden Trades
     assert these[0]["art"] == "bestaetigt" and these[0]["kurs"] == 45740.0 and these[0]["note"] == "B"
-    assert stand["zaehler"]["these_bestaetigt"] == 1
+    assert "these_bestaetigt" not in stand["zaehler"] and stand["zaehler"]["LONG"] == 2
     alt = neu(kerzen=[kerze(-30, 45745.0, 45735.0, 45740.0)])
     assert alt["trades"][0]["grund"].startswith("kein frischer")
 
@@ -240,3 +240,25 @@ def test_gegensignal_wird_am_laufenden_trade_vermerkt_und_aendert_nichts():
 def test_einstieg_haelt_trend_und_besuch_fuer_die_erklaerung():
     t = neu()["trades"][0]
     assert t["trend"]["tag"]["richtung"] == "AUF" and t["besuch"]["von"] == "oben" and t["besuch"]["tief"] == 45600.0
+
+
+def test_veralteter_kurs_ist_keine_bestaetigung():
+    stand = neu()
+    lb.schritt(stand, [besuch(closed="2026-12-11T15:00:30Z")], EINSTIEG, T0, AUF, {**VIEW, "price_stale": True})
+    assert stand["trades"][1]["grund"].startswith("Level-Übersicht") and stand["trades"][0]["these"] == []
+
+
+def test_gegensignal_auch_ohne_lage_und_an_jedem_offenen_trade():
+    stand = neu()
+    lb.schritt(stand, [besuch(von="unten", closed="2026-12-11T15:00:40Z")], EINSTIEG, T0, {}, VIEW)  # Lage NEUTRAL
+    assert stand["trades"][0]["these"][-1]["art"] == "gegensignal"
+    assert stand["zaehler"].get("ohne_lage") == 1 and len(stand["trades"]) == 1
+
+
+def test_trade_liste_bleibt_wie_ohne_these():
+    """Die These ist nur Zusatz: ohne these-Felder ist die Liste dieselbe wie vor 1.1 (Aufbewahrung, Bilanz)."""
+    stand = neu()
+    for i in range(3):
+        lb.schritt(stand, [besuch(closed=f"2026-12-11T15:00:3{i}Z")], EINSTIEG, T0, AUF, VIEW)
+    assert [t["status"] for t in stand["trades"]] == ["OFFEN"] + ["UEBERSPRUNGEN"] * 3
+    assert len(stand["trades"][0]["these"]) == 3
