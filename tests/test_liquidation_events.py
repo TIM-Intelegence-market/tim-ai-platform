@@ -224,3 +224,19 @@ def test_same_length_edit_with_partial_last_line_is_read_again(tmp_path) -> None
     os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))   # written again
     after = le.chart_items(tmp_path, "BTCUSDT", first, NOW)
     assert after == _fresh(tmp_path, first, NOW) and after != before
+
+
+def test_line_without_event_keeps_the_generation(tmp_path) -> None:  # Codex PR525 Prüfung 4
+    t1 = int((NOW - timedelta(hours=2)).timestamp() * 1000)
+    _write(tmp_path, "binance", [(t1, _binance(t1, "SELL", "74000", "1"))])
+    path = store.raw_path(tmp_path, "binance", store.utc_day(t1 * 1_000_000))
+    le._cache.clear()
+    assert len(le.events_of(path, "binance")) == 1
+    gen = le._cache[path][4]
+    with path.open("ab") as handle:
+        handle.write(b'{"kind":"heartbeat"}\n')
+    assert len(le.events_of(path, "binance")) == 1 and le._cache[path][4] == gen
+    assert le._cache[path][0] == path.stat().st_size
+    t2 = t1 + 1000
+    _write(tmp_path, "binance", [(t2, _binance(t2, "BUY", "74100", "2"))])
+    assert len(le.events_of(path, "binance")) == 2 and le._cache[path][4] != gen

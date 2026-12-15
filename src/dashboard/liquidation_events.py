@@ -109,14 +109,17 @@ def events_of(path: Path, venue: str) -> list[liq_events.LiquidationEvent]:
                     complete = chunk.rfind(b"\n") + 1  # a partial last line waits for the next request
                     if complete:
                         new = _parse_lines(venue, chunk[:complete].decode("utf-8", "replace"))
-                        found = found + new
-                        latest = max([latest, *(e.time_ms for e in new)])
+                        if new:   # lines without an event (heartbeat, unknown kind) keep the generation
+                            found = found + new
+                            latest = max([latest, *(e.time_ms for e in new)])
+                            gen = 0
                         offset += complete
-                        gen = 0
                 if gen == 0:
                     if len(_cache) >= _MAX_FILES and path not in _cache:
                         _cache.clear()
                     gen = next(_generation)
+                    ident = (st.st_dev, st.st_ino, _tail_hash(handle, offset), st.st_mtime_ns, size)
+                elif offset != _cache[path][0]:   # parsed further without a new event: same events, new position
                     ident = (st.st_dev, st.st_ino, _tail_hash(handle, offset), st.st_mtime_ns, size)
                 elif ident[3:] != (st.st_mtime_ns, size):   # only a partial line grew: remember what was seen, same events
                     ident = (*ident[:3], st.st_mtime_ns, size)
