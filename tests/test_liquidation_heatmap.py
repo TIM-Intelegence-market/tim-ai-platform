@@ -92,17 +92,20 @@ def test_small_cells_are_dropped_and_the_input_hash_is_stable() -> None:
 
 
 def _fake_binance(n: int = 20, calls: list | None = None):
-    LP = liquidation_data.PERIOD_SECONDS
-
     def fetch(path: str, params):
         if calls is not None:
             calls.append((path, dict(params)))
+        period = params.get("period") or params.get("interval")
+        assert period in (liquidation_data.PERIOD, liquidation_data.SHORT_PERIOD) and params["symbol"] in liquidation_data.SYMBOLS
+        lp = liquidation_data.PERIOD_SECONDS if period == liquidation_data.PERIOD else liquidation_data.SHORT_PERIOD_SECONDS
         if path == "/futures/data/openInterestHist":
-            assert params["period"] == liquidation_data.PERIOD and params["symbol"] in liquidation_data.SYMBOLS
-            return [{"symbol": params["symbol"], "sumOpenInterest": str(80_000 + 50 * i), "sumOpenInterestValue": "0",
-                     "timestamp": (T0 + i * LP) * 1000} for i in range(n + 1)]
-        assert path == "/fapi/v1/klines" and params["interval"] == liquidation_data.PERIOD
-        return [[(T0 + i * LP) * 1000, "80000", str(80_100 + i), str(79_900 + i), str(80_000 + i), "1", (T0 + (i + 1) * LP) * 1000 - 1]
+            rows = [{"symbol": params["symbol"], "sumOpenInterest": str(80_000 + 50 * i), "sumOpenInterestValue": "0",
+                     "timestamp": (T0 + i * lp) * 1000} for i in range(n + 1)]
+            if "endTime" in params:
+                rows = [r for r in rows if r["timestamp"] <= int(params["endTime"])]
+            return rows
+        assert path == "/fapi/v1/klines"
+        return [[(T0 + i * lp) * 1000, "80000", str(80_100 + i), str(79_900 + i), str(80_000 + i), "1", (T0 + (i + 1) * lp) * 1000 - 1]
                 for i in range(n)]
     return fetch
 
@@ -110,10 +113,43 @@ def _fake_binance(n: int = 20, calls: list | None = None):
 def test_refresh_reads_two_public_endpoints_and_stores_the_estimate() -> None:
     state, calls = DashboardState(), []
     heat = liquidation_data.refresh(state, "BTCUSDT", fetch=_fake_binance(calls=calls), now=AS_OF)
-    assert [c[0] for c in calls] == ["/futures/data/openInterestHist", "/fapi/v1/klines"]
+    assert [c[0] for c in calls][:2] == ["/futures/data/openInterestHist", "/fapi/v1/klines"]
     assert state.liquidation["BTCUSDT"] is heat and heat["source"] == "BINANCE_FUTURES_OPEN_INTEREST_HIST_ESTIMATE"
     assert heat["step"] == 100.0 and heat["cells"]
     assert liquidation_data.refresh(state, "PAXGUSDT", fetch=_fake_binance()) is None
+
+
+def test_short_map_pages_open_interest_and_is_stored_next_to_the_4h_map() -> None:
+    state, calls = DashboardState(), []
+    liquidation_data.refresh(state, "BTCUSDT", fetch=_fake_binance(calls=calls), now=AS_OF)
+    short = state.liquidation["BTCUSDT:5m"]
+    assert short["model"] == "short" and short["period_seconds"] == 300 and short["cells"]
+    oi_calls = [p for path, p in calls if path == "/futures/data/openInterestHist" and p["period"] == "5m"]
+    # the first page has every row, the second asks before it and gets nothing new: paging stops
+    assert len(oi_calls) == 2 and "endTime" not in oi_calls[0] and int(oi_calls[1]["endTime"]) == T0 * 1000 - 1
+    kl = [p for path, p in calls if path == "/fapi/v1/klines" and p["interval"] == "5m"]
+    assert kl and kl[0]["limit"] == str(liquidation_data.SHORT_PERIODS)
+
+
+def test_a_failed_short_map_keeps_the_4h_map() -> None:
+    state, base = DashboardState(), _fake_binance()
+
+    def fetch(path, params):
+        if params.get("period") == "5m" or params.get("interval") == "5m":
+            raise OSError("down")
+        return base(path, params)
+    heat = liquidation_data.refresh(state, "BTCUSDT", fetch=fetch, now=AS_OF)
+    assert state.liquidation == {"BTCUSDT": heat}
+
+
+def test_timeframe_picks_the_short_map_up_to_1h_while_fresh() -> None:
+    long_map, short_map = {"as_of": AS_OF.isoformat(), "x": "4h"}, {"as_of": AS_OF.isoformat(), "model": "short"}
+    both = {"BTCUSDT": long_map, "BTCUSDT:5m": short_map}
+    pick = liquidation_data.for_timeframe
+    assert pick(both, "BTCUSDT", 1800, AS_OF) is short_map and pick(both, "BTCUSDT", 3600, AS_OF) is short_map
+    assert pick(both, "BTCUSDT", 14400, AS_OF) is long_map and pick(both, "BTCUSDT", None, AS_OF) is long_map
+    assert pick(both, "BTCUSDT", 900, AS_OF + timedelta(hours=1)) is long_map  # stale short map -> 4h map
+    assert pick({"BTCUSDT": long_map}, "BTCUSDT", 900, AS_OF) is long_map and pick(None, "BTCUSDT", 900) is None
 
 
 def test_parsers_skip_broken_rows_and_reject_non_lists() -> None:
@@ -156,6 +192,15 @@ def test_chart_carries_heat_cells_and_cluster_levels_also_in_english() -> None:
     for d in public["drawings"]:
         if d["group"] == "liq":
             assert not re.search(r"[äöüß]|oben|unten|geschätzt", f"{d['name']} {d['label']} {d['note']}"), d
+
+
+def test_chart_uses_the_short_map_on_30m_and_says_so_in_english() -> None:
+    heat = {**_chart_heat(CHART_NOW - timedelta(minutes=3)), "model": "short"}
+    model = build_live_chart("BTCUSDT", "30m", None, cache=KlineCache(fake_fetch()), now=CHART_NOW,
+                             liquidation={"BTCUSDT": _chart_heat(CHART_NOW - timedelta(minutes=3)), "BTCUSDT:5m": heat})
+    assert model["liquidation"]["model"] == "short" and model["liquidation"]["calibration"]["date"] == "2026-12-15"
+    note = next(n for n in model["notes"] if n.startswith("Liquidations-Heatmap"))
+    assert english_chart_model({"notes": [note]})["notes"][0].startswith("Liquidation heatmap (short-term, 5 min, 3 days)")
 
 
 def test_stale_estimate_draws_nothing_and_says_so_in_english() -> None:

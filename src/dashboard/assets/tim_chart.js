@@ -524,13 +524,15 @@
 
   // Estimated liquidation heatmap (src/liquidation_map): one band per price row from the period the
   // positions were opened until a candle traded through it (or to the right edge while still open).
-  // Colour by size against the strongest cell: teal (small), yellow, red (large). An estimate, not orders.
+  // Colour by size against the strongest cell, viridis like CoinGlass (Uzi 15.12.2026): dark purple (small), teal, green,
+  // yellow (large). Swept bands stay fainter. An estimate, not orders.
+  const VIRIDIS = [[68, 1, 84], [59, 82, 139], [33, 145, 140], [94, 201, 98], [253, 231, 37]];
   function heatColor(share, open) {
-    const s = Math.max(0, Math.min(1, share));
-    const [r, g, b] = s < 0.5 ? [Math.round(40 + 410 * s), Math.round(170 + 50 * s), Math.round(160 - 250 * s)]
-      : [255, Math.round(195 - 230 * (s - 0.5)), Math.round(35 - 30 * (s - 0.5))];
-    const alpha = (open ? 0.22 : 0.10) + (open ? 0.50 : 0.25) * s;
-    return `rgba(${r},${Math.max(0, g)},${Math.max(0, b)},${alpha.toFixed(3)})`;
+    const s = Math.max(0, Math.min(1, share)) * (VIRIDIS.length - 1);
+    const i = Math.min(VIRIDIS.length - 2, Math.floor(s)), f = s - i;
+    const [r, g, b] = VIRIDIS[i].map((v, k) => Math.round(v + (VIRIDIS[i + 1][k] - v) * f));
+    const alpha = (open ? 0.30 : 0.12) + (open ? 0.55 : 0.25) * (s / (VIRIDIS.length - 1));
+    return `rgba(${r},${g},${b},${alpha.toFixed(3)})`;
   }
   const liq = {
     chart: null, series: null, requestUpdate: null, visible: true,
