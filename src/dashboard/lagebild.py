@@ -261,9 +261,10 @@ def _these(trade: dict[str, Any], art: str, besuch: Mapping[str, Any], seite: st
                                                               "labels": list(besuch.get("labels") or [])[:4]}}
     except Exception:  # noqa: BLE001 - nur Erklärung
         return
-    liste = trade.setdefault("these", [])
-    liste.append(eintrag)
-    del liste[:-MAX_THESE]
+    if not isinstance(trade.get("these"), list):  # fehlend oder kaputt gespeichert
+        trade["these"] = []
+    trade["these"].append(eintrag)
+    del trade["these"][:-MAX_THESE]
 
 
 

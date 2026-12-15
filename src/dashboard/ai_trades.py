@@ -99,26 +99,27 @@ def _zone(zone: Mapping[str, Any] | None) -> str:
 # --- Lagebild ---------------------------------------------------------------------
 
 def checks(trade: Mapping[str, Any], trades: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Thesis checks of one trade in processing order: its ``these`` list plus older same-side repeat signals that were
-    stored as skipped before the thesis check existed (skip records without a ``these`` field), after its entry and
-    while its runner was open. Older ones come first on equal times."""
+    """Thesis checks of one trade in processing order: older same-side repeat signals first (stored as skipped before the
+    thesis check existed, i.e. skip records without a ``these`` field), then its ``these`` list. A skip belongs to the
+    latest real trade of its side stored before it, if that trade's runner was still open then."""
     found: list[dict[str, Any]] = []
-    start = _time(trade.get("eroeffnet"))
-    end = _time((trade.get("laeufer") or {}).get("geschlossen"))
+    owner: Mapping[str, Any] | None = None
     for other in trades:
-        if (other is trade or not isinstance(other, Mapping) or "these" in other or other.get("status") != "UEBERSPRUNGEN"
-                or other.get("grund") != SKIPPED_RUNNING):
+        if not isinstance(other, Mapping):
             continue
-        at = _time(other.get("eroeffnet"))
-        if other.get("richtung") != trade.get("richtung") or not at or not start or at <= start or (end and at >= end):
+        if other.get("status") != "UEBERSPRUNGEN":
+            if other.get("richtung") == trade.get("richtung"):
+                owner = other
+            continue
+        if owner is not trade or "these" in other or other.get("grund") != SKIPPED_RUNNING or other.get("richtung") != trade.get("richtung"):
+            continue
+        at, end = _time(other.get("eroeffnet")), _time((trade.get("laeufer") or {}).get("geschlossen"))
+        if at and end and at > end:
             continue
         found.append({"zeit": other.get("eroeffnet"), "art": "bestaetigt", "richtung": other.get("richtung"),
-                      "kurs": other.get("einstieg"), "note": other.get("note"), "gruende": other.get("gruende"), "zone": other.get("zone"),
-                      "alt": True})
-    floor = datetime.min.replace(tzinfo=timezone.utc)
-    found.sort(key=lambda c: _time(c.get("zeit")) or floor)  # stable: same time keeps the order above
-    own = [dict(c) for c in trade.get("these") or [] if isinstance(c, Mapping)] if isinstance(trade.get("these"), list) else []
-    return found + own
+                      "kurs": other.get("einstieg"), "note": other.get("note"), "gruende": other.get("gruende"), "zone": other.get("zone")})
+    own = trade.get("these")
+    return found + ([dict(c) for c in own if isinstance(c, Mapping)] if isinstance(own, list) else [])
 
 
 def _why(trade: Mapping[str, Any]) -> str:
@@ -188,7 +189,7 @@ def _thesis(trade: Mapping[str, Any], found: list[dict[str, Any]], now: str | No
     capped = " (latest checks kept)" if "these" in trade and len(found) >= 50 else ""
     count = (f"<p>Since entry{capped}: {len(same)} new signal(s) in the same direction, {len(against)} against. "
              "A new signal in the same direction is not a second trade; it is a check that the idea still holds."
-             + (" Signals against the trade were only recorded from 15 Dec on." if any(c.get("alt") for c in found) else "") + "</p>")
+             + ("" if "trend" in trade else " Signals against this trade were only recorded from 15 Dec on.") + "</p>")
     rows = "".join(
         f"<li>{_safe(_when(c.get('zeit')))}: {'confirms' if c.get('art') == 'bestaetigt' else 'against'}, "
         f"zone {_safe(_zone(c.get('zone')))}, price {_safe(_price(c.get('kurs')))}</li>" for c in found[-CHECKS_SHOWN:])
@@ -216,7 +217,8 @@ def _now(state: Mapping[str, Any]) -> str | None:
 # --- KI-Gehirn --------------------------------------------------------------------
 
 def _ai_leg(trade: Mapping[str, Any]) -> Mapping[str, Any] | None:
-    return next((b for b in trade.get("beine") or [] if isinstance(b, Mapping) and b.get("gruppe") == "KI"), None)
+    legs = trade.get("beine")
+    return next((b for b in legs if isinstance(b, Mapping) and b.get("gruppe") == "KI"), None) if isinstance(legs, list) else None
 
 
 def _list(items: Any) -> str:

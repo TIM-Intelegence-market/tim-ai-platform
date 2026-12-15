@@ -269,3 +269,10 @@ def test_kaputter_gegenbesuch_bricht_den_schritt_nicht_ab():
     kaputt = {**besuch(von="unten", closed="2026-12-11T15:00:40Z"), "labels": 1}
     lb.schritt(stand, [kaputt], EINSTIEG, T0, AUF, VIEW)
     assert stand["zaehler"]["gegen_lage"] == 1 and stand["trades"][0]["these"] == []
+
+
+def test_kaputte_these_bricht_den_schritt_nicht_ab():
+    stand = neu()
+    stand["trades"][0]["these"] = None
+    lb.schritt(stand, [besuch(closed="2026-12-11T15:00:30Z")], EINSTIEG, T0, AUF, VIEW)
+    assert stand["trades"][0]["these"][0]["art"] == "bestaetigt" and stand["trades"][1]["status"] == "UEBERSPRUNGEN"

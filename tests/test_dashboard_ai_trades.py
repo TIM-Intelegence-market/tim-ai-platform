@@ -31,7 +31,7 @@ def test_running_trend_trade_is_explained_with_why_plan_and_thesis() -> None:
     assert "target 2 reached" in html and "+2.15 R" in html
     assert "moved to 46,622.11 (entry plus costs)" in html and "not a guarantee" in html
     # old file (no thesis field): the skipped repeat signal counts as a confirmation, the other skip does not
-    assert "1 new signal(s) in the same direction, 0 against" in html and "only recorded from 15 Dec" in html
+    assert "1 new signal(s) in the same direction, 0 against" in html and "only recorded" not in html
     assert "The idea still holds" in html
 
 
@@ -131,6 +131,7 @@ def test_direction_text_cannot_break_out_of_the_class_attribute() -> None:
 
 def test_old_trade_keeps_its_history_after_the_first_new_check() -> None:
     state = _new_format(AGAINST)
+    del state["trades"][0]["trend"]  # opened before the thesis check
     html = ai_trades.section(state, None)
     assert "1 new signal(s) in the same direction, 1 against" in html and "only recorded from 15 Dec" in html
 
@@ -145,3 +146,24 @@ def test_wrong_types_never_break_the_page() -> None:
     for lagebild, gehirn in (({"trades": 1, "bilder": {"x": 1}}, None), (None, {"trades": [{"beine": 1}], "fragen": 3}),
                              ({"trades": [{"status": "GESCHLOSSEN", "fest": 1}]}, None)):
         assert "TIM AI trades" in ai_trades.section(lagebild, gehirn)
+
+
+def test_old_skip_in_the_same_second_belongs_to_the_trade_before_it() -> None:
+    state = _lagebild()
+    state["trades"][1]["eroeffnet"] = state["trades"][0]["eroeffnet"]
+    assert len(ai_trades.checks(state["trades"][0], state["trades"])) == 1
+    later = {**state["trades"][0], "id": "n1", "eroeffnet": "2026-12-15T11:00:00Z"}  # a newer same-side trade owns later skips
+    trades = [state["trades"][0], later, state["trades"][1]]
+    assert ai_trades.checks(trades[0], trades) == [] and len(ai_trades.checks(later, trades)) == 1
+
+
+def test_old_trade_without_any_check_still_says_signals_were_not_recorded() -> None:
+    state = _lagebild()
+    state["trades"] = state["trades"][:1]
+    del state["trades"][0]["trend"]
+    assert "0 against" in (html := ai_trades.section(state, None)) and "only recorded from 15 Dec" in html
+
+
+def test_broken_ai_leg_does_not_hide_the_trend_card() -> None:
+    html = ai_trades.section(_lagebild(), {"trades": [{"beine": 1}]})
+    assert "Trend trade" in html and "could not be read" not in html
