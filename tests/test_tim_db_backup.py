@@ -617,6 +617,10 @@ def test_own_data_sources_names_the_tim_gate_recorder_folder_beside_the_homes(tm
     assert sources["options_flow@shared"] == tmp_path / "Users/Shared/TIM-daten/options-flow/rec"
     assert sources["options_flow@documents"] == home / "Documents/TIM/options-flow/rec"   # old folder still backed up
     assert backup.is_recorder("options_flow@shared")
+    # Bitunix follows the same move: new folder beside the homes, the Documents folder stays in the backup
+    assert sources["bitunix@shared"] == tmp_path / "Users/Shared/TIM-daten/bitunix/rec"
+    assert sources["bitunix@documents"] == home / "Documents/TIM/bitunix-check/rec"
+    assert backup.is_recorder("bitunix@shared")
     monkeypatch.setenv("TIM_SHARED_DATA_DIR", str(tmp_path / "elsewhere"))
     assert backup.own_data_sources(root=tmp_path, home=home)["options_flow@shared"] == tmp_path / "elsewhere/options-flow/rec"
 

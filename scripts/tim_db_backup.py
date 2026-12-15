@@ -549,6 +549,7 @@ RECORDER_ALTERNATES = {
 # homes (home.parent / "Shared"), so the backup still finds them while it runs as uzi61. Relative to that folder.
 SHARED_RECORDERS = {
     "options_flow": "options-flow/rec",
+    "bitunix": "bitunix/rec",
 }
 SHARED_DATA_DIR = "Shared/TIM-daten"
 
