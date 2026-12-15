@@ -167,3 +167,11 @@ def test_old_trade_without_any_check_still_says_signals_were_not_recorded() -> N
 def test_broken_ai_leg_does_not_hide_the_trend_card() -> None:
     html = ai_trades.section(_lagebild(), {"trades": [{"beine": 1}]})
     assert "Trend trade" in html and "could not be read" not in html
+
+
+def test_broken_records_do_not_steal_or_add_confirmations() -> None:
+    state = _lagebild()
+    trades = [state["trades"][0], {"richtung": "SHORT"}, state["trades"][1]]
+    assert len(ai_trades.checks(trades[0], trades)) == 1
+    no_time = {**state["trades"][1], "eroeffnet": None}
+    assert ai_trades.checks(trades[0], [trades[0], no_time]) == []

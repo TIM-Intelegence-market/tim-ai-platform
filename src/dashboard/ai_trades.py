@@ -108,13 +108,13 @@ def checks(trade: Mapping[str, Any], trades: list[Mapping[str, Any]]) -> list[di
         if not isinstance(other, Mapping):
             continue
         if other.get("status") != "UEBERSPRUNGEN":
-            if other.get("richtung") == trade.get("richtung"):
-                owner = other
+            if other.get("status") in ("OFFEN", "GESCHLOSSEN") and other.get("richtung") == trade.get("richtung") and _time(other.get("eroeffnet")):
+                owner = other  # only real, readable trades own later skips
             continue
         if owner is not trade or "these" in other or other.get("grund") != SKIPPED_RUNNING or other.get("richtung") != trade.get("richtung"):
             continue
         at, end = _time(other.get("eroeffnet")), _time((trade.get("laeufer") or {}).get("geschlossen"))
-        if at and end and at > end:
+        if not at or (end and at > end):
             continue
         found.append({"zeit": other.get("eroeffnet"), "art": "bestaetigt", "richtung": other.get("richtung"),
                       "kurs": other.get("einstieg"), "note": other.get("note"), "gruende": other.get("gruende"), "zone": other.get("zone")})
