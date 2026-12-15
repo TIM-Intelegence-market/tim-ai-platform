@@ -86,3 +86,45 @@ def test_live_chart_carries_real_liquidations_and_translates_the_note(tmp_path) 
     assert skipped["liquidations"] is None
     eth = build_live_chart("ETHUSDT", "1h", cache=KlineCache(fake_fetch()), now=CHART_NOW, liquidation_root=tmp_path)
     assert eth["liquidations"] is None
+
+
+def _fresh(root, first, now):
+    le._parts.clear()
+    return le.chart_items(root, "BTCUSDT", first, now)
+
+
+def test_reused_part_equals_a_fresh_build_while_files_grow_and_now_moves(tmp_path) -> None:
+    # Stack sampler 15.12.2026: the chart rebuilt this part per request. A stored part may only be reused when a fresh
+    # build would give the very same answer.
+    import random
+
+    rng = random.Random(7)
+    first = int((NOW - timedelta(hours=6)).timestamp())
+    (tmp_path / "raw" / "bybit").mkdir(parents=True)
+    now = NOW - timedelta(hours=4)
+    reused = 0
+    for step in range(60):
+        if rng.random() < 0.4:   # sometimes a new line, also one stamped after "now" (clock skew)
+            ms = int(now.timestamp() * 1000) + rng.choice([-60_000, -1, 0, 1, 90_000])
+            venue = rng.choice(["binance", "bybit"])
+            payload = _binance(ms, rng.choice(["BUY", "SELL"]), str(74000 + step), "1") if venue == "binance" else \
+                _bybit(ms, rng.choice(["Buy", "Sell"]), str(74000 + step), "1")
+            _write(tmp_path, venue, [(ms, payload)])
+        now += timedelta(seconds=rng.choice([0, 1, 30, 120]))
+        before = dict(le._parts)
+        got = le.chart_items(tmp_path, "BTCUSDT", first, now)
+        reused += before.get((str(tmp_path), first)) is not None and le._parts.get((str(tmp_path), first)) is before.get((str(tmp_path), first))
+        assert got == _fresh(tmp_path, first, now), step
+    assert reused > 5   # the cache was really used, not rebuilt every time
+
+
+def test_caller_cannot_change_the_stored_part(tmp_path) -> None:
+    first = int((NOW - timedelta(hours=3)).timestamp())
+    t1 = int((NOW - timedelta(hours=1)).timestamp() * 1000)
+    _write(tmp_path, "binance", [(t1, _binance(t1, "SELL", "74000", "1"))])
+    (tmp_path / "raw" / "bybit").mkdir(parents=True)
+    part = le.chart_items(tmp_path, "BTCUSDT", first, NOW)
+    part["items"][0]["usd"] = -1
+    part["counts"]["binance"] = 99
+    again = le.chart_items(tmp_path, "BTCUSDT", first, NOW)
+    assert again["items"][0]["usd"] == 74000 and again["counts"]["binance"] == 1

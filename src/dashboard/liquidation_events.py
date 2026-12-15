@@ -31,7 +31,12 @@ MAX_ITEMS = 300  # largest liquidations of the window carried to the browser
 MIN_USD = 5_000.0  # smaller ones are counted, not drawn
 SOURCE = "Binance forceOrder + Bybit allLiquidation (öffentlich, S12-Sammler, nur Anzeige)"
 
-_cache: dict[Path, tuple[int, list[liq_events.LiquidationEvent]]] = {}
+_cache: dict[Path, tuple[int, list[liq_events.LiquidationEvent], int]] = {}  # offset, events, latest event time (ms)
+# Finished chart parts per (root, first candle): the runtime's stack sampler (15.12.2026, "go rust") showed the public
+# chart rebuilding this part on every request, ~0.12 of a core. A part is reused only when no day file changed and every
+# event in the files was already before the "now" of the stored part, so a later "now" cannot add an event: the
+# answer is the same as a fresh build.
+_parts: dict[tuple[str, int], tuple[tuple[tuple[str, int], ...], int, int, dict[str, Any]]] = {}
 
 
 def default_root() -> Path:
@@ -70,19 +75,35 @@ def events_of(path: Path, venue: str) -> list[liq_events.LiquidationEvent]:
     except OSError:
         _cache.pop(path, None)
         return []
-    offset, found = _cache.get(path, (0, []))
+    offset, found, latest = _cache.get(path, (0, [], -1))
     if size < offset:  # file replaced or truncated: start over
-        offset, found = 0, []
+        offset, found, latest = 0, [], -1
     if size > offset:
         with path.open("rb") as handle:
             handle.seek(offset)
             chunk = handle.read(size - offset)
         complete = chunk.rfind(b"\n") + 1  # a partial last line waits for the next request
         if complete:
-            found = found + _parse_lines(venue, chunk[:complete].decode("utf-8", "replace"))
+            new = _parse_lines(venue, chunk[:complete].decode("utf-8", "replace"))
+            found = found + new
+            latest = max([latest, *(e.time_ms for e in new)])
             offset += complete
-        _cache[path] = (offset, found)
+        _cache[path] = (offset, found, latest)
     return found
+
+
+def _files_state(root: Path, start: datetime, end: datetime) -> tuple[tuple[tuple[str, int], ...], int]:
+    """Read every day file of the window up to date; (path, parsed offset) per file and the latest event time."""
+    state, latest = [], -1
+    for venue in VENUES:
+        for day in _days(start, end):
+            path = raw_path(root, venue, day)
+            if path.exists():
+                events_of(path, venue)
+                offset, _, newest = _cache.get(path, (0, [], -1))
+                state.append((str(path), offset))
+                latest = max(latest, newest)
+    return tuple(state), latest
 
 
 def _days(start: datetime, end: datetime) -> list[date]:
@@ -119,6 +140,26 @@ def chart_items(root: Path | None, symbol: str, first_time: int, now: datetime |
     if not any((root / "raw" / venue).is_dir() for venue in VENUES):
         return {**empty, "note": "Liquidationen: kein Mitschnitt des S12-Sammlers gefunden, Ebene leer."}
     start = datetime.fromtimestamp(first_time, tz=timezone.utc)
+    now_ms = int(now.timestamp() * 1000)
+    files, latest = _files_state(root, start, now)
+    files += tuple((f"dir:{v}", int((root / "raw" / v).is_dir())) for v in VENUES)  # the "fehlt" note
+    key = (str(root), int(first_time))
+    stored = _parts.get(key)
+    if stored is not None and stored[0] == files and stored[2] < stored[1] <= now_ms:
+        return _copy(stored[3])
+    part = _build(root, start, now)
+    if len(_parts) > 64:
+        _parts.clear()
+    _parts[key] = (files, now_ms, latest, part)
+    return _copy(part)
+
+
+def _copy(part: dict[str, Any]) -> dict[str, Any]:
+    """A fresh outer dict, lists and item dicts per caller, so nobody changes the stored part."""
+    return {**part, "items": [dict(i) for i in part["items"]], "counts": dict(part["counts"]), "usd": dict(part["usd"])}
+
+
+def _build(root: Path, start: datetime, now: datetime) -> dict[str, Any]:
     per_venue = window_events(root, start, now)
     missing = [VENUE_NAMES[v] for v in VENUES if not (root / "raw" / v).is_dir()]
     rows = []
