@@ -42,8 +42,17 @@ CSS = (
     ".ja-coins td{white-space:nowrap}"
     ".ja-archive{margin-top:26px}.ja-archive .pj-tabs{margin:10px 0 4px}"
     ".ja-banner{margin:0 0 18px;padding:12px 16px;border:1px solid var(--line-strong);border-radius:10px;background:#1a1520;color:var(--text-soft)}"
+    ".ja-tests td{vertical-align:top;white-space:normal}.ja-tests td:first-child{min-width:180px}.ja-tests small{display:block;color:var(--muted)}"
+    ".ja-bar{display:block;width:120px;height:8px;margin-top:5px;border:0;border-radius:999px;background:var(--surface-soft);"
+    "-webkit-appearance:none;appearance:none;overflow:hidden}.ja-bar::-webkit-progress-bar{background:var(--surface-soft)}"
+    ".ja-bar::-webkit-progress-value{background:var(--green)}.ja-bar::-moz-progress-bar{background:var(--green)}"
+    ".ja-bt{margin:6px 0 0;padding:0;list-style:none}.ja-bt li{padding:7px 0;border-top:1px solid var(--line);font-size:14px;"
+    "color:var(--text-soft);line-height:1.45}.ja-bt b{display:inline-block;min-width:68px;font:700 13px var(--font-mono);color:var(--text)}"
+    ".ja-bt small{color:var(--muted);margin-left:6px}"
     ".ai-card details{margin-top:6px}.ai-card summary{cursor:pointer;color:var(--muted);font-size:12px}"
-    "@media(max-width:640px){.ja-grid{grid-template-columns:1fr}.ja-num strong{font-size:19px}}"
+    "@media(max-width:640px){.ja-grid{grid-template-columns:1fr}.ja-num strong{font-size:19px}"
+    ".ja-tests table{min-width:0}.ja-tests thead{display:none}.ja-tests tr{display:block;padding:10px 0;border-bottom:1px solid var(--line)}"
+    ".ja-tests td{display:block;border:0;padding:3px 14px}.ja-tests td:first-child{min-width:0}}"
 )
 
 
@@ -290,5 +299,134 @@ def page_body(active: Mapping[str, Any], archive: str, now: float | None = None)
     body += ai_trades.section(active.get("lagebild"), active.get("gehirn"), active.get("gehirn_v2"), with_closed=False)
     body += ai_trades._guard(_coins_table, active.get("coins")) or ""
     body += ai_trades._guard(_closed, active) or ""
+    body += ai_trades._guard(_running_tests, active) or ""
+    body += ai_trades._guard(_backtests, active.get("logbook")) or ""
     return body + archive
 
+
+
+# --- studies: tests running now and backtests done (Uzi 16.12.2026: "aktuelle Live-Studien, Schatten und alle gemachten
+# Backtests") -------------------------------------------------------------------------------------------------------
+
+REPO = Path(__file__).resolve().parents[2]  # TIM-live on the Mac: data/journal and the logbook live here
+LOGBOOK = Path("docs/research_lab/LOGBUCH.json")
+SNIPER_TARGET = 150  # S47 live plan: verdict after 150 trades
+GEHIRN_TARGET = 30  # src/research_lab/gehirn/papier.py URTEIL_AB
+NEWS_SHADOW_CHECK = "24 Jan 2027"
+SHADOW_EN = {
+    "ausstieg_laeufer": ("Runner instead of fixed target", "Lets the last part of a 1-hour plan run instead of selling at target 3."),
+    "stop_15m": ("Tighter / wider stop", "Same 15-minute plans, once with a tighter and once with a wider stop."),
+    "einstieg_frueh": ("Early entry", "Enters when a move runs out of steam at a zone, before TIM's usual zone check."),
+    "pullback": ("Pullback with the trend", "Buys dips in an uptrend and sells bounces in a downtrend."),
+    "lagebild": ("Trend trade runner", "The trend trade's last part runs to the next big zone instead of a fixed 1.5 / 3 R."),
+    "lsob": ("Liquidity sweep + order block", "A popular indicator idea: price grabs stops, then returns to a big order area."),
+    "setup_fav": ("False breakout at yesterday's edge", "Price breaks yesterday's high or low, fails and comes back."),
+    "setup_aar": ("Breakout with retest", "Price breaks a level, comes back to test it and goes on."),
+}
+STATUS_EN = {"SAMMELT": ("wait", "Collecting"), "URTEIL_FAELLIG": ("run", "Verdict due, being checked"),
+             "URTEIL_DA": ("run", "Verdict in"), "BEENDET": ("none", "Stopped early"), "FEHLER": ("stale", "File unreadable")}
+STOP_RESULT_EN = {"BESSER": "better", "SCHLECHTER": "worse", "GLEICH": "no difference"}
+BACKTEST_GROUPS = (
+    ("confirmed", "Confirmed", "True, but they describe the market. Neither is a trade rule.", True),
+    ("failed", "Failed", "Tested on old data and lost money after costs, or did not beat chance.", False),
+    ("not_testable", "Could not be tested", "Too few cases in the old data to judge.", False),
+    ("aborted", "Stopped", "Ended before a result.", False),
+)
+
+
+def load_logbook(path: Any) -> list[dict[str, Any]] | None:
+    data = load_json(path)
+    entries = (data or {}).get("entries")
+    return [e for e in entries if isinstance(e, Mapping)] if isinstance(entries, list) else None
+
+
+def load_shadows(root: Any) -> list[dict[str, Any]] | None:
+    from src.research_lab.workshop import lernschleife
+    return lernschleife.collect(Path(root))
+
+
+def _pairs(state: Mapping[str, Any] | None) -> int | None:
+    """Finished AI trades of a KI-Gehirn track (each with its coin-flip twin)."""
+    if not state:
+        return None
+    legs = [ai_trades._ai_leg(t) for t in state.get("trades") or [] if isinstance(t, Mapping)]
+    return sum(1 for leg in legs if isinstance(leg, Mapping) and leg.get("status") != "OFFEN")
+
+
+def _progress(n: int, target: int) -> str:
+    return (f"<span class='mono'>{n} / {target}</span>"
+            f"<progress class='ja-bar' max='{target}' value='{min(n, target)}'>{n} / {target}</progress>")
+
+
+def _test_row(name: str, what: str, progress: str, status: str, note: str = "") -> str:
+    return (f"<tr><td><b>{_safe(name)}</b>{f'<small>{_safe(what)}</small>' if what else ''}</td><td>{progress}</td><td>{status}"
+            + (f"<small>{_safe(note)}</small>" if note else "") + "</td></tr>")
+
+
+def _shadow_row(fam: Mapping[str, Any]) -> str:
+    key = str(fam.get("key") or "")
+    name, what = SHADOW_EN.get(key, (key.replace("_", " ").capitalize() or "Shadow test", ""))
+    kind, label = STATUS_EN.get(str(fam.get("status")), ("none", str(fam.get("status") or "–")))
+    note = ""
+    numbers = fam.get("numbers") if fam.get("status") == "URTEIL_DA" else None
+    if key == "stop_15m" and isinstance(numbers, Mapping):
+        parts = [f"{'tighter' if n == 'STOP_ENG' else 'wider'} stop {STOP_RESULT_EN.get(str(v.get('ergebnis')), str(v.get('ergebnis')).lower())}"
+                 for n, v in numbers.items() if isinstance(v, Mapping)]
+        note = ", ".join(parts)
+    target = fam.get("target")
+    progress = _progress(int(fam.get("n") or 0), int(target)) if isinstance(target, int) and target > 0 else "–"
+    return _test_row(name, what, progress, _pill(kind, label), note)
+
+
+def _running_tests(active: Mapping[str, Any]) -> str:
+    rows = []
+    sniper = active.get("sniper")
+    if sniper:
+        rows.append(_test_row("Sniper live test", "Range-edge entries on live prices (second computer).",
+                              _progress(len(sniper.get("trades") or []), SNIPER_TARGET), _pill("wait", "Collecting"),
+                              "Stopped early if it loses more than 0.2 R per trade after 75 trades."))
+    for key, name in (("gehirn", "AI judge · first cards"), ("gehirn_v2", "AI judge · new cards")):
+        n = _pairs(active.get(key))
+        if n is not None:
+            rows.append(_test_row(name, "Each AI trade against a coin-flip twin at the same moment.",
+                                  _progress(n, GEHIRN_TARGET), _pill("run" if n >= GEHIRN_TARGET else "wait",
+                                  "Verdict due" if n >= GEHIRN_TARGET else "Collecting")))
+    for fam in active.get("shadows") or []:
+        if isinstance(fam, Mapping):
+            rows.append(ai_trades._guard(_shadow_row, fam) or "")
+    rows.append(_test_row("News pause", "Would TIM do better by not trading around big news? Written down only, slows nothing.",
+                          "–", _pill("wait", f"Checked on {NEWS_SHADOW_CHECK}")))
+    return ("<section class='cc-section'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>Tests</p>"
+            "<h2>Live and shadow tests running now</h2><p class='cc-section__note'>A shadow test runs a changed rule next to "
+            "the real one, on the same moments, on paper. Results are shown only once a test reaches its target number: "
+            "looking at half-finished numbers every day tricks you into trusting luck.</p></div></div>"
+            "<div class='table-wrap pj-table ja-tests'><table><thead><tr><th>Test</th><th>Progress</th><th>Status</th></tr>"
+            "</thead><tbody>" + "".join(rows) + "</tbody></table></div></section>")
+
+
+def _month(value: Any) -> str:
+    try:
+        return datetime.strptime(str(value)[:10], "%Y-%m-%d").strftime("%b %Y")
+    except ValueError:
+        return ""
+
+
+def _backtests(logbook: list[Mapping[str, Any]] | None) -> str:
+    if not logbook:
+        return ""
+    groups = []
+    total = 0
+    for status, title, note, open_ in BACKTEST_GROUPS:
+        items = [e for e in logbook if e.get("status") == status]
+        if not items:
+            continue
+        total += len(items)
+        lines = "".join(f"<li><b>{_safe(str(e.get('id') or ''))}</b>{_safe(str(e.get('verdict_en') or e.get('title') or ''))}"
+                        f"<small>{_safe(_month(e.get('started')))}</small></li>" for e in items)
+        groups.append(f"<details class='pj-more'{' open' if open_ else ''}><summary>{_safe(title)} <small>({len(items)})</small>"
+                      f"</summary><div class='pj-more__body'><p>{_safe(note)}</p><ul class='ja-bt'>{lines}</ul></div></details>")
+    failed = sum(1 for e in logbook if e.get("status") == "failed")
+    return ("<section class='cc-section'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>Backtests</p>"
+            f"<h2>All backtests done ({total})</h2><p class='cc-section__note'>Every idea TIM tested on past prices, one line "
+            f"each, newest first. {failed} failed. <b>So far no trade rule has a proven edge</b>; new ideas are only "
+            "tested forward, on paper.</p></div></div>" + "".join(groups) + "</section>")
