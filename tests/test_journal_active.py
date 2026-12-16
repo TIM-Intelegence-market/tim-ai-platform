@@ -182,3 +182,15 @@ def test_broken_file_only_hides_its_own_strategy(tmp_path, monkeypatch) -> None:
     holder = type("H", (), {"journal_paths": lambda self: {}})()
     found = public_server.PublicDashboardServer.active_methods(holder)
     assert found["sniper"] is None and "logbook" in found
+
+
+def test_absurd_times_and_results_never_hide_valid_trades() -> None:
+    rows = [{"kind": "signal", "variant": "HAUPT", "hash": "z", "at_ms": 10 ** 400},
+            {"kind": "ergebnis", "variant": "HAUPT", "at_ms": 10 ** 30, "trade": {"net_r": 2.0, "exit_ms": 10 ** 30, "entry_ms": -(10 ** 30)}},
+            {"kind": "ergebnis", "variant": "HAUPT", "trade": {"net_r": 1.0, "exit_ms": 1797309000000}}]
+    summary = journal_active.sniper_summary("\n".join(json.dumps(r) for r in rows), seen=NOW)
+    body = journal_active.method_body("sniper", {"sniper": summary}, NOW)
+    assert "2 finished trades" in body and "All finished trades (2)" in body
+    gehirn = {"_seen": NOW, "trades": [{"zeit_s": 1797300000 + i, "beine": [{"gruppe": "KI", "status": "ZU", "netto_r": 1e308}]}
+                                       for i in range(2)]}
+    assert "All finished trades (0)" in journal_active.method_body("ai-first", {"gehirn": gehirn}, NOW)

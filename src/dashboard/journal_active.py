@@ -95,10 +95,10 @@ def sniper_summary(text: str, seen: float | None = None) -> dict[str, Any]:
             continue
         if not isinstance(row, dict) or row.get("variant") != SNIPER_VARIANT:
             continue
-        at = row.get("at_ms")
-        if isinstance(at, (int, float)):
+        at = _number(row.get("at_ms"), MAX_MS)
+        if at is not None:
             last_ms = max(last_ms or at, at)
-        if row.get("kind") == "signal" and isinstance(row.get("hash"), str) and isinstance(at, (int, float)):
+        if row.get("kind") == "signal" and isinstance(row.get("hash"), str) and at is not None:
             pending[row["hash"]] = at / 1000
         elif row.get("kind") == "ergebnis":
             pending.pop(str(row.get("signal_hash")), None)
@@ -106,22 +106,26 @@ def sniper_summary(text: str, seen: float | None = None) -> dict[str, Any]:
             if isinstance(trade, dict) and _number(trade.get("net_r")) is not None:
                 legs = trade.get("legs") if isinstance(trade.get("legs"), list) else []
                 reason = legs[-1][0] if legs and isinstance(legs[-1], list) and legs[-1] else None
-                trades.append({"dir": trade.get("dir"), "entry_ms": trade.get("entry_ms"), "exit_ms": trade.get("exit_ms"),
+                trades.append({"dir": trade.get("dir"), "entry_ms": _number(trade.get("entry_ms"), MAX_MS),
+                               "exit_ms": _number(trade.get("exit_ms"), MAX_MS),
                                "net_r": _number(trade["net_r"]), "reason": reason})
     return {"trades": trades, "pending": sorted(pending.values()), "last_s": last_ms / 1000 if last_ms else None, "_seen": seen}
 
 
 # --- helpers --------------------------------------------------------------------------
 
-def _number(value: Any) -> float | None:
-    """A real, finite number (no bool, no absurdly large int), else None."""
+MAX_R, MAX_MS = 1e6, 1e13  # anything beyond is a broken value, not a trade (1e13 ms is the year 2286)
+
+
+def _number(value: Any, limit: float = MAX_R) -> float | None:
+    """A real, finite number within +-limit (no bool, no absurdly large value), else None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     try:
         number = float(value)
     except OverflowError:
         return None
-    return number if math.isfinite(number) else None
+    return number if math.isfinite(number) and abs(number) <= limit else None
 
 
 def _epoch(value: Any) -> float | None:
@@ -390,11 +394,10 @@ def _sniper_rows(sniper: Mapping[str, Any] | None) -> list[tuple[datetime | None
 
 def _sniper_row(trade: Mapping[str, Any]) -> tuple[datetime | None, str]:
     side = "LONG" if trade.get("dir") == 1 else "SHORT" if trade.get("dir") == -1 else "–"
-    end = trade.get("exit_ms")
-    moment = ai_trades._time(end / 1000) if isinstance(end, (int, float)) and not isinstance(end, bool) else None
-    start = trade.get("entry_ms")
+    end, start = _number(trade.get("exit_ms"), MAX_MS), _number(trade.get("entry_ms"), MAX_MS)
+    moment = ai_trades._time(end / 1000) if end is not None else None
     reason = SNIPER_EXIT_EN.get(str(trade.get("reason")), str(trade.get("reason") or "–").lower())
-    return (moment, (f"<tr><td>{_safe(_when(start / 1000 if isinstance(start, (int, float)) and not isinstance(start, bool) else None))}</td><td>Sniper</td>"
+    return (moment, (f"<tr><td>{_safe(_when(start / 1000 if start is not None else None))}</td><td>Sniper</td>"
                      f"<td>{ai_trades._side(side)}</td><td><b class='{ai_trades._tone(trade.get('net_r'))}'>"
                      f"{_safe(_r(trade.get('net_r')))}</b></td><td>{_safe(reason)}</td></tr>"))
 
