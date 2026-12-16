@@ -1093,25 +1093,49 @@ def _group_lean(lean: str | None, de: bool) -> str:
     return f"<span class='wb-lean wb-{_safe(lean or 'none')}'>{label[0] if de else label[1]}</span>"
 
 
+NAME_CSS = (".nm-form{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}.nm-form input{flex:1;min-width:180px;padding:10px;"
+            "font-size:16px;border-radius:8px;border:1px solid #3a4150;background:#11151c;color:inherit}"
+            ".nm-form button{padding:10px 18px;font-size:16px;border-radius:8px;border:0;background:#2f81f7;color:#fff}")
+NAME_STYLE = CSS + EXTRA_CSS + ARCHIVE_CSS + NAME_CSS
+
+
+def name_csp() -> str:
+    """Like the analysis page, but its one form may send to this site (a plain GET, no script)."""
+    style_hash = base64.b64encode(hashlib.sha256(NAME_STYLE.encode()).digest()).decode()
+    return (f"default-src 'none'; style-src 'sha256-{style_hash}'; script-src 'none'; connect-src 'none'; img-src 'self' data:; "
+            "font-src 'none'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+
+
+def name_page(wrong: bool = False) -> str:
+    """Asks a member once per device who they are (Uzi 16.12.2026); the device keeps the name."""
+    hint = "<p class='pj-empty'>Bitte nur Buchstaben, Zahlen, Leerzeichen, Punkt oder Bindestrich, höchstens 32 Zeichen.</p>" if wrong else ""
+    body = _hero("Wer bist du?", "Bitte einmal deinen Namen eingeben. Dieses Gerät merkt ihn sich, danach geht es direkt zu TIM.")
+    body += (f"<section class='cc-section'>{hint}<form class='nm-form' method='get' action='/name'>"
+             "<input name='n' maxlength='32' required autocomplete='name' placeholder='Dein Name' aria-label='Dein Name'>"
+             "<button type='submit'>Weiter</button></form></section>")
+    return shell("Wer bist du?", "/name", body, extra_css=ARCHIVE_CSS + NAME_CSS, disclaimer=READING_DISCLAIMER)
+
+
 def logins_page(entries: list[Mapping[str, Any]]) -> str:
     """Who logged in with which device (Uzi 16.12.2026), newest first; only the owner sees this page."""
     users: dict[str, dict[str, Any]] = {}
-    for e in entries:
-        u = users.setdefault(e["user"], {"last": e["t"], "role": e["role"], "devices": set()})
-        u["devices"].add(e["device"])
+    for e in entries:  # one row per person (typed name), else per login
+        u = users.setdefault(e.get("person") or e["user"], {"last": e["t"], "role": e["role"], "devices": set()})
+        u["devices"].add(e["device"] + (f" #{e['device_id']}" if e.get("device_id") else ""))
     stamp = lambda t: _board_stamp(datetime.fromtimestamp(t, ZoneInfo("Europe/Berlin")).isoformat())  # noqa: E731
     who = "".join(f"<tr><td>{_safe(name)}</td><td>{'Besitzer' if u['role'] == 'owner' else 'Mitglied'}</td>"
                   f"<td>{stamp(u['last'])}</td><td>{_safe(', '.join(sorted(u['devices'])))}</td></tr>" for name, u in users.items())
-    rows = "".join(f"<tr><td>{stamp(e['t'])}</td><td>{_safe(e['user'])}</td><td>{_safe(e['device'])}</td><td>{_safe(e['ip'])}</td></tr>"
+    rows = "".join(f"<tr><td>{stamp(e['t'])}</td><td>{_safe(e.get('person') or '–')}</td><td>{_safe(e['user'])}</td>"
+                   f"<td>{_safe(e['device'])}{' #' + _safe(e['device_id']) if e.get('device_id') else ''}</td><td>{_safe(e['ip'])}</td></tr>"
                    for e in entries)
-    intro = ("Wer sich mit welchem Gerät angemeldet hat. Ein Eintrag je Benutzer, Gerät und Adresse höchstens alle 6 Stunden. "
-             "Nur für dich sichtbar.")
+    intro = ("Wer sich mit welchem Gerät angemeldet hat. Der Name ist selbst eingegeben, die Gerätenummer bleibt je Gerät gleich. "
+             "Ein Eintrag je Person, Gerät und Adresse höchstens alle 6 Stunden. Nur für dich sichtbar.")
     body = _hero("Anmeldungen", intro)
     if not entries:
         body += "<section class='cc-section'><p class='pj-empty'>Noch keine Anmeldung aufgezeichnet.</p></section>"
     else:
         body += (f"<section class='cc-section'><h3>Benutzer</h3><table><tr><th>Name</th><th>Rolle</th><th>Zuletzt</th><th>Geräte</th></tr>{who}</table>"
-                 f"<h3>Verlauf</h3><table><tr><th>Zeit</th><th>Name</th><th>Gerät</th><th>Adresse</th></tr>{rows}</table></section>")
+                 f"<h3>Verlauf</h3><table><tr><th>Zeit</th><th>Name</th><th>Login</th><th>Gerät</th><th>Adresse</th></tr>{rows}</table></section>")
     return shell("Anmeldungen", "/logins", body, extra_css=ARCHIVE_CSS, disclaimer=READING_DISCLAIMER)
 
 

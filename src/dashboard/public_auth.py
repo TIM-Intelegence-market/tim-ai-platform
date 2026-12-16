@@ -33,17 +33,20 @@ from typing import Callable
 
 AUTH_FILE_ENV = "TIM_PUBLIC_AUTH_FILE"
 AUTH_FILE = Path.home() / "Library/Application Support/TIM/public-auth.json"
-PROTECTED = frozenset({"/journal", "/journal/trade", "/live", "/reading", "/analyses", "/group", "/logins", "/api/plan-journal"})
+PROTECTED = frozenset({"/journal", "/journal/trade", "/live", "/reading", "/analyses", "/group", "/logins", "/name", "/api/plan-journal"})
 MEMBERS_FILE_ENV = "TIM_PUBLIC_MEMBERS_FILE"
 MEMBERS_FILE_NAME = "public-auth-members.json"
 # What a member login opens (Uzi 16.12.2026): the chart with plans, the analysis log, the paper journal.
-MEMBER_PAGES = frozenset({"/chart", "/api/chart/live", "/analyses", "/journal", "/journal/trade", "/api/plan-journal"})
+MEMBER_PAGES = frozenset({"/chart", "/api/chart/live", "/analyses", "/journal", "/journal/trade", "/api/plan-journal", "/name"})
 MAX_MEMBERS, MAX_MEMBERS_FILE_BYTES = 50, 65_536
 MEMBER_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 KEYCHAIN_SERVICE = "tim-online-member"
 # Who logged in from which device (Uzi 16.12.2026: "alle Geräte und Benutzer sollten sich identifizieren").
 LOGIN_LOG_NAME = "public-login-log.jsonl"
 LOG_KEEP, LOG_MAX_BYTES, LOG_QUIET = 500, 262_144, 6 * 3600  # entries kept, file cap, same user+device+IP once per 6 h
+# Uzi 16.12.2026: one shared member login; each person types a name once and the device keeps it in a signed cookie.
+DEVICE_COOKIE, DEVICE_SECRET_NAME, COOKIE_DAYS = "tim_device", "public-device-secret", 365
+PERSON_NAME = re.compile(r"[^\W_][\w .'-]{0,31}")
 ITERATIONS = 600_000
 MAX_AUTH_FILE_BYTES = 4096
 MAX_HEADER = 512
@@ -221,6 +224,57 @@ def login_log_file() -> Path:
     return auth_file().with_name(LOGIN_LOG_NAME)
 
 
+def clean_person(raw: str | None) -> str | None:
+    """A typed name, trimmed; None when empty, too long or with odd characters."""
+    name = " ".join((raw or "").split())
+    return name if PERSON_NAME.fullmatch(name) else None
+
+
+def device_secret(path: Path | None = None) -> bytes:
+    """The key that signs device cookies; made once and kept next to the login file (0600)."""
+    path = path or auth_file().with_name(DEVICE_SECRET_NAME)
+    try:
+        secret = bytes.fromhex(path.read_text(encoding="utf-8").strip())
+        if len(secret) >= 32:
+            return secret
+    except (OSError, ValueError):
+        pass
+    secret = secrets.token_bytes(32)
+    _write_private(path, secret.hex())
+    return secret
+
+
+def _sign(body: bytes, secret: bytes) -> str:
+    return base64.urlsafe_b64encode(hmac.new(secret, body, "sha256").digest()[:18]).decode()
+
+
+def make_device_cookie(person: str, device: str | None = None, secret: bytes | None = None) -> tuple[str, str]:
+    """Cookie value for this person on this device, and the device id (kept when the device already had one)."""
+    device = device or secrets.token_hex(6)
+    body = base64.urlsafe_b64encode(json.dumps({"d": device, "n": person}, ensure_ascii=False).encode()).decode()
+    return body + "." + _sign(body.encode(), secret or device_secret()), device
+
+
+def read_device_cookie(header: str | None, secret: bytes | None = None) -> dict | None:
+    """``{"device", "person"}`` from a valid, untampered cookie; else None."""
+    if not header or len(header) > 4096:
+        return None
+    for part in header.split(";"):
+        key, _, value = part.strip().partition("=")
+        if key != DEVICE_COOKIE or "." not in value:
+            continue
+        body, _, mac = value.rpartition(".")
+        if not hmac.compare_digest(mac.encode(), _sign(body.encode(), secret or device_secret()).encode()):
+            return None
+        try:
+            raw = json.loads(base64.urlsafe_b64decode(body.encode()))
+            device, person = str(raw["d"])[:16], clean_person(raw["n"])
+        except (ValueError, KeyError, TypeError):
+            return None
+        return {"device": device, "person": person} if person else None
+    return None
+
+
 def device_name(user_agent: str | None) -> str:
     """A short, readable device from the browser's own description, e.g. ``iPhone · Safari``."""
     ua = (user_agent or "")[:400]
@@ -239,15 +293,17 @@ class LoginLog:
     def __init__(self, clock: Callable[[], float] = time.time) -> None:
         self.clock, self.lock, self.last = clock, threading.Lock(), {}
 
-    def record(self, user: str, role: str, user_agent: str | None, client: str, path: Path | None = None) -> None:
+    def record(self, user: str, role: str, user_agent: str | None, client: str, path: Path | None = None,
+               person: str = "", device_id: str = "") -> None:
         path = path or login_log_file()
         device, now = device_name(user_agent), self.clock()
-        key = (user, device, client)
+        key = (user, device, client, person, device_id)
         with self.lock:
             if now - self.last.get(key, -LOG_QUIET) < LOG_QUIET:
                 return
             self.last[key] = now
-            line = json.dumps({"t": round(now), "user": user, "role": role, "device": device, "ip": client[:64]}) + "\n"
+            line = json.dumps({"t": round(now), "user": user, "role": role, "device": device, "ip": client[:64],
+                               "person": person, "device_id": device_id}, ensure_ascii=False) + "\n"
             try:
                 if path.exists() and path.stat().st_size > LOG_MAX_BYTES:
                     kept = path.read_text(encoding="utf-8").splitlines()[-LOG_KEEP:]
@@ -271,7 +327,8 @@ def read_login_log(path: Path | None = None, limit: int = 200) -> list[dict]:
         try:
             entry = json.loads(line)
             entries.append({"t": int(entry["t"]), "user": str(entry["user"]), "role": str(entry.get("role", "")),
-                            "device": str(entry.get("device", "")), "ip": str(entry.get("ip", ""))})
+                            "device": str(entry.get("device", "")), "ip": str(entry.get("ip", "")),
+                            "person": str(entry.get("person") or ""), "device_id": str(entry.get("device_id") or "")})
         except (ValueError, KeyError, TypeError):
             continue
     return entries[:limit]
