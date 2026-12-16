@@ -21,6 +21,9 @@ Schiedsrichter (vorab festgelegt, ändert sich nicht mit den Ergebnissen):
    Schatten, Band und doppelte Kosten). Für die übrigen heißt "Urteil fällig": Studien-Prüfer und Codex prüfen nach der
    jeweiligen Regel, dann entscheidet Uzi.
 4. Der Bericht ändert nichts an TIM: keine Regel, keine Order, kein Echtgeld, kein Holdout.
+5. Daten werden nicht geglaubt (Review 16.12.2026): eine fehlende, kaputte oder veraltete Schatten-Datei (Stand älter als
+   ``MAX_AGE``) ist eine sichtbare Fehlerzeile; ein gespeichertes Urteil zählt nur, wenn die Datei die Fälle dazu auch
+   hat. Ist keine Variante lesbar, meldet der Bericht einen Datenausfall statt "alle sammeln noch".
 
 Der Verlauf (``reports/lernschleife_verlauf.jsonl``, eine Zeile je Tag) liefert "neu seit gestern" und das Tempo.
 """
@@ -28,12 +31,28 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping, Sequence
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 VERSION = "lernschleife-tag/1"
 HISTORY = "lernschleife_verlauf.jsonl"
+MAX_AGE = timedelta(hours=6)  # die Schatten schreiben alle paar Minuten; älter heißt: Dienst oder Daten stehen
+FUTURE_SLACK = timedelta(minutes=10)
+
+
+class DatenFehler(Exception):
+    """Eingangsdaten fehlen, sind veraltet oder widersprechen sich: sichtbar melden, nie als Fortschritt zählen."""
+
+
+def _stamp(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
 
 
 def _r(value: float | None) -> str:
@@ -64,6 +83,13 @@ def _stop(state: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     s = stop_shadow.summary(state)
     fam = _family("stop_15m", "Stop", "engerer / weiterer Stop (15m-Pläne)", s["complete"], s["target"])
     verdicts = s.get("verdicts") or {}
+    looks = {str(x) for x in stop_shadow.LOOKS}
+    valid = {k: v for k, v in verdicts.items()
+             if k in looks and isinstance(v, Mapping) and v.get("trades") == int(k) and s["complete"] >= int(k)}
+    if verdicts and len(valid) != len(verdicts):  # z.B. Urteil "40" bei 0 vollständigen Fällen: Datei ist kaputt
+        raise DatenFehler(f"Urteil gespeichert ({', '.join(sorted(verdicts))}), aber nur {s['complete']} von "
+                          f"{s['target']} Fällen vollständig: unplausibel, kein Vorschlag")
+    verdicts = valid
     if s.get("ended"):
         fam["status"] = "BEENDET"
     if verdicts:
@@ -106,8 +132,8 @@ def _setups(b: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     return out
 
 
-def collect(root: Path) -> list[dict[str, Any]]:
-    """All variant shadows under ``root/data/journal``; a broken file becomes a visible error line, never a crash."""
+def collect(root: Path, now: datetime | None = None) -> list[dict[str, Any]]:
+    """All variant shadows under ``root/data/journal``; a missing, broken or stale file becomes a visible error line."""
     from src.dashboard import (
         exit_shadow,
         lagebild,
@@ -118,10 +144,13 @@ def collect(root: Path) -> list[dict[str, Any]]:
         zonen_frueh,
     )
     journal = Path(root)
+    now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
 
     def guarded(key: str, make: Callable[[], list[dict[str, Any]]]) -> list[dict[str, Any]]:
         try:
             return [f for f in make() if f]
+        except DatenFehler as exc:
+            return [{"key": key, "status": "FEHLER", "fehler": str(exc)[:200]}]
         except Exception as exc:  # noqa: BLE001 - sichtbar machen statt still verschwinden
             return [{"key": key, "status": "FEHLER", "fehler": f"{type(exc).__name__}: {exc}"[:160]}]
 
@@ -129,10 +158,18 @@ def collect(root: Path) -> list[dict[str, Any]]:
         """Nur lesen: die ``laden()`` der Schatten verschieben eine kaputte Datei nach .bak, das darf der Bericht nie."""
         path = journal / module.DEFAULT_PATH
         if not path.is_file():
-            return None
+            raise DatenFehler(f"{path.name} fehlt: keine Eingangsdaten")
         state = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(state, dict) or state.get("schema") != module.SCHEMA:
             raise ValueError(f"{path.name}: kein {module.SCHEMA}")
+        stamp = _stamp(state.get("updated_at") or state.get("checked_at"))
+        if stamp is None:
+            raise DatenFehler(f"{path.name}: ohne Zeitstempel, Alter unbekannt")
+        if stamp > now + FUTURE_SLACK:
+            raise DatenFehler(f"{path.name}: Zeitstempel {stamp.isoformat()} liegt in der Zukunft")
+        if now - stamp > MAX_AGE:
+            hours = (now - stamp).total_seconds() / 3600
+            raise DatenFehler(f"{path.name}: veraltet, letzter Stand vor {hours:.0f} Stunden")
         return state
 
     def frueh() -> list[dict[str, Any]]:
@@ -209,9 +246,12 @@ def build(families: Sequence[Mapping[str, Any]], history: Sequence[Mapping[str, 
             row["wochen_bis_urteil"] = (round(left / per_day / 7, 1) if row["status"] == "SAMMELT" and per_day and left > 0
                                         else None)
         rows.append(row)
+    errors = [r for r in rows if r.get("status") == "FEHLER"]
+    readable = [r for r in rows if "n" in r]
     return {"version": VERSION, "tag": today.isoformat(), "at": now.isoformat(), "varianten": rows,
             "vorschlaege": [r["vorschlag"] for r in rows if r.get("vorschlag")],
-            "neu_gesamt": sum(r.get("neu") or 0 for r in rows), "aendert_tim": False}
+            "neu_gesamt": sum(r.get("neu") or 0 for r in rows), "fehler": len(errors),
+            "datenausfall": not readable, "aendert_tim": False}
 
 
 def history_row(report: Mapping[str, Any]) -> dict[str, Any]:
@@ -228,14 +268,24 @@ SHOWS_NUMBERS = ("URTEIL_FAELLIG", "URTEIL_DA", "BEENDET")
 def render(report: Mapping[str, Any]) -> str:
     """Kurzer deutscher Text fürs Handy: Ergebnis, Problem, nächster Schritt."""
     rows = report["varianten"]
+    errors = [r for r in rows if r.get("status") == "FEHLER"]
     lines = [f"# TIM lernt: Morgenbericht {report['tag']}", ""]
-    if report["vorschlaege"]:
+    if not any("n" in r for r in rows):
+        lines += ["**Ergebnis:** Datenausfall. Keine Variante konnte gelesen werden, heute gibt es keinen Lernstand.", ""]
+    elif report["vorschlaege"]:
         lines += ["**Ergebnis:** Es gibt einen Vorschlag.", *[f"- {v}" for v in report["vorschlaege"]], ""]
     else:
         due = [r for r in rows if r.get("status") == "URTEIL_FAELLIG"]
-        lines.append("**Ergebnis:** Kein Vorschlag. " + (f"{len(due)} Variante(n) haben genug Fälle, das Urteil wird geprüft."
-                                                          if due else "Alle Varianten sammeln noch Fälle."))
+        if due:
+            tail = f"{len(due)} Variante(n) haben genug Fälle, das Urteil wird geprüft."
+        elif errors:
+            tail = "Die lesbaren Varianten sammeln noch Fälle."
+        else:
+            tail = "Alle Varianten sammeln noch Fälle."
+        lines.append("**Ergebnis:** Kein Vorschlag. " + tail)
         lines.append("")
+    if errors:
+        lines += [f"**Datenfehler:** {len(errors)} Variante(n) nicht lesbar oder veraltet, sie zählen heute nicht.", ""]
     lines.append(f"Neu seit gestern: {report['neu_gesamt']} Fälle.")
     lines.append("")
     for r in rows:
@@ -267,6 +317,14 @@ def render(report: Mapping[str, Any]) -> str:
 def push_text(report: Mapping[str, Any]) -> tuple[str, str]:
     """(Titel, Text) für die Handy-Meldung."""
     rows = [r for r in report["varianten"] if "n" in r]
+    errors = sum(1 for r in report["varianten"] if r.get("status") == "FEHLER")
+    if not rows:
+        return ("TIM lernt: Datenausfall",
+                f"Keine Variante lesbar ({errors} Fehler). Heute kein Lernstand, Schatten-Dateien prüfen.")
+    if errors:
+        return ("TIM lernt: Datenfehler",
+                f"{errors} Variante(n) nicht lesbar oder veraltet, {len(rows)} lesbar. "
+                + (" ".join(report["vorschlaege"]) if report["vorschlaege"] else "Kein Vorschlag.")[:300])
     if report["vorschlaege"]:
         return "TIM lernt: Vorschlag", " ".join(report["vorschlaege"])[:400]
     due = sum(1 for r in rows if r["status"] == "URTEIL_FAELLIG")
