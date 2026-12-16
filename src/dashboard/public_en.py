@@ -34,7 +34,7 @@ DISCLAIMER = ("Research, not financial advice. Observation and paper tracking on
 # Uzi 07.12.2026 ("die seite rausnehmen"): the chart reading page is switched off, not deleted. True brings back
 # its menu entry and the page; the AI overlay layout, its data and the analysis log (/analyses) stay as they are.
 READING_PAGE_ON = False
-NAV = (("/chart", "Chart"), ("/guide", "Layout guide"), ("/reading", "Chart reading"), ("/analyses", "Analysis log"), ("/group", "Group view"), ("/journal", "Paper journal"), ("/live", "Live account"))
+NAV = (("/chart", "Chart"), ("/guide", "Layout guide"), ("/desk", "Market read"), ("/reading", "Chart reading"), ("/analyses", "Analysis log"), ("/group", "Group view"), ("/journal", "Paper journal"), ("/live", "Live account"))
 REPO = "https://github.com/TIM-Intelegence-market/tim-ai-platform"
 
 GROUPS_EN = {
@@ -982,6 +982,165 @@ def reading_page(card: str, timeframe: str, lang: str) -> str:
     bar = "<div class='rd-bar'>" + link("en", "English", not de) + link("de", "Deutsch", de) + "</div>"
     body = _hero(title, intro) + f"<section class='cc-section'>{bar}</section>" + chart + f"<section class='cc-section'>{card}</section>"
     return shell(title, "/reading", body, extra_css=READING_CSS, disclaimer=READING_DISCLAIMER)
+
+
+# --- market read (/desk) -------------------------------------------------------
+# Uzi 16.12.2026: one page with everything a good read of price, auction and flow needs, and TIM's live reading
+# at the end. The numbers come from ``market_desk`` (computed by the server every few minutes, not per click).
+DESK_CSS = READING_CSS + (
+    ".dk-head{display:flex;flex-wrap:wrap;align-items:baseline;gap:10px 18px;margin:0 0 10px}"
+    ".dk-head h1{margin:0;font-size:1.5rem}.dk-px{font-family:var(--font-mono);font-size:1.4rem;font-weight:700}"
+    ".dk-stamp{color:var(--text-soft);font-size:.88rem}"
+    ".dk-read{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;margin:0 0 14px}"
+    ".dk-card{padding:12px 14px;border:1px solid var(--line);border-top-width:3px;border-radius:10px;background:var(--surface);line-height:1.45}"
+    ".dk-card h2{margin:0 0 6px;font-size:.82rem;letter-spacing:.08em;text-transform:uppercase}"
+    ".dk-card p{margin:0}.dk-a{border-top-color:#f5a524}.dk-a h2{color:#f5a524}.dk-f{border-top-color:#22d3ee}.dk-f h2{color:#22d3ee}"
+    ".dk-p{border-top-color:#c084fc}.dk-p h2{color:#c084fc}.dk-long{border-top-color:#2fbf71}.dk-long h2{color:#2fbf71}"
+    ".dk-short{border-top-color:#e5484d}.dk-short h2{color:#e5484d}"
+    ".dk-note{color:var(--text-soft);font-size:.86rem;margin:4px 0 14px}"
+    ".dk-cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;margin:14px 0}"
+    ".dk-col{display:flex;flex-direction:column;gap:10px;min-width:0}.dk-col>h2{margin:0;font-size:1rem}"
+    ".dk-box{padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:#0b0f17;min-width:0;overflow:hidden}"
+    ".dk-box h3{margin:0 0 6px;font-size:.86rem;color:var(--text-soft);font-weight:600}"
+    ".dk-ladder,.dk-spark{display:block;width:100%;height:auto}.dk-spark{height:70px}"
+    ".dk-ends{display:flex;justify-content:space-between;font-family:var(--font-mono);font-size:.78rem;color:var(--text-soft)}"
+    ".dk-grid{stroke:#1d2430}.dk-ax{fill:#8b96a8;font-size:11px}.dk-zero{stroke:#3a4352;stroke-dasharray:3 4}"
+    ".dk-day{fill:rgba(154,164,178,.16);stroke:#9aa4b2;stroke-opacity:.6}.dk-day--range{fill:rgba(245,165,36,.18);stroke:#f5a524}"
+    ".dk-day--now{fill:rgba(76,141,255,.18);stroke:#4c8dff}.dk-poc{stroke:#e6edf3;stroke-width:2.4}"
+    ".dk-link{stroke:#e6edf3;stroke-opacity:.45;stroke-dasharray:4 3}.dk-range{fill:rgba(245,165,36,.07)}"
+    ".dk-rangemid{stroke:#f5a524;stroke-dasharray:8 5;stroke-width:1.6}.dk-thin{fill:rgba(76,141,255,.12)}"
+    ".dk-vol{fill:#6e7b8c;opacity:.8}.dk-vol--thin{fill:#4c8dff;opacity:.95}.dk-price{stroke:#ffc53d;stroke-width:1.4}"
+    ".dk-pricetext{fill:#ffc53d;font-size:11px;font-weight:700}"
+    ".dk-table{display:table;width:100%;min-width:0;table-layout:auto;border-collapse:collapse;font-size:.86rem}.dk-table td,.dk-table th{padding:3px 6px;border-bottom:1px solid #1d2430;text-align:left}"
+    ".dk-table th{color:var(--text-soft);font-weight:600}.dk-num{font-family:var(--font-mono);text-align:right}"
+    ".dk-tag{display:inline-block;padding:1px 7px;border-radius:999px;font-size:.76rem;border:1px solid var(--line)}"
+    ".dk-tag--warn{border-color:#ffc53d;color:#ffc53d}.dk-tag--up{border-color:#2fbf71;color:#2fbf71}.dk-tag--down{border-color:#e5484d;color:#e5484d}"
+    ".dk-none{color:var(--text-soft);margin:0}"
+    ".dk-legend{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:.78rem;color:var(--text-soft);margin:6px 0 0}"
+)
+DESK_STYLE = CSS + EXTRA_CSS + DESK_CSS
+
+
+def desk_csp() -> str:
+    """The market read is the live chart (same scripts and data as /chart) plus its own style block."""
+    import re
+
+    from src.dashboard.pages.chart import CHART_CSP
+
+    style_hash = base64.b64encode(hashlib.sha256(DESK_STYLE.encode()).digest()).decode()
+    return re.sub(r"style-src '[^']*'", f"style-src 'sha256-{style_hash}'", CHART_CSP, count=1)
+
+
+GAMMA_NAMES = {"call_wall": "Call wall", "put_wall": "Put wall", "max_pain": "Max pain", "oi_call": "Call OI wall",
+               "oi_put": "Put OI wall", "em_high": "Expected move high", "em_low": "Expected move low", "flip": "Gamma flip",
+               "gamma_flip": "Gamma flip"}
+
+
+def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
+    """BTC market read (Uzi 16.12.2026): live reading on top, the real chart, then auction, flow and positioning."""
+    from src.dashboard import market_desk as md
+
+    de = lang == "de"
+    t = (lambda d, e: d) if de else (lambda d, e: e)
+    title = t("Markt-Read BTC", "BTC market read")
+    bar = ("<div class='rd-bar'>" + "".join(f"<a href='/desk?lang={lg}'" + (" aria-current='page'" if (lg == "de") == de else "") +
+                                            f">{label}</a>" for lg, label in (("en", "English"), ("de", "Deutsch"))) + "</div>")
+    if not desk or desk.get("status") != "OK":
+        body = (f"<section class='cc-section'>{bar}<h1>{_safe(title)}</h1><p class='dk-none'>" +
+                t("Die Rechnung läuft noch, bitte in einer Minute neu laden.", "The read is being computed, please reload in a minute.") +
+                "</p></section>")
+        return shell(title, "/desk", body, extra_css=DESK_CSS, disclaimer=READING_DISCLAIMER)
+    r = md.reading(desk, "de" if de else "en")
+    try:
+        stamp = datetime.fromisoformat(str(desk["generated_at"])).astimezone(ZoneInfo("Europe/Berlin")).strftime("%d.%m. %H:%M")
+    except (TypeError, ValueError):
+        stamp = "?"
+    head = (f"<div class='dk-head'><h1>{_safe(title)}</h1><span class='dk-px'>{desk['price']:,.0f}</span>"
+            f"<span class='dk-stamp'>{t('TIM-Lesart von', 'TIM read of')} {_safe(stamp)} Berlin · "
+            f"{t('wird alle 5 Minuten neu gerechnet', 'recomputed every 5 minutes')}</span></div>")
+    cards = [("dk-a", t("1 Auktion", "1 Auction"), r["auction"]), ("dk-f", t("2 Flow", "2 Flow"), r["flow"]),
+             ("dk-p", t("3 Preis", "3 Price"), r["price"])]
+    for n, plan in enumerate(r["plans"], 1):
+        cards.append(("dk-long" if plan["side"] == "long" else "dk-short", t(f"Wenn-Dann {n}", f"If-then {n}"), plan["text"]))
+    mood = desk.get("group_mood")
+    read = ("<div class='dk-read'>" + "".join(f"<article class='dk-card {cls}'><h2>{_safe(h)}</h2><p>{_safe(txt)}</p></article>"
+                                             for cls, h, txt in cards) + "</div>"
+            f"<p class='dk-note'>{t('Papier-Karte, kein Signal, keine Order. Regeln sind erste Schätzwerte, ungetestet.', 'Paper map, not a signal, no orders. The rules are first estimates, untested.')}"
+            + (f" {t('Stimmung der Gruppe', 'Group mood')}: <span class='dk-tag dk-tag--{_safe(mood)}'>{_safe({'up': t('hoch', 'up'), 'down': t('runter', 'down'), 'mixed': t('gemischt', 'mixed')}[mood])}</span>"
+               if mood else "") + "</p>")
+    chart = (
+        f"<section class='cc-section tc-live' id='tc-live' data-lang='{'de' if de else 'en'}' data-symbol='BTCUSDT' data-tf='1h'"
+        " data-layout='tim:desk' data-space='desk'><div class='tc-pane' id='tc-pane'>"
+        f"<nav class='tc-tabs' aria-label='Timeframe'><span class='tc-tabs__sep'>{t('BTC Perp · Layout Markt-Read', 'BTC perp · market read layout')}</span></nav>"
+        "<div class='tc-live__bar'><div class='tc-live__layoutbox'><div id='tc-live-layouts' class='tc-live__layouts'></div>"
+        f"<details class='tc-live__edit'><summary>{t('Ebenen einzeln', 'Single layers')}</summary><div id='tc-live-layers' class='tc-live__layers'></div></details></div>"
+        f"<div class='tc-live__actions'><button type='button' class='tc-tab' data-action='now'>{t('Zu jetzt', 'Go to now')}</button>"
+        f"<button type='button' class='tc-tab' data-action='fit'>{t('Alles zeigen', 'Show all')}</button></div></div>"
+        "<div class='tc-live__frame'><p id='tc-live-legend' class='tc-live__legend'></p>"
+        "<div id='tc-live-chart' class='tc-live__chart' role='img' aria-label='BTC chart'></div></div>"
+        f"<p id='tc-live-status' class='cc-note tc-live__status'>{t('Chart lädt …', 'Chart loading…')}</p></div>"
+        f"<script src='{LIB_PATH}'></script><script src='{APP_SRC}'></script></section>")
+    a, f, pos, s = desk["auction"], desk.get("flow"), desk["positioning"], desk["series"]
+    yes, no = t("ja", "yes"), "–"
+    warn = f"<span class='dk-tag dk-tag--warn'>{yes}</span>"
+    tpo = "".join(f"<tr><td>{_safe(x['label'])}{' ' + t('(läuft)', '(running)') if x['running'] else ''}</td>"
+                  f"<td class='dk-num'>{x['val'] or 0:,.0f}–{x['vah'] or 0:,.0f}</td><td class='dk-num'>{x['poc'] or 0:,.0f}</td>"
+                  f"<td>{warn if x['poor_high'] else no}</td>"
+                  f"<td>{warn if x['poor_low'] else no}</td></tr>" for x in a["tpo"])
+    naked = "".join(f"<tr><td>{_safe(x['label'])}</td><td class='dk-num'>{x['price']:,.0f}</td></tr>" for x in a["naked"])
+    thin = ", ".join(f"{x:,.0f}–{y:,.0f}" for x, y in a["thin"]) or t("keine nahe am Preis", "none near price")
+    auction = (
+        f"<div class='dk-col'><h2>{t('Auktion', 'Auction')}</h2>"
+        f"<div class='dk-box'><h3>{t('Wert je Tag (Kasten = 70 % Wertbereich, weiße Linie = fairer Preis)', 'Value per day (box = 70 % value area, white line = fair price)')}</h3>"
+        f"{md.value_ladder(desk, de)}<p class='dk-legend'><span>{t('Treppe = Wert wandert', 'staircase = value migrates')}</span>"
+        f"<span>{t('übereinander = überlappt (orange = eine Spanne)', 'on top of each other = overlap (orange = one range)')}</span>"
+        f"<span>{t('blau = dünne Stelle', 'blue = thin area')}: {_safe(thin)}</span></p></div>"
+        f"<div class='dk-box'><h3>{t('TPO je Tag', 'TPO per day')}</h3><table class='dk-table'><tr><th>{t('Tag', 'Day')}</th><th>{t('Wert', 'Value')}</th>"
+        f"<th>TPOC</th><th>Poor high</th><th>Poor low</th></tr>{tpo}</table>"
+        f"<p class='dk-legend'><span>{t('Poor high/low = Auktion dort nicht fertig, wird oft nochmal angelaufen', 'poor high/low = auction unfinished there, often revisited')}</span></p></div>"
+        f"<div class='dk-box'><h3>{t('Nackte POCs (noch nicht wieder erreicht)', 'Naked POCs (not traded again yet)')}</h3>"
+        + (f"<table class='dk-table'>{naked}</table>" if naked else f"<p class='dk-none'>{t('keine in der Nähe', 'none nearby')}</p>") + "</div></div>")
+    if f:
+        def mn(v: float) -> str:
+            return f"{v / 1e6:,.1f}M $"
+        frow = (f"<table class='dk-table'><tr><td>{t('Bewegung', 'Move')}</td><td class='dk-num'>{f['from']:,.0f} → {f['to']:,.0f} ({f['move_pct']:+.1f} %)</td></tr>"
+                f"<tr><td>Open interest</td><td class='dk-num'>{'–' if f['oi_pct'] is None else format(f['oi_pct'], '+.1f') + ' %'}</td></tr>"
+                f"<tr><td>CVD perp</td><td class='dk-num'>{'–' if f['cvd_btc'] is None else format(f['cvd_btc'], '+,.0f') + ' BTC'}</td></tr>"
+                f"<tr><td>{t('Große Liquidationen Longs / Shorts', 'Big liquidations longs / shorts')}</td><td class='dk-num'>{(mn(f['liq_long_usd']) + ' / ' + mn(f['liq_short_usd'])) if f['liq_long_usd'] + f['liq_short_usd'] else t('keine erfasst', 'none recorded')}</td></tr></table>")
+    else:
+        frow = f"<p class='dk-none'>{t('keine große Bewegung', 'no big move')}</p>"
+    flow = (
+        f"<div class='dk-col'><h2>Flow</h2>"
+        f"<div class='dk-box'><h3>{t('Letzte große Bewegung gemessen', 'Last big move measured')}</h3>{frow}</div>"
+        f"<div class='dk-box'><h3>{t('CVD Perp, 3 Tage (netto aggressive Käufe minus Verkäufe)', 'CVD perp, 3 days (net aggressive buys minus sells)')}</h3>"
+        f"{md.spark(s['cvd_perp'], '#22d3ee', zero=True)}</div>"
+        f"<div class='dk-box'><h3>{t('CVD Spot, 3 Tage', 'CVD spot, 3 days')}</h3>{md.spark(s['cvd_spot'], '#4c8dff', zero=True)}</div>"
+        f"<div class='dk-box'><h3>{t('Open Interest, 3 Tage (steigt = neue Positionen)', 'Open interest, 3 days (rising = new positions)')}</h3>"
+        f"{md.spark(s['oi'], '#f5a524')}</div></div>")
+    gamma = pos.get("gamma")
+    grow = "".join(f"<tr><td>{_safe(GAMMA_NAMES.get(x['key'], x['label']))}</td><td class='dk-num'>{x['price']:,.0f}</td></tr>"
+                   for x in (gamma or {}).get("levels") or [])
+    liq = "".join(f"<tr><td>{_safe(x['label'])}</td><td class='dk-num'>{x['price']:,.0f}</td></tr>" for x in pos["liq"])
+    pr = desk["price_read"]
+    struct = {"down": t("runter", "down"), "up": t("hoch", "up"), "mixed": t("gemischt", "mixed")}[pr["structure"]]
+    fund = pos.get("funding")
+    position = (
+        f"<div class='dk-col'><h2>{t('Preis und Positionierung', 'Price and positioning')}</h2>"
+        f"<div class='dk-box'><h3>{t('Struktur', 'Structure')}</h3><table class='dk-table'>"
+        f"<tr><td>{_safe(pr['tf'])}</td><td><span class='dk-tag dk-tag--{_safe(pr['structure'])}'>{_safe(struct)}</span></td></tr>"
+        f"<tr><td>{t('Letztes Hoch', 'Last swing high')}</td><td class='dk-num'>{md._k(pr['last_high'])}</td></tr>"
+        f"<tr><td>{t('Letztes Tief', 'Last swing low')}</td><td class='dk-num'>{md._k(pr['last_low'])}</td></tr>"
+        f"<tr><td>{t('Spanne 36 h', 'Range 36 h')}</td><td class='dk-num'>{md._k(pr['low_edge'])}–{md._k(pr['high_edge'])}</td></tr></table></div>"
+        f"<div class='dk-box'><h3>{t('Gamma (Deribit-Optionen)', 'Gamma (Deribit options)')}"
+        + (f" · {_safe(str(gamma.get('regime') or '').replace('_', ' ').lower())}" if gamma else "") + "</h3>"
+        + (f"<table class='dk-table'>{grow}</table>" if grow else f"<p class='dk-none'>{t('kein frischer Stand', 'no fresh snapshot')}</p>") + "</div>"
+        f"<div class='dk-box'><h3>{t('Liquidations-Cluster (Modell)', 'Liquidation clusters (model)')}</h3>"
+        + (f"<table class='dk-table'>{liq}</table>" if liq else "<p class='dk-none'>–</p>") + "</div>"
+        f"<div class='dk-box'><h3>Funding</h3><p class='dk-none'>{'–' if fund is None else format(fund, '+.4f') + ' % / 8h'}</p>"
+        f"{md.spark(s['funding'], '#c084fc', height=50, zero=True, label=lambda v: format(v, '+.4f') + ' %')}</div></div>")
+    body = (f"<section class='cc-section'>{bar}{head}{read}</section>" + chart +
+            f"<section class='cc-section'><div class='dk-cols'>{auction}{flow}{position}</div></section>")
+    return shell(title, "/desk", body, extra_css=DESK_CSS, disclaimer=READING_DISCLAIMER)
 
 
 ARCHIVE_CSS = READING_CSS + (

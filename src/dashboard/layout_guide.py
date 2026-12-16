@@ -78,6 +78,14 @@ LAYOUTS: tuple[tuple[str, str, str, str, str, str, str], ...] = (
      "Bitcoin 30 Min Perp: gelbe Bänder an Options-Preisen, an denen im Orderbuch eine große Wand aus Orders steht, "
      "dünne Options-Linien, Tageslinien als nächste Ziele, Kauf und Verkauf je Kerze.",
      "Seeing how the price reacts at these zones.", "Sehen, wie der Preis an diesen Zonen reagiert."),
+    ("tim:desk", "Market read", "Markt-Read",
+     "Bitcoin 1 h, perp: each day's volume profile (does the fair price move or do days overlap), untouched POCs, VWAP, "
+     "option walls, estimated liquidation clusters and real liquidations, and underneath net buying and selling (CVD), "
+     "open interest and funding. The page \"Market read\" opens on it, with TIM's reading above the chart.",
+     "Bitcoin 1 Std, Perp: Volumenprofil je Tag (wandert der faire Preis oder überlappen Tage), unberührte POCs, VWAP, "
+     "Options-Wände, geschätzte Liquidations-Cluster und echte Liquidationen, darunter Netto-Kauf und -Verkauf (CVD), "
+     "Open Interest und Funding. Die Seite \"Markt-Read\" öffnet darauf, mit TIMs Lesart über dem Chart.",
+     "Reading price, auction and flow in one view.", "Preis, Auktion und Flow in einem Blick lesen."),
     ("tim:ai", "TIM AI overlay", "TIM-KI-Deutung",
      "Bitcoin 30 min: TIM's explanation as boxes right on the chart, plus buying and selling per candle and option lines. "
      "Only a logged-in visitor sees the boxes.",

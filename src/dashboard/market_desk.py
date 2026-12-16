@@ -1,0 +1,535 @@
+"""BTC market read for /desk (Uzi 16.12.2026): price, auction and flow on one page, with a live paper reading.
+
+Uzi 16.12.2026: "eine richtige Oberfläche ... wo dann wirklich alles gezeigt wird und am Ende des Tages eine
+Live-Interpretation von diesem Dashboard aus". The page follows an experienced trader's read in three steps:
+
+1. Auction: does each day's fair price (volume POC) migrate higher or lower, or do the value areas overlap? Overlapping
+   days are read as ONE range (profiles added up, 70 % value area). Thin areas (little traded) are gaps price often
+   fills later.
+2. Flow: the last big move measured with open interest, net aggression (CVD) and liquidations: new positions opening
+   or positions closing out.
+3. Price: structure (lower highs / higher lows) and two simple IF-THEN scenarios, one with the trend, one against it.
+
+Everything is computed from the chart model TIM already builds (no new data source) by the server in the background
+every few minutes, never per click. The rules are first estimates, untested: a map, not a signal, no orders.
+"""
+
+from __future__ import annotations
+
+import html
+import math
+from datetime import datetime, timezone
+from typing import Any, Callable, Mapping, Sequence
+from zoneinfo import ZoneInfo
+
+BERLIN = ZoneInfo("Europe/Berlin")
+OVERLAP = 0.5     # value areas of two days overlap from this share on (measured on the narrower one)
+THIN = 0.30       # thin: under 30 % of the smaller of the two thick spots left and right
+THIN_MIN_USD = 150
+THIN_NEAR = 0.06  # thin areas within 6 % of the price
+SWING = 0.010     # 1h turning point from a 1.0 % counter move
+BIG_MOVE = 0.025  # "big move": own swing run with 2.5 %
+OI_STEP = 1.0     # open interest change in % that decides new positions vs closing
+MIN_TARGET = 0.008
+SERIES_HOURS = 72  # CVD, OI and funding panels: the last three days
+
+
+def _ts(value: Any) -> float:
+    if isinstance(value, (int, float)):
+        return float(value)
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+
+
+def _k(value: float | None) -> str:
+    return "–" if value is None else f"{value:,.0f}"
+
+
+# ---------------- auction ----------------
+def _rebin(days: Sequence[Mapping[str, Any]]) -> tuple[float, dict[float, float]]:
+    step = max(float(d["step"]) for d in days)
+    vol: dict[float, float] = {}
+    for day in days:
+        own = float(day["step"])
+        parts = max(1, int(round(own / 10)))
+        for row in day.get("rows") or []:
+            for j in range(parts):
+                bucket = math.floor((float(row["price"]) + (j + 0.5) * own / parts) / step) * step
+                vol[bucket] = vol.get(bucket, 0.0) + float(row["volume"]) / parts
+    return step, dict(sorted(vol.items()))
+
+
+def _value_area(step: float, vol: Mapping[float, float], share: float = 0.70) -> dict[str, float] | None:
+    prices, sizes = list(vol), list(vol.values())
+    if not sizes or sum(sizes) <= 0:
+        return None
+    i = max(range(len(sizes)), key=lambda j: sizes[j])
+    lo = hi = i
+    got, total = sizes[i], sum(sizes)
+    while got < share * total and (lo > 0 or hi < len(sizes) - 1):
+        up = sizes[hi + 1] if hi < len(sizes) - 1 else -1
+        down = sizes[lo - 1] if lo > 0 else -1
+        if up >= down:
+            hi += 1
+            got += up
+        else:
+            lo -= 1
+            got += down
+    return {"poc": prices[i], "val": prices[lo], "vah": prices[hi] + step}
+
+
+def _overlap(a: Mapping[str, Any], b: Mapping[str, Any]) -> float:
+    inter = min(a["vah"], b["vah"]) - max(a["val"], b["val"])
+    return max(0.0, inter) / max(1e-9, min(a["vah"] - a["val"], b["vah"] - b["val"]))
+
+
+def _group_back(days: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, float]]:
+    """From yesterday backwards: add days while their value area covers the combined one by OVERLAP or more.
+    One single outlier day is allowed when the day before it overlaps again (Uzi 16.12.2026 "probe")."""
+    group = [days[-1]]
+    comp = _value_area(*_rebin(group)) or {"poc": days[-1]["poc"], "val": days[-1]["val"], "vah": days[-1]["vah"]}
+    rest = days[:-1]
+    i, skipped = len(rest) - 1, False
+    while i >= 0 and len(group) < 10:
+        if _overlap(comp, rest[i]) >= OVERLAP:
+            group.insert(0, rest[i])
+        elif not skipped and len(group) > 1 and i > 0 and _overlap(comp, rest[i - 1]) >= OVERLAP:
+            skipped = True
+            group[:0] = [rest[i - 1], rest[i]]
+            i -= 1
+        else:
+            break
+        comp = _value_area(*_rebin(group)) or comp
+        i -= 1
+    return group, comp
+
+
+def _migration(days: Sequence[Mapping[str, Any]]) -> tuple[int, int]:
+    """Days in a row the fair price moved the same way without overlapping."""
+    count, sign = 0, 0
+    for a, b in zip(reversed(days[:-1]), reversed(days)):
+        step = 1 if b["poc"] > a["poc"] else -1
+        if _overlap(a, b) >= OVERLAP or (sign and step != sign):
+            break
+        sign, count = step, count + 1
+    return count, sign
+
+
+def _thin_areas(step: float, vol: Mapping[float, float]) -> list[tuple[float, float]]:
+    prices, sizes = list(vol), list(vol.values())
+    out, run = [], None
+    for i in range(1, len(sizes) - 1):
+        ref = min(max(sizes[:i]), max(sizes[i + 1:]))
+        if sizes[i] < THIN * ref:
+            run = [i, i] if run is None else [run[0], i]
+        elif run:
+            out.append(run)
+            run = None
+    if run:
+        out.append(run)
+    return [(prices[a], prices[b] + step) for a, b in out if (b - a + 1) * step >= THIN_MIN_USD]
+
+
+# ---------------- swings ----------------
+def _zigzag(candles: Sequence[Mapping[str, Any]], threshold: float) -> list[tuple]:
+    if not candles:
+        return []
+    pivots: list[tuple] = []
+    direction = 0
+    hi, lo, hi_i, lo_i = candles[0]["high"], candles[0]["low"], 0, 0
+    for i, c in enumerate(candles):
+        if direction >= 0 and c["high"] > hi:
+            hi, hi_i = c["high"], i
+        if direction <= 0 and c["low"] < lo:
+            lo, lo_i = c["low"], i
+        if direction != -1 and i > hi_i and (hi - c["low"]) / hi >= threshold:
+            pivots.append(("H", hi_i, hi))
+            direction, lo, lo_i = -1, c["low"], i
+        elif direction != 1 and i > lo_i and (c["high"] - lo) / lo >= threshold:
+            pivots.append(("L", lo_i, lo))
+            direction, hi, hi_i = 1, c["high"], i
+    pivots.append(("H", hi_i, hi, "open") if direction == 1 else ("L", lo_i, lo, "open"))
+    return pivots
+
+
+def _at(series: Sequence[Sequence[float]], moment: float) -> float | None:
+    best = None
+    for point in series:
+        if point[0] <= moment:
+            best = point[1]
+        else:
+            break
+    return best
+
+
+# ---------------- the read ----------------
+def _flow(candles: list[dict[str, Any]], model: Mapping[str, Any]) -> dict[str, Any] | None:
+    big = _zigzag(candles, BIG_MOVE)
+    if len(big) >= 2 and abs(big[-1][2] - big[-2][2]) / big[-2][2] >= BIG_MOVE:
+        a, b = big[-2], big[-1]
+    elif len(big) >= 3:
+        a, b = big[-3], big[-2]
+    else:
+        return None
+    t0, t1 = candles[a[1]]["time"], candles[b[1]]["time"] + 3600
+    oi = model.get("oi") or {}
+    points = oi.get("points") or []
+    cvd = (model.get("cvd") or {}).get("perp") or []
+    o0, o1, c0, c1 = _at(points, t0), _at(points, t1), _at(cvd, t0), _at(cvd, t1)
+    move = (b[2] - a[2]) / a[2] * 100
+    d_oi = (o1 - o0) / o0 * 100 if o0 and o1 and not oi.get("stale") else None
+    d_cvd = c1 - c0 if c0 is not None and c1 is not None else None
+    items = [x for x in (model.get("liquidations") or {}).get("items") or [] if t0 <= x.get("time", 0) <= t1]
+    longs = sum(x.get("usd", 0) for x in items if x.get("side") == "long")
+    shorts = sum(x.get("usd", 0) for x in items if x.get("side") == "short")
+    if d_oi is None:
+        kind = "unclear"
+    elif move < 0 and d_oi <= -OI_STEP:
+        kind = "longs_closing"
+    elif move < 0 and d_oi >= OI_STEP:
+        kind = "shorts_opening"
+    elif move > 0 and d_oi >= OI_STEP:
+        kind = "longs_opening"
+    elif move > 0 and d_oi <= -OI_STEP:
+        kind = "shorts_covering"
+    else:
+        kind = "mixed"
+    absorbed = "buying" if d_cvd is not None and move < 0 < d_cvd else "selling" if d_cvd is not None and move > 0 > d_cvd else None
+    return {"from": a[2], "to": b[2], "t0": t0, "t1": t1, "move_pct": move, "oi_pct": d_oi, "cvd_btc": d_cvd,
+            "liq_long_usd": longs, "liq_short_usd": shorts, "kind": kind, "absorbed": absorbed}
+
+
+def _tpo_sessions(model: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Each day's TPO with poor high / poor low (two or more periods at the extreme: the auction did not finish there)."""
+    out = []
+    for day in (model.get("tpo") or [])[-4:]:
+        rows = sorted(day.get("rows") or [], key=lambda r: r["price"])
+        if not rows:
+            continue
+        out.append({"label": day.get("label"), "running": bool(day.get("running")), "poc": day.get("poc"),
+                    "vah": day.get("vah"), "val": day.get("val"), "high": day.get("high"), "low": day.get("low"),
+                    "poor_high": rows[-1].get("count", 0) >= 2, "poor_low": rows[0].get("count", 0) >= 2})
+    return out
+
+
+def _naked(model: Mapping[str, Any], price: float) -> list[dict[str, Any]]:
+    seen, out = set(), []
+    for item in model.get("drawings") or []:
+        if item.get("group") == "naked" and isinstance(item.get("price"), (int, float)):
+            key = round(float(item["price"]))
+            if key not in seen and abs(item["price"] - price) / price < 0.15:
+                seen.add(key)
+                out.append({"label": str(item.get("name") or ""), "price": float(item["price"])})
+    return sorted(out, key=lambda x: abs(x["price"] - price))[:4]
+
+
+def _gamma(block: Mapping[str, Any] | None, price: float) -> dict[str, Any] | None:
+    if not block or block.get("status") not in ("OK", "STALE"):
+        return None
+    levels = [{"key": str(x.get("key") or ""), "label": str(x.get("label") or x.get("key") or ""), "price": float(x["price"])}
+              for x in block.get("levels") or [] if isinstance(x.get("price"), (int, float))]
+    levels = sorted([x for x in levels if abs(x["price"] - price) / price < 0.2], key=lambda x: -x["price"])[:8]
+    return {"status": block["status"], "regime": block.get("regime"), "price_vs_flip": block.get("price_vs_flip"),
+            "levels": levels, "as_of": block.get("as_of")}
+
+
+def _liq_clusters(model: Mapping[str, Any]) -> list[dict[str, Any]]:
+    return [{"label": str(x.get("name") or ""), "price": float(x["price"])} for x in model.get("drawings") or []
+            if x.get("group") == "liq" and isinstance(x.get("price"), (int, float))][:4]
+
+
+def _series(points: Sequence[Sequence[float]], since: float, col: int = 1) -> list[list[float]]:
+    return [[float(p[0]), float(p[col])] for p in points if p and p[0] >= since and p[col] is not None]
+
+
+def build(model: Mapping[str, Any], htf_4h: str | None = None, gamma: Mapping[str, Any] | None = None,
+          mood: str | None = None, now: datetime | None = None) -> dict[str, Any]:
+    """The whole read from one 1h perp chart model (English labels). Pure: same input, same answer."""
+    now = now or datetime.now(timezone.utc)
+    candles_all = [c for c in model.get("candles") or [] if c.get("high") is not None]
+    if not candles_all or not model.get("last"):
+        return {"status": "EMPTY", "generated_at": now.isoformat()}
+    price = float(model["last"])
+    profiles = [dict(d) for d in model.get("volume_profile") or [] if d.get("rows")]
+    done = [d for d in profiles if d.get("complete")]
+    today = next((d for d in profiles if d.get("running")), None)
+    if len(done) < 2:
+        return {"status": "EMPTY", "generated_at": now.isoformat()}
+    for day in profiles:
+        day["t0"], day["t1"] = _ts(day["start"]), _ts(day["end"])
+    group, comp = _group_back(done)
+    balance = len(group) > 1
+    mig_n, mig_s = _migration(done)
+    yesterday = done[-1]
+    ref = comp if balance else yesterday
+    today_vs = None
+    if today:
+        today_vs = "inside" if _overlap(ref, today) >= OVERLAP else "below" if today["poc"] < ref["poc"] else "above"
+    ref_days = (group if balance else done[-3:]) + ([today] if today else [])
+    r_step, r_vol = _rebin(ref_days)
+    thin = sorted((z for z in _thin_areas(r_step, r_vol) if min(abs(z[0] - price), abs(z[1] - price)) / price < THIN_NEAR),
+                  key=lambda z: min(abs(z[0] - price), abs(z[1] - price)))[:2]
+
+    closed = [c for c in candles_all if c.get("closed", True)][-168:]
+    pivots = _zigzag(closed, SWING)
+    highs = [x for x in pivots if x[0] == "H"]
+    lows = [x for x in pivots if x[0] == "L"]
+    if len(highs) >= 2 and len(lows) >= 2:
+        hh, hl = highs[-1][2] > highs[-2][2], lows[-1][2] > lows[-2][2]
+        struct = "up" if hh and hl else "down" if not hh and not hl else "mixed"
+    else:
+        struct = "mixed"
+    struct_tf = "1h"
+    if struct == "mixed" and htf_4h in ("UP", "DOWN"):
+        struct, struct_tf = htf_4h.lower(), "4h"
+    flow = _flow(closed, model)
+
+    # IF-THEN: one with the trend, one against it (Uzi 16.12.2026: never two longs while sellers lead)
+    last_high = next((x[2] for x in reversed(highs) if len(x) == 3), None)
+    last_low = next((x[2] for x in reversed(lows) if len(x) == 3), None)
+    low_edge = min(c["low"] for c in closed[-36:])
+    high_edge = max(c["high"] for c in closed[-36:])
+
+    def above(frm: float) -> float | None:
+        c = sorted(x for x in [today and today["poc"], yesterday["val"], yesterday["poc"], ref["poc"], ref["vah"]] + [z[0] for z in thin]
+                   if x and x > frm * (1 + MIN_TARGET))
+        return c[0] if c else None
+
+    def below(frm: float) -> float | None:
+        c = sorted((x for x in [today and today["poc"], yesterday["vah"], yesterday["poc"], ref["poc"], ref["val"]] + [z[1] for z in thin]
+                    if x and x < frm * (1 - MIN_TARGET)), reverse=True)
+        return c[0] if c else None
+
+    plans: list[dict[str, Any]] = []
+    if balance:
+        plans = [{"side": "long", "kind": "fail_down", "level": ref["val"], "target": ref["poc"]},
+                 {"side": "short", "kind": "fail_up", "level": ref["vah"], "target": ref["poc"]}]
+    elif struct == "down" or (struct == "mixed" and mig_s < 0):
+        res = last_high if last_high and last_high > price * 1.002 else \
+            next((x for x in sorted([yesterday["val"], yesterday["poc"]]) if x > price * 1.002), None)
+        if res:
+            plans = [{"side": "short", "kind": "with_trend", "level": res,
+                      "target": low_edge if low_edge < res * (1 - MIN_TARGET) else below(res)},
+                     {"side": "long", "kind": "against_trend", "level": res, "target": above(res)}]
+        else:
+            plans = [{"side": "long", "kind": "fail_down", "level": low_edge, "target": above(low_edge)}]
+    else:
+        sup = last_low if last_low and last_low < price * 0.998 else \
+            next((x for x in sorted([yesterday["vah"], yesterday["poc"]], reverse=True) if x < price * 0.998), None)
+        if sup:
+            plans = [{"side": "long", "kind": "with_trend", "level": sup,
+                      "target": high_edge if high_edge > sup * (1 + MIN_TARGET) else above(sup)},
+                     {"side": "short", "kind": "against_trend", "level": sup, "target": below(sup)}]
+        else:
+            plans = [{"side": "short", "kind": "fail_up", "level": high_edge, "target": below(high_edge)}]
+
+    since = now.timestamp() - SERIES_HOURS * 3600
+    days = [{"label": d.get("label"), "poc": d["poc"], "val": d["val"], "vah": d["vah"], "delta": d.get("delta"),
+             "running": bool(d.get("running")), "in_range": balance and d in group} for d in (done[-6:] + ([today] if today else []))]
+    oi = model.get("oi") or {}
+    return {
+        "status": "OK", "schema": "desk/1", "symbol": model.get("symbol") or "BTCUSDT", "generated_at": now.isoformat(),
+        "price": price,
+        "auction": {"state": "balance" if balance else "migrating" if mig_n else "unchanged",
+                    "range": {"val": comp["val"], "poc": comp["poc"], "vah": comp["vah"], "days": len(group),
+                              "since": group[0].get("label")} if balance else None,
+                    "migration": {"days": mig_n, "direction": "up" if mig_s > 0 else "down" if mig_s < 0 else None,
+                                  "pocs": [d["poc"] for d in done[-(mig_n + 1):]] if mig_n else []},
+                    "today": today_vs, "today_poc": today["poc"] if today else None,
+                    "yesterday": {"poc": yesterday["poc"], "val": yesterday["val"], "vah": yesterday["vah"]},
+                    "days": days, "thin": [list(z) for z in thin], "tpo": _tpo_sessions(model),
+                    "naked": _naked(model, price),
+                    "profile": {"step": r_step, "rows": [[p, v] for p, v in r_vol.items() if abs(p - price) / price < 0.08]}},
+        "flow": flow,
+        "price_read": {"structure": struct, "tf": struct_tf, "last_high": last_high, "last_low": last_low,
+                       "low_edge": low_edge, "high_edge": high_edge},
+        "plans": plans[:2],
+        "positioning": {"gamma": _gamma(gamma, price), "liq": _liq_clusters(model),
+                        "funding": (model.get("funding") or {}).get("current_8h"),
+                        "oi_last_usd": oi.get("last_usd"), "oi_stale": bool(oi.get("stale"))},
+        "group_mood": mood if mood in ("up", "down", "mixed") else None,
+        "series": {"cvd_perp": _series((model.get("cvd") or {}).get("perp") or [], since),
+                   "cvd_spot": _series((model.get("cvd") or {}).get("spot") or [], since),
+                   "oi": _series(oi.get("points") or [], since),
+                   "funding": _series((model.get("funding") or {}).get("points") or [], since),
+                   "price": [[c["time"], c["close"]] for c in candles_all if c["time"] >= since]},
+    }
+
+
+# ---------------- words ----------------
+TEXT = {
+    "en": {
+        "balance": "Balance for {n} days: value overlaps since {since}. Read it as ONE range {val}–{vah}, mid {poc}. Trade the edges, not the middle.",
+        "migrating": "Value moving {dir}: fair price shifted {n} day(s) in a row ({chain}). No overlap, so no combined range.",
+        "unchanged": "Value unchanged: yesterday {val}–{vah}, fair price {poc}.",
+        "today_inside": " Today builds inside it so far.", "today_out": " Today builds {where} it so far (fair price {poc}).",
+        "higher": "higher", "lower": "lower", "below": "below", "above": "above",
+        "kinds": {"longs_closing": "longs closing out: no new shorts came in, little fuel for a fast bounce",
+                  "shorts_opening": "new shorts opening: fresh shorts sit above, fuel for a squeeze if price reclaims the last lower high",
+                  "longs_opening": "new longs opening: buyers add positions",
+                  "shorts_covering": "shorts covering: no new longs came in, the move can fade",
+                  "mixed": "mixed positioning: open interest barely changed", "unclear": "unclear: open interest data is stale"},
+        "flow": "Last big move {mv:+.1f}% ({a} → {b}): {oi}{cvd}{liq}. Read: {kind}.",
+        "oi": "open interest {v:+.1f}%, ", "cvd": "net {side} {v:,.0f} BTC", "buying": "buying", "selling": "selling",
+        "liq": ", big liquidations longs ${l:.0f}M / shorts ${s:.0f}M",
+        "absorbed_buying": " Buyers were net aggressive but price fell: buying got absorbed.",
+        "absorbed_selling": " Sellers were net aggressive but price rose: selling got absorbed.",
+        "quiet": "No move above 2.5% in the last week: nothing to read from positioning.",
+        "struct": {"down": "lower highs and lower lows: sellers lead", "up": "higher highs and higher lows: buyers lead", "mixed": "no clean structure"},
+        "price": "{tf} structure: {s}.", "thin": " Thin area(s), little traded, price moves fast and often fills them later: {z}.",
+        "plan": {"with_trend_short": "WITH THE TREND: IF a bounce into {lv} is rejected (1h closes back under it, no new longs) THEN short{t}.",
+                 "against_trend_long": "AGAINST THE TREND: IF 1h closes above {lv} AND open interest rises (new longs) THEN the lower-high pattern is broken: long{t}.",
+                 "with_trend_long": "WITH THE TREND: IF a dip into {lv} is bought (1h closes back above it, no new shorts) THEN long{t}.",
+                 "against_trend_short": "AGAINST THE TREND: IF 1h closes under {lv} AND open interest rises (new shorts) THEN the higher-low pattern is broken: short{t}.",
+                 "fail_down_long": "IF a break under {lv} fails (back inside within 2 candles, sellers absorbed) THEN long{t}.",
+                 "fail_up_short": "IF a break above {lv} fails (back inside within 2 candles, buyers absorbed) THEN short{t}."},
+        "to": " to {t}",
+    },
+    "de": {
+        "balance": "Seit {n} Tagen Balance: der Wert überlappt seit {since}. Als EINE Spanne lesen: {val}–{vah}, Mitte {poc}. Ränder handeln, nicht die Mitte.",
+        "migrating": "Wert wandert {dir}: der faire Preis hat sich {n} Tag(e) in Folge verschoben ({chain}). Keine Überlappung, also keine gemeinsame Spanne.",
+        "unchanged": "Wert unverändert: gestern {val}–{vah}, fairer Preis {poc}.",
+        "today_inside": " Heute bisher innerhalb.", "today_out": " Heute bisher {where} (fairer Preis {poc}).",
+        "higher": "höher", "lower": "tiefer", "below": "darunter", "above": "darüber",
+        "kinds": {"longs_closing": "Longs steigen aus: keine neuen Shorts, wenig Treibstoff für einen schnellen Rücksprung",
+                  "shorts_opening": "neue Shorts gehen auf: frische Shorts liegen darüber, Treibstoff für einen Squeeze, wenn der Preis das letzte tiefere Hoch zurückholt",
+                  "longs_opening": "neue Longs gehen auf: Käufer bauen Positionen auf",
+                  "shorts_covering": "Shorts schließen: keine neuen Longs, die Bewegung kann auslaufen",
+                  "mixed": "gemischt: Open Interest kaum verändert", "unclear": "unklar: Open-Interest-Daten sind alt"},
+        "flow": "Letzte große Bewegung {mv:+.1f} % ({a} → {b}): {oi}{cvd}{liq}. Lesart: {kind}.",
+        "oi": "Open Interest {v:+.1f} %, ", "cvd": "netto {side} {v:,.0f} BTC", "buying": "gekauft", "selling": "verkauft",
+        "liq": ", große Liquidationen Longs {l:.0f} Mio. $ / Shorts {s:.0f} Mio. $",
+        "absorbed_buying": " Käufer waren netto aggressiv, aber der Preis fiel: Kaufdruck wurde aufgefangen.",
+        "absorbed_selling": " Verkäufer waren netto aggressiv, aber der Preis stieg: Verkaufsdruck wurde aufgefangen.",
+        "quiet": "Keine Bewegung über 2,5 % in der letzten Woche: aus der Positionierung ist nichts zu lesen.",
+        "struct": {"down": "tiefere Hochs und tiefere Tiefs: Verkäufer führen", "up": "höhere Hochs und höhere Tiefs: Käufer führen", "mixed": "keine klare Struktur"},
+        "price": "Struktur {tf}: {s}.", "thin": " Dünne Stelle(n), wenig gehandelt, dort läuft der Preis schnell und füllt sie oft später: {z}.",
+        "plan": {"with_trend_short": "MIT DEM TREND: WENN ein Rücklauf an {lv} abgewiesen wird (1h schließt wieder darunter, keine neuen Longs) DANN Short{t}.",
+                 "against_trend_long": "GEGEN DEN TREND: WENN 1h über {lv} schließt UND Open Interest steigt (neue Longs) DANN ist das Muster tieferer Hochs gebrochen: Long{t}.",
+                 "with_trend_long": "MIT DEM TREND: WENN ein Rücksetzer an {lv} gekauft wird (1h schließt wieder darüber, keine neuen Shorts) DANN Long{t}.",
+                 "against_trend_short": "GEGEN DEN TREND: WENN 1h unter {lv} schließt UND Open Interest steigt (neue Shorts) DANN ist das Muster höherer Tiefs gebrochen: Short{t}.",
+                 "fail_down_long": "WENN ein Bruch unter {lv} scheitert (binnen 2 Kerzen zurück, Verkäufer aufgefangen) DANN Long{t}.",
+                 "fail_up_short": "WENN ein Bruch über {lv} scheitert (binnen 2 Kerzen zurück, Käufer aufgefangen) DANN Short{t}."},
+        "to": " bis {t}",
+    },
+}
+
+
+def reading(desk: Mapping[str, Any], lang: str = "en") -> dict[str, Any]:
+    """The live interpretation as plain sentences: auction, flow, price, IF-THEN."""
+    w = TEXT["de" if lang == "de" else "en"]
+    a = desk["auction"]
+    if a["state"] == "balance":
+        r = a["range"]
+        auction = w["balance"].format(n=r["days"], since=r["since"], val=_k(r["val"]), vah=_k(r["vah"]), poc=_k(r["poc"]))
+    elif a["state"] == "migrating":
+        m = a["migration"]
+        auction = w["migrating"].format(dir=w["higher" if m["direction"] == "up" else "lower"], n=m["days"],
+                                        chain=" › ".join(_k(x) for x in m["pocs"]))
+    else:
+        y = a["yesterday"]
+        auction = w["unchanged"].format(val=_k(y["val"]), vah=_k(y["vah"]), poc=_k(y["poc"]))
+    if a.get("today") == "inside":
+        auction += w["today_inside"]
+    elif a.get("today"):
+        auction += w["today_out"].format(where=w[a["today"]], poc=_k(a["today_poc"]))
+    f = desk.get("flow")
+    if f:
+        flow = w["flow"].format(
+            mv=f["move_pct"], a=_k(f["from"]), b=_k(f["to"]),
+            oi=w["oi"].format(v=f["oi_pct"]) if f["oi_pct"] is not None else "",
+            cvd=w["cvd"].format(side=w["buying" if f["cvd_btc"] > 0 else "selling"], v=abs(f["cvd_btc"])) if f["cvd_btc"] is not None else "",
+            liq=w["liq"].format(l=f["liq_long_usd"] / 1e6, s=f["liq_short_usd"] / 1e6) if f["liq_long_usd"] + f["liq_short_usd"] > 0 else "",
+            kind=w["kinds"][f["kind"]])
+        if f.get("absorbed"):
+            flow += w["absorbed_" + f["absorbed"]]
+    else:
+        flow = w["quiet"]
+    p = desk["price_read"]
+    price = w["price"].format(tf=p["tf"], s=w["struct"][p["structure"]])
+    if a["thin"]:
+        price += w["thin"].format(z=", ".join(f"{_k(x)}–{_k(y)}" for x, y in a["thin"]))
+    plans = []
+    for plan in desk.get("plans") or []:
+        key = f"{plan['kind']}_{plan['side']}"
+        text = w["plan"].get(key)
+        if text:
+            plans.append({"side": plan["side"], "text": text.format(lv=_k(plan["level"]),
+                                                                       t=w["to"].format(t=_k(plan["target"])) if plan.get("target") else "")})
+    return {"auction": auction, "flow": flow, "price": price, "plans": plans}
+
+
+# ---------------- small pictures ----------------
+def spark(points: Sequence[Sequence[float]], color: str, height: int = 70, width: int = 320, zero: bool = False,
+          label: Callable[[float], str] | None = None) -> str:
+    """A small line of a series (SVG, no script): first and last value written at the ends."""
+    pts = [p for p in points if p and p[1] is not None]
+    if len(pts) < 2:
+        return "<p class='dk-none'>–</p>"
+    t0, t1 = pts[0][0], pts[-1][0]
+    lo, hi = min(p[1] for p in pts), max(p[1] for p in pts)
+    if zero:
+        lo, hi = min(lo, 0), max(hi, 0)
+    span = (hi - lo) or 1
+    x = lambda t: 4 + (t - t0) / max(1, t1 - t0) * (width - 8)
+    y = lambda v: 6 + (hi - v) / span * (height - 12)
+    line = " ".join(f"{x(t):.1f},{y(v):.1f}" for t, v in pts)
+    base = f"<line x1='0' x2='{width}' y1='{y(0):.1f}' y2='{y(0):.1f}' class='dk-zero'/>" if zero and lo < 0 < hi else ""
+    fmt = label or (lambda v: f"{v:,.0f}")
+    return (f"<svg class='dk-spark' viewBox='0 0 {width} {height}' preserveAspectRatio='none' role='img' aria-label='line'>{base}"
+            f"<polyline points='{line}' fill='none' stroke='{color}' stroke-width='1.8' vector-effect='non-scaling-stroke'/></svg>"
+            f"<div class='dk-ends'><span>{html.escape(fmt(pts[0][1]))}</span><span>{html.escape(fmt(pts[-1][1]))}</span></div>")
+
+
+def value_ladder(desk: Mapping[str, Any], de: bool = False) -> str:
+    """Each day's value area as a box with its fair price, side by side: a staircase = value migrates, boxes on top of
+    each other = overlap; the combined range in orange; the volume of the reference days on the right."""
+    a = desk["auction"]
+    days = a["days"]
+    if not days:
+        return ""
+    price = desk["price"]
+    prof = a["profile"]["rows"]
+    lo = min([d["val"] for d in days] + [price] + [p for p, _ in prof[:1]])
+    hi = max([d["vah"] for d in days] + [price])
+    for z in a["thin"]:
+        lo, hi = min(lo, z[0]), max(hi, z[1])
+    pad = (hi - lo) * 0.06 or 50
+    lo, hi = lo - pad, hi + pad
+    W, H, left, right = 640, 300, 58, 520
+    y = lambda v: 10 + (hi - v) / (hi - lo) * (H - 34)
+    out = [f"<svg class='dk-ladder' viewBox='0 0 {W} {H}' role='img' aria-label='{'Wert je Tag' if de else 'Value per day'}'>"]
+    raw = (hi - lo) / 5
+    mag = 10 ** math.floor(math.log10(raw))
+    step = min(m * mag for m in (1, 2, 2.5, 5, 10) if m * mag >= raw)
+    g = math.ceil(lo / step) * step
+    while g < hi:
+        out.append(f"<line x1='{left}' x2='{W}' y1='{y(g):.1f}' y2='{y(g):.1f}' class='dk-grid'/>"
+                   f"<text x='{left - 6}' y='{y(g) + 4:.1f}' class='dk-ax' text-anchor='end'>{g:,.0f}</text>")
+        g += step
+    for z0, z1 in a["thin"]:
+        out.append(f"<rect x='{left}' y='{y(z1):.1f}' width='{W - left}' height='{y(z0) - y(z1):.1f}' class='dk-thin'/>")
+    rng = a.get("range")
+    if rng:
+        out.append(f"<rect x='{left}' y='{y(rng['vah']):.1f}' width='{right - left}' height='{y(rng['val']) - y(rng['vah']):.1f}' class='dk-range'/>"
+                   f"<line x1='{left}' x2='{right}' y1='{y(rng['poc']):.1f}' y2='{y(rng['poc']):.1f}' class='dk-rangemid'/>")
+    col = (right - left) / len(days)
+    for i, d in enumerate(days):
+        x0 = left + i * col + col * 0.14
+        w = col * 0.72
+        cls = "dk-day dk-day--range" if d["in_range"] else "dk-day dk-day--now" if d["running"] else "dk-day"
+        out.append(f"<rect x='{x0:.1f}' y='{y(d['vah']):.1f}' width='{w:.1f}' height='{max(2, y(d['val']) - y(d['vah'])):.1f}' class='{cls}'/>"
+                   f"<line x1='{x0:.1f}' x2='{x0 + w:.1f}' y1='{y(d['poc']):.1f}' y2='{y(d['poc']):.1f}' class='dk-poc'/>"
+                   f"<text x='{x0 + w / 2:.1f}' y='{H - 6}' class='dk-ax' text-anchor='middle'>{html.escape(('heute' if de else 'today') if d['running'] else str(d['label'] or ''))}</text>")
+        if i:
+            p0 = days[i - 1]
+            out.append(f"<line x1='{x0 - col * 0.28:.1f}' x2='{x0:.1f}' y1='{y(p0['poc']):.1f}' y2='{y(d['poc']):.1f}' class='dk-link'/>")
+    if prof:
+        mx = max(v for _, v in prof) or 1
+        st = a["profile"]["step"]
+        for p, v in prof:
+            if lo < p < hi:
+                thin = any(z0 <= p < z1 for z0, z1 in a["thin"])
+                out.append(f"<rect x='{right + 6}' y='{y(p + st):.1f}' width='{v / mx * (W - right - 10):.1f}' height='{max(1, y(p) - y(p + st) - 0.5):.1f}' class='{'dk-vol dk-vol--thin' if thin else 'dk-vol'}'/>")
+    out.append(f"<line x1='{left}' x2='{W}' y1='{y(price):.1f}' y2='{y(price):.1f}' class='dk-price'/>"
+               f"<text x='{left + 4}' y='{y(price) - 4:.1f}' class='dk-pricetext'>{price:,.0f}</text></svg>")
+    return "".join(out)

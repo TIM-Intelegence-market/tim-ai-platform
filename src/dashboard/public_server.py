@@ -32,10 +32,11 @@ from src.dashboard.security import _require_loopback_host
 DEFAULT_PORT = 8780
 PLAN_PATHS = frozenset({"/chart", "/api/chart/live"})
 LOCAL_OPEN = frozenset({"/chart", "/guide", "/api/chart/live", "/api/chart/depth", "/api/chart/tick"})  # open, but TIM's plans on them need the login
-PAGES = ("/chart", "/guide", "/journal", "/journal/trade", "/live", "/reading", "/analyses", "/group", "/logins", "/name")
+PAGES = ("/chart", "/desk", "/guide", "/journal", "/journal/trade", "/live", "/reading", "/analyses", "/group", "/logins", "/name")
 # Query keys a public page or API may pass on; everything else is dropped before rendering.
-QUERY_KEYS = {"/chart": ("symbol", "tf"), "/guide": ("lang",), "/journal": ("rule",), "/journal/trade": ("rule", "id"), "/live": (), "/reading": ("tf", "lang"), "/analyses": ("m", "lang"), "/group": ("lang",), "/logins": (), "/name": ("n",), "/api/chart/live": ("symbol", "tf", "market"), "/api/chart/depth": ("symbol", "market", "tf"), "/api/chart/tick": ("symbol", "tf", "market"), "/api/plan-journal": ("rule",)}
+QUERY_KEYS = {"/chart": ("symbol", "tf"), "/desk": ("lang",), "/guide": ("lang",), "/journal": ("rule",), "/journal/trade": ("rule", "id"), "/live": (), "/reading": ("tf", "lang"), "/analyses": ("m", "lang"), "/group": ("lang",), "/logins": (), "/name": ("n",), "/api/chart/live": ("symbol", "tf", "market"), "/api/chart/depth": ("symbol", "market", "tf"), "/api/chart/tick": ("symbol", "tf", "market"), "/api/plan-journal": ("rule",)}
 PAGE_TTL = 10.0        # seconds a rendered public page is reused
+DESK_EVERY = 300.0     # the market read (/desk) is recomputed in the background this often, never per click
 API_TTL = 5.0          # seconds a data answer is reused
 # The live price and the order book are asked every second (Uzi 10.12.2026, "kurs live"): kept one second only.
 FAST_API_TTL = {"/api/chart/tick": 1.0, "/api/chart/depth": 1.0}
@@ -128,6 +129,9 @@ class PublicDashboardServer:
         from src.dashboard.group_view import view_dir
 
         self.group_view_dir = view_dir()  # the signal group's summed-up view for /group (Uzi 16.12.2026)
+        self.desk: dict[str, Any] | None = None  # the market read for /desk, refreshed by desk_loop
+        self.desk_stop = threading.Event()
+        self.desk_thread: threading.Thread | None = None
         self.recorder = None
         outer = self
 
@@ -232,9 +236,9 @@ class PublicDashboardServer:
                         page = outer.cache.get(key, PAGE_TTL, lambda: outer.render_page(path, query, member))
                         if page is None:
                             return self.respond(404, b'{"error":"not found"}', "application/json", head=head)
-                        from src.dashboard.public_en import archive_csp, journal_csp, reading_csp
+                        from src.dashboard.public_en import archive_csp, desk_csp, journal_csp, reading_csp
 
-                        csp = CHART_CSP if path == "/chart" else reading_csp() if path == "/reading" else \
+                        csp = CHART_CSP if path == "/chart" else reading_csp() if path == "/reading" else desk_csp() if path == "/desk" else \
                             archive_csp() if path in ("/analyses", "/group", "/logins") else journal_csp()
                         return self.respond(200, page.encode(), "text/html; charset=utf-8", csp=csp, head=head, private=member)
                     payload = outer.cache.get(key, FAST_API_TTL.get(path, API_TTL), lambda: outer.render_api(path, query, member))
@@ -394,6 +398,8 @@ class PublicDashboardServer:
             return public_en.live_page(self.live_status())
         if path == "/reading":
             return self.reading_page(query)
+        if path == "/desk":  # Uzi 16.12.2026: price, auction and flow on one page with a live paper reading
+            return public_en.desk_page(self.desk, "de" if query.get("lang") == "de" else "en")
         if path == "/analyses":  # Uzi 15.12.2026: one place per market; the reading archive keeps writing, unshown
             from src.dashboard import watch_board
 
@@ -486,8 +492,36 @@ class PublicDashboardServer:
         journal_path = self.journal_paths().get(query.get("rule", ""), self.state.plan_journal_path)
         return json.dumps(with_cost_check(load_view(journal_path)), default=str).encode()
 
+    def build_desk(self) -> dict[str, Any]:
+        """The market read (BTC perp 1h) from the chart model TIM already builds, plus the 4h structure, the gamma
+        snapshot and the group's lean in one word (no names, no texts)."""
+        from src.dashboard import group_view, market_desk
+        from src.dashboard.gamma_data import prep_block
+        from src.dashboard.session_map import build_session_map
+
+        model = self.english_model("BTCUSDT", "1h", "perp", False)
+        try:
+            htf = ((build_session_map(self.state.chart_series()).get("htf") or {}).get("4h") or {}).get("state")
+        except Exception:  # noqa: BLE001 - the 4h structure is a fallback only
+            htf = None
+        with self.state.lock:
+            gamma = prep_block((self.state.gamma or {}).get("BTCUSDT"))
+        view = group_view.load(self.group_view_dir)
+        fresh = view.get("built") and time.time() - float(view["built"]) < 12 * 3600
+        return market_desk.build(model, htf, gamma, view.get("mood") if fresh else None)
+
+    def desk_loop(self) -> None:
+        while not self.desk_stop.is_set():
+            try:
+                self.desk = self.build_desk()
+            except Exception as exc:  # noqa: BLE001 - keep the last read, try again next round
+                self.desk = self.desk or {"status": "ERROR", "error": type(exc).__name__}
+            self.desk_stop.wait(DESK_EVERY)
+
     def start(self) -> None:
         self.thread.start()
+        self.desk_thread = threading.Thread(target=self.desk_loop, name="tim-public-desk", daemon=True)
+        self.desk_thread.start()
         from src.dashboard import depth_profile, depth_stream  # live order book, only with TIM_DEPTH_STREAM=1
         depth_stream.start(depth_profile.CACHE)
 
@@ -500,6 +534,7 @@ class PublicDashboardServer:
             self.recorder.start()
 
     def stop(self) -> None:
+        self.desk_stop.set()
         if self.recorder is not None:
             self.recorder.stop()
         self.httpd.shutdown()

@@ -35,7 +35,7 @@ AUTH_FILE_ENV = "TIM_PUBLIC_AUTH_FILE"
 AUTH_FILE = Path.home() / "Library/Application Support/TIM/public-auth.json"
 # Uzi 16.12.2026 11:33: every page asks for the login first, the chart too; once logged in a member sees everything
 # except the live account and the login list.
-PROTECTED = frozenset({"/chart", "/guide", "/journal", "/journal/trade", "/live", "/reading", "/analyses", "/group", "/logins",
+PROTECTED = frozenset({"/chart", "/desk", "/guide", "/journal", "/journal/trade", "/live", "/reading", "/analyses", "/group", "/logins",
                        "/name", "/api/plan-journal", "/api/chart/live", "/api/chart/depth", "/api/chart/tick"})
 MEMBERS_FILE_ENV = "TIM_PUBLIC_MEMBERS_FILE"
 MEMBERS_FILE_NAME = "public-auth-members.json"
