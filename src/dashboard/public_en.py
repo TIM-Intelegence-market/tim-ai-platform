@@ -1017,6 +1017,14 @@ DESK_CSS = READING_CSS + (
     ".dk-tag--warn{border-color:#ffc53d;color:#ffc53d}.dk-tag--up{border-color:#2fbf71;color:#2fbf71}.dk-tag--down{border-color:#e5484d;color:#e5484d}"
     ".dk-none{color:var(--text-soft);margin:0}"
     ".dk-legend{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:.78rem;color:var(--text-soft);margin:6px 0 0}"
+    ".dk-key{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:6px 16px;list-style:none;padding:10px 12px;"
+    "margin:8px 0 0;border:1px solid var(--line);border-radius:10px;background:#0b0f17;font-size:.84rem;line-height:1.35}"
+    ".dk-key li{display:flex;gap:8px;align-items:flex-start}.dk-key b{color:var(--text)}"
+    ".dk-sw{flex:0 0 22px;height:0;margin-top:.6em;border-top:2px solid #c3cad6}.dk-sw--box{height:10px;margin-top:.25em;border:0}"
+    ".dk-sw--vp{background:rgba(76,141,255,.42)}.dk-sw--poc{border-top:4px solid #f5c542}.dk-sw--naked{border-top:2px dashed #f5c542}"
+    ".dk-sw--trig{border-top:2px solid #e8ecf3}.dk-sw--tgt{border-top:2px dashed #ef5350;position:relative}"
+    ".dk-sw--val{border-top:2px dashed #4c8dff}.dk-sw--rng{border-top:2px solid #ff9f43}.dk-sw--wall{border-top:2px dashed #3ddc97}"
+    ".dk-sw--cvd{border-top:2px solid #ffb020}.dk-sw--oi{border-top:2px solid #c3cad6}"
 )
 DESK_STYLE = CSS + EXTRA_CSS + DESK_CSS
 
@@ -1036,8 +1044,40 @@ GAMMA_NAMES = {"call_wall": "Call wall", "put_wall": "Put wall", "max_pain": "Ma
                "gamma_flip": "Gamma flip"}
 
 
+def chart_key(t: Any) -> str:
+    """What every mark on the /desk chart is (Uzi 16.12.2026 17:32: "da steht nicht mal richtig drauf, was für eine
+    Sache das ist"). Only the marks the layout tim:desk shows by default; the lines also carry their name on the chart."""
+    items = (
+        ("box dk-sw--vp", t("Blaue Balken je Tag", "Blue bars per day"),
+         t("wie viel an welchem Preis gehandelt wurde (Tagesprofil); kräftig = Wertbereich (70 %)",
+           "how much traded at each price (day profile); brighter = value area (70 %)")),
+        ("poc", t("Gelber Balken", "Yellow bar"), t("POC: meistgehandelter Preis des Tages (fairer Preis)",
+                                                   "POC: the most traded price of the day (fair price)")),
+        ("naked", t("Gelb gestrichelt", "Yellow dashed"), t("nackter POC: alter fairer Preis, nie wieder erreicht (Magnet)",
+                                                          "naked POC: an old fair price never revisited (magnet)")),
+        ("trig", t("Weiße Linie", "White line"), t("Wenn-Dann-Marke aus den Karten oben", "if-then level from the cards above")),
+        ("tgt", t("Rot / grün gestrichelt", "Red / green dashed"), t("Ziel Short / Ziel Long", "target short / target long")),
+        ("val", t("Blau gestrichelt", "Blue dashed"), t("Wertbereich gestern oben / unten", "yesterday's value high / low")),
+        ("rng", t("Orange", "Orange"), t("Spanne mehrerer Tage (oben, POC, unten), nur wenn Tage überlappen",
+                                         "range of several days (high, POC, low), only when days overlap")),
+        ("wall", t("Grün / rot gestrichelt", "Green / red dashed"), t("Call-Wand / Put-Wand (Optionen), nur wenn nah",
+                                                                     "call wall / put wall (options), only when near")),
+        ("cvd", t("Unten orange / türkis", "Below orange / cyan"), t("CVD Perp / Spot: fällt = mehr Verkäufe mit Market-Order",
+                                                                    "CVD perp / spot: falling = more market selling")),
+        ("oi", t("Unten grau / orange", "Below grey / orange"), t("Open Interest Binance / Bybit: steigt = neue Positionen; Balken = wie ungewöhnlich (blau tief, orange hoch)",
+                                                                  "open interest Binance / Bybit: rising = new positions; bars = how unusual (blue low, orange high)")),
+    )
+    rows = "".join(f"<li><span class='dk-sw dk-sw--{cls}'></span><span><b>{_safe(name)}</b>: {_safe(text)}</span></li>"
+                   for cls, name, text in items)
+    more = t("Alles andere (Gamma, Liquidationen, VWAP, Struktur) unter „Ebenen einzeln“.",
+             "Everything else (gamma, liquidations, VWAP, structure) under “Single layers”.")
+    return f"<ul class='dk-key' aria-label='{_safe(t('Legende', 'Legend'))}'>{rows}</ul><p class='dk-note'>{_safe(more)}</p>"
+
+
 def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
     """BTC market read (Uzi 16.12.2026): live reading on top, the real chart, then auction, flow and positioning."""
+    import json
+
     from src.dashboard import market_desk as md
 
     de = lang == "de"
@@ -1070,7 +1110,8 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
                if mood else "") + "</p>")
     chart = (
         f"<section class='cc-section tc-live' id='tc-live' data-lang='{'de' if de else 'en'}' data-symbol='BTCUSDT' data-tf='1h'"
-        " data-layout='tim:desk' data-space='desk'><div class='tc-pane' id='tc-pane'>"
+        f" data-layout='tim:desk' data-space='desk2' data-lines='{_safe(json.dumps(md.chart_lines(desk, lang)))}'>"
+        "<div class='tc-pane' id='tc-pane'>"
         f"<nav class='tc-tabs' aria-label='Timeframe'><span class='tc-tabs__sep'>{t('BTC Perp · Layout Markt-Read', 'BTC perp · market read layout')}</span></nav>"
         "<div class='tc-live__bar'><div class='tc-live__layoutbox'><div id='tc-live-layouts' class='tc-live__layouts'></div>"
         f"<details class='tc-live__edit'><summary>{t('Ebenen einzeln', 'Single layers')}</summary><div id='tc-live-layers' class='tc-live__layers'></div></details></div>"
@@ -1079,7 +1120,7 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
         "<div class='tc-live__frame'><p id='tc-live-legend' class='tc-live__legend'></p>"
         "<div id='tc-live-chart' class='tc-live__chart' role='img' aria-label='BTC chart'></div></div>"
         f"<p id='tc-live-status' class='cc-note tc-live__status'>{t('Chart lädt …', 'Chart loading…')}</p></div>"
-        f"<script src='{LIB_PATH}'></script><script src='{APP_SRC}'></script></section>")
+        f"<script src='{LIB_PATH}'></script><script src='{APP_SRC}'></script></section>" + chart_key(t))
     a, f, pos, s = desk["auction"], desk.get("flow"), desk["positioning"], desk["series"]
     yes, no = t("ja", "yes"), "–"
     warn = f"<span class='dk-tag dk-tag--warn'>{yes}</span>"

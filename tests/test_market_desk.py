@@ -83,6 +83,7 @@ def test_page_has_reading_chart_and_three_columns_and_no_script_in_the_numbers()
                  "Last big move measured", "Open interest, 3 days", "Price and positioning", "Paper map, not a signal"):
         assert word in html, word
     assert html.count("<script") == 2  # only the chart library and the chart app
+    assert "data-space='desk2'" in html and "data-lines='[{&quot;price&quot;" in html and "class='dk-key'" in html
 
 
 def test_desk_needs_login_members_see_it_and_csp_fits(server, tmp_path):  # noqa: F811
@@ -99,3 +100,19 @@ def test_desk_needs_login_members_see_it_and_csp_fits(server, tmp_path):  # noqa
     member = {**_login(public_auth.add_member("gast2"), user="gast2"), "Cookie": public_auth.make_device_cookie("Max")[0]}
     assert _get(base + "/desk", headers=member)[0] == 200
     assert "href='/desk'" in _get(base + "/chart")[2]
+
+
+def test_chart_lines_name_every_level_and_merge_close_ones() -> None:
+    """Uzi 16.12.2026 17:32: every line on the /desk chart says what it is; close levels share one line."""
+    desk = {"status": "OK", "price": 44000.0,
+            "plans": [{"side": "short", "kind": "with_trend", "level": 44431.0, "target": 43229.4},
+                      {"side": "long", "kind": "against_trend", "level": 44431.0, "target": 45300.0}],
+            "auction": {"range": None, "yesterday": {"poc": 45300.0, "val": 44600.0, "vah": 45900.0}},
+            "positioning": {"gamma": {"levels": [{"key": "put_wall", "price": 40000.0}, {"key": "call_wall", "price": 60000.0}]},
+                            "liq": [{"label": "x", "price": 48975.0}]}}
+    lines = market_desk.chart_lines(desk, "de")
+    titles = {line["title"] for line in lines}
+    assert "Ziel Long · POC gestern" in titles and "Wenn-Dann-Marke" in titles
+    assert sum(line["price"] == 44431.0 for line in lines) == 1
+    assert not any(line["price"] == 60000.0 for line in lines)  # far away: only in the columns
+    assert market_desk.chart_lines({"status": "EMPTY"}) == []

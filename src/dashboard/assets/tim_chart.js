@@ -30,6 +30,9 @@
   // (data-space), so its choices never change the normal chart page, and starts on that layout (data-layout).
   const SPACE = host.dataset.space ? '-' + host.dataset.space : '';
   const START_LAYOUT = host.dataset.layout || '';
+  // Named lines the page hands over (the market read on /desk, Uzi 16.12.2026: every line says what it is):
+  // [{price, title, color, dashed, width}], drawn on the candles with the name beside the price axis.
+  const PAGE_LINES = (() => { try { const v = JSON.parse(host.dataset.lines || '[]'); return Array.isArray(v) ? v : []; } catch (error) { return []; } })();
   const PANE2_STORE = 'tim-chart-pane2-v1';
   let secondPane = null;
   function setSplit(on) {
@@ -170,6 +173,11 @@
   });
   const volume = chart.addHistogramSeries({ priceScaleId: 'vol', priceFormat: { type: 'volume' }, lastValueVisible: false, priceLineVisible: false });
   chart.priceScale('vol').applyOptions({ scaleMargins: { top: 0.84, bottom: 0 } });
+  if (!PANE) for (const line of PAGE_LINES) {
+    if (!Number.isFinite(line.price)) continue;
+    candles.createPriceLine({ price: line.price, color: line.color || '#c3cad6', lineWidth: line.width === 2 ? 2 : 1,
+      lineStyle: line.dashed ? LWC.LineStyle.Dashed : LWC.LineStyle.Solid, axisLabelVisible: true, title: String(line.title || '').slice(0, 48) });
+  }
 
   // Indicator windows under the chart: CVD spot vs. perp (each on its own scale, perp volume is 8-12x spot),
   // delta, open interest with its 7.5-day Z-score, funding, premium, dominance. Lightweight Charts 4 has no
@@ -2079,13 +2087,13 @@
         fpDelta: 'Footprint: delta bars', fpCells: 'Footprint: bid × ask', fpProfile: 'Footprint: profile', other: 'Other', footprint: 'Footprint', tpo: 'TPO', vp: 'Volume profile',
         standard: 'TIM standard (all default layers)', read: 'Read (few layers, start)', pro: 'Orderflow Pro (BTC 15m perp)', orderflow: 'Orderflow', profile: 'Profiles (VP, TPO)', levels: 'Levels',
         vwap: 'VWAP', structure: 'Structure', positioning: 'Positioning', macro: 'Macro', trades: "TIM's trades",
-        exo: 'Exo workspace: VWAP, bubbles, OI, CVD', exoVp: 'Exo profile: VP range, VPOC', exoTpo: 'Exo TPO: sessions and profiles', usdtd: 'USDT.D (dominance)', gammaZones: 'Gamma zones (BTC 30m): zones, reaction, no signal', desk: 'Market read (BTC 1h): value per day, naked POCs, gamma, liquidations, CVD, OI', ai: 'TIM AI overlay (BTC 30m): reading in boxes, no signal', tape: 'Tape & order book (BTC 1m perp): big orders, live book', mine: 'My trading (BTC 15m): zones, big orders, order book', nasdaq: 'Nasdaq (5m): levels, volume, buying vs. selling estimated, no gamma yet' }
+        exo: 'Exo workspace: VWAP, bubbles, OI, CVD', exoVp: 'Exo profile: VP range, VPOC', exoTpo: 'Exo TPO: sessions and profiles', usdtd: 'USDT.D (dominance)', gammaZones: 'Gamma zones (BTC 30m): zones, reaction, no signal', desk: 'Market read (BTC 1h): day profiles, naked POCs, CVD, OI', ai: 'TIM AI overlay (BTC 30m): reading in boxes, no signal', tape: 'Tape & order book (BTC 1m perp): big orders, live book', mine: 'My trading (BTC 15m): zones, big orders, order book', nasdaq: 'Nasdaq (5m): levels, volume, buying vs. selling estimated, no gamma yet' }
     : { label: 'Layout', tim: 'TIM-Layouts (immer mit Level und Struktur)', own: 'Eigene Layouts', changed: 'geändert, nicht gespeichert', save: 'Speichern unter…', rename: 'Umbenennen', remove: 'Löschen',
         ask: 'Name des Layouts:', taken: 'Dieser Name gehört zu einem TIM-Layout.', confirm: name => `Layout "${name}" löschen?`,
         fpDelta: 'Footprint: Delta-Balken', fpCells: 'Footprint: Bid × Ask', fpProfile: 'Footprint: Profil', other: 'Sonstiges', footprint: 'Footprint', tpo: 'TPO', vp: 'Volume Profile',
         standard: 'TIM Standard (alle Standard-Ebenen)', read: 'Lesen (wenige Ebenen, Start)', pro: 'Orderflow Pro (BTC 15m Perp)', orderflow: 'Orderflow', profile: 'Profile (VP, TPO)', levels: 'Level',
         vwap: 'VWAP', structure: 'Struktur', positioning: 'Positionierung', macro: 'Makro', trades: 'TIMs Trades',
-        exo: 'Exo-Workspace: VWAP, Bubbles, OI, CVD', exoVp: 'Exo-Profil: VP-Range, VPOC', exoTpo: 'Exo-TPO: Sessions und Profile', usdtd: 'USDT.D (Dominanz)', gammaZones: 'Gamma-Zonen (BTC 30m): Zonen, Reaktion, kein Signal', desk: 'Markt-Read (BTC 1h): Wert je Tag, nackte POCs, Gamma, Liquidationen, CVD, OI', ai: 'TIM-KI-Deutung (BTC 30m): Erklärung in Kästen, kein Signal', tape: 'Tape & Orderbuch (BTC 1m Perp): Großorders, Orderbuch live', mine: 'Mein Trading (BTC 15m): Zonen, Großorders, Orderbuch', nasdaq: 'Nasdaq (5m): Level, Volumen, Kauf/Verkauf geschätzt, Gamma fehlt noch' };
+        exo: 'Exo-Workspace: VWAP, Bubbles, OI, CVD', exoVp: 'Exo-Profil: VP-Range, VPOC', exoTpo: 'Exo-TPO: Sessions und Profile', usdtd: 'USDT.D (Dominanz)', gammaZones: 'Gamma-Zonen (BTC 30m): Zonen, Reaktion, kein Signal', desk: 'Markt-Read (BTC 1h): Tagesprofile, nackte POCs, CVD, OI', ai: 'TIM-KI-Deutung (BTC 30m): Erklärung in Kästen, kein Signal', tape: 'Tape & Orderbuch (BTC 1m Perp): Großorders, Orderbuch live', mine: 'Mein Trading (BTC 15m): Zonen, Großorders, Orderbuch', nasdaq: 'Nasdaq (5m): Level, Volumen, Kauf/Verkauf geschätzt, Gamma fehlt noch' };
   // Every layer belongs to exactly one category (Uzi 09.11.2026: each layout a category); a category is a
   // layout of its own, and the ticks under "edit layout" are sorted the same way.
   const CATEGORIES = [
@@ -2128,10 +2136,11 @@
     // No bubbles, footprint, structure, week levels or plans: a phone screen stays readable. Display, no signal.
     { id: 'tim:gammazones', name: L.gammaZones, symbol: 'BTCUSDT', tf: '30m', market: 'perp', clean: true, groups: ['gamma_ob', 'gamma', 'day', 'delta'] },
     // Market read (Uzi 16.12.2026, after an experienced trader's annotated BTC screens): what a read of price, auction
-    // and flow needs on one chart. Each day's volume profile (value migrates or overlaps), naked POCs, VWAP, the options
-    // gamma walls, estimated liquidation clusters and real liquidations, and CVD, OI and funding underneath. The page
-    // /desk opens on it; the reading itself sits above the chart. Display, no signal.
-    { id: 'tim:desk', name: L.desk, symbol: 'BTCUSDT', tf: '1h', market: 'perp', groups: ['vp', 'vwap', 'gamma', 'liq', 'liqev', 'cvd', 'oi', 'funding'] },
+    // and flow needs on one chart: each day's volume profile (value migrates or overlaps), naked POCs, CVD and OI
+    // underneath. The page /desk opens on it; the reading itself sits above the chart. Display, no signal.
+    // Uzi 16.12.2026 17:32 ("viel zu unübersichtlich"): clean, only the day profiles, naked POCs, CVD and OI; the
+    // levels of the read come from the page as named lines; the last 4 days in view. The rest via the single layers.
+    { id: 'tim:desk', name: L.desk, symbol: 'BTCUSDT', tf: '1h', market: 'perp', clean: true, view: 96, groups: ['vp', 'naked', 'cvd', 'oi'] },
     // TIM AI overlay (Uzi 23.11.2026, after his annotated BTC 30m footprint): TIM's reading as boxes with lines on the
     // footprint, plus the levels it talks about. Only a logged-in visitor gets the reading; it explains, it never signals.
     { id: 'tim:ai', name: L.ai, symbol: 'BTCUSDT', tf: '30m', fp: 'delta', clean: true, groups: [EN ? 'reading' : 'reading_de', 'fp', 'gamma', 'delta'] },
@@ -2236,6 +2245,7 @@
     applyVisibility(groups);
     // The AI overlay explains the last 24 candles: show those, with room for the boxes.
     if (layout.id === 'tim:ai' && model.candles.length) chart.timeScale().setVisibleLogicalRange(viewRange(34));
+    else if (layout.view && model.candles.length) chart.timeScale().setVisibleLogicalRange(viewRange(layout.view));
     buildLayouts();
     const tab = layout.tf && layout.tf !== timeframe ? root.querySelector(`a[data-tf='${layout.tf}']`) : null;
     if (tab) tab.click(); else if (reload) { showMarket(); load(); }
@@ -2633,7 +2643,8 @@
       { const groups = shownGroups(); layoutBands(groups); tpo.visible = groups.has('tpo'); vp.visible = groups.has('vp'); fp.visible = groups.has('fp'); liq.visible = groups.has('liq'); liqev.visible = groups.has('liqev'); fib.visible = groups.has('fib'); setExoLayers(groups); }
       if (first || !sameView) {
         // The AI overlay explains the last 24 candles: start on those, with room for the boxes.
-        chart.timeScale().setVisibleLogicalRange(viewRange(activeLayout() === 'tim:ai' ? 34 : 168));
+        const start = findLayout(activeLayout());
+        chart.timeScale().setVisibleLogicalRange(viewRange(activeLayout() === 'tim:ai' ? 34 : (start && start.view) || 168));
         first = false;
       } else if (keep) {
         chart.timeScale().setVisibleLogicalRange(keep);

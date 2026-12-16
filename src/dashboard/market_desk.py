@@ -461,6 +461,61 @@ def reading(desk: Mapping[str, Any], lang: str = "en") -> dict[str, Any]:
 
 
 # ---------------- small pictures ----------------
+# Named lines on the /desk chart (Uzi 16.12.2026 17:32: "da steht nicht mal richtig drauf, was für eine Sache das
+# ist"): only the levels the read above talks about, each with its name beside the price axis, nearest first wins
+# when two lie closer than LINE_MERGE (their names are joined). Far away levels (gamma walls, liquidation clusters
+# beyond LINE_NEAR) stay off the chart; the columns below still list them.
+LINE_MERGE = 0.0015
+LINE_NEAR = 0.08
+LINE_NAMES = {
+    "en": {"trigger": "If-then level", "t_short": "Target short", "t_long": "Target long", "poc_y": "POC yesterday",
+           "vah_y": "Value high yesterday", "val_y": "Value low yesterday", "r_high": "Range high", "r_low": "Range low",
+           "r_poc": "Range POC", "call_wall": "Call wall", "put_wall": "Put wall", "liq": "Liquidation cluster (model)"},
+    "de": {"trigger": "Wenn-Dann-Marke", "t_short": "Ziel Short", "t_long": "Ziel Long", "poc_y": "POC gestern",
+           "vah_y": "Wert oben gestern", "val_y": "Wert unten gestern", "r_high": "Spanne oben", "r_low": "Spanne unten",
+           "r_poc": "Spanne POC", "call_wall": "Call-Wand", "put_wall": "Put-Wand", "liq": "Liquidations-Cluster (Modell)"},
+}
+
+
+def chart_lines(desk: Mapping[str, Any] | None, lang: str = "en") -> list[dict[str, Any]]:
+    """Price lines for the chart: [{price, title, color, dashed, width}], in order of importance."""
+    if not desk or desk.get("status") != "OK":
+        return []
+    names = LINE_NAMES["de" if lang == "de" else "en"]
+    price = desk["price"]
+    wanted: list[tuple[float | None, str, str, bool, int]] = []
+    for plan in desk.get("plans") or []:
+        wanted.append((plan.get("level"), names["trigger"], "#e8ecf3", False, 2))
+        side = "t_short" if plan["side"] == "short" else "t_long"
+        wanted.append((plan.get("target"), names[side], "#ef5350" if side == "t_short" else "#26a69a", True, 1))
+    a = desk["auction"]
+    if a.get("range"):
+        r = a["range"]
+        wanted += [(r["vah"], names["r_high"], "#ff9f43", False, 1), (r["poc"], names["r_poc"], "#ff9f43", True, 1),
+                   (r["val"], names["r_low"], "#ff9f43", False, 1)]
+    elif a.get("yesterday"):
+        y = a["yesterday"]
+        wanted += [(y.get("poc"), names["poc_y"], "#f5c542", False, 1), (y.get("vah"), names["vah_y"], "#4c8dff", True, 1),
+                   (y.get("val"), names["val_y"], "#4c8dff", True, 1)]
+    pos = desk.get("positioning") or {}
+    for lv in (pos.get("gamma") or {}).get("levels") or []:
+        if lv.get("key") in ("call_wall", "put_wall"):
+            wanted.append((lv.get("price"), names[lv["key"]], "#3ddc97" if lv["key"] == "call_wall" else "#ff6b6b", True, 1))
+    for lv in pos.get("liq") or []:
+        wanted.append((lv.get("price"), names["liq"], "#b07cff", True, 1))
+    out: list[dict[str, Any]] = []
+    for value, title, color, dashed, width in wanted:
+        if not isinstance(value, (int, float)) or not math.isfinite(value) or abs(value / price - 1) > LINE_NEAR:
+            continue
+        twin = next((o for o in out if abs(o["price"] / value - 1) <= LINE_MERGE), None)
+        if twin:
+            if title not in twin["title"]:
+                twin["title"] += " · " + title
+            continue
+        out.append({"price": round(float(value), 1), "title": title, "color": color, "dashed": dashed, "width": width})
+    return out
+
+
 def spark(points: Sequence[Sequence[float]], color: str, height: int = 70, width: int = 320, zero: bool = False,
           label: Callable[[float], str] | None = None) -> str:
     """A small line of a series (SVG, no script): first and last value written at the ends."""
