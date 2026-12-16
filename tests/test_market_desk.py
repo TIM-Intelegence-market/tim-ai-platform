@@ -201,3 +201,31 @@ def test_week_imbalances_absorption_and_sessions() -> None:
     assert sessions and sessions[-1]["name"] == "ny" and sessions[-1]["running"]
     text = market_desk.week_text({"week": week}, "de")
     assert "Wochenende" in text and "nach unten verlassen" in text and "Montag-Tief ist gebrochen" in text
+
+
+def test_marks_previous_day_ema_month_open_and_ote() -> None:
+    """Uzi 16.12.2026 21:22 "go pdh": PDH/PDL, EMA 200 (1h, 4h), monthly open and the OTE band of the last big leg."""
+    from datetime import datetime as _dt, timezone as _tz
+
+    now = _dt(2026, 12, 16, 20, 30, tzinfo=_tz.utc)
+    m0 = _dt(2026, 12, 1, tzinfo=_tz.utc).timestamp()
+    candles = [{"time": m0 - 40 * DAY + h * 3600, "open": 50_000.0, "high": 50_100.0, "low": 49_900.0, "close": 50_000.0, "closed": True}
+               for h in range(int((now.timestamp() - (m0 - 40 * DAY)) // 3600))]
+    first = next(c for c in candles if c["time"] == m0)
+    first["open"] = 51_234.0
+    for c in candles:
+        if now.timestamp() - DAY - 20.5 * 3600 <= c["time"] < now.timestamp() - 20.5 * 3600:  # yesterday (UTC)
+            c["high"], c["low"] = 52_000.0, 48_000.0
+    marks = market_desk._marks(candles, [("L", 0, 40_000.0), ("H", 10, 44_000.0)], 43_000.0, now)
+    assert marks["pdh"] == 52_000 and marks["pdl"] == 48_000 and marks["month_open"] == 51_234
+    assert abs(marks["ema_1h"] - 50_000) < 1 and abs(marks["ema_4h"] - 50_000) < 1
+    ote = marks["ote"]  # up leg 40k -> 44k: buy the pullback between 61.8 % and 78.6 %
+    assert ote["side"] == "long" and round(ote["low"]) == 40_856 and round(ote["high"]) == 41_528 and ote["where"] == "above"
+    # too few candles: no EMA, no month open; a short leg below 2.5 % gives no OTE
+    few = market_desk._marks(candles[-50:], [("H", 0, 44_000.0), ("L", 5, 43_500.0)], 43_600.0, now)
+    assert few["ema_1h"] is None and few["ema_4h"] is None and few["month_open"] is None and few["ote"] is None
+    desk = {"status": "OK", "price": 43_000.0, "plans": [], "auction": {}, "marks": marks}
+    titles = {x["title"] for x in market_desk.chart_lines(desk, "de")}
+    assert {"OTE Long 0.618", "OTE Long 0.786"} <= titles
+    near_pd = {x["title"] for x in market_desk.chart_lines(dict(desk, price=49_000.0), "de")}
+    assert {"Vortag-Hoch (PDH)", "Vortag-Tief (PDL)", "Monatsanfang"} <= near_pd

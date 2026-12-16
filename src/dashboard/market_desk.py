@@ -360,6 +360,53 @@ def _sessions(model: Mapping[str, Any], now: datetime) -> list[dict[str, Any]]:
     return out
 
 
+# ---------------- reference marks (Broncx' posts name these often: pdh/pdl, 200 ema, OTE, monthly open) ----------------
+EMA_LEN = 200
+OTE_FIB = (0.618, 0.786)   # retracement of the last big leg: the "optimal trade entry" band
+
+
+def _ema(values: Sequence[float], length: int = EMA_LEN) -> float | None:
+    """Exponential average, seeded with the plain average of the first `length` values; None when too short."""
+    if len(values) < length:
+        return None
+    k, e = 2 / (length + 1), sum(values[:length]) / length
+    for v in values[length:]:
+        e = v * k + e * (1 - k)
+    return e
+
+
+def _marks(candles: Sequence[Mapping[str, Any]], pivots: Sequence[tuple], price: float, now: datetime) -> dict[str, Any]:
+    """Previous UTC day high/low, EMA 200 on 1h and 4h (4h built from finished 1h candles), month open, OTE band."""
+    out: dict[str, Any] = {}
+    day0 = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    prev = [c for c in candles if day0 - DAY <= c["time"] < day0]
+    if len(prev) >= 20:
+        out["pdh"], out["pdl"] = max(c["high"] for c in prev), min(c["low"] for c in prev)
+    closed = [c for c in candles if c.get("closed", True)]
+    out["ema_1h"] = _ema([c["close"] for c in closed])
+    buckets: dict[int, list[Mapping[str, Any]]] = {}
+    for c in closed:
+        buckets.setdefault(int(c["time"] // 14400), []).append(c)
+    four = [b[-1]["close"] for _, b in sorted(buckets.items()) if len(b) == 4]
+    out["ema_4h"] = _ema(four)
+    m0 = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
+    first = next((c for c in candles if c["time"] >= m0), None)
+    out["month_open"] = first["open"] if first and first["time"] < m0 + 3600 else None
+    out["ote"] = None
+    for a, b in zip(reversed(pivots[:-1]), reversed(pivots)):   # newest leg first
+        if abs(b[2] / a[2] - 1) < BIG_MOVE:
+            continue
+        size = b[2] - a[2]
+        z1, z2 = b[2] - size * OTE_FIB[0], b[2] - size * OTE_FIB[1]
+        side = "long" if size > 0 else "short"   # up leg: buy the pullback; down leg: sell the bounce
+        lo, hi = min(z1, z2), max(z1, z2)
+        gone = price < a[2] if side == "long" else price > a[2]   # the whole leg is undone
+        out["ote"] = {"side": side, "low": lo, "high": hi, "leg_from": a[2], "leg_to": b[2],
+                      "where": "broken" if gone else "inside" if lo <= price <= hi else "above" if price > hi else "below"}
+        break
+    return out
+
+
 def build(model: Mapping[str, Any], htf_4h: str | None = None, gamma: Mapping[str, Any] | None = None,
           mood: str | None = None, now: datetime | None = None) -> dict[str, Any]:
     """The whole read from one 1h perp chart model (English labels). Pure: same input, same answer."""
@@ -465,6 +512,7 @@ def build(model: Mapping[str, Any], htf_4h: str | None = None, gamma: Mapping[st
         "imbalances": _imbalances(model, closed, price, now),
         "absorptions": _absorptions(model, closed),
         "sessions": _sessions(model, now),
+        "marks": _marks(candles_all, pivots, price, now),
         "price_read": {"structure": struct, "tf": struct_tf, "last_high": last_high, "last_low": last_low,
                        "low_edge": low_edge, "high_edge": high_edge},
         "plans": plans[:2],
@@ -633,13 +681,17 @@ LINE_NAMES = {
            "r_poc": "Range POC", "call_wall": "Call wall", "put_wall": "Put wall", "liq": "Liquidation cluster (model)",
            "mon_hi": "Monday high", "mon_lo": "Monday low", "wk_hi": "Weekend high", "wk_lo": "Weekend low",
            "imb_buy": "Buy imbalance", "imb_sell": "Sell imbalance", "abs_buying": "Absorption (buying absorbed)",
-           "abs_selling": "Absorption (selling absorbed)", "sess": "POC {s}"},
+           "abs_selling": "Absorption (selling absorbed)", "sess": "POC {s}", "pdh": "Previous day high (PDH)",
+           "pdl": "Previous day low (PDL)", "ema_1h": "EMA 200 (1h)", "ema_4h": "EMA 200 (4h)", "month_open": "Monthly open",
+           "ote": "OTE {side} {f}"},
     "de": {"trigger": "Wenn-Dann-Marke", "t_short": "Ziel Short", "t_long": "Ziel Long", "poc_y": "POC gestern",
            "vah_y": "Wert oben gestern", "val_y": "Wert unten gestern", "r_high": "Spanne oben", "r_low": "Spanne unten",
            "r_poc": "Spanne POC", "call_wall": "Call-Wand", "put_wall": "Put-Wand", "liq": "Liquidations-Cluster (Modell)",
            "mon_hi": "Montag-Hoch", "mon_lo": "Montag-Tief", "wk_hi": "Wochenende oben", "wk_lo": "Wochenende unten",
            "imb_buy": "Kauf-Imbalance", "imb_sell": "Verkaufs-Imbalance", "abs_buying": "Absorption (Käufe geschluckt)",
-           "abs_selling": "Absorption (Verkäufe geschluckt)", "sess": "POC {s}"},
+           "abs_selling": "Absorption (Verkäufe geschluckt)", "sess": "POC {s}", "pdh": "Vortag-Hoch (PDH)",
+           "pdl": "Vortag-Tief (PDL)", "ema_1h": "EMA 200 (1h)", "ema_4h": "EMA 200 (4h)", "month_open": "Monatsanfang",
+           "ote": "OTE {side} {f}"},
 }
 
 
@@ -668,6 +720,16 @@ def chart_lines(desk: Mapping[str, Any] | None, lang: str = "en") -> list[dict[s
         wanted += [(week["monday"]["high"], names["mon_hi"], "#3ddc97", False, 1), (week["monday"]["low"], names["mon_lo"], "#ff6b6b", False, 1)]
     if week.get("weekend"):
         wanted += [(week["weekend"]["high"], names["wk_hi"], "#9aa4b2", True, 1), (week["weekend"]["low"], names["wk_lo"], "#9aa4b2", True, 1)]
+    mk = desk.get("marks") or {}
+    wanted += [(mk.get("pdh"), names["pdh"], "#56c8f5", False, 1), (mk.get("pdl"), names["pdl"], "#56c8f5", False, 1),
+               (mk.get("ema_4h"), names["ema_4h"], "#c792ea", False, 2), (mk.get("ema_1h"), names["ema_1h"], "#c792ea", True, 1),
+               (mk.get("month_open"), names["month_open"], "#a3be8c", True, 1)]
+    ote = mk.get("ote")
+    if ote and ote["where"] != "broken":
+        side = "Long" if ote["side"] == "long" else "Short"
+        near, far = (ote["high"], ote["low"]) if ote["side"] == "long" else (ote["low"], ote["high"])
+        wanted += [(near, names["ote"].format(side=side, f="0.618"), "#ffb86b", "dotted", 1),
+                   (far, names["ote"].format(side=side, f="0.786"), "#ffb86b", "dotted", 1)]
     for z in (desk.get("imbalances") or [])[:2]:
         wanted.append(((z["low"] + z["high"]) / 2, names["imb_" + z["side"]], "#26a69a" if z["side"] == "buy" else "#ef5350", "dotted", 1))
     for a_ in (desk.get("absorptions") or [])[-1:]:
