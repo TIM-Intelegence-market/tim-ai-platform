@@ -562,3 +562,22 @@ def test_analysis_page_needs_login_and_shows_the_watch_board(server, tmp_path):
     assert _get(base + "/analyses/img/..%2Fboard.json")[0] == 404
     assert "tiefere Analyse" in _get(base + "/analyses?m=BTC&lang=de")[2]
     assert "href='/analyses'" in _get(base + "/chart")[2]
+
+
+def test_group_page_needs_login_and_shows_the_local_view(server, tmp_path):
+    import base64
+    import hashlib
+    import re
+
+    public, base = server
+    from tests.test_group_view import write_view
+
+    public.group_view_dir = write_view(tmp_path)
+    assert _get(base + "/group", headers={"Authorization": ""})[0] == 401
+    status, headers, body = _get(base + "/group?lang=de")
+    assert status == 200 and "Stimmung der Gruppe" in body and "Aktuelle Coins" in body and "Autor A" in body
+    assert "script-src 'none'" in headers["Content-Security-Policy"] and headers["Cache-Control"] == "no-store"
+    style = re.search(r"<style>(.*?)</style>", body, re.S).group(1)
+    assert base64.b64encode(hashlib.sha256(style.encode()).digest()).decode() in headers["Content-Security-Policy"]
+    assert "Group mood" in _get(base + "/group?lang=xx")[2]
+    assert "href='/group'" in _get(base + "/chart")[2]
