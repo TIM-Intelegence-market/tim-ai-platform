@@ -230,18 +230,30 @@ def clean_person(raw: str | None) -> str | None:
     return name if PERSON_NAME.fullmatch(name) else None
 
 
+_SECRET_LOCK = threading.Lock()
+_SECRET: list[tuple[Path, bytes]] = []
+
+
 def device_secret(path: Path | None = None) -> bytes:
-    """The key that signs device cookies; made once and kept next to the login file (0600)."""
+    """The key that signs device cookies; made once and kept next to the login file (0600). If the file cannot be
+    written the key lives in memory until the next restart, so nobody is locked out."""
     path = path or auth_file().with_name(DEVICE_SECRET_NAME)
-    try:
-        secret = bytes.fromhex(path.read_text(encoding="utf-8").strip())
-        if len(secret) >= 32:
-            return secret
-    except (OSError, ValueError):
-        pass
-    secret = secrets.token_bytes(32)
-    _write_private(path, secret.hex())
-    return secret
+    with _SECRET_LOCK:
+        for known_path, known in _SECRET:
+            if known_path == path:
+                return known
+        try:
+            secret = bytes.fromhex(path.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            secret = b""
+        if len(secret) < 32:
+            secret = secrets.token_bytes(32)
+            try:
+                _write_private(path, secret.hex())
+            except OSError:
+                pass
+        _SECRET.append((path, secret))
+        return secret
 
 
 def _sign(body: bytes, secret: bytes) -> str:
@@ -290,23 +302,31 @@ def device_name(user_agent: str | None) -> str:
 class LoginLog:
     """Appends one line per login to a local file (0600), at most once per user, device and address in six hours."""
 
+    PER_CLIENT_HOUR, MAX_KEYS = 30, 2000
+
     def __init__(self, clock: Callable[[], float] = time.time) -> None:
         self.clock, self.lock, self.last = clock, threading.Lock(), {}
+        self.per_client: dict[str, list[float]] = {}
 
     def record(self, user: str, role: str, user_agent: str | None, client: str, path: Path | None = None,
                person: str = "", device_id: str = "") -> None:
         path = path or login_log_file()
         device, now = device_name(user_agent), self.clock()
-        key = (user, device, client, person, device_id)
+        key = (user, device, client, person)
         with self.lock:
             if now - self.last.get(key, -LOG_QUIET) < LOG_QUIET:
                 return
-            self.last[key] = now
+            recent = [t for t in self.per_client.get(client, []) if now - t < 3600]
+            if len(recent) >= self.PER_CLIENT_HOUR:  # one visitor cannot flood the list
+                return
+            if len(self.last) > self.MAX_KEYS or len(self.per_client) > self.MAX_KEYS:
+                self.last, self.per_client = {}, {}
+            self.last[key], self.per_client[client] = now, recent + [now]
             line = json.dumps({"t": round(now), "user": user, "role": role, "device": device, "ip": client[:64],
                                "person": person, "device_id": device_id}, ensure_ascii=False) + "\n"
             try:
                 if path.exists() and path.stat().st_size > LOG_MAX_BYTES:
-                    kept = path.read_text(encoding="utf-8").splitlines()[-LOG_KEEP:]
+                    kept = path.read_text(encoding="utf-8", errors="replace").splitlines()[-LOG_KEEP:]
                     _write_private(path, "\n".join(kept) + "\n")
                 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                 with os.fdopen(fd, "a", encoding="utf-8") as handle:
@@ -319,7 +339,7 @@ def read_login_log(path: Path | None = None, limit: int = 200) -> list[dict]:
     """Newest first; broken lines are skipped."""
     path = path or login_log_file()
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()[-LOG_KEEP:]
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-LOG_KEEP:]
     except OSError:
         return []
     entries = []

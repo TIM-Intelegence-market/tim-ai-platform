@@ -714,3 +714,14 @@ def test_person_names_and_device_cookies(tmp_path, monkeypatch):
     assert (tmp_path / public_auth.DEVICE_SECRET_NAME).stat().st_mode & 0o777 == 0o600
     assert public_auth.read_device_cookie("tim_device=abc.def") is None and public_auth.read_device_cookie(None) is None
     assert public_auth.read_device_cookie(f"tim_device={value}", secret=b"x" * 32) is None
+
+
+def test_login_log_cannot_be_flooded_by_one_visitor(tmp_path):
+    log, path = public_auth.LoginLog(clock=lambda: 100.0), tmp_path / "log.jsonl"
+    for i in range(100):
+        log.record("gruppe", "member", "", "9.9.9.9", path, person=f"n{i}", device_id=f"d{i}")
+    log.record("gruppe", "member", "", "8.8.8.8", path, person="other")
+    entries = public_auth.read_login_log(path)
+    assert len(entries) == public_auth.LoginLog.PER_CLIENT_HOUR + 1 and entries[0]["person"] == "other"
+    path.write_bytes(path.read_bytes() + b"\xff\xfe broken\n")
+    assert len(public_auth.read_login_log(path)) == public_auth.LoginLog.PER_CLIENT_HOUR + 1
