@@ -1017,6 +1017,20 @@ DESK_CSS = READING_CSS + (
     ".dk-tag--warn{border-color:#ffc53d;color:#ffc53d}.dk-tag--up{border-color:#2fbf71;color:#2fbf71}.dk-tag--down{border-color:#e5484d;color:#e5484d}"
     ".dk-none{color:var(--text-soft);margin:0}"
     ".dk-legend{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:.78rem;color:var(--text-soft);margin:6px 0 0}"
+    ".dk-now{margin:0 0 14px;padding:14px 16px;border:1px solid var(--line);border-left-width:6px;border-radius:12px;background:var(--surface)}"
+    ".dk-now--short{border-left-color:#e5484d}.dk-now--long{border-left-color:#2fbf71}.dk-now--neutral{border-left-color:#9aa4b2}"
+    ".dk-now h2{margin:0 0 8px;font-size:1.25rem}.dk-now--short h2{color:#ff6b6b}.dk-now--long h2{color:#3ddc97}"
+    ".dk-now dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 14px;margin:0;font-size:.95rem;line-height:1.4}"
+    ".dk-now dt{color:var(--text-soft);font-weight:600}.dk-now dd{margin:0}.dk-now .dk-why{color:var(--text-soft);margin:0 0 8px}"
+    "@media (max-width:560px){.dk-now dl{grid-template-columns:1fr}.dk-now dd{margin-bottom:6px}}"
+    ".dk-key{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:6px 16px;list-style:none;padding:10px 12px;"
+    "margin:8px 0 0;border:1px solid var(--line);border-radius:10px;background:#0b0f17;font-size:.84rem;line-height:1.35}"
+    ".dk-key li{display:flex;gap:8px;align-items:flex-start}.dk-key b{color:var(--text)}"
+    ".dk-sw{flex:0 0 22px;height:0;margin-top:.6em;border-top:2px solid #c3cad6}.dk-sw--box{height:10px;margin-top:.25em;border:0}"
+    ".dk-sw--vp{background:rgba(76,141,255,.42)}.dk-sw--poc{border-top:4px solid #f5c542}.dk-sw--naked{border-top:2px dashed #f5c542}"
+    ".dk-sw--trig{border-top:2px solid #e8ecf3}.dk-sw--tgt{border-top:2px dashed #ef5350;position:relative}"
+    ".dk-sw--val{border-top:2px dashed #4c8dff}.dk-sw--rng{border-top:2px solid #ff9f43}.dk-sw--wall{border-top:2px dashed #3ddc97}"
+    ".dk-sw--cvd{border-top:2px solid #ffb020}.dk-sw--oi{border-top:2px solid #c3cad6}"
 )
 DESK_STYLE = CSS + EXTRA_CSS + DESK_CSS
 
@@ -1036,8 +1050,102 @@ GAMMA_NAMES = {"call_wall": "Call wall", "put_wall": "Put wall", "max_pain": "Ma
                "gamma_flip": "Gamma flip"}
 
 
+def desk_now(desk: Mapping[str, Any], t: Any) -> str:
+    """The short answer on top (Uzi 16.12.2026 17:41: "TIM ist so gestimmt, das ist der Trade. Fertig. Nächste Zone,
+    wie sieht's aktuell aus?"): lean with the reasons, the trade, the status now, the next zone, why it was recomputed."""
+    from src.dashboard import market_desk as md
+
+    v = md.verdict(desk, t("de", "en"))
+    if not v:
+        return ""
+    k = md._k
+    lean = {"short": t("SHORT-Neigung", "SHORT lean"), "long": t("LONG-Neigung", "LONG lean"),
+            "neutral": t("Keine Neigung: Spanne", "No lean: range")}[v["lean"]]
+    strength = {"strong": t(" (klar)", " (clear)"), "weak": t(" (schwach)", " (weak)"), "none": ""}[v["strength"]]
+    why = {("structure", -1): t("Struktur fällt", "structure falling"), ("structure", 1): t("Struktur steigt", "structure rising"),
+           ("value", -1): t("fairer Preis wandert runter", "fair price moving lower"),
+           ("value", 1): t("fairer Preis wandert hoch", "fair price moving higher"),
+           ("flow", -1): t("Verkäufer führen die letzte Bewegung", "sellers led the last move"),
+           ("flow", 1): t("Käufer führen die letzte Bewegung", "buyers led the last move")}
+    reasons = [why[(key, vote)] for key, vote in v["votes"].items() if vote]
+    tr = v["trade"]
+    rows = []
+    if tr:
+        short = tr["side"] == "short"
+        side = "Short" if short else "Long"
+        if tr["kind"] in ("with_trend", "against_trend"):
+            cond = (t(f"ein Rücklauf an {k(tr['level'])} abgewiesen wird", f"a bounce into {k(tr['level'])} is rejected") if short and tr["kind"] == "with_trend"
+                    else t(f"ein Rücksetzer an {k(tr['level'])} hält", f"a dip into {k(tr['level'])} holds") if not short and tr["kind"] == "with_trend"
+                    else t(f"1h über {k(tr['level'])} schließt und Open Interest steigt", f"1h closes above {k(tr['level'])} and open interest rises") if not short
+                    else t(f"1h unter {k(tr['level'])} schließt und Open Interest steigt", f"1h closes below {k(tr['level'])} and open interest rises"))
+        else:
+            cond = (t(f"ein Ausbruch unter {k(tr['level'])} scheitert", f"a break below {k(tr['level'])} fails") if not short
+                    else t(f"ein Ausbruch über {k(tr['level'])} scheitert", f"a break above {k(tr['level'])} fails"))
+        stop = (t(f"1h-Schluss über {k(tr['level'])}", f"1h close above {k(tr['level'])}") if short
+                else t(f"1h-Schluss unter {k(tr['level'])}", f"1h close below {k(tr['level'])}"))
+        target = t(f"Ziel {k(tr['target'])}", f"target {k(tr['target'])}") if tr.get("target") else t("Ziel offen", "target open")
+        rows.append((t("Der Trade", "The trade"), t(f"{side}, wenn {cond}. {target}. Ungültig bei {stop}.",
+                                                    f"{side} if {cond}. {target.capitalize()}. Invalid on a {stop}.")))
+        dist = abs(v["distance_pct"] or 0)
+        now = {"wait": t(f"Abwarten. Kurs {k(desk['price'])}, Marke {dist:.1f} % entfernt: kein Einstieg mitten drin.",
+                         f"Wait. Price {k(desk['price'])}, level {dist:.1f} % away: no entry in the middle."),
+               "at_level": t(f"Kurs ist an der Marke {k(tr['level'])}: jetzt auf den 1h-Schluss achten.",
+                             f"Price is at the level {k(tr['level'])}: watch the 1h close now."),
+               "target_done": t(f"Der Zug ist schon gelaufen (Kurs {k(desk['price'])} hinter dem Ziel). Nicht hinterherlaufen; Einstieg erst am Rücklauf zu {k(tr['level'])}.",
+                                f"The move already ran (price {k(desk['price'])} past the target). Do not chase; entry only on a return to {k(tr['level'])}.")}[v["status"]]
+        rows.append((t("Jetzt", "Now"), now))
+    else:
+        rows.append((t("Der Trade", "The trade"), t("Gerade keiner: keine klare Marke in der Nähe.", "None right now: no clear level nearby.")))
+    zone = " · ".join(x for x in (
+        f"{t('oben', 'above')}: {_safe(v['above']['title'])} {k(v['above']['price'])}" if v["above"] else "",
+        f"{t('unten', 'below')}: {_safe(v['below']['title'])} {k(v['below']['price'])}" if v["below"] else "") if x)
+    if zone:
+        rows.append((t("Nächste Zone", "Next zone"), zone))
+    trig = desk.get("trigger")
+    if trig:
+        rows.append((t("Neu gerechnet", "Recomputed"), t(f"weil der Kurs „{trig['title']}“ {k(trig['price'])} gekreuzt hat",
+                                                          f"because the price crossed “{trig['title']}” {k(trig['price'])}")))
+    dl = "".join(f"<dt>{_safe(a)}</dt><dd>{b if a in (t('Nächste Zone', 'Next zone'),) else _safe(b)}</dd>" for a, b in rows)
+    head = t("TIM jetzt", "TIM now") + ": " + lean + strength
+    why_line = (t("Warum: ", "Why: ") + ", ".join(reasons) + ".") if reasons else ""
+    return (f"<section class='dk-now dk-now--{v['lean']}' aria-label='{_safe(t('TIM jetzt', 'TIM now'))}'><h2>{_safe(head)}</h2>"
+            + (f"<p class='dk-why'>{_safe(why_line)}</p>" if why_line else "") + f"<dl>{dl}</dl></section>")
+
+
+def chart_key(t: Any) -> str:
+    """What every mark on the /desk chart is (Uzi 16.12.2026 17:32: "da steht nicht mal richtig drauf, was für eine
+    Sache das ist"). Only the marks the layout tim:desk shows by default; the lines also carry their name on the chart."""
+    items = (
+        ("box dk-sw--vp", t("Blaue Balken je Tag", "Blue bars per day"),
+         t("wie viel an welchem Preis gehandelt wurde (Tagesprofil); kräftig = Wertbereich (70 %)",
+           "how much traded at each price (day profile); brighter = value area (70 %)")),
+        ("poc", t("Gelber Balken", "Yellow bar"), t("POC: meistgehandelter Preis des Tages (fairer Preis)",
+                                                   "POC: the most traded price of the day (fair price)")),
+        ("naked", t("Gelb gestrichelt", "Yellow dashed"), t("nackter POC: alter fairer Preis, nie wieder erreicht (Magnet)",
+                                                          "naked POC: an old fair price never revisited (magnet)")),
+        ("trig", t("Weiße Linie", "White line"), t("Wenn-Dann-Marke aus den Karten oben", "if-then level from the cards above")),
+        ("tgt", t("Rot / grün gestrichelt", "Red / green dashed"), t("Ziel Short / Ziel Long", "target short / target long")),
+        ("val", t("Blau gestrichelt", "Blue dashed"), t("Wertbereich gestern oben / unten", "yesterday's value high / low")),
+        ("rng", t("Orange", "Orange"), t("Spanne mehrerer Tage (oben, POC, unten), nur wenn Tage überlappen",
+                                         "range of several days (high, POC, low), only when days overlap")),
+        ("wall", t("Grün / rot gestrichelt", "Green / red dashed"), t("Call-Wand / Put-Wand (Optionen), nur wenn nah",
+                                                                     "call wall / put wall (options), only when near")),
+        ("cvd", t("Unten orange / türkis", "Below orange / cyan"), t("CVD Perp / Spot: fällt = mehr Verkäufe mit Market-Order",
+                                                                    "CVD perp / spot: falling = more market selling")),
+        ("oi", t("Unten grau / orange", "Below grey / orange"), t("Open Interest Binance / Bybit: steigt = neue Positionen; Balken = wie ungewöhnlich (blau tief, orange hoch)",
+                                                                  "open interest Binance / Bybit: rising = new positions; bars = how unusual (blue low, orange high)")),
+    )
+    rows = "".join(f"<li><span class='dk-sw dk-sw--{cls}'></span><span><b>{_safe(name)}</b>: {_safe(text)}</span></li>"
+                   for cls, name, text in items)
+    more = t("Alles andere (Gamma, Liquidationen, VWAP, Struktur) unter „Ebenen einzeln“.",
+             "Everything else (gamma, liquidations, VWAP, structure) under “Single layers”.")
+    return f"<ul class='dk-key' aria-label='{_safe(t('Legende', 'Legend'))}'>{rows}</ul><p class='dk-note'>{_safe(more)}</p>"
+
+
 def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
     """BTC market read (Uzi 16.12.2026): live reading on top, the real chart, then auction, flow and positioning."""
+    import json
+
     from src.dashboard import market_desk as md
 
     de = lang == "de"
@@ -1057,7 +1165,7 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
         stamp = "?"
     head = (f"<div class='dk-head'><h1>{_safe(title)}</h1><span class='dk-px'>{desk['price']:,.0f}</span>"
             f"<span class='dk-stamp'>{t('TIM-Lesart von', 'TIM read of')} {_safe(stamp)} Berlin · "
-            f"{t('wird alle 5 Minuten neu gerechnet', 'recomputed every 5 minutes')}</span></div>")
+            f"{t('neu gerechnet alle 5 Minuten und sofort, wenn der Kurs eine Linie kreuzt', 'recomputed every 5 minutes and at once when the price crosses a line')}</span></div>")
     cards = [("dk-a", t("1 Auktion", "1 Auction"), r["auction"]), ("dk-f", t("2 Flow", "2 Flow"), r["flow"]),
              ("dk-p", t("3 Preis", "3 Price"), r["price"])]
     for n, plan in enumerate(r["plans"], 1):
@@ -1070,7 +1178,8 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
                if mood else "") + "</p>")
     chart = (
         f"<section class='cc-section tc-live' id='tc-live' data-lang='{'de' if de else 'en'}' data-symbol='BTCUSDT' data-tf='1h'"
-        " data-layout='tim:desk' data-space='desk'><div class='tc-pane' id='tc-pane'>"
+        f" data-layout='tim:desk' data-space='desk2' data-lines='{_safe(json.dumps(md.chart_lines(desk, lang)))}'>"
+        "<div class='tc-pane' id='tc-pane'>"
         f"<nav class='tc-tabs' aria-label='Timeframe'><span class='tc-tabs__sep'>{t('BTC Perp · Layout Markt-Read', 'BTC perp · market read layout')}</span></nav>"
         "<div class='tc-live__bar'><div class='tc-live__layoutbox'><div id='tc-live-layouts' class='tc-live__layouts'></div>"
         f"<details class='tc-live__edit'><summary>{t('Ebenen einzeln', 'Single layers')}</summary><div id='tc-live-layers' class='tc-live__layers'></div></details></div>"
@@ -1079,7 +1188,7 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
         "<div class='tc-live__frame'><p id='tc-live-legend' class='tc-live__legend'></p>"
         "<div id='tc-live-chart' class='tc-live__chart' role='img' aria-label='BTC chart'></div></div>"
         f"<p id='tc-live-status' class='cc-note tc-live__status'>{t('Chart lädt …', 'Chart loading…')}</p></div>"
-        f"<script src='{LIB_PATH}'></script><script src='{APP_SRC}'></script></section>")
+        f"<script src='{LIB_PATH}'></script><script src='{APP_SRC}'></script></section>" + chart_key(t))
     a, f, pos, s = desk["auction"], desk.get("flow"), desk["positioning"], desk["series"]
     yes, no = t("ja", "yes"), "–"
     warn = f"<span class='dk-tag dk-tag--warn'>{yes}</span>"
@@ -1138,7 +1247,7 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
         + (f"<table class='dk-table'>{liq}</table>" if liq else "<p class='dk-none'>–</p>") + "</div>"
         f"<div class='dk-box'><h3>Funding</h3><p class='dk-none'>{'–' if fund is None else format(fund, '+.4f') + ' % / 8h'}</p>"
         f"{md.spark(s['funding'], '#c084fc', height=50, zero=True, label=lambda v: format(v, '+.4f') + ' %')}</div></div>")
-    body = (f"<section class='cc-section'>{bar}{head}{read}</section>" + chart +
+    body = (f"<section class='cc-section'>{bar}{head}{desk_now(desk, t)}{read}</section>" + chart +
             f"<section class='cc-section'><div class='dk-cols'>{auction}{flow}{position}</div></section>")
     return shell(title, "/desk", body, extra_css=DESK_CSS, disclaimer=READING_DISCLAIMER)
 

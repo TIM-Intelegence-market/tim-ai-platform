@@ -497,7 +497,7 @@ def test_the_reading_page_keeps_its_own_browser_memory() -> None:
     script = (Path(__file__).resolve().parents[1] / "src/dashboard/assets/tim_chart.js").read_text(encoding="utf-8")
     for key in ("tim-chart-layers-v1", "tim-chart-market-v1", "tim-chart-layers-known-v1", "tim-chart-layout-active-v1", "tim-chart-fp-style-v1"):
         assert f"'{key}' + PANE + SPACE" in script, key
-    assert "viewRange(activeLayout() === 'tim:ai' ? 34 : 168)" in script
+    assert "viewRange(activeLayout() === 'tim:ai' ? 34 : (start && start.view) || 168)" in script
 
 
 def test_lagebild_and_gehirn_trades_become_chart_plans(tmp_path) -> None:
