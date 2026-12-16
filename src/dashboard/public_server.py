@@ -294,6 +294,12 @@ class PublicDashboardServer:
                                   ("sniper", journal_active.load_sniper, paths["sniper"]),
                                   ("coins", journal_active.load_json, paths["coins"])):
             found[key] = loader(path) if path is not None else None
+        for key, loader, path in (("logbook", journal_active.load_logbook, journal_active.REPO / journal_active.LOGBOOK),
+                                  ("shadows", journal_active.load_shadows, journal_active.REPO)):
+            try:  # studies part of the page (Uzi 16.12.2026); a failure only hides it
+                found[key] = loader(path)
+            except Exception:  # noqa: BLE001
+                found[key] = None
         return found
 
     def summary_html(self, member: bool = False) -> str:

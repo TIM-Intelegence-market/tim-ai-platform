@@ -1,8 +1,198 @@
 {
   "schema": "tim_research_logbook/1",
   "purpose": "Ein Eintrag je Studie: was geprüft wurde, was herauskam und warum sie beendet ist. Damit keine tote Idee unbemerkt zweimal getestet wird. Quelle der Wahrheit bleiben Präregistrierung und Bericht; dieses Logbuch fasst sie nur zusammen.",
-  "updated": "2026-11-16",
+  "updated": "2026-12-16",
   "entries": [
+    {
+      "id": "S56",
+      "title": "Nacht-Setups auf 1h-Kerzen (Familien aus S55), BTC/ETH/SOL",
+      "started": "2026-12-11",
+      "status": "failed",
+      "result": "Nicht bestanden: alle Tests nach Kosten negativ (gemeinsamer Bericht mit S55).",
+      "lesson": "Gleiches Ergebnis wie S55 auf der langsameren Zeitebene.",
+      "doc": "docs/research_lab/studien/S55_S56_BERICHT.md",
+      "verdict_en": "Night setups on 1h candles: every variant lost money after costs."
+    },
+    {
+      "id": "S55",
+      "title": "Nacht-Setups: vier neue Familien, BTC/ETH/SOL",
+      "started": "2026-12-11",
+      "status": "failed",
+      "result": "Nicht bestanden: vier Familien, alle 8 Tests nach Kosten netto negativ.",
+      "lesson": "Kosten fressen die kleinen Bewegungen in der Nacht.",
+      "doc": "docs/research_lab/studien/S55_S56_BERICHT.md",
+      "verdict_en": "Four new night setups: all 8 tests lost money after costs."
+    },
+    {
+      "id": "S54",
+      "title": "Was nach einem Ausbruch folgt (Entwurf)",
+      "started": "2026-12-09",
+      "status": "waiting",
+      "result": "Noch nichts gerechnet: Entwurf, nicht eingefroren.",
+      "lesson": "",
+      "doc": "docs/research_lab/studien/S54_AUSBRUCH_FOLGEN_PRAEREGISTRIERUNG_ENTWURF.md",
+      "verdict_en": "What follows a breakout: draft only, not run yet."
+    },
+    {
+      "id": "S52-S53",
+      "title": "Orderbuch an großen Spannen, Maker-Einstiege (Entwurf)",
+      "started": "2026-12-09",
+      "status": "waiting",
+      "result": "Noch nichts gerechnet: Entwurf. Orderbuch-Daten gibt es nur vorwärts.",
+      "lesson": "",
+      "doc": "docs/research_lab/studien/S52_S53_ORDERBUCH_GROSSE_RANGES_MAKER_PRAEREGISTRIERUNG_ENTWURF.md",
+      "verdict_en": "Order book at big ranges with limit entries: draft only, order-book data only exists going forward."
+    },
+    {
+      "id": "S51",
+      "title": "Abpraller an Zonen mit dem Tagestrend, 2020–2024",
+      "started": "2026-12-08",
+      "status": "failed",
+      "result": "Nicht bestanden: −0,26 bis −0,34 R je Trade nach Kosten.",
+      "lesson": "Tagestrend als Filter rettet den Zonen-Abpraller nicht.",
+      "doc": "docs/research_lab/studien/S51_BERICHT.md",
+      "verdict_en": "Bounces at zones in the direction of the daily trend: lost about 0.3 R per trade."
+    },
+    {
+      "id": "S50",
+      "title": "Erschöpfung am Perp-Markt (P, P_T)",
+      "started": "2026-12-08",
+      "status": "failed",
+      "result": "Nicht bestanden: Variante P −29,5 R gesamt; P_T +2 R, aber nur 14 Trades.",
+      "lesson": "Zu wenige Fälle für die eine positive Variante.",
+      "doc": "docs/research_lab/studien/S50_BERICHT.md",
+      "verdict_en": "Exhaustion on the futures market: main variant lost 29.5 R, the only positive one had just 14 trades."
+    },
+    {
+      "id": "S49",
+      "title": "Früher Einstieg bei Erschöpfung am Zonenrand",
+      "started": "2026-12-08",
+      "status": "failed",
+      "result": "Nicht bestanden: −0,32 R je Trade nach Kosten.",
+      "lesson": "Läuft als Papier-Schatten weiter, nur vorwärts.",
+      "doc": "docs/research_lab/studien/S49_BERICHT.md",
+      "verdict_en": "Early entry when a move runs out of steam at a zone: lost 0.32 R per trade."
+    },
+    {
+      "id": "S48",
+      "title": "Preiswirkung von Absorption",
+      "started": "2026-12-08",
+      "status": "failed",
+      "result": "Nicht bestanden: nach Kosten kein Vorteil.",
+      "lesson": "Absorption allein ist kein Einstieg.",
+      "doc": "docs/research_lab/studien/S48_BERICHT.md",
+      "verdict_en": "Absorption (big orders soaking up the market): no advantage after costs."
+    },
+    {
+      "id": "S47-Live",
+      "title": "Sniper-Einstiege an Range-Rändern, Live-Papiertest (PS5)",
+      "started": "2026-12-07",
+      "status": "running",
+      "result": "Läuft seit 07.12. auf Live-Kerzen. Urteil nach 150 Trades, Abbruch nach 75 bei unter −0,2 R je Trade.",
+      "lesson": "",
+      "doc": "docs/research_lab/studien/S47_LIVE_PAPIER_PLAN.md",
+      "verdict_en": "Sniper entries at range edges, live on paper: verdict after 150 trades."
+    },
+    {
+      "id": "S47b",
+      "title": "Sniper an Range-Rändern mit fairer Bruchregel, Training 2020–2022",
+      "started": "2026-12-07",
+      "status": "failed",
+      "result": "Nicht bestanden: Basis −0,81 R; A und C schlagen die Basis (Holm), bleiben aber nach Kosten negativ (−0,24/−0,33 R).",
+      "lesson": "Orderflow trennt bessere von schlechteren Rand-Einstiegen, aber Kosten fressen den Vorteil.",
+      "doc": "docs/research_lab/studien/S47B_SNIPER_RANGE_FAIRE_BRUCHREGEL_PRAEREGISTRIERUNG.md",
+      "verdict_en": "Range-edge entries with order-flow confirmation: better than without, but still lose after costs."
+    },
+    {
+      "id": "S47",
+      "title": "Sniper-Einstiege an Range-Rändern, Training 2020–2022",
+      "started": "2026-12-07",
+      "status": "failed",
+      "result": "Nicht bestanden: kein Setup bestanden, Range fast nie aktiv (2,5 % der Zeit).",
+      "lesson": "Bruchregel zu streng, deshalb S47b.",
+      "doc": "docs/research_lab/studien/S47_SNIPER_RANGE_PRAEREGISTRIERUNG.md",
+      "verdict_en": "Range-edge entries, first rule set: almost never active, nothing passed."
+    },
+    {
+      "id": "S46",
+      "title": "Bestätigung an der Wochenzone, Prüfung 2024",
+      "started": "2026-12-05",
+      "status": "failed",
+      "result": "Nicht bestanden: 2024 n 49, netto −0,01 R. Trainingsvorteil (+0,32 R) war Auswahlglück unter 80 Versuchen.",
+      "lesson": "",
+      "doc": "docs/research_lab/studien/S46_BESTAETIGUNG_WOCHENZONE_PRAEREGISTRIERUNG.md",
+      "verdict_en": "Confirmation at the weekly zone: the good training result was luck, flat in 2024."
+    },
+    {
+      "id": "S45",
+      "title": "Durchbruch läuft weiter (40 Varianten)",
+      "started": "2026-12-05",
+      "status": "failed",
+      "result": "Nicht bestanden: 0 von 40; beste Vorwoche LIMIT_ZONE +0,32 R, nach Holm nicht belegt (0,08).",
+      "lesson": "",
+      "doc": "docs/research_lab/studien/S45_BERICHT.md",
+      "verdict_en": "Does a breakout keep running: 0 of 40 variants held up."
+    },
+    {
+      "id": "S44",
+      "title": "Suche mit Strichliste (40 Varianten)",
+      "started": "2026-12-05",
+      "status": "failed",
+      "result": "Nicht bestanden: 0 von 40, beste +0,11 R, Bootstrap-Untergrenze unter 0.",
+      "lesson": "",
+      "doc": "docs/research_lab/studien/S44_BERICHT.md",
+      "verdict_en": "Open search over 40 variants with every try counted: none held up."
+    },
+    {
+      "id": "S43",
+      "title": "KI lernt Rückblick-Trades (lineares Modell)",
+      "started": "2026-12-04",
+      "status": "failed",
+      "result": "Nicht bestanden: Prüfung 2024 131 Trades, Trefferquote 32,1 % gegen Basis 31,3 %, netto −0,26 R.",
+      "lesson": "Trainingseffekt trägt nicht ins Folgejahr.",
+      "doc": "docs/research_lab/studien/S42_S43_BERICHT.md",
+      "verdict_en": "A model learning from hindsight trades: no better than chance in 2024."
+    },
+    {
+      "id": "S42",
+      "title": "Auktions-Muster M1–M3 mit echten Footprint-Stufen",
+      "started": "2026-12-04",
+      "status": "failed",
+      "result": "Nicht bestanden: M1 nicht prüfbar (n 84), M2 −0,17 R, M3 −0,25 R; Kosten machen alles negativ.",
+      "lesson": "",
+      "doc": "docs/research_lab/studien/S42_S43_BERICHT.md",
+      "verdict_en": "Auction patterns from the footprint: all negative after costs."
+    },
+    {
+      "id": "S41",
+      "title": "Gamma-Call-Wall, Vorwärtsbeobachtung",
+      "started": "2026-12-04",
+      "status": "running",
+      "result": "Läuft: nur vorwärts, keine Historie.",
+      "lesson": "",
+      "doc": "docs/research_lab/studien/S41_GAMMA_CALLWALL_VORWAERTS_PRAEREGISTRIERUNG.md",
+      "verdict_en": "Options call wall as a price magnet: watched going forward only."
+    },
+    {
+      "id": "S40",
+      "title": "Orderflow und Optionsflow historisch, Richtung 1h/4h",
+      "started": "2026-12-03",
+      "status": "failed",
+      "result": "Nicht bestanden: 12 von 12 Haupttests im Training durchgefallen.",
+      "lesson": "Weder Perp-Orderflow noch Deribit-Optionsflow sagt die Richtung voraus.",
+      "doc": "docs/research_lab/studien/S40_BERICHT.md",
+      "verdict_en": "Order flow and options flow: neither predicts the next 1h or 4h direction (12 of 12 tests failed)."
+    },
+    {
+      "id": "NF1",
+      "title": "News-Filter auf Papier-Trades (Termine, Schlagzeilen, Marktsturm)",
+      "started": "2026-12-06",
+      "status": "failed",
+      "result": "Nicht belegt: +9 bis +12 R auf 125 Trades, aber p 0,12–0,16 bei nur ~9 Ereignissen. Schatten-Mitschrift läuft bis 24.01.2027.",
+      "lesson": "",
+      "doc": "",
+      "verdict_en": "Pausing trades around news: looked helpful but too few events to prove it; tracked on paper until 24 Jan 2027."
+    },
     {
       "id": "S39",
       "title": "Preisbewegungen erklären: Ergebnis nach Marktereignis-Typ (Etikett am Papier-Trade, P5)",
@@ -10,7 +200,8 @@
       "status": "running",
       "result": "Läuft: Präregistrierung, Modul s39.py und Bericht liegen in PR #281, noch nicht in platform-main. Laut Gedächtnis am 16.11. auf der PS5 gerechnet, kein Typ belegt (Training 69 Bewegungen, n 14–22 je Typ, kein Holm-p < 0,05; 2024 nur 11). Endgültiges Ergebnis erst mit dem Bericht im Repo. Ablage: Präregistrierung und S39_BERICHT.md nur in PR #281.",
       "lesson": "Eintrag nachziehen, sobald PR #281 gemergt ist und S39_BERICHT.md im Repo liegt. Laut Gedächtnis beide Phasen gelaufen und nicht wiederholbar. Holdout-Stand unbekannt.",
-      "doc": ""
+      "doc": "",
+      "verdict_en": "Price moves sorted by market event type: no type made a difference."
     },
     {
       "id": "S38",
@@ -23,7 +214,8 @@
       "evidence": {
         "path": "ps5:~/tim-research/results/s38/s38_train_2026-11-15.json",
         "sha256": "3bba2474a45228ea115d267204812c412dea4dc8792bf9313f160ecac0408591"
-      }
+      },
+      "verdict_en": "Breakout the day after a quiet day: tiny gains that vanish within noise."
     },
     {
       "id": "S37",
@@ -36,7 +228,8 @@
       "evidence": {
         "path": "ps5:~/tim-research/results/s37/s37_train_2026-11-15.json",
         "sha256": "d2fbf05b79dda14ff869b5e7d7aa059a275cc600367356e1bbd7510117de7ba6"
-      }
+      },
+      "verdict_en": "Fade checklist back to the daily average: too few trades to judge."
     },
     {
       "id": "S36",
@@ -49,7 +242,8 @@
       "evidence": {
         "path": "ps5:~/tim-research/results/s36/train.json",
         "sha256": "b8d1686e525d2100bb1d612bfa8488426da222da1be80ece8ef0dedb7da046c6"
-      }
+      },
+      "verdict_en": "Swing failure with order-flow confirmation: lost money after costs."
     },
     {
       "id": "S35a",
@@ -62,7 +256,8 @@
       "evidence": {
         "path": "ps5:~/tim-research/results/s35a/s35a_train_2026-11-14.json",
         "sha256": "0017ebdd39f9648eb402e3ff5d7db62babc790224585fd263a0b4617c5ec4a0f"
-      }
+      },
+      "verdict_en": "Levels plus order-flow confirmation: all 12 variants lost after costs."
     },
     {
       "id": "S34",
@@ -75,7 +270,8 @@
       "evidence": {
         "path": "ps5:~/tim-research/results/s34/s34_train_2026-11-14.json",
         "sha256": "828cd209f286c28bbb6d4ed9ccc0b4bb0b0cdab11afe884031ff7d93b01f13e6"
-      }
+      },
+      "verdict_en": "Low-volume gaps at the weekly value area: costs ate everything."
     },
     {
       "id": "S33",
@@ -84,7 +280,8 @@
       "status": "waiting",
       "result": "Noch nichts gerechnet: Entwurf 0.1, nicht eingefroren. Keine Historie 2020–2024, daher Vorwärts-Aufbau: 60 Tage Kalibrierung ab Dienststart (frühestens ~12.01.2027), danach ein Testfenster bis n ≥ 100 je Regel oder 12 Monate. Holm über 8.",
       "lesson": "Einfrieren nur auf Uzis Wort nach der Kalibrierung. Bestandene Regeln nur in den Schatten-Score, nie direkt live. Achtung Nummer: S33 war am 12.11. zuerst für den Funding-Carry vergeben (Eintrag S33-Carry).",
-      "doc": "docs/research_lab/studien/S33_OPTIONSFLOW_FILTER_PRAEREGISTRIERUNG_ENTWURF.md"
+      "doc": "docs/research_lab/studien/S33_OPTIONSFLOW_FILTER_PRAEREGISTRIERUNG_ENTWURF.md",
+      "verdict_en": "Options flow as a filter: needs live data first, starts around mid-January."
     },
     {
       "id": "S33-Carry",
@@ -97,7 +294,8 @@
       "evidence": {
         "path": "ps5:~/tim-research/results/s33/carry_train_2026-11-12.json",
         "sha256": "b4e9bf8c960344c22688b2ae7b118cdc0d9af61f1e337886861b2d27b258a185"
-      }
+      },
+      "verdict_en": "Funding carry (futures vs. spot): too little return for the effort."
     },
     {
       "id": "S32",
@@ -110,7 +308,8 @@
       "evidence": {
         "path": "ps5:~/tim-research/results/s32/validierung/s32_validierung_2026-11-14.json",
         "sha256": "dc00bd4a3d686931e5f627b556ff254a519d57bbb0aa2f6b520bde76c49f028c"
-      }
+      },
+      "verdict_en": "Trend rule on 25 other coins: lost after costs."
     },
     {
       "id": "S31b",
@@ -123,7 +322,8 @@
       "evidence": {
         "path": "ps5:~/tim-research/results/s31/countb_tf60.json",
         "sha256": "dbe797812b695dcb074dd9d996259b0151eeb00ea791bfa5a5dc9d76d3bb4f5f"
-      }
+      },
+      "verdict_en": "Order-flow rules on 1h/4h: too few trades to judge."
     },
     {
       "id": "S31",
@@ -136,7 +336,8 @@
       "evidence": {
         "path": "ps5:~/tim-research/results/s31/count_training.json",
         "sha256": "2d6c99521c4ff3b81cdec1dc124a2ce19ccb469d7bcc5136b02ce795b8a65bf7"
-      }
+      },
+      "verdict_en": "Mentor bootcamp order-flow rules: too few trades to judge."
     },
     {
       "id": "S30",
@@ -149,7 +350,8 @@
       "evidence": {
         "path": "ps5:~/tim-research/results/s30/s30_raster_train_2026-11-12.json",
         "sha256": "81c6d0abf0dea37b55c01af3ccaac22da0a0218975980fd0c24120045f5f37cf"
-      }
+      },
+      "verdict_en": "Reactions at candle levels: lost after costs."
     },
     {
       "id": "S29",
@@ -158,7 +360,8 @@
       "status": "running",
       "result": "unbekannt: Laut Gedächtnis (12.11.) läuft der Lauf auf der PS5; keine Ergebnisdatei und kein späterer Stand bekannt.",
       "lesson": "Bauplan P1–P5 (Nachspiel-Motor, Zähllauf ergebnisblind, Reflexion je Trade, Studie). Abweichung von live: Volume-Profil nur geschätzt, Gamma fehlt. Kein 2025, kein Live-Eingriff. Stand prüfen.",
-      "doc": "/mnt/project-files/analysen/planer-nachspielen-2026-11-12/bauplan.md"
+      "doc": "/mnt/project-files/analysen/planer-nachspielen-2026-11-12/bauplan.md",
+      "verdict_en": "Replay of the journal rule: never finished."
     },
     {
       "id": "S28",
@@ -171,7 +374,8 @@
       "evidence": {
         "path": "ps5:~/tim-research/results/s28/s28_evaluate_2026-11-12T1535Z.json",
         "sha256": "0ea2edc9993f800a3eb77fa9fe31eadda56c20d7ac6c4545e3f3c24d2d3f222e"
-      }
+      },
+      "verdict_en": "Positioning data (open interest, top traders): no proven edge."
     },
     {
       "id": "S27",
@@ -184,7 +388,8 @@
       "evidence": {
         "path": "ps5:~/tim-research/results/s27/s27_evaluate_2026-11-12T0934Z.json",
         "sha256": "c42d4c6a8af5d293636f2d1338499e55a2a9943d166509d895b890a114417790"
-      }
+      },
+      "verdict_en": "All indicators on bigger trades: lost after costs."
     },
     {
       "id": "S26",
@@ -197,7 +402,8 @@
       "evidence": {
         "path": "ps5:~/tim-research/results/s26/s26_evaluate_2026-11-12T0923Z.json",
         "sha256": "dfcab67ae88e234b7588fa20113c0e062f0c234fbd7c4f623350b3ab84d63793"
-      }
+      },
+      "verdict_en": "Effort vs. result (absorption, initiative): no edge."
     },
     {
       "id": "S25",
@@ -210,7 +416,8 @@
       "evidence": {
         "path": "docs/research_lab/reports/s25_run_2026-11-12T0926Z.json",
         "sha256": "6934a9d8af09638d63fb96cbb9635cd2a145e6444de3e09e0eaa04c8ce60f444"
-      }
+      },
+      "verdict_en": "Position size from a volatility forecast: did not reduce losses."
     },
     {
       "id": "S24",
@@ -223,7 +430,8 @@
       "evidence": {
         "path": "ps5:~/tim-research/results/s24/s24_evaluate_2026-11-11T2200Z.json",
         "sha256": "b504a26165b1beecb439b46377b20bdd000aaa534d81a42d7a1f6b83a76dbad4"
-      }
+      },
+      "verdict_en": "All indicators combined: sorts trades a bit, but still loses after costs."
     },
     {
       "id": "S23",
@@ -232,7 +440,8 @@
       "status": "waiting",
       "result": "Noch nichts gerechnet: Entwurf 0.1 mit Code und Tests, kein Zähllauf für diese Frage bekannt. Gate: ≥ 200 Ereignisse Training, ≥ 150 Validierung.",
       "lesson": "Ereignisse und Label aus S20, Validierung 2023–2024 zum dritten Mal benutzt, ein Bestehen zählt nur als Kandidat für einen Vorwärtslauf. Einfrieren braucht Uzis Wort und Bartis Go. Die PS5-Datei s23_count_2026-11-11T1846Z.json gehört zur Alle-Indikatoren-Studie (heute S24), nicht hierher.",
-      "doc": "docs/research_lab/studien/S23_OPEN_INTEREST_AM_FLIP_PRAEREGISTRIERUNG_ENTWURF.md"
+      "doc": "docs/research_lab/studien/S23_OPEN_INTEREST_AM_FLIP_PRAEREGISTRIERUNG_ENTWURF.md",
+      "verdict_en": "Open interest at line breaks: draft only, not run."
     },
     {
       "id": "S22",
@@ -245,7 +454,8 @@
       "evidence": {
         "path": "ps5:~/tim-research/results/s22/s22_evaluate_2026-11-11T1841Z.json",
         "sha256": "b6f076901027d965a68946a872e2fe917dda1ca517d11cdc73a6d1f221fd4597"
-      }
+      },
+      "verdict_en": "Candle rules as a chart judge: lost after costs."
     },
     {
       "id": "S21",
@@ -254,7 +464,8 @@
       "status": "failed",
       "result": "Nicht bestanden: Keine der drei Familien verbessert in der Validierung 2023–2024 das Mechanik-Modell (nur Abstand zur Linie). Log-Verlust K −0,5 %, F −1,3 %, G −0,7 % (alle schlechter), p 0,90 / 0,78 / 0,66, Glückstest p 0,74 / 0,65 / 0,79. Ereignisse K 561/216, F 318/216, G 308/216.",
       "lesson": "Beobachtungsstudie ohne Trades und ohne Registerplatz, Ereignisse und Label aus S20. Zusammen mit S20 ist die Flip-Frage (hält ein Bruch 24 h) mit Kerze, Kerzen-Orderflow, Footprint und Funding ausgeschöpft; nur der Abstand sortiert (Mechanik). Neue Versuche nur mit neuer Quelle (z. B. Open Interest) und frischer Validierung. Holdout nie geladen.",
-      "doc": "docs/research_lab/reports/s21_ergebnis_2026-11-11.md"
+      "doc": "docs/research_lab/reports/s21_ergebnis_2026-11-11.md",
+      "verdict_en": "Order flow and funding at line breaks: no improvement."
     },
     {
       "id": "S20",
@@ -263,7 +474,8 @@
       "status": "failed",
       "result": "Nicht bestanden: Das Modell aus 12 Kerzenmerkmalen ist in der Validierung 2023–2024 8,3 % schlechter als das Mechanik-Modell, das nur den Abstand des Schlusses zur Linie kennt (p 0,999, Glückstest p 1,0). Die Kerzen vor dem Bruch bringen nichts über die Bruchkerze hinaus (H2, −3,9 %). 561/216 Ereignisse.",
       "lesson": "Beobachtungsstudie ohne Trades und ohne Registerplatz. Nur etwa ein Drittel der klaren Brüche hält 24 Stunden. Einzig der Abstand zur Linie sortiert (Mechanik, auch bei Zufallspfad). Kerze allein ist für diese Frage ausgeschöpft; neue Versuche nur mit anderer Informationsquelle (z. B. Orderflow) als eigene Studie. Holdout nie geladen.",
-      "doc": "docs/research_lab/reports/s20_ergebnis_2026-11-11.md"
+      "doc": "docs/research_lab/reports/s20_ergebnis_2026-11-11.md",
+      "verdict_en": "Break probability from candle shape: worse than a simple distance rule."
     },
     {
       "id": "S15",
@@ -272,7 +484,8 @@
       "status": "confirmed",
       "result": "4h bestanden: GARCH sagt die Schwankung der nächsten 4 Stunden besser voraus als die 14-Tage-Varianz (QLIKE Validierung 0,522 statt 0,758, p 0,026, alle drei Coins und beide Jahre) und auch besser als EWMA (p 0,014). 1d nicht bestanden: gleiche Richtung, in der Validierung aber nicht signifikant (p 0,108).",
       "lesson": "Prognosestudie ohne Trades und ohne Registerplatz, kein Gewinn-Edge. Die 14-Tage-Varianz ist auf beiden Zeitebenen das schlechteste Modell, EWMA holt den größten Teil auf. Bei BTC liegt die Persistenz an der Grenze (integriertes GARCH). Nutzung in 1 R/Stops/Größen nur als eigener Schritt mit Freigabe, zuerst im Papier. Holdout nie geladen.",
-      "doc": "docs/research_lab/reports/s15_run_2026-11-02T1815Z.md"
+      "doc": "docs/research_lab/reports/s15_run_2026-11-02T1815Z.md",
+      "verdict_en": "Volatility forecast for the next 4 hours: works (forecast only, not a trade rule)."
     },
     {
       "id": "S13",
@@ -281,7 +494,8 @@
       "status": "failed",
       "result": "Nicht bestanden: beide Varianten im Training negativ nach Kosten (S13-NY −0,044 R bei 1 732 Trades, S13-UTC −0,042 R bei 9 554). S13-NY in der Validierung +0,030 R, aber Drawdown 29 % über der Grenze; Walk-Forward −0,021 R.",
       "lesson": "Das SPY-Ergebnis der Studie überträgt sich nicht auf BTC/ETH/SOL 1m. Mit doppelten Kosten sind alle Abschnitte negativ. Eigene Familie, Holdout nie geladen.",
-      "doc": "docs/research_lab/reports/s13_run_2026-11-01T1844Z.md"
+      "doc": "docs/research_lab/reports/s13_run_2026-11-01T1844Z.md",
+      "verdict_en": "Intraday momentum breakout: lost after costs."
     },
     {
       "id": "S14",
@@ -290,7 +504,8 @@
       "status": "failed",
       "result": "Nicht bestanden: beide ausgewerteten Varianten verlieren in Training und Validierung nach Kosten (S14-W168 −0,241 R bei 750 Trades und −0,357 R bei 620; S14-W720 −0,189 R bei 232 und −0,209 R bei 195). Die Varianten mit Kointegrationsfilter scheiterten schon am Zähl-Gate; Walk-Forward −0,182 R.",
       "lesson": "Der Abstand zwischen BTC, ETH und SOL läuft nach 2 Standardabweichungen eher weiter als zurück: 57 bis 60 % der W168-Trades enden am Stop bei 4σ. Jedes Paar und jedes Jahr ist negativ. Eigene Familie, Holdout nie geladen.",
-      "doc": "docs/research_lab/reports/s14_run_2026-11-01T2308Z.md"
+      "doc": "docs/research_lab/reports/s14_run_2026-11-01T2308Z.md",
+      "verdict_en": "Pair trading between coins: lost after costs."
     },
     {
       "id": "S8",
@@ -299,7 +514,8 @@
       "status": "running",
       "result": "Läuft. Merkmale 1.1 mit Volume Profile und TPO gebaut, Archivlauf 2020–2024 auf dem Mac. Eigene Familie, wird prospektiv geprüft; noch keine Auswertung.",
       "lesson": "",
-      "doc": "docs/research_lab/studien/S8_ORDERFLOW_PROGNOSE_PRAEREGISTRIERUNG.md"
+      "doc": "docs/research_lab/studien/S8_ORDERFLOW_PROGNOSE_PRAEREGISTRIERUNG.md",
+      "verdict_en": "AI on order flow for the next 5 minutes: only tested going forward."
     },
     {
       "id": "F4",
@@ -308,7 +524,8 @@
       "status": "running",
       "result": "Läuft bis 31.10. Prüft, ob sich Perp-Trades lückenlos sammeln lassen, bevor CVD Spot gegen Perp gebaut wird.",
       "lesson": "",
-      "doc": ""
+      "doc": "",
+      "verdict_en": "Futures trade collection test: data check, not a trade rule."
     },
     {
       "id": "S10",
@@ -317,7 +534,8 @@
       "status": "not_testable",
       "result": "Am Machbarkeits-Gate gescheitert: S10-P 241 von 500 nötigen Signalen im Training, S10-O 15. Der IB-Filter (0,25 × Tages-ATR) streicht rund 70 % der Tage.",
       "lesson": "Eine Variante ohne Filter (S11) hat Uzi am 28.10. abgelehnt.",
-      "doc": "docs/research_lab/reports/s10_count_2026-10-28T0105Z.md"
+      "doc": "docs/research_lab/reports/s10_count_2026-10-28T0105Z.md",
+      "verdict_en": "Opening range breakout in New York: too few signals."
     },
     {
       "id": "S9",
@@ -326,16 +544,18 @@
       "status": "not_testable",
       "result": "Am Machbarkeits-Gate gescheitert: höchstens 11 Signale im Training statt 500. Die meisten Setups fallen an R:R < 2 oder am verletzten Ursprung raus.",
       "lesson": "Regeln aus Lernheften erzeugen mechanisch übersetzt zu wenige Fälle für einen Test.",
-      "doc": "docs/research_lab/reports/s9_count_2026-10-27T1849Z.md"
+      "doc": "docs/research_lab/reports/s9_count_2026-10-27T1849Z.md",
+      "verdict_en": "Structure-break setups from the signal group workbook: too few signals."
     },
     {
       "id": "S7b",
       "title": "Trendfolge-Ausbruch 3–4 R mit höchstens einer Position",
       "started": "2026-10-26",
-      "status": "candidate",
-      "result": "Training und Validierung bestanden (D20-T3: E +0,27 R, PF 1,45, DD 10,9 R). Auf Uzis Wahl ohne Holdout beendet: Kandidat, keine bestätigte Strategie, nicht für Live. Seit 01.11.2026 Papier-Vorwärtstest auf Live-Kerzen (Abschnitt 14, Anzeige Forschung).",
+      "status": "failed",
+      "result": "Training und Validierung bestanden (D20-T3: E +0,27 R, PF 1,45). Einmaliger Holdout 2025 am 08.12.2026 auf Uzis Wort: T3 n 177 −0,142 R, PF 0,81, DD 35 R; T4 n 167 −0,129 R; schlägt Zufall nicht. Holdout 2025 damit für alle alten Studien verbraucht.",
       "lesson": "Der Holdout 2025+ ist unverbraucht und kann den Kandidaten später entscheiden.",
-      "doc": "docs/research_lab/studien/S7B_EINE_POSITION_PRAEREGISTRIERUNG.md"
+      "doc": "docs/research_lab/reports/s7b_holdout_2026-12-08T2053Z.md",
+      "verdict_en": "Trend-following breakout: passed training, then failed the one-time 2025 test (−0.14 R per trade)."
     },
     {
       "id": "S7",
@@ -344,7 +564,8 @@
       "status": "failed",
       "result": "Nicht bestanden: Erwartung positiv (+0,19/+0,24 R), aber Drawdown 30 R über der Grenze von 20 R.",
       "lesson": "Führte direkt zu S7b mit nur einer Position.",
-      "doc": "docs/research_lab/reports/s7_train_2026-10-26T1049Z.md"
+      "doc": "docs/research_lab/reports/s7_train_2026-10-26T1049Z.md",
+      "verdict_en": "Trend-following breakout, first version: drawdown too deep."
     },
     {
       "id": "S6",
@@ -353,7 +574,8 @@
       "status": "failed",
       "result": "Nicht bestanden: Treffer 72–82 %, Erwartung −0,07 bis −0,11 R. Zufällige Einstiege mit gleicher Geometrie treffen genauso oft.",
       "lesson": "Eine hohe Trefferquote kommt aus dem Verhältnis von Ziel zu Stop, nicht aus dem Einstieg.",
-      "doc": "docs/research_lab/reports/s6_train_2026-10-25T2338Z.md"
+      "doc": "docs/research_lab/reports/s6_train_2026-10-25T2338Z.md",
+      "verdict_en": "95 % win rate with limit orders: random entries did just as well."
     },
     {
       "id": "S5",
@@ -362,7 +584,8 @@
       "status": "not_testable",
       "result": "Nicht testbar: zu wenige Episoden (2022 gar keine, weil die Funding-Rate nie über 0,01 % lag).",
       "lesson": "Seltene Signale scheitern an der Stichprobe, häufige hatten in S4 negative Erwartung.",
-      "doc": "docs/research_lab/reports/s5_count_2026-10-25T1836Z.md"
+      "doc": "docs/research_lab/reports/s5_count_2026-10-25T1836Z.md",
+      "verdict_en": "95 % win rate with funding carry: too few cases."
     },
     {
       "id": "S4",
@@ -371,7 +594,8 @@
       "status": "not_testable",
       "result": "Am Gate gescheitert, keine der 10 Varianten hat genug Trades. Die Erkundung danach: alle Varianten mit negativer Erwartung (−0,12 bis −0,23 R).",
       "lesson": "Trefferquote ist kein Hebel, solange der Einstieg keinen Vorteil hat.",
-      "doc": "docs/research_lab/reports/s4_count_2026-10-25T1620Z.md"
+      "doc": "docs/research_lab/reports/s4_count_2026-10-25T1620Z.md",
+      "verdict_en": "75 % win rate with small targets: too few trades, and all variants negative."
     },
     {
       "id": "K1",
@@ -380,7 +604,8 @@
       "status": "waiting",
       "result": "Zu wenige Fälle (2 geschlossene, 30 nötig). In etwa vier Wochen erneut auswerten.",
       "lesson": "",
-      "doc": "docs/research_lab/reports/k1_kosten_schwelle_2026-10-25.md"
+      "doc": "docs/research_lab/reports/k1_kosten_schwelle_2026-10-25.md",
+      "verdict_en": "Cost threshold for plans: too few closed plans so far."
     },
     {
       "id": "S2",
@@ -389,7 +614,8 @@
       "status": "not_testable",
       "result": "Nicht beurteilbar: Zähllauf bestanden, aber das Power-Gate nicht. Mit den Fallzahlen ließe sich ein realistischer Effekt nicht nachweisen.",
       "lesson": "",
-      "doc": "docs/research_lab/studien/S2_ORDERFLOW_REGELN_PRAEREGISTRIERUNG.md"
+      "doc": "docs/research_lab/studien/S2_ORDERFLOW_REGELN_PRAEREGISTRIERUNG.md",
+      "verdict_en": "TIM's live order-flow rules: too few cases to prove anything."
     },
     {
       "id": "V2",
@@ -398,7 +624,8 @@
       "status": "aborted",
       "result": "Am 22.10. auf Uzis Wunsch abgebrochen, 54 von 1000 unabhängigen Fällen. Zählt nicht. Die Seiten liegen unter System → Archiv V2.",
       "lesson": "",
-      "doc": "/archiv"
+      "doc": "/archiv",
+      "verdict_en": "Qualification campaign V2: stopped early, does not count."
     },
     {
       "id": "R4",
@@ -407,7 +634,8 @@
       "status": "failed",
       "result": "Kein Vorteil in Training und Validierung. Der Glückstest bestätigt es (SPA p 0,46 / 0,43, StepM wählt keine Variante).",
       "lesson": "",
-      "doc": "docs/research_lab/reports/r4_2026-09-29T2219Z.md"
+      "doc": "docs/research_lab/reports/r4_2026-09-29T2219Z.md",
+      "verdict_en": "48 order-flow and structure variants with a luck test: no edge."
     },
     {
       "id": "S1",
@@ -416,7 +644,8 @@
       "status": "confirmed",
       "result": "Bestätigt für die CPI-Stunde: Schwankung im Median 1,40-mal so groß wie sonst. 4h und 24h nicht bestätigt.",
       "lesson": "Beschreibend, keine Handelsregel. Erklärt die Sperrzeit um Termine.",
-      "doc": "docs/research_lab/reports/s1_cpi_volatility.md"
+      "doc": "docs/research_lab/reports/s1_cpi_volatility.md",
+      "verdict_en": "Price swings at CPI releases: confirmed for the release hour (description, not a trade rule)."
     }
   ]
 }

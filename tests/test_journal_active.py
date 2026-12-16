@@ -77,3 +77,35 @@ def test_loaders(tmp_path) -> None:
     assert journal_active.load_sniper(tmp_path / "s.jsonl")["trades"][0]["net_r"] == 1.63
     assert journal_active.load_json(tmp_path / "c.json")["_seen"] > 0
     assert journal_active.load_sniper(tmp_path / "none") is None and journal_active.load_json(tmp_path / "none") is None
+
+
+def test_running_tests_show_progress_and_no_numbers_before_the_target() -> None:
+    shadows = [
+        {"key": "lsob", "status": "SAMMELT", "n": 3, "target": 30, "numbers": {"summe_r": 9.9}},
+        {"key": "stop_15m", "status": "URTEIL_DA", "n": 40, "target": 40,
+         "numbers": {"STOP_ENG": {"ergebnis": "SCHLECHTER"}, "STOP_WEIT": {"ergebnis": "GLEICH"}}},
+        {"key": "setups", "status": "FEHLER", "fehler": "ValueError"},
+    ]
+    html = journal_active._running_tests({"shadows": shadows, "sniper": {"trades": [{"net_r": 1.0}] * 44}})
+    assert "44 / 150" in html and "3 / 30" in html and "<progress" in html and "style=" not in html  # CSP: no inline style
+    assert "9.9" not in html and "9,9" not in html  # referee rule: no result before the target
+    assert "tighter stop worse, wider stop no difference" in html and "File unreadable" in html and "24 Jan 2027" in html
+
+
+def test_backtests_grouped_one_line_each() -> None:
+    book = [{"id": "S1", "status": "confirmed", "verdict_en": "CPI swings confirmed.", "started": "2026-10-13"},
+            {"id": "S55", "status": "failed", "verdict_en": "Night setups lost.", "started": "2026-12-11"},
+            {"id": "S10", "status": "not_testable", "title": "IB", "started": "x"},
+            {"id": "S41", "status": "running", "verdict_en": "Call wall watched."}]
+    html = journal_active._backtests(book)
+    assert "All backtests done (3)" in html and "1 failed" in html and "Night setups lost." in html and "Dec 2026" in html
+    assert "Call wall" not in html  # running studies are not backtests
+    assert journal_active._backtests(None) == "" and journal_active._backtests([]) == ""
+
+
+def test_real_logbook_has_an_english_line_for_every_entry() -> None:
+    book = journal_active.load_logbook(journal_active.REPO / journal_active.LOGBOOK)
+    assert book and all(e.get("verdict_en") for e in book)
+    assert len({e["id"] for e in book}) == len(book)
+    html = journal_active._backtests(book)
+    assert "S7b" in html and "S55" in html
