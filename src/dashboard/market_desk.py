@@ -516,6 +516,57 @@ def chart_lines(desk: Mapping[str, Any] | None, lang: str = "en") -> list[dict[s
     return out
 
 
+# The short answer on top of /desk (Uzi 16.12.2026 17:41: "TIM ist so gestimmt, das ist der Trade. Fertig. Nächste
+# Zone, wie sieht's aktuell aus?"). Rules only, no AI call, so a recompute costs nothing: the lean is three votes
+# (structure, value migration, the last move's flow), the trade is if-then 1, the status says where the price is.
+AT_LEVEL = 0.003   # within 0.3 % of the if-then level: "at the level now"
+CROSS_GAP = 60.0   # seconds: a level crossed again within a minute does not start another recompute
+
+_FLOW_VOTE = {"shorts_opening": -1, "longs_closing": -1, "longs_opening": 1, "shorts_covering": 1}
+
+
+def verdict(desk: Mapping[str, Any] | None, lang: str = "en") -> dict[str, Any] | None:
+    """Lean, the trade, where the price is now and the next named zone above and below."""
+    if not desk or desk.get("status") != "OK":
+        return None
+    a, p, f = desk["auction"], desk["price_read"], desk.get("flow") or {}
+    votes = {"structure": {"down": -1, "up": 1}.get(p.get("structure"), 0),
+             "value": {"down": -1, "up": 1}.get((a.get("migration") or {}).get("direction"), 0) if a.get("state") == "migrating" else 0,
+             "flow": _FLOW_VOTE.get(f.get("kind"), 0)}
+    score = sum(votes.values())
+    lean = "short" if score < 0 else "long" if score > 0 else "neutral"
+    price = desk["price"]
+    plans = desk.get("plans") or []
+    if lean == "neutral" and plans:  # a range: the edge nearest the price
+        trade = min(plans, key=lambda x: abs(x["level"] - price))
+    else:
+        trade = next((x for x in plans if x["side"] == lean), plans[0] if plans else None)
+    status, dist = None, None
+    if trade:
+        dist = (trade["level"] - price) / price * 100
+        target = trade.get("target")
+        if target and ((trade["side"] == "short" and price <= target) or (trade["side"] == "long" and price >= target)):
+            status = "target_done"
+        elif abs(dist) <= AT_LEVEL * 100:
+            status = "at_level"
+        else:
+            status = "wait"
+    lines = chart_lines(desk, lang)
+    above = min((x for x in lines if x["price"] > price), key=lambda x: x["price"], default=None)
+    below = max((x for x in lines if x["price"] < price), key=lambda x: x["price"], default=None)
+    return {"lean": lean, "strength": "strong" if abs(score) >= 2 else "weak" if score else "none", "votes": votes,
+            "trade": trade, "status": status, "distance_pct": dist, "above": above, "below": below}
+
+
+def crossed(before: float | None, now: float | None, desk: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """The named line (if-then level, target, value edge, wall) the price passed between two looks, else None."""
+    if not before or not now or before == now:
+        return None
+    lo, hi = sorted((before, now))
+    passed = [x for x in chart_lines(desk) if lo < x["price"] <= hi or lo <= x["price"] < hi]
+    return min(passed, key=lambda x: abs(x["price"] - now)) if passed else None
+
+
 def spark(points: Sequence[Sequence[float]], color: str, height: int = 70, width: int = 320, zero: bool = False,
           label: Callable[[float], str] | None = None) -> str:
     """A small line of a series (SVG, no script): first and last value written at the ends."""

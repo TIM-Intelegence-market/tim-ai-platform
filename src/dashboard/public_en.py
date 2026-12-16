@@ -1017,6 +1017,12 @@ DESK_CSS = READING_CSS + (
     ".dk-tag--warn{border-color:#ffc53d;color:#ffc53d}.dk-tag--up{border-color:#2fbf71;color:#2fbf71}.dk-tag--down{border-color:#e5484d;color:#e5484d}"
     ".dk-none{color:var(--text-soft);margin:0}"
     ".dk-legend{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:.78rem;color:var(--text-soft);margin:6px 0 0}"
+    ".dk-now{margin:0 0 14px;padding:14px 16px;border:1px solid var(--line);border-left-width:6px;border-radius:12px;background:var(--surface)}"
+    ".dk-now--short{border-left-color:#e5484d}.dk-now--long{border-left-color:#2fbf71}.dk-now--neutral{border-left-color:#9aa4b2}"
+    ".dk-now h2{margin:0 0 8px;font-size:1.25rem}.dk-now--short h2{color:#ff6b6b}.dk-now--long h2{color:#3ddc97}"
+    ".dk-now dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 14px;margin:0;font-size:.95rem;line-height:1.4}"
+    ".dk-now dt{color:var(--text-soft);font-weight:600}.dk-now dd{margin:0}.dk-now .dk-why{color:var(--text-soft);margin:0 0 8px}"
+    "@media (max-width:560px){.dk-now dl{grid-template-columns:1fr}.dk-now dd{margin-bottom:6px}}"
     ".dk-key{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:6px 16px;list-style:none;padding:10px 12px;"
     "margin:8px 0 0;border:1px solid var(--line);border-radius:10px;background:#0b0f17;font-size:.84rem;line-height:1.35}"
     ".dk-key li{display:flex;gap:8px;align-items:flex-start}.dk-key b{color:var(--text)}"
@@ -1042,6 +1048,68 @@ def desk_csp() -> str:
 GAMMA_NAMES = {"call_wall": "Call wall", "put_wall": "Put wall", "max_pain": "Max pain", "oi_call": "Call OI wall",
                "oi_put": "Put OI wall", "em_high": "Expected move high", "em_low": "Expected move low", "flip": "Gamma flip",
                "gamma_flip": "Gamma flip"}
+
+
+def desk_now(desk: Mapping[str, Any], t: Any) -> str:
+    """The short answer on top (Uzi 16.12.2026 17:41: "TIM ist so gestimmt, das ist der Trade. Fertig. Nächste Zone,
+    wie sieht's aktuell aus?"): lean with the reasons, the trade, the status now, the next zone, why it was recomputed."""
+    from src.dashboard import market_desk as md
+
+    v = md.verdict(desk, t("de", "en"))
+    if not v:
+        return ""
+    k = md._k
+    lean = {"short": t("SHORT-Neigung", "SHORT lean"), "long": t("LONG-Neigung", "LONG lean"),
+            "neutral": t("Keine Neigung: Spanne", "No lean: range")}[v["lean"]]
+    strength = {"strong": t(" (klar)", " (clear)"), "weak": t(" (schwach)", " (weak)"), "none": ""}[v["strength"]]
+    why = {("structure", -1): t("Struktur fällt", "structure falling"), ("structure", 1): t("Struktur steigt", "structure rising"),
+           ("value", -1): t("fairer Preis wandert runter", "fair price moving lower"),
+           ("value", 1): t("fairer Preis wandert hoch", "fair price moving higher"),
+           ("flow", -1): t("Verkäufer führen die letzte Bewegung", "sellers led the last move"),
+           ("flow", 1): t("Käufer führen die letzte Bewegung", "buyers led the last move")}
+    reasons = [why[(key, vote)] for key, vote in v["votes"].items() if vote]
+    tr = v["trade"]
+    rows = []
+    if tr:
+        short = tr["side"] == "short"
+        side = "Short" if short else "Long"
+        if tr["kind"] in ("with_trend", "against_trend"):
+            cond = (t(f"ein Rücklauf an {k(tr['level'])} abgewiesen wird", f"a bounce into {k(tr['level'])} is rejected") if short and tr["kind"] == "with_trend"
+                    else t(f"ein Rücksetzer an {k(tr['level'])} hält", f"a dip into {k(tr['level'])} holds") if not short and tr["kind"] == "with_trend"
+                    else t(f"1h über {k(tr['level'])} schließt und Open Interest steigt", f"1h closes above {k(tr['level'])} and open interest rises") if not short
+                    else t(f"1h unter {k(tr['level'])} schließt und Open Interest steigt", f"1h closes below {k(tr['level'])} and open interest rises"))
+        else:
+            cond = (t(f"ein Ausbruch unter {k(tr['level'])} scheitert", f"a break below {k(tr['level'])} fails") if not short
+                    else t(f"ein Ausbruch über {k(tr['level'])} scheitert", f"a break above {k(tr['level'])} fails"))
+        stop = (t(f"1h-Schluss über {k(tr['level'])}", f"1h close above {k(tr['level'])}") if short
+                else t(f"1h-Schluss unter {k(tr['level'])}", f"1h close below {k(tr['level'])}"))
+        target = t(f"Ziel {k(tr['target'])}", f"target {k(tr['target'])}") if tr.get("target") else t("Ziel offen", "target open")
+        rows.append((t("Der Trade", "The trade"), t(f"{side}, wenn {cond}. {target}. Ungültig bei {stop}.",
+                                                    f"{side} if {cond}. {target.capitalize()}. Invalid on a {stop}.")))
+        dist = abs(v["distance_pct"] or 0)
+        now = {"wait": t(f"Abwarten. Kurs {k(desk['price'])}, Marke {dist:.1f} % entfernt: kein Einstieg mitten drin.",
+                         f"Wait. Price {k(desk['price'])}, level {dist:.1f} % away: no entry in the middle."),
+               "at_level": t(f"Kurs ist an der Marke {k(tr['level'])}: jetzt auf den 1h-Schluss achten.",
+                             f"Price is at the level {k(tr['level'])}: watch the 1h close now."),
+               "target_done": t(f"Der Zug ist schon gelaufen (Kurs {k(desk['price'])} hinter dem Ziel). Nicht hinterherlaufen; Einstieg erst am Rücklauf zu {k(tr['level'])}.",
+                                f"The move already ran (price {k(desk['price'])} past the target). Do not chase; entry only on a return to {k(tr['level'])}.")}[v["status"]]
+        rows.append((t("Jetzt", "Now"), now))
+    else:
+        rows.append((t("Der Trade", "The trade"), t("Gerade keiner: keine klare Marke in der Nähe.", "None right now: no clear level nearby.")))
+    zone = " · ".join(x for x in (
+        f"{t('oben', 'above')}: {_safe(v['above']['title'])} {k(v['above']['price'])}" if v["above"] else "",
+        f"{t('unten', 'below')}: {_safe(v['below']['title'])} {k(v['below']['price'])}" if v["below"] else "") if x)
+    if zone:
+        rows.append((t("Nächste Zone", "Next zone"), zone))
+    trig = desk.get("trigger")
+    if trig:
+        rows.append((t("Neu gerechnet", "Recomputed"), t(f"weil der Kurs „{trig['title']}“ {k(trig['price'])} gekreuzt hat",
+                                                          f"because the price crossed “{trig['title']}” {k(trig['price'])}")))
+    dl = "".join(f"<dt>{_safe(a)}</dt><dd>{b if a in (t('Nächste Zone', 'Next zone'),) else _safe(b)}</dd>" for a, b in rows)
+    head = t("TIM jetzt", "TIM now") + ": " + lean + strength
+    why_line = (t("Warum: ", "Why: ") + ", ".join(reasons) + ".") if reasons else ""
+    return (f"<section class='dk-now dk-now--{v['lean']}' aria-label='{_safe(t('TIM jetzt', 'TIM now'))}'><h2>{_safe(head)}</h2>"
+            + (f"<p class='dk-why'>{_safe(why_line)}</p>" if why_line else "") + f"<dl>{dl}</dl></section>")
 
 
 def chart_key(t: Any) -> str:
@@ -1097,7 +1165,7 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
         stamp = "?"
     head = (f"<div class='dk-head'><h1>{_safe(title)}</h1><span class='dk-px'>{desk['price']:,.0f}</span>"
             f"<span class='dk-stamp'>{t('TIM-Lesart von', 'TIM read of')} {_safe(stamp)} Berlin · "
-            f"{t('wird alle 5 Minuten neu gerechnet', 'recomputed every 5 minutes')}</span></div>")
+            f"{t('neu gerechnet alle 5 Minuten und sofort, wenn der Kurs eine Linie kreuzt', 'recomputed every 5 minutes and at once when the price crosses a line')}</span></div>")
     cards = [("dk-a", t("1 Auktion", "1 Auction"), r["auction"]), ("dk-f", t("2 Flow", "2 Flow"), r["flow"]),
              ("dk-p", t("3 Preis", "3 Price"), r["price"])]
     for n, plan in enumerate(r["plans"], 1):
@@ -1179,7 +1247,7 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
         + (f"<table class='dk-table'>{liq}</table>" if liq else "<p class='dk-none'>–</p>") + "</div>"
         f"<div class='dk-box'><h3>Funding</h3><p class='dk-none'>{'–' if fund is None else format(fund, '+.4f') + ' % / 8h'}</p>"
         f"{md.spark(s['funding'], '#c084fc', height=50, zero=True, label=lambda v: format(v, '+.4f') + ' %')}</div></div>")
-    body = (f"<section class='cc-section'>{bar}{head}{read}</section>" + chart +
+    body = (f"<section class='cc-section'>{bar}{head}{desk_now(desk, t)}{read}</section>" + chart +
             f"<section class='cc-section'><div class='dk-cols'>{auction}{flow}{position}</div></section>")
     return shell(title, "/desk", body, extra_css=DESK_CSS, disclaimer=READING_DISCLAIMER)
 

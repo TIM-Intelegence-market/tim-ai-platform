@@ -37,6 +37,7 @@ PAGES = ("/chart", "/desk", "/guide", "/journal", "/journal/trade", "/live", "/r
 QUERY_KEYS = {"/chart": ("symbol", "tf"), "/desk": ("lang",), "/guide": ("lang",), "/journal": ("rule",), "/journal/trade": ("rule", "id"), "/live": (), "/reading": ("tf", "lang"), "/analyses": ("m", "lang"), "/group": ("lang",), "/logins": (), "/name": ("n",), "/api/chart/live": ("symbol", "tf", "market"), "/api/chart/depth": ("symbol", "market", "tf"), "/api/chart/tick": ("symbol", "tf", "market"), "/api/plan-journal": ("rule",)}
 PAGE_TTL = 10.0        # seconds a rendered public page is reused
 DESK_EVERY = 300.0     # the market read (/desk) is recomputed in the background this often, never per click
+DESK_TICK = 15.0       # between two full reads: a cheap price look this often; a crossed line redoes the read
 API_TTL = 5.0          # seconds a data answer is reused
 # The live price and the order book are asked every second (Uzi 10.12.2026, "kurs live"): kept one second only.
 FAST_API_TTL = {"/api/chart/tick": 1.0, "/api/chart/depth": 1.0}
@@ -510,16 +511,39 @@ class PublicDashboardServer:
         fresh = view.get("built") and time.time() - float(view["built"]) < 12 * 3600
         return market_desk.build(model, htf, gamma, view.get("mood") if fresh else None)
 
+    def desk_price(self) -> float | None:
+        from src.dashboard.shell import _last_price
+
+        try:
+            return _last_price(self.state)[0]
+        except Exception:  # noqa: BLE001 - no price: the 5-minute rhythm still runs
+            return None
+
     def desk_loop(self) -> None:
+        """Full read every 5 minutes; in between a cheap price look every DESK_TICK seconds, and when the price
+        crosses one of the read's named lines (if-then level, target, value edge, wall) the read is redone at once
+        (Uzi 16.12.2026 17:41: "wenn die überquert wird ... dass er dann direkt sein Loop wieder startet")."""
+        from src.dashboard import market_desk
+
+        due, last_px, last_cross = 0.0, None, 0.0
         while not self.desk_stop.is_set():
-            try:
-                fresh = self.build_desk()
-            except Exception as exc:  # noqa: BLE001 - keep the last read, try again soon
-                fresh = {"status": "ERROR", "error": type(exc).__name__}
-            ok = fresh.get("status") == "OK"
-            if ok or not (self.desk or {}).get("status") == "OK":  # a short gap in the data never hides the last good read
-                self.desk = fresh
-            self.desk_stop.wait(DESK_EVERY if ok else 30.0)
+            now, px, trigger = time.time(), self.desk_price(), None
+            if now < due and now - last_cross >= market_desk.CROSS_GAP:
+                trigger = market_desk.crossed(last_px, px, self.desk)
+            if now >= due or trigger:
+                try:
+                    fresh = self.build_desk()
+                except Exception as exc:  # noqa: BLE001 - keep the last read, try again soon
+                    fresh = {"status": "ERROR", "error": type(exc).__name__}
+                ok = fresh.get("status") == "OK"
+                if ok and trigger:
+                    fresh["trigger"] = {"title": trigger["title"], "price": trigger["price"]}
+                    last_cross = now
+                if ok or not (self.desk or {}).get("status") == "OK":  # a short gap in the data never hides the last good read
+                    self.desk = fresh
+                due = now + (DESK_EVERY if ok else 30.0)
+            last_px = px or last_px
+            self.desk_stop.wait(DESK_TICK)
 
     def start(self) -> None:
         self.thread.start()
