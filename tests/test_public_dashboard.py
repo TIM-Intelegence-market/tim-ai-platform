@@ -599,6 +599,9 @@ def test_member_login_opens_chart_analyses_journal_but_not_live_or_group(server,
         status, _, body = _get(base + path, headers=member)
         assert status == 403 and "No live data" not in body, path
     assert "plans" in _get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers=member)[2]
+    with_plans = json.loads(_get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers=member)[2])["plans"]
+    assert json.loads(_get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m")[2])["plans"] == []  # cache: anonymous gets none
+    assert with_plans == json.loads(_get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers=_login())[2])["plans"]
     assert _get(base + "/live", headers=_login())[0] == 200  # the owner still opens everything
     assert _get(base + "/journal", headers=_login(PASSWORD[0], user="gast1"))[0] == 401  # owner password, member name
 
@@ -607,6 +610,7 @@ def test_removed_or_wrong_member_login_is_refused(server, tmp_path):
     _, base = server
     password = public_auth.add_member("gast2")
     assert _get(base + "/journal", headers=_login("wrong", user="gast2"))[0] == 401
+    assert _get(base + "/journal", headers=_login(password, user="gast2"))[0] == 200  # now remembered as checked
     assert public_auth.remove_member("gast2") and not public_auth.remove_member("gast2")
     assert _get(base + "/journal", headers=_login(password, user="gast2"))[0] == 401
 

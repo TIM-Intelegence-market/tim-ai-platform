@@ -233,16 +233,20 @@ def _raw_members(path: Path) -> list[dict]:
     return entries
 
 
-def add_member(name: str, path: Path | None = None) -> str:
-    """Add or renew one member login (0600 file) and return its generated password."""
-    path = path or members_file()
+def check_member_name(name: str) -> None:
     owner = load_credentials()
     if not MEMBER_NAME.fullmatch(name) or (owner and name == owner["user"]):
         raise ValueError("member name: 1-32 of a-z 0-9 _ -, not the owner's name")
-    entries = [entry for entry in _raw_members(path) if entry.get("user") != name]
+
+
+def add_member(name: str, path: Path | None = None, password: str | None = None) -> str:
+    """Add or renew one member login (0600 file) and return its password (generated unless given)."""
+    path = path or members_file()
+    check_member_name(name)
+    entries = [entry for entry in _raw_members(path) if isinstance(entry, dict) and entry.get("user") != name]
     if len(entries) >= MAX_MEMBERS:
         raise ValueError(f"at most {MAX_MEMBERS} members")
-    password = secrets.token_urlsafe(18)
+    password = password or secrets.token_urlsafe(18)
     _write_members(path, entries + [{**hash_password(password), "user": name}])
     return password
 
@@ -250,16 +254,26 @@ def add_member(name: str, path: Path | None = None) -> str:
 def remove_member(name: str, path: Path | None = None) -> bool:
     path = path or members_file()
     entries = _raw_members(path)
-    kept = [entry for entry in entries if entry.get("user") != name]
+    kept = [entry for entry in entries if not isinstance(entry, dict) or entry.get("user") != name]
     if len(kept) != len(entries):
         _write_members(path, kept)
     return len(kept) != len(entries)
 
 
 def store_in_keychain(name: str, password: str) -> None:
-    """Put the member password into the macOS login keychain; sent on stdin, so it is never in a process list."""
-    command = f"add-generic-password -U -s {KEYCHAIN_SERVICE} -a {name} -l 'TIM Online Mitglied {name}' -w {password}\n"
+    """Put the member password into the macOS login keychain; sent on stdin, so it is never in a process list.
+    Read back afterwards, because ``security -i`` may not report a failed line in its exit code."""
+    command = f"add-generic-password -U -s {KEYCHAIN_SERVICE} -a {name} -l 'TIM Online Mitglied {name}' -w '{password}'\n"
     subprocess.run(["/usr/bin/security", "-i"], input=command, text=True, check=True, capture_output=True)
+    found = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name, "-w"],
+                           text=True, capture_output=True)
+    if found.returncode != 0 or found.stdout.strip() != password:
+        raise RuntimeError("keychain entry could not be written; member not added")
+
+
+def drop_from_keychain(name: str) -> None:
+    subprocess.run(["/usr/bin/security", "delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name],
+                   capture_output=True)
 
 
 if __name__ == "__main__":
@@ -268,10 +282,15 @@ if __name__ == "__main__":
         target = auth_file()
         print(f"login file: {target}\nuser: uzi\npassword (shown once): {init_login(target)}")
     elif len(args) == 2 and args[0] == "add-member":
-        store_in_keychain(args[1], add_member(args[1]))
+        check_member_name(args[1])
+        new_password = secrets.token_urlsafe(18)
+        store_in_keychain(args[1], new_password)  # first the keychain: a failure there leaves no unknown login behind
+        add_member(args[1], password=new_password)
         print(f"member {args[1]} added; password is in the keychain (service {KEYCHAIN_SERVICE}), not shown here")
     elif len(args) == 2 and args[0] == "remove-member":
-        print(f"member {args[1]} " + ("removed" if remove_member(args[1]) else "not found"))
+        removed = remove_member(args[1])
+        drop_from_keychain(args[1])
+        print(f"member {args[1]} " + ("removed" if removed else "not found"))
     else:
         print("usage: python -m src.dashboard.public_auth init | add-member NAME | remove-member NAME")
         sys.exit(2)
