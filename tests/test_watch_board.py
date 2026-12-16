@@ -51,3 +51,14 @@ def test_page_shows_one_card_per_market_and_the_deeper_view(tmp_path):
     assert "deeper analysis" in deep and "src='/analyses/img/btc-1.png'" in deep and "All markets" in deep
     assert "wb-card" not in public_en.board_page(board, "evil<", "en").split("wb-grid")[0]
     assert "No observation prepared" in public_en.board_page(watch_board.load(tmp_path / "none"), None, "en")
+
+
+def test_job_can_name_the_overview_picture(tmp_path):
+    """Uzi 16.12.: BTC map first in the deeper analysis, and the same map on the overview card."""
+    imgs = ["btc-1.png", "btc-2.png", "btc-3.png"]
+    board = watch_board.load(write_board(tmp_path, [_market(images=imgs, card="btc-1.png"), _market("ETH", card="../x.png")]))
+    btc, eth = board["markets"]
+    assert btc["card"] == "btc-1.png" and eth["card"] is None
+    html = public_en.board_page(board, None, "en")
+    assert "src='/analyses/img/btc-1.png'" in html and "src='/analyses/img/eth-2.png'" in html
+    assert "btc-2.png" not in html
