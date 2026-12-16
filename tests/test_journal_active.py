@@ -43,14 +43,15 @@ def test_ai_tracks_are_counted_apart_with_a_coin_flip_twin() -> None:
     html = journal_active.methods({"gehirn": old, "gehirn_v2": new}, NOW)
     assert "AI judge · first cards" in html and "AI judge · new cards" in html
     assert "+2.00 R" in html and "coin-flip twin trading the same moments: -1.00 R" in html and "Asked at 1 zone so far" in html
-    body = journal_active.page_body({"gehirn": old, "gehirn_v2": new}, "", NOW)
-    assert "Latest finished trades" in body and "<td>AI judge · first cards</td>" in body
+    body = journal_active.method_body("ai-first", {"gehirn": old, "gehirn_v2": new}, NOW)
+    assert "All finished trades (1)" in body and "<td>AI judge · first cards</td>" in body
+    assert "All finished trades (0)" in journal_active.method_body("ai-new", {"gehirn": old, "gehirn_v2": new}, NOW)
 
 
 def test_coins_table_and_paper_entry() -> None:
     coins = {"BTW": {"ts": 1797356474.7, "price": 3.4412, "floor": 2.68, "ceil": 3.7, "lean": "down", "paper": None},
              "GOLD": {"ts": 1797350000.0, "price": 3730.5, "floor": 3704.0, "ceil": 3738.0, "lean": "flat", "paper": {"x": 1}}}
-    body = journal_active.page_body({"coins": coins}, "", NOW)
+    body = journal_active.method_body("coins", {"coins": coins}, NOW)
     assert "Coins TIM is following" in body and "<b>BTW</b>" in body and "leans down" in body and "3,730.50" in body
     assert "1 paper short open" in body and "no entry" in body
     assert body.index("<b>BTW</b>") < body.index("<b>GOLD</b>")  # newest first
@@ -60,15 +61,15 @@ def test_broken_inputs_never_break_the_start_page() -> None:
     weird = {"lagebild": {"trades": 5}, "gehirn": {"trades": [1, {"beine": 2}]}, "gehirn_v2": {"fragen": 3},
              "sniper": {"trades": [{"dir": 1}]}, "coins": {"A": 1, "B": {"ts": "x", "price": True}}}
     page = public_en.journal_page({}, active=weird)
-    assert "Methods running now" in page and "Paper journal" in page
+    assert "Strategies running now" in page and "Paper journal" in page
 
 
 def test_start_page_puts_old_rules_into_the_archive() -> None:
     page = public_en.journal_page({"mid": {"entries": []}, "tim": {"entries": []}}, None, active={})
-    assert page.index("Methods running now") < page.index("Archive: older methods")
+    assert page.index("Strategies running now") < page.index("Archive: older methods")
     assert "/journal?rule=tim" in page and "class='pj-tab pj-tab--active'" not in page
     detail = public_en.journal_page({"mid": {"entries": []}}, "tim", active={})
-    assert "<b>Archive.</b>" in detail and "Methods running now" not in detail
+    assert "<b>Archive.</b>" in detail and "Strategies running now" not in detail
 
 
 def test_loaders(tmp_path) -> None:
@@ -109,3 +110,87 @@ def test_real_logbook_has_an_english_line_for_every_entry() -> None:
     assert len({e["id"] for e in book}) == len(book)
     html = journal_active._backtests(book)
     assert "S7b" in html and "S55" in html
+
+
+
+def test_every_strategy_has_its_own_journal_linked_from_its_card() -> None:
+    lagebild = {"trades": [{"id": "t1", "richtung": "SHORT", "status": "GESCHLOSSEN", "eroeffnet": "2026-12-14T16:47:15Z",
+                            "fest": {"netto_r": 2.15, "geschlossen": "2026-12-15T04:08:00Z"},
+                            "laeufer": {"netto_r": 4.3, "grund": "ZEIT", "geschlossen": "2026-12-17T16:47:00Z"}}]}
+    sniper = journal_active.sniper_summary(_sniper_text(), seen=NOW - 60)
+    active = {"lagebild": lagebild, "sniper": sniper}
+    start = public_en.journal_page({}, None, active=active)
+    for key in journal_active.METHOD_KEYS:
+        assert f"href='/journal?rule={key}'" in start
+    assert "Open journal →" in start and "All finished trades" not in start  # no mixed table on the start page
+    trend = public_en.journal_page({}, "trend", active=active)
+    assert "Journal · Trend trade" in trend and "All finished trades (1)" in trend and "+4.30 R" in trend
+    assert "aria-current='page'" in trend and "← All strategies" in trend and "Sniper</td>" not in trend
+    snip = public_en.journal_page({}, "sniper", active=active)
+    assert "All finished trades (1)" in snip and "+1.63 R" in snip and "Trend trade</td>" not in snip
+
+
+def test_strategy_journal_survives_broken_data() -> None:
+    for key in journal_active.METHOD_KEYS:
+        page = public_en.journal_page({}, key, active={"lagebild": {"trades": 5}, "gehirn": {"trades": [1, {"beine": 2}]},
+                                                      "sniper": {"trades": [{"dir": 1}]}, "coins": {"A": 1}})
+        assert "Journal ·" in page
+
+
+def test_one_broken_sniper_trade_does_not_empty_the_table() -> None:
+    sniper = {"trades": [{"dir": 1, "entry_ms": 1797301000000, "exit_ms": 1797309000000, "net_r": 1.5},
+                         {"dir": -1, "exit_ms": "kaputt", "net_r": -1.0},
+                         {"dir": 1, "exit_ms": True, "entry_ms": True, "net_r": 0.5},
+                         {"dir": 1, "exit_ms": 10 ** 30, "entry_ms": -(10 ** 30), "net_r": 0.25, "reason": chr(0xD800)}]}
+    body = journal_active.method_body("sniper", {"sniper": sniper}, NOW)
+    assert "+1.50 R" in body and "-1.00 R" in body and "+0.25 R" in body
+    body.encode("utf-8")  # a broken character in the file must not break the page
+
+
+def test_huge_sniper_result_skips_only_that_trade() -> None:
+    rows = [{"kind": "ergebnis", "variant": "HAUPT", "trade": {"net_r": 10 ** 400}},
+            {"kind": "ergebnis", "variant": "HAUPT", "trade": {"net_r": 1.0}}]
+    summary = journal_active.sniper_summary("\n".join(json.dumps(r) for r in rows), seen=NOW)
+    assert [t["net_r"] for t in summary["trades"]] == [1.0]
+
+
+def test_deeply_nested_sniper_line_is_skipped() -> None:
+    text = "[" * 100000 + "\n" + _sniper_text()
+    summary = journal_active.sniper_summary(text, seen=NOW)
+    assert [t["net_r"] for t in summary["trades"]] == [1.63]
+
+
+def test_ai_table_counts_what_the_card_counts() -> None:
+    gehirn = {"_seen": NOW, "trades": [
+        {"zeit_s": 1797300000, "beine": [{"gruppe": "KI", "richtung": "SHORT", "status": "ZU", "netto_r": 2.0, "ende_s": 1797310000}]},
+        {"zeit_s": 1797301000, "beine": [{"gruppe": "KI", "richtung": "LONG", "status": "OFFEN", "netto_r": None}]},
+        {"zeit_s": 1797302000, "beine": [{"gruppe": "KI", "richtung": "LONG", "status": "ZU", "netto_r": "x"}]},
+        {"zeit_s": 1797303000, "beine": [{"gruppe": "KI", "richtung": "LONG", "status": "ZU", "netto_r": True}]}]}
+    body = journal_active.method_body("ai-first", {"gehirn": gehirn}, NOW)
+    assert "All finished trades (1)" in body and "1 finished trade" in body
+
+
+def test_broken_file_only_hides_its_own_strategy(tmp_path, monkeypatch) -> None:
+    from src.dashboard import public_server
+
+    def boom(path):
+        raise RecursionError("too deep")
+
+    monkeypatch.setattr(journal_active, "load_sniper", boom)
+    monkeypatch.setattr("src.dashboard.state.active_method_paths",
+                        lambda: {"gehirn_v2": None, "sniper": tmp_path / "s.jsonl", "coins": None})
+    holder = type("H", (), {"journal_paths": lambda self: {}})()
+    found = public_server.PublicDashboardServer.active_methods(holder)
+    assert found["sniper"] is None and "logbook" in found
+
+
+def test_absurd_times_and_results_never_hide_valid_trades() -> None:
+    rows = [{"kind": "signal", "variant": "HAUPT", "hash": "z", "at_ms": 10 ** 400},
+            {"kind": "ergebnis", "variant": "HAUPT", "at_ms": 10 ** 30, "trade": {"net_r": 2.0, "exit_ms": 10 ** 30, "entry_ms": -(10 ** 30)}},
+            {"kind": "ergebnis", "variant": "HAUPT", "trade": {"net_r": 1.0, "exit_ms": 1797309000000}}]
+    summary = journal_active.sniper_summary("\n".join(json.dumps(r) for r in rows), seen=NOW)
+    body = journal_active.method_body("sniper", {"sniper": summary}, NOW)
+    assert "2 finished trades" in body and "All finished trades (2)" in body
+    gehirn = {"_seen": NOW, "trades": [{"zeit_s": 1797300000 + i, "beine": [{"gruppe": "KI", "status": "ZU", "netto_r": 1e308}]}
+                                       for i in range(2)]}
+    assert "All finished trades (0)" in journal_active.method_body("ai-first", {"gehirn": gehirn}, NOW)

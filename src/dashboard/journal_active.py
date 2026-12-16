@@ -8,6 +8,7 @@ journal from the PS5, the coin follow-up). A missing or broken file only hides i
 from __future__ import annotations
 
 import json
+import math
 import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -21,7 +22,6 @@ MAX_FILE_BYTES = 5_000_000
 STALE_S = 2 * 3600  # a method that wrote nothing for two hours is shown as "no new data"
 SNIPER_OPEN_S = 24 * 3600  # a Sniper signal without a result counts as waiting/running for a day at most
 SNIPER_VARIANT = "HAUPT"  # the counted variant of the Sniper live test
-CLOSED_SHOWN = 15
 LEAN_EN = {"down": "leans down", "up": "leans up", "flat": "sideways", "side": "sideways"}
 SNIPER_EXIT_EN = {"STOP": "stop hit", "ZEIT": "time limit reached", "T1": "target 1 reached", "T2": "target 2 reached",
                   "EINSTAND": "stopped at break-even", "BE": "stopped at break-even"}
@@ -49,6 +49,8 @@ CSS = (
     ".ja-bt{margin:6px 0 0;padding:0;list-style:none}.ja-bt li{padding:7px 0;border-top:1px solid var(--line);font-size:14px;"
     "color:var(--text-soft);line-height:1.45}.ja-bt b{display:inline-block;min-width:68px;font:700 13px var(--font-mono);color:var(--text)}"
     ".ja-bt small{color:var(--muted);margin-left:6px}"
+    ".ja-open{align-self:flex-start;margin-top:4px;font-weight:650}.ja-one{grid-template-columns:minmax(0,520px)}"
+    ".ja-switch{margin-bottom:22px}"
     ".ai-card details{margin-top:6px}.ai-card summary{cursor:pointer;color:var(--muted);font-size:12px}"
     "@media(max-width:640px){.ja-grid{grid-template-columns:1fr}.ja-num strong{font-size:19px}"
     ".ja-tests table{min-width:0}.ja-tests thead{display:none}.ja-tests tr{display:block;padding:10px 0;border-bottom:1px solid var(--line)}"
@@ -89,27 +91,42 @@ def sniper_summary(text: str, seen: float | None = None) -> dict[str, Any]:
     for line in text.splitlines():
         try:
             row = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):  # broken or absurdly nested line: skip it
             continue
         if not isinstance(row, dict) or row.get("variant") != SNIPER_VARIANT:
             continue
-        at = row.get("at_ms")
-        if isinstance(at, (int, float)):
+        at = _number(row.get("at_ms"), MAX_MS)
+        if at is not None:
             last_ms = max(last_ms or at, at)
-        if row.get("kind") == "signal" and isinstance(row.get("hash"), str) and isinstance(at, (int, float)):
+        if row.get("kind") == "signal" and isinstance(row.get("hash"), str) and at is not None:
             pending[row["hash"]] = at / 1000
         elif row.get("kind") == "ergebnis":
             pending.pop(str(row.get("signal_hash")), None)
             trade = row.get("trade")
-            if isinstance(trade, dict) and isinstance(trade.get("net_r"), (int, float)) and not isinstance(trade.get("net_r"), bool):
+            if isinstance(trade, dict) and _number(trade.get("net_r")) is not None:
                 legs = trade.get("legs") if isinstance(trade.get("legs"), list) else []
                 reason = legs[-1][0] if legs and isinstance(legs[-1], list) and legs[-1] else None
-                trades.append({"dir": trade.get("dir"), "entry_ms": trade.get("entry_ms"), "exit_ms": trade.get("exit_ms"),
-                               "net_r": float(trade["net_r"]), "reason": reason})
+                trades.append({"dir": trade.get("dir"), "entry_ms": _number(trade.get("entry_ms"), MAX_MS),
+                               "exit_ms": _number(trade.get("exit_ms"), MAX_MS),
+                               "net_r": _number(trade["net_r"]), "reason": reason})
     return {"trades": trades, "pending": sorted(pending.values()), "last_s": last_ms / 1000 if last_ms else None, "_seen": seen}
 
 
 # --- helpers --------------------------------------------------------------------------
+
+MAX_R, MAX_MS = 1e6, 1e13  # anything beyond is a broken value, not a trade (1e13 ms is the year 2286)
+
+
+def _number(value: Any, limit: float = MAX_R) -> float | None:
+    """A real, finite number within +-limit (no bool, no absurdly large value), else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) and abs(number) <= limit else None
+
 
 def _epoch(value: Any) -> float | None:
     moment = ai_trades._time(value)
@@ -145,8 +162,118 @@ def _status(open_count: int, seen: Any, now: float, waiting: str = "Watching, no
 
 
 def _card(title: str, what: str, status: str, numbers: str, foot: str = "") -> str:
+    key = next((k for k, t, _ in METHODS if t == title), None)
+    link = f"<a class='ja-open' href='{method_href(key)}'>Open journal →</a>" if key else ""
     return (f"<article class='ja-m'><h3>{_safe(title)}</h3>{status}<p>{_safe(what)}</p>"
-            + (f"<small>{foot}</small>" if foot else "") + numbers + "</article>")
+            + (f"<small>{foot}</small>" if foot else "") + numbers + link + "</article>")
+
+
+# --- one journal per strategy (Uzi 16.12.2026: "die Strategien haben alle eigene Journale ... bitte alles einmal
+# sortieren") -----------------------------------------------------------------------------------------------------
+
+METHODS = (  # journal key, title (as on its card), the state it reads
+    ("trend", "Trend trade", "lagebild"),
+    ("ai-first", "AI judge · first cards", "gehirn"),
+    ("ai-new", "AI judge · new cards", "gehirn_v2"),
+    ("sniper", "Sniper", "sniper"),
+    ("coins", "Coin follow-up", "coins"),
+)
+METHOD_KEYS = tuple(key for key, _, _ in METHODS)
+ALL_SHOWN = 300  # finished trades listed on one strategy's journal
+
+
+def method_href(key: str) -> str:
+    return f"/journal?rule={key}"
+
+
+def _switcher(shown: str | None) -> str:
+    links = "".join(f"<a href='{method_href(key)}' class='pj-tab{' pj-tab--active' if key == shown else ''}'"
+                    + (" aria-current='page'" if key == shown else "") + f"><b>{_safe(title)}</b></a>" for key, title, _ in METHODS)
+    first = "<a href='/journal' class='pj-tab'><b>← All strategies</b></a>" if shown else ""
+    return f"<p class='pj-label'>Strategies, each with its own journal</p><nav class='pj-tabs pj-tabs--small ja-switch' aria-label='Strategy'>{first}{links}</nav>"
+
+
+def _finished(rows: list[tuple[datetime | None, str]], note: str) -> str:
+    floor = datetime.min.replace(tzinfo=timezone.utc)
+    rows = sorted(rows, key=lambda r: r[0] or floor, reverse=True)
+    shown = rows[:ALL_SHOWN]
+    table = ("<div class='table-wrap pj-table'><table><thead><tr><th>Opened</th><th>Strategy</th><th>Side</th><th>Result</th>"
+             "<th>Why it ended</th></tr></thead><tbody>" + "".join(r for _, r in shown) + "</tbody></table></div>"
+             if shown else "<p class='pj-empty'>No finished trade yet.</p>")
+    more = f" Latest {ALL_SHOWN} of {len(rows)}." if len(rows) > ALL_SHOWN else ""
+    return ("<section class='cc-section'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>Journal</p>"
+            f"<h2>All finished trades ({len(rows)})</h2><p class='cc-section__note'>{_safe(note)} Newest first, Central "
+            f"European time.{_safe(more)}</p></div></div>{table}</section>")
+
+
+def _rows(render: Any, items: Any, *args: Any) -> list[tuple[datetime | None, str]]:
+    out = []
+    for item in items if isinstance(items, list) else []:
+        try:
+            row = render(item, *args) if isinstance(item, Mapping) else None
+        except Exception:  # noqa: BLE001 - one broken record hides only itself
+            row = None
+        if row:
+            out.append(row)
+    return out
+
+
+def _open_section(title: str, cards: list[str], empty: str) -> str:
+    cards = [c for c in cards if c]
+    inner = f"<div class='ai-grid'>{''.join(cards)}</div>" if cards else f"<p class='pj-empty'>{_safe(empty)}</p>"
+    return ("<section class='cc-section'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>Right now</p>"
+            f"<h2>{_safe(title)}</h2></div></div>{inner}</section>")
+
+
+def _method_parts(key: str, state: Mapping[str, Any] | None) -> str:
+    state = state or {}
+    if key == "trend":
+        trades = [t for t in state.get("trades") or [] if isinstance(t, Mapping)]
+        now = ai_trades._now(state)
+        cards = [ai_trades._guard(ai_trades._lagebild_card, t, trades, now) for t in reversed(trades) if t.get("status") == "OFFEN"]
+        return (_open_section("Open trades, explained", cards, "No trade open right now.")
+                + _finished(_rows(ai_trades._lagebild_row, trades),
+                            "Every trade has two exits side by side: fixed (half at 1.5 R, rest at 3 R) and runner (a third at "
+                            "1.5 R, the rest runs with the trend). The runner result is the one that counts."))
+    if key in ("ai-first", "ai-new"):
+        label = "AI judge · first cards" if key == "ai-first" else "AI judge · new cards"
+        trades = [t for t in state.get("trades") or [] if isinstance(t, Mapping)]
+        cards = [ai_trades._guard(ai_trades._gehirn_card, t, label) for t in reversed(trades)
+                 if isinstance(ai_trades._ai_leg(t), Mapping) and ai_trades._ai_leg(t).get("status") == "OFFEN"]
+        cards.append(ai_trades._guard(ai_trades._latest_view, state, "Latest AI view"))
+        return (_open_section("Open trades and the AI's latest view", cards, "No trade open right now.")
+                + _finished(_rows(_ai_row, trades, label),
+                            "Only the AI's own trades; the coin-flip twin is counted on the card above, not here."))
+    if key == "sniper":
+        return _finished(_rows_sniper(state), "Only the counted version of the Sniper live test.")
+    return ai_trades._guard(_coins_table, state) or "<p class='pj-empty'>No coin followed right now.</p>"
+
+
+def _rows_sniper(state: Mapping[str, Any]) -> list[tuple[datetime | None, str]]:
+    return _sniper_rows(state)  # every row guards itself
+
+
+def _ai_row(trade: Mapping[str, Any], label: str) -> tuple[datetime | None, str] | None:
+    """Only finished AI trades with a result: exactly what the card counts."""
+    leg = ai_trades._ai_leg(trade)
+    value = (leg or {}).get("netto_r")
+    if not leg or leg.get("status") == "OFFEN" or _number(value) is None:
+        return None
+    return ai_trades._gehirn_row(trade, label)
+
+
+def method_body(key: str, active: Mapping[str, Any], now: float | None = None) -> str:
+    """One strategy's own journal: its card (status and result), its open trades and all its finished trades."""
+    now = time.time() if now is None else now
+    data_key = next(d for k, _, d in METHODS if k == key)
+    card = {"trend": lambda: _lagebild_card(active.get("lagebild"), now),
+            "ai-first": lambda: _gehirn_card(active.get("gehirn"), now, *_AI_TEXT["ai-first"]),
+            "ai-new": lambda: _gehirn_card(active.get("gehirn_v2"), now, *_AI_TEXT["ai-new"]),
+            "sniper": lambda: _sniper_card(active.get("sniper"), now),
+            "coins": lambda: _coins_card(active.get("coins"), now)}[key]
+    body = _switcher(key) + f"<div class='ja-grid ja-one'>{ai_trades._guard(card)}</div>"
+    body += ai_trades._guard(_method_parts, key, active.get(data_key)) or ""
+    return body.encode("utf-8", "replace").decode("utf-8")  # a broken character in a file must not break the page
 
 
 def _missing(title: str, what: str) -> str:
@@ -176,10 +303,10 @@ def _gehirn_card(state: Mapping[str, Any] | None, now: float, title: str, what: 
     legs = [ai_trades._ai_leg(t) for t in state.get("trades") or [] if isinstance(t, Mapping)]
     legs = [leg for leg in legs if isinstance(leg, Mapping)]
     running = sum(leg.get("status") == "OFFEN" for leg in legs)
-    closed = [leg.get("netto_r") for leg in legs if leg.get("status") != "OFFEN" and isinstance(leg.get("netto_r"), (int, float))]
+    closed = [leg.get("netto_r") for leg in legs if leg.get("status") != "OFFEN" and _number(leg.get("netto_r")) is not None]
     asked = [q for q in state.get("fragen") or [] if isinstance(q, Mapping)]
     twin = [b.get("netto_r") for t in state.get("trades") or [] if isinstance(t, Mapping) and isinstance(t.get("beine"), list)
-            for b in t["beine"] if isinstance(b, Mapping) and b.get("gruppe") == "ZUFALL" and isinstance(b.get("netto_r"), (int, float))]
+            for b in t["beine"] if isinstance(b, Mapping) and b.get("gruppe") == "ZUFALL" and _number(b.get("netto_r")) is not None]
     foot = f"Asked at {len(asked)} zone{'s' if len(asked) != 1 else ''} so far."
     if twin:
         foot += f" A coin-flip twin trading the same moments: {_safe(_r(sum(twin)))}."
@@ -214,15 +341,19 @@ def _coins_card(coins: Mapping[str, Any] | None, now: float) -> str:
     return _card(title, what, status, numbers)
 
 
+_AI_TEXT = {
+    "ai-first": ("AI judge · first cards", ("An AI looks at all of TIM's indicators at a strong zone and decides: long, "
+                                            "short or wait. Uses the first 9 strategy cards.")),
+    "ai-new": ("AI judge · new cards", ("Same AI judge, but with 20 new strategy cards from the course material (since 15 "
+                                        "Dec, 23:28). Counted on its own, so both can be compared.")),
+}
+
+
 def methods(active: Mapping[str, Any], now: float) -> str:
     parts = [
         (_lagebild_card, (active.get("lagebild"), now)),
-        (_gehirn_card, (active.get("gehirn"), now, "AI judge · first cards",
-                     "An AI looks at all of TIM's indicators at a strong zone and decides: long, short or wait. "
-                     "Uses the first 9 strategy cards.")),
-        (_gehirn_card, (active.get("gehirn_v2"), now, "AI judge · new cards",
-                     "Same AI judge, but with 20 new strategy cards from the course material (since 15 Dec, 23:28). "
-                     "Counted on its own, so both can be compared.")),
+        (_gehirn_card, (active.get("gehirn"), now, *_AI_TEXT["ai-first"])),
+        (_gehirn_card, (active.get("gehirn_v2"), now, *_AI_TEXT["ai-new"])),
         (_sniper_card, (active.get("sniper"), now)),
         (_coins_card, (active.get("coins"), now)),
     ]
@@ -258,33 +389,17 @@ def _num(value: Any) -> str:
 
 
 def _sniper_rows(sniper: Mapping[str, Any] | None) -> list[tuple[datetime | None, str]]:
-    rows = []
-    for trade in (sniper or {}).get("trades") or []:
-        side = "LONG" if trade.get("dir") == 1 else "SHORT" if trade.get("dir") == -1 else "–"
-        end = trade.get("exit_ms")
-        moment = datetime.fromtimestamp(end / 1000, tz=timezone.utc) if isinstance(end, (int, float)) else None
-        start = trade.get("entry_ms")
-        reason = SNIPER_EXIT_EN.get(str(trade.get("reason")), str(trade.get("reason") or "–").lower())
-        rows.append((moment, f"<tr><td>{_safe(_when(start / 1000 if isinstance(start, (int, float)) else None))}</td><td>Sniper</td>"
-                             f"<td>{ai_trades._side(side)}</td><td><b class='{ai_trades._tone(trade.get('net_r'))}'>"
-                             f"{_safe(_r(trade.get('net_r')))}</b></td><td>{_safe(reason)}</td></tr>"))
-    return rows
+    return _rows(_sniper_row, (sniper or {}).get("trades"))
 
 
-def _closed(active: Mapping[str, Any]) -> str:
-    rows = ai_trades.closed_rows(active.get("lagebild"), active.get("gehirn"), active.get("gehirn_v2"))
-    try:
-        rows += _sniper_rows(active.get("sniper"))
-    except Exception:  # noqa: BLE001 - a broken Sniper copy only hides its rows
-        pass
-    floor = datetime.min.replace(tzinfo=timezone.utc)
-    rows = sorted(rows, key=lambda r: r[0] or floor, reverse=True)[:CLOSED_SHOWN]
-    table = ("<div class='table-wrap pj-table'><table><thead><tr><th>Opened</th><th>Method</th><th>Side</th><th>Result</th>"
-             "<th>Why it ended</th></tr></thead><tbody>" + "".join(r for _, r in rows) + "</tbody></table></div>"
-             if rows else "<p class='pj-empty'>No finished trade yet.</p>")
-    return ("<section class='cc-section'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>Finished</p>"
-            f"<h2>Latest finished trades</h2><p class='cc-section__note'>All active methods together, newest first "
-            f"(latest {CLOSED_SHOWN}). For the trend trade the runner result counts.</p></div></div>{table}</section>")
+def _sniper_row(trade: Mapping[str, Any]) -> tuple[datetime | None, str]:
+    side = "LONG" if trade.get("dir") == 1 else "SHORT" if trade.get("dir") == -1 else "–"
+    end, start = _number(trade.get("exit_ms"), MAX_MS), _number(trade.get("entry_ms"), MAX_MS)
+    moment = ai_trades._time(end / 1000) if end is not None else None
+    reason = SNIPER_EXIT_EN.get(str(trade.get("reason")), str(trade.get("reason") or "–").lower())
+    return (moment, (f"<tr><td>{_safe(_when(start / 1000 if start is not None else None))}</td><td>Sniper</td>"
+                     f"<td>{ai_trades._side(side)}</td><td><b class='{ai_trades._tone(trade.get('net_r'))}'>"
+                     f"{_safe(_r(trade.get('net_r')))}</b></td><td>{_safe(reason)}</td></tr>"))
 
 
 def page_body(active: Mapping[str, Any], archive: str, now: float | None = None) -> str:
@@ -294,14 +409,14 @@ def page_body(active: Mapping[str, Any], archive: str, now: float | None = None)
             "judged only after enough finished trades (about 30); a few trades say little.</p>"
             "<p class='ja-r'><b>How to read the numbers:</b> R = the amount risked on one trade. "
             "+2 R means it won twice what it risked, −1 R means it lost what it risked. Costs are already taken off.</p>")
+    body += _switcher(None)
     body += ("<section class='cc-section'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>Active</p>"
-             "<h2>Methods running now</h2></div></div>" + methods(active, now) + "</section>")
+             "<h2>Strategies running now</h2><p class='cc-section__note'>Each strategy keeps its own journal with all its "
+             "trades: tap <b>Open journal</b> on its card.</p></div></div>" + methods(active, now) + "</section>")
     body += ai_trades.section(active.get("lagebild"), active.get("gehirn"), active.get("gehirn_v2"), with_closed=False)
-    body += ai_trades._guard(_coins_table, active.get("coins")) or ""
-    body += ai_trades._guard(_closed, active) or ""
     body += ai_trades._guard(_running_tests, active) or ""
     body += ai_trades._guard(_backtests, active.get("logbook")) or ""
-    return body + archive
+    return (body + archive).encode("utf-8", "replace").decode("utf-8")  # broken characters never break the page
 
 
 

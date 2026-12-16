@@ -105,11 +105,11 @@ def test_journal_page_shows_ai_section_first_and_csp_hashes_the_served_style() -
     import re
 
     page = public_en.journal_page({}, ai=(_lagebild(), None))  # start page: active methods, then the open trades
-    assert page.index("Methods running now") < page.index("Open trades and the AI's latest view") and "Result so far" not in page
+    assert page.index("Strategies running now") < page.index("Open trades and the AI's latest view") and "Result so far" not in page
     style = re.search(r"<style>(.*?)</style>", page, re.DOTALL).group(1)
     digest = base64.b64encode(hashlib.sha256(style.encode()).digest()).decode()
     assert f"'sha256-{digest}'" in public_en.journal_csp() and ".ai-card" in style
-    assert "TIM AI trades" not in public_en.journal_page({}) and "Methods running now" not in public_en.journal_page({})
+    assert "TIM AI trades" not in public_en.journal_page({}) and "Strategies running now" not in public_en.journal_page({})
 
 
 def test_latest_ai_view_is_shown_when_it_waits() -> None:

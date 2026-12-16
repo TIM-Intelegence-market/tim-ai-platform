@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 
 from src.dashboard.ai_trades import CSS as AI_TRADES_CSS
 from src.dashboard.journal_active import CSS as JOURNAL_ACTIVE_CSS
+from src.dashboard.journal_active import METHOD_KEYS, METHODS, method_body
 from src.dashboard.journal_active import page_body as active_page_body
 from src.dashboard.chart_live import SYMBOL_NAMES, SYMBOLS, VIEW_TIMEFRAMES, tab_label
 from src.dashboard.chart_model import _time
@@ -715,6 +716,10 @@ def journal_page(journals: Mapping[str, Mapping[str, Any]], shown: str | None = 
     ``ai`` = (Lagebild state, KI-Gehirn state), the older way to hand over the AI trades."""
     if active is None and ai is not None:
         active = {"lagebild": ai[0], "gehirn": ai[1]}
+    if active is not None and shown in METHOD_KEYS:  # one strategy's own journal (Uzi 16.12.2026)
+        title = next(t for k, t, _ in METHODS if k == shown)
+        body = _hero(f"Journal · {title}", "All trades of this one strategy, on paper. No real money, no orders.")
+        return shell(f"Journal · {title}", "/journal", body + method_body(shown, active), extra_css=JOURNAL_CSS)
     known = ALIASES.get(shown, shown) in JOURNAL_KEYS if shown else False
     if active is not None and not known:
         keyed, _ = _normal(journals, DEFAULT_JOURNAL)
