@@ -176,7 +176,7 @@
   if (!PANE) for (const line of PAGE_LINES) {
     if (!Number.isFinite(line.price)) continue;
     candles.createPriceLine({ price: line.price, color: line.color || '#c3cad6', lineWidth: line.width === 2 ? 2 : 1,
-      lineStyle: line.dashed ? LWC.LineStyle.Dashed : LWC.LineStyle.Solid, axisLabelVisible: true, title: String(line.title || '').slice(0, 48) });
+      lineStyle: line.dotted ? LWC.LineStyle.Dotted : line.dashed ? LWC.LineStyle.Dashed : LWC.LineStyle.Solid, axisLabelVisible: true, title: String(line.title || '').slice(0, 48) });
   }
 
   // Indicator windows under the chart: CVD spot vs. perp (each on its own scale, perp volume is 8-12x spot),

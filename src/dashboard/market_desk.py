@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import html
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
@@ -241,6 +241,125 @@ def _series(points: Sequence[Sequence[float]], since: float, col: int = 1) -> li
     return [[float(p[0]), float(p[col])] for p in points if p and len(p) > col and p[0] >= since and p[col] is not None]
 
 
+# ---------------- week, imbalances, absorption, sessions (Uzi 16.12.2026 20:55 "go alles") ----------------
+# An experienced trader reads the week from the weekend (Saturday + Sunday as ONE quiet range, "Sat/Sun comp") and
+# Monday's high and low; inside a candle he looks for stacked imbalances and for absorption (aggressive side, price
+# against it); within a day for one profile per session (Asia, London, New York). All from data TIM already holds.
+DAY = 86400
+WEEK_EDGE = 0.004      # Monday within 0.4 % of a weekend edge counts as a test of that edge
+IMB_HOURS = 72         # stacked imbalances of the last 3 days
+IMB_NEAR = 0.05        # ... within 5 % of the price
+ABSORB_SHARE = 0.06    # absorption: |delta| at least 6 % of the candle's volume ...
+ABSORB_MOVE = 0.002    # ... and the candle closed at least 0.2 % against it
+SESSION_NAMES = {"asia": "Asia", "london": "London", "ny": "New York"}
+SESSIONS = (("asia", 0, 8), ("london", 8, 13), ("ny", 13, 24))  # UTC hours; New York runs to the daily close
+
+
+def _week(candles: Sequence[Mapping[str, Any]], price: float, now: datetime) -> dict[str, Any] | None:
+    """The last finished weekend as one range, this week's Monday, and what Monday and the week did with it."""
+    monday0 = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    wk = [c for c in candles if monday0 - 2 * DAY <= c["time"] < monday0]
+    if len(wk) < 24:
+        return None
+    hi, lo = max(c["high"] for c in wk), min(c["low"] for c in wk)
+    weekdays = [c for c in candles if monday0 - 7 * DAY <= c["time"] < monday0 - 2 * DAY]
+    ratio = (sum(c.get("volume") or 0 for c in wk) / len(wk)) / (sum(c.get("volume") or 0 for c in weekdays) / len(weekdays)) \
+        if weekdays and sum(c.get("volume") or 0 for c in weekdays) > 0 else None
+    mon = [c for c in candles if monday0 <= c["time"] < monday0 + DAY]
+    after = [c for c in candles if c["time"] >= monday0 and c.get("closed", True)]
+    events: list[str] = []
+    monday = None
+    if mon:
+        m_hi, m_lo, m_close = max(c["high"] for c in mon), min(c["low"] for c in mon), mon[-1]["close"]
+        monday = {"high": m_hi, "low": m_lo, "done": now.timestamp() >= monday0 + DAY}
+        if m_hi <= hi and m_lo >= lo:
+            events.append("monday_inside")          # Monday stayed in the weekend range
+        elif m_hi >= hi * (1 - WEEK_EDGE) and m_close < hi:
+            events.append("monday_weekend_high")    # Monday tested the weekend high and closed back under it
+        elif m_lo <= lo * (1 + WEEK_EDGE) and m_close > lo:
+            events.append("monday_weekend_low")
+        later = [c for c in after if c["time"] >= monday0 + DAY]
+        # "keeps rejecting monday high": a later candle reaches Monday's high and closes back under it
+        if any(c["high"] >= m_hi * (1 - WEEK_EDGE) and c["close"] < m_hi for c in later) and not any(c["close"] > m_hi for c in later):
+            events.append("monday_high_rejected")
+        if any(c["low"] <= m_lo * (1 + WEEK_EDGE) and c["close"] > m_lo for c in later) and not any(c["close"] < m_lo for c in later):
+            events.append("monday_low_rejected")
+        if any(c["close"] > m_hi for c in later):
+            events.append("monday_high_broken")
+        if any(c["close"] < m_lo for c in later):
+            events.append("monday_low_broken")
+    broke = next((("broke_down" if c["close"] < lo else "broke_up", c["time"]) for c in after if c["close"] < lo or c["close"] > hi), None)
+    if broke:
+        events.append(broke[0])
+    where = "above" if price > hi else "below" if price < lo else "inside"
+    return {"weekend": {"high": hi, "low": lo, "volume_ratio": round(ratio, 2) if ratio else None},
+            "monday": monday, "events": events, "broke_at": broke[1] if broke else None, "where": where,
+            "vs_monday": None if not monday else "above" if price > monday["high"] else "below" if price < monday["low"] else "inside"}
+
+
+def _imbalances(model: Mapping[str, Any], candles: Sequence[Mapping[str, Any]], price: float, now: datetime) -> list[dict[str, Any]]:
+    """Stacked imbalances (at least 3 neighbouring prices with one side 4x the other) the price has not come back to."""
+    fp = model.get("footprint") or {}
+    step = float(fp.get("step") or 0)
+    out = []
+    for bar in fp.get("bars") or []:
+        if bar.get("time", 0) < now.timestamp() - IMB_HOURS * 3600:
+            continue
+        for low, high, side in bar.get("stacked") or []:
+            top = high + step
+            later = [c for c in candles if c["time"] > bar["time"]]
+            buy = side == "ask"
+            tested = any(c["low"] <= top for c in later) if buy else any(c["high"] >= low for c in later)
+            if not tested and min(abs(low - price), abs(top - price)) / price < IMB_NEAR:
+                out.append({"side": "buy" if buy else "sell", "low": low, "high": top, "time": bar["time"]})
+    return sorted(out, key=lambda z: min(abs(z["low"] - price), abs(z["high"] - price)))[:4]
+
+
+def _absorptions(model: Mapping[str, Any], closed: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Candles of the last 4 days where one side was clearly aggressive and the price still closed against it."""
+    bars = {b["time"]: b for b in (model.get("footprint") or {}).get("bars") or []}
+    out = []
+    for c in closed[-96:]:
+        b = bars.get(c["time"])
+        if not b or not b.get("total") or not c.get("open"):
+            continue
+        share, move = b["delta"] / b["total"], (c["close"] - c["open"]) / c["open"]
+        if share >= ABSORB_SHARE and move <= -ABSORB_MOVE:
+            out.append({"kind": "buying", "time": c["time"], "price": c["high"], "delta": round(b["delta"])})
+        elif share <= -ABSORB_SHARE and move >= ABSORB_MOVE:
+            out.append({"kind": "selling", "time": c["time"], "price": c["low"], "delta": round(b["delta"])})
+    return out[-3:]
+
+
+def _sessions(model: Mapping[str, Any], now: datetime) -> list[dict[str, Any]]:
+    """One volume profile per session (Asia, London, New York) for yesterday and today, from the footprint."""
+    fp = model.get("footprint") or {}
+    step = float(fp.get("step") or 0)
+    if not step:
+        return []
+    day0 = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    out = []
+    for start in (day0 - DAY, day0):
+        for name, h0, h1 in SESSIONS:
+            t0, t1 = start + h0 * 3600, start + h1 * 3600
+            vol: dict[float, float] = {}
+            for bar in fp.get("bars") or []:
+                if t0 <= bar.get("time", 0) < t1:
+                    for p, bid, ask in bar["levels"]:
+                        vol[p] = vol.get(p, 0.0) + bid + ask
+            if not vol:
+                continue
+            prices = sorted(vol)
+            full = {round(prices[0] + i * step, 8): 0.0 for i in range(int(round((prices[-1] - prices[0]) / step)) + 1)}
+            for p, v in vol.items():
+                full[round(p, 8)] = full.get(round(p, 8), 0.0) + v
+            va = _value_area(step, dict(sorted(full.items())))
+            if va:
+                out.append({"name": name, "day": datetime.fromtimestamp(start, timezone.utc).strftime("%d.%m."),
+                            "running": now.timestamp() < t1, **va})
+    return out
+
+
 def build(model: Mapping[str, Any], htf_4h: str | None = None, gamma: Mapping[str, Any] | None = None,
           mood: str | None = None, now: datetime | None = None) -> dict[str, Any]:
     """The whole read from one 1h perp chart model (English labels). Pure: same input, same answer."""
@@ -342,6 +461,10 @@ def build(model: Mapping[str, Any], htf_4h: str | None = None, gamma: Mapping[st
                     "naked": _naked(model, price),
                     "profile": {"step": r_step, "rows": [[p, v] for p, v in r_vol.items() if abs(p - price) / price < 0.08]}},
         "flow": flow,
+        "week": _week(candles_all, price, now),
+        "imbalances": _imbalances(model, closed, price, now),
+        "absorptions": _absorptions(model, closed),
+        "sessions": _sessions(model, now),
         "price_read": {"structure": struct, "tf": struct_tf, "last_high": last_high, "last_low": last_low,
                        "low_edge": low_edge, "high_edge": high_edge},
         "plans": plans[:2],
@@ -461,6 +584,43 @@ def reading(desk: Mapping[str, Any], lang: str = "en") -> dict[str, Any]:
 
 
 # ---------------- small pictures ----------------
+WEEK_TEXT = {
+    "en": {"weekend": "Weekend range {lo}–{hi}", "vol": " (volume {r} % of a weekday)", "monday": ", Monday {lo}–{hi}",
+           "monday_inside": "Monday stayed inside the weekend.", "monday_weekend_high": "Monday was rejected at the weekend high.",
+           "monday_weekend_low": "Monday held at the weekend low.", "monday_high_rejected": "Later in the week the price was rejected at Monday's high.",
+           "monday_low_rejected": "Later in the week Monday's low held.", "monday_high_broken": "Monday's high has been broken (close above).",
+           "monday_low_broken": "Monday's low has been broken (close below).", "broke_down": "The week left the weekend range downwards.",
+           "broke_up": "The week left the weekend range upwards.",
+           "where": {"above": "Price above the weekend", "below": "Price below the weekend", "inside": "Price inside the weekend"},
+           "vs_monday": {"above": " and above Monday's high.", "below": " and below Monday's low.", "inside": ", inside Monday's range."}},
+    "de": {"weekend": "Wochenende {lo}–{hi}", "vol": " (Volumen {r} % eines Werktags)", "monday": ", Montag {lo}–{hi}",
+           "monday_inside": "Montag blieb in der Wochenend-Spanne.", "monday_weekend_high": "Montag wurde am Wochenend-Hoch abgewiesen.",
+           "monday_weekend_low": "Montag hielt am Wochenend-Tief.", "monday_high_rejected": "Später in der Woche wurde der Kurs am Montag-Hoch abgewiesen.",
+           "monday_low_rejected": "Später in der Woche hielt das Montag-Tief.", "monday_high_broken": "Montag-Hoch ist gebrochen (Schluss darüber).",
+           "monday_low_broken": "Montag-Tief ist gebrochen (Schluss darunter).", "broke_down": "Die Woche hat das Wochenende nach unten verlassen.",
+           "broke_up": "Die Woche hat das Wochenende nach oben verlassen.",
+           "where": {"above": "Kurs über dem Wochenende", "below": "Kurs unter dem Wochenende", "inside": "Kurs im Wochenende"},
+           "vs_monday": {"above": " und über dem Montag-Hoch.", "below": " und unter dem Montag-Tief.", "inside": ", in der Montag-Spanne."}},
+}
+
+
+def week_text(desk: Mapping[str, Any] | None, lang: str = "en") -> str:
+    """The week in plain words: weekend range, Monday, what the week did with them, where the price is now."""
+    week = (desk or {}).get("week")
+    if not week:
+        return ""
+    w = WEEK_TEXT["de" if lang == "de" else "en"]
+    wk, mon = week["weekend"], week.get("monday")
+    head = w["weekend"].format(lo=_k(wk["low"]), hi=_k(wk["high"]))
+    if wk.get("volume_ratio"):
+        head += w["vol"].format(r=round(wk["volume_ratio"] * 100))
+    if mon:
+        head += w["monday"].format(lo=_k(mon["low"]), hi=_k(mon["high"]))
+    parts = [head + "."] + [w[e] for e in week["events"] if e in w]
+    now = w["where"][week["where"]] + (w["vs_monday"][week["vs_monday"]] if week.get("vs_monday") else ".")
+    return " ".join(parts + [now])
+
+
 # Named lines on the /desk chart (Uzi 16.12.2026 17:32: "da steht nicht mal richtig drauf, was für eine Sache das
 # ist"): only the levels the read above talks about, each with its name beside the price axis, nearest first wins
 # when two lie closer than LINE_MERGE (their names are joined). Far away levels (gamma walls, liquidation clusters
@@ -470,10 +630,16 @@ LINE_NEAR = 0.08
 LINE_NAMES = {
     "en": {"trigger": "If-then level", "t_short": "Target short", "t_long": "Target long", "poc_y": "POC yesterday",
            "vah_y": "Value high yesterday", "val_y": "Value low yesterday", "r_high": "Range high", "r_low": "Range low",
-           "r_poc": "Range POC", "call_wall": "Call wall", "put_wall": "Put wall", "liq": "Liquidation cluster (model)"},
+           "r_poc": "Range POC", "call_wall": "Call wall", "put_wall": "Put wall", "liq": "Liquidation cluster (model)",
+           "mon_hi": "Monday high", "mon_lo": "Monday low", "wk_hi": "Weekend high", "wk_lo": "Weekend low",
+           "imb_buy": "Buy imbalance", "imb_sell": "Sell imbalance", "abs_buying": "Absorption (buying absorbed)",
+           "abs_selling": "Absorption (selling absorbed)", "sess": "POC {s}"},
     "de": {"trigger": "Wenn-Dann-Marke", "t_short": "Ziel Short", "t_long": "Ziel Long", "poc_y": "POC gestern",
            "vah_y": "Wert oben gestern", "val_y": "Wert unten gestern", "r_high": "Spanne oben", "r_low": "Spanne unten",
-           "r_poc": "Spanne POC", "call_wall": "Call-Wand", "put_wall": "Put-Wand", "liq": "Liquidations-Cluster (Modell)"},
+           "r_poc": "Spanne POC", "call_wall": "Call-Wand", "put_wall": "Put-Wand", "liq": "Liquidations-Cluster (Modell)",
+           "mon_hi": "Montag-Hoch", "mon_lo": "Montag-Tief", "wk_hi": "Wochenende oben", "wk_lo": "Wochenende unten",
+           "imb_buy": "Kauf-Imbalance", "imb_sell": "Verkaufs-Imbalance", "abs_buying": "Absorption (Käufe geschluckt)",
+           "abs_selling": "Absorption (Verkäufe geschluckt)", "sess": "POC {s}"},
 }
 
 
@@ -483,7 +649,7 @@ def chart_lines(desk: Mapping[str, Any] | None, lang: str = "en") -> list[dict[s
         return []
     names = LINE_NAMES["de" if lang == "de" else "en"]
     price = desk["price"]
-    wanted: list[tuple[float | None, str, str, bool, int]] = []
+    wanted: list[tuple[float | None, str, str, bool | str, int]] = []
     for plan in desk.get("plans") or []:
         wanted.append((plan.get("level"), names["trigger"], "#e8ecf3", False, 2))
         side = "t_short" if plan["side"] == "short" else "t_long"
@@ -497,6 +663,18 @@ def chart_lines(desk: Mapping[str, Any] | None, lang: str = "en") -> list[dict[s
         y = a["yesterday"]
         wanted += [(y.get("poc"), names["poc_y"], "#f5c542", False, 1), (y.get("vah"), names["vah_y"], "#4c8dff", True, 1),
                    (y.get("val"), names["val_y"], "#4c8dff", True, 1)]
+    week = desk.get("week") or {}
+    if week.get("monday"):
+        wanted += [(week["monday"]["high"], names["mon_hi"], "#3ddc97", False, 1), (week["monday"]["low"], names["mon_lo"], "#ff6b6b", False, 1)]
+    if week.get("weekend"):
+        wanted += [(week["weekend"]["high"], names["wk_hi"], "#9aa4b2", True, 1), (week["weekend"]["low"], names["wk_lo"], "#9aa4b2", True, 1)]
+    for z in (desk.get("imbalances") or [])[:2]:
+        wanted.append(((z["low"] + z["high"]) / 2, names["imb_" + z["side"]], "#26a69a" if z["side"] == "buy" else "#ef5350", "dotted", 1))
+    for a_ in (desk.get("absorptions") or [])[-1:]:
+        wanted.append((a_["price"], names["abs_" + a_["kind"]], "#e8ecf3", True, 1))
+    done_s = [x for x in desk.get("sessions") or [] if not x["running"]]
+    if done_s:
+        wanted.append((done_s[-1]["poc"], names["sess"].format(s=SESSION_NAMES[done_s[-1]["name"]]), "#f5c542", True, 1))
     pos = desk.get("positioning") or {}
     for lv in (pos.get("gamma") or {}).get("levels") or []:
         if lv.get("key") in ("call_wall", "put_wall"):
@@ -512,7 +690,8 @@ def chart_lines(desk: Mapping[str, Any] | None, lang: str = "en") -> list[dict[s
             if title not in twin["title"]:
                 twin["title"] += " · " + title
             continue
-        out.append({"price": round(float(value), 1), "title": title, "color": color, "dashed": dashed, "width": width})
+        out.append({"price": round(float(value), 1), "title": title, "color": color, "dashed": dashed is True,
+                    "dotted": dashed == "dotted", "width": width})
     return out
 
 

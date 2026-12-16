@@ -1030,6 +1030,8 @@ DESK_CSS = READING_CSS + (
     ".dk-sw--vp{background:rgba(76,141,255,.42)}.dk-sw--poc{border-top:4px solid #f5c542}.dk-sw--naked{border-top:2px dashed #f5c542}"
     ".dk-sw--trig{border-top:2px solid #e8ecf3}.dk-sw--tgt{border-top:2px dashed #ef5350;position:relative}"
     ".dk-sw--val{border-top:2px dashed #4c8dff}.dk-sw--rng{border-top:2px solid #ff9f43}.dk-sw--wall{border-top:2px dashed #3ddc97}"
+    ".dk-sw--mon{border-top:2px solid #3ddc97}.dk-sw--wk{border-top:2px dashed #9aa4b2}.dk-sw--imb{border-top:2px dotted #ef5350}"
+    ".dk-sw--abs{border-top:2px dashed #e8ecf3}.dk-sw--sess{border-top:2px dashed #f5c542}"
     ".dk-sw--cvd{border-top:2px solid #ffb020}.dk-sw--oi{border-top:2px solid #c3cad6}"
 )
 DESK_STYLE = CSS + EXTRA_CSS + DESK_CSS
@@ -1101,6 +1103,15 @@ def desk_now(desk: Mapping[str, Any], t: Any) -> str:
         f"{t('unten', 'below')}: {_safe(v['below']['title'])} {k(v['below']['price'])}" if v["below"] else "") if x)
     if zone:
         rows.append((t("Nächste Zone", "Next zone"), zone))
+    week = md.week_text(desk, t("de", "en"))
+    if week:
+        rows.append((t("Woche", "Week"), week))
+    absn = [x for x in desk.get("absorptions") or [] if x["time"] >= datetime.fromisoformat(str(desk["generated_at"])).timestamp() - 6 * 3600] \
+        if desk.get("generated_at") else []
+    if absn:
+        x = absn[-1]
+        rows.append((t("Achtung", "Note"), t(f"Absorption bei {k(x['price'])}: " + ("Käufe wurden geschluckt (Decke)." if x["kind"] == "buying" else "Verkäufe wurden geschluckt (Boden)."),
+                                             f"absorption at {k(x['price'])}: " + ("buying was absorbed (ceiling)." if x["kind"] == "buying" else "selling was absorbed (floor)."))))
     trig = desk.get("trigger")
     if trig:
         rows.append((t("Neu gerechnet", "Recomputed"), t(f"weil der Kurs „{trig['title']}“ {k(trig['price'])} gekreuzt hat",
@@ -1128,6 +1139,16 @@ def chart_key(t: Any) -> str:
         ("val", t("Blau gestrichelt", "Blue dashed"), t("Wertbereich gestern oben / unten", "yesterday's value high / low")),
         ("rng", t("Orange", "Orange"), t("Spanne mehrerer Tage (oben, POC, unten), nur wenn Tage überlappen",
                                          "range of several days (high, POC, low), only when days overlap")),
+        ("mon", t("Grün / rot durchgezogen", "Green / red solid"), t("Montag-Hoch / Montag-Tief: die Marken der Woche",
+                                                                 "Monday high / Monday low: the week's marks")),
+        ("wk", t("Grau gestrichelt", "Grey dashed"), t("Wochenende oben / unten (Sa+So als eine ruhige Spanne)",
+                                                      "weekend high / low (Sat+Sun as one quiet range)")),
+        ("imb", t("Grün / rot fein gestrichelt", "Green / red fine dashed"), t("Kauf- / Verkaufs-Imbalance, noch nicht wieder angelaufen",
+                                                                            "buy / sell imbalance, not revisited yet")),
+        ("abs", t("Weiß gestrichelt", "White dashed"), t("Absorption: eine Seite drückte, der Preis lief trotzdem dagegen",
+                                                        "absorption: one side pushed, price still went against it")),
+        ("sess", t("Gelb gestrichelt mit Namen", "Yellow dashed with a name"), t("POC der letzten Sitzung (Asien, London, New York)",
+                                                                              "POC of the last session (Asia, London, New York)")),
         ("wall", t("Grün / rot gestrichelt", "Green / red dashed"), t("Call-Wand / Put-Wand (Optionen), nur wenn nah",
                                                                      "call wall / put wall (options), only when near")),
         ("cvd", t("Unten orange / türkis", "Below orange / cyan"), t("CVD Perp / Spot: fällt = mehr Verkäufe mit Market-Order",
@@ -1137,8 +1158,8 @@ def chart_key(t: Any) -> str:
     )
     rows = "".join(f"<li><span class='dk-sw dk-sw--{cls}'></span><span><b>{_safe(name)}</b>: {_safe(text)}</span></li>"
                    for cls, name, text in items)
-    more = t("Alles andere (Gamma, Liquidationen, VWAP, Struktur) unter „Ebenen einzeln“.",
-             "Everything else (gamma, liquidations, VWAP, structure) under “Single layers”.")
+    more = t("Linien weiter als 8 % vom Kurs weg stehen nur in den Spalten unten. Alles andere (Gamma, Liquidationen, VWAP, Struktur) unter „Ebenen einzeln“.",
+             "Lines more than 8 % from the price are only listed in the columns below. Everything else (gamma, liquidations, VWAP, structure) under “Single layers”.")
     return f"<ul class='dk-key' aria-label='{_safe(t('Legende', 'Legend'))}'>{rows}</ul><p class='dk-note'>{_safe(more)}</p>"
 
 
@@ -1198,6 +1219,16 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
                   f"<td>{warn if x['poor_low'] else no}</td></tr>" for x in a["tpo"])
     naked = "".join(f"<tr><td>{_safe(x['label'])}</td><td class='dk-num'>{x['price']:,.0f}</td></tr>" for x in a["naked"])
     thin = ", ".join(f"{x:,.0f}–{y:,.0f}" for x, y in a["thin"]) or t("keine nahe am Preis", "none near price")
+    sess_names = {"asia": t("Asien", "Asia"), "london": "London", "ny": "New York"}
+    sess = "".join(f"<tr><td>{_safe(x['day'])} {_safe(sess_names[x['name']])}{' ' + t('(läuft)', '(running)') if x['running'] else ''}</td>"
+                   f"<td class='dk-num'>{x['val']:,.0f}–{x['vah']:,.0f}</td><td class='dk-num'>{x['poc']:,.0f}</td></tr>"
+                   for x in desk.get("sessions") or [])
+    berlin = ZoneInfo("Europe/Berlin")
+    imb = "".join(f"<tr><td>{t('Kauf', 'Buy') if z['side'] == 'buy' else t('Verkauf', 'Sell')} · {datetime.fromtimestamp(z['time'], berlin).strftime('%d.%m. %H:%M')}</td>"
+                  f"<td class='dk-num'>{z['low']:,.0f}–{z['high']:,.0f}</td></tr>" for z in desk.get("imbalances") or [])
+    absb = "".join(f"<tr><td>{datetime.fromtimestamp(x['time'], berlin).strftime('%d.%m. %H:%M')}</td>"
+                   f"<td>{t('Käufe geschluckt', 'buying absorbed') if x['kind'] == 'buying' else t('Verkäufe geschluckt', 'selling absorbed')}</td>"
+                   f"<td class='dk-num'>{x['price']:,.0f}</td></tr>" for x in desk.get("absorptions") or [])
     auction = (
         f"<div class='dk-col'><h2>{t('Auktion', 'Auction')}</h2>"
         f"<div class='dk-box'><h3>{t('Wert je Tag (Kasten = 70 % Wertbereich, weiße Linie = fairer Preis)', 'Value per day (box = 70 % value area, white line = fair price)')}</h3>"
@@ -1207,6 +1238,12 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
         f"<div class='dk-box'><h3>{t('TPO je Tag', 'TPO per day')}</h3><table class='dk-table'><tr><th>{t('Tag', 'Day')}</th><th>{t('Wert', 'Value')}</th>"
         f"<th>TPOC</th><th>Poor high</th><th>Poor low</th></tr>{tpo}</table>"
         f"<p class='dk-legend'><span>{t('Poor high/low = Auktion dort nicht fertig, wird oft nochmal angelaufen', 'poor high/low = auction unfinished there, often revisited')}</span></p></div>"
+        f"<div class='dk-box'><h3>{t('Woche: Wochenende und Montag', 'Week: weekend and Monday')}</h3>"
+        + (f"<p class='dk-none'>{_safe(md.week_text(desk, lang))}</p>" if desk.get("week") else f"<p class='dk-none'>{t('noch zu wenig Daten', 'not enough data yet')}</p>")
+        + f"<p class='dk-legend'><span>{t('Wochenende = ruhige Spanne (Sa+So als ein Berg); Montag-Hoch/-Tief = Marken der Woche', 'weekend = quiet range (Sat+Sun as one profile); Monday high/low = the week\u2019s marks')}</span></p></div>"
+        f"<div class='dk-box'><h3>{t('Sitzungen (je ein Berg: Asien, London, New York)', 'Sessions (one profile each: Asia, London, New York)')}</h3>"
+        + (f"<table class='dk-table'><tr><th>{t('Sitzung', 'Session')}</th><th>{t('Wert', 'Value')}</th><th>POC</th></tr>{sess}</table>" if sess else f"<p class='dk-none'>–</p>")
+        + f"<p class='dk-legend'><span>{t('Zeiten: Asien 01–09, London 09–14, New York 14–01 Uhr deutscher Zeit', 'times (Berlin): Asia 01–09, London 09–14, New York 14–01')}</span></p></div>"
         f"<div class='dk-box'><h3>{t('Nackte POCs (noch nicht wieder erreicht)', 'Naked POCs (not traded again yet)')}</h3>"
         + (f"<table class='dk-table'>{naked}</table>" if naked else f"<p class='dk-none'>{t('keine in der Nähe', 'none nearby')}</p>") + "</div></div>")
     if f:
@@ -1221,6 +1258,12 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
     flow = (
         f"<div class='dk-col'><h2>Flow</h2>"
         f"<div class='dk-box'><h3>{t('Letzte große Bewegung gemessen', 'Last big move measured')}</h3>{frow}</div>"
+        f"<div class='dk-box'><h3>{t('Imbalances (gestapelt, noch nicht wieder angelaufen)', 'Imbalances (stacked, not revisited yet)')}</h3>"
+        + (f"<table class='dk-table'>{imb}</table>" if imb else f"<p class='dk-none'>{t('keine offenen in der Nähe', 'none open nearby')}</p>")
+        + f"<p class='dk-legend'><span>{t('mind. 3 Preise übereinander, eine Seite 4-mal stärker; Kauf = oft Halt darunter, Verkauf = oft Decke darüber', 'at least 3 prices in a row, one side 4x stronger; buy = often support, sell = often resistance')}</span></p></div>"
+        f"<div class='dk-box'><h3>{t('Absorption, 4 Tage', 'Absorption, 4 days')}</h3>"
+        + (f"<table class='dk-table'>{absb}</table>" if absb else f"<p class='dk-none'>{t('keine klare in 4 Tagen', 'none clear in 4 days')}</p>")
+        + f"<p class='dk-legend'><span>{t('eine Seite drückt klar (Delta ≥ 6 %), der Preis schließt trotzdem dagegen: die wartenden Orders haben gewonnen', 'one side clearly aggressive (delta ≥ 6 %), price still closes against it: resting orders won')}</span></p></div>"
         f"<div class='dk-box'><h3>{t('CVD Perp, 3 Tage (netto aggressive Käufe minus Verkäufe)', 'CVD perp, 3 days (net aggressive buys minus sells)')}</h3>"
         f"{md.spark(s['cvd_perp'], '#22d3ee', zero=True)}</div>"
         f"<div class='dk-box'><h3>{t('CVD Spot, 3 Tage', 'CVD spot, 3 days')}</h3>{md.spark(s['cvd_spot'], '#4c8dff', zero=True)}</div>"

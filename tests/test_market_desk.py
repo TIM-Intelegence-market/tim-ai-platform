@@ -169,3 +169,35 @@ def test_desk_loop_recomputes_at_once_when_a_line_is_crossed(monkeypatch) -> Non
     fake.desk_stop.set(); worker.join(timeout=5)
     assert len(built) == 2  # the first full read, then one at the crossing (the 5 minutes are not over)
     assert fake.desk["trigger"]["price"] == level
+
+
+def test_week_imbalances_absorption_and_sessions() -> None:
+    """Uzi 16.12.2026 20:55 "go alles": weekend as one range, Monday's marks, stacked imbalances, absorption, sessions."""
+    from datetime import datetime as _dt, timezone as _tz
+
+    now = _dt(2026, 12, 16, 20, 30, tzinfo=_tz.utc)  # Wednesday
+    mon0 = _dt(2026, 12, 14, tzinfo=_tz.utc).timestamp()
+    candles = []
+    for h in range(-7 * 24, int((now.timestamp() - mon0) // 3600)):
+        t = mon0 + h * 3600
+        weekend = -48 <= h < 0
+        base = 48_000 if h < 0 else 47_000 - 40 * h  # Monday on falls out of the weekend range
+        candles.append({"time": t, "open": base + 50, "high": base + 200, "low": base - 200, "close": base,
+                        "volume": 100 if weekend else 250, "closed": True})
+    last = candles[-1]
+    bars = [{"time": last["time"] - 3600, "delta": -30.0, "total": 400.0, "levels": [[last["low"] + 20 * i, 5, 5] for i in range(10)],
+             "stacked": [[last["high"] + 300, last["high"] + 340, "bid"]]},
+            {"time": candles[-3]["time"], "delta": 40.0, "total": 400.0, "levels": [[candles[-3]["low"], 100, 140]], "stacked": []}]
+    candles[-3]["close"] = candles[-3]["open"] * 0.995  # aggressive buyers, price still fell: buying absorbed
+    model = {"candles": candles, "footprint": {"step": 20.0, "bars": bars}}
+    week = market_desk._week(candles, last["close"], now)
+    assert week["weekend"]["volume_ratio"] == 0.4 and "broke_down" in week["events"] and week["where"] == "below"
+    assert week["monday"]["high"] == 47_200 and "monday_low_broken" in week["events"]
+    imb = market_desk._imbalances(model, candles, last["close"], now)
+    assert imb and imb[0]["side"] == "sell" and imb[0]["high"] == last["high"] + 360
+    absorbed = market_desk._absorptions(model, candles)
+    assert absorbed and absorbed[-1]["kind"] == "buying"
+    sessions = market_desk._sessions(model, now)
+    assert sessions and sessions[-1]["name"] == "ny" and sessions[-1]["running"]
+    text = market_desk.week_text({"week": week}, "de")
+    assert "Wochenende" in text and "nach unten verlassen" in text and "Montag-Tief ist gebrochen" in text
