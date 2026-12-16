@@ -42,8 +42,8 @@ def _login(password: str | None = None, user: str = "uzi") -> dict:
 
 
 def _get(url: str, method: str = "GET", headers: dict | None = None):
-    # Private pages need the login; the chart ignores it.
-    headers = {**_login(), **(headers or {})} if "/chart" not in url else (headers or {})
+    # Every page needs the login since 16.12.2026; a test passes {"Authorization": ""} to go without.
+    headers = {**_login(), **(headers or {})}
     try:
         with urlopen(Request(url, method=method, headers=headers or {}), timeout=10) as response:
             return response.status, dict(response.headers), response.read().decode()
@@ -266,14 +266,15 @@ def test_public_chart_carries_tims_plans(server, tmp_path):
              "closed_at": (opened + timedelta(hours=2)).isoformat(), "entry": 113000.0, "stop": 112500.0}
     public.state.plan_journal_struct_path = tmp_path / "struct.json"
     public.state.plan_journal_struct_path.write_text(json.dumps({"schema": "tim_plan_journal/2", "entries": [entry, {**entry, "id": "x", "excluded": {"r": 1}}]}))
-    status, headers, body = _get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m")
-    assert status == 200 and json.loads(body)["plans"] == [] and "abc123def456" not in body  # no login: chart without plans
-    assert "no-store" not in headers["Cache-Control"]
-    assert json.loads(_get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers=_login("wrong"))[2])["plans"] == []
+    status, headers, body = _get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers={"Authorization": ""})
+    assert status == 200 and json.loads(body)["plans"] == [] and "abc123def456" not in body  # the Mac itself: no plans
+    outside = {"Authorization": "", "CF-Connecting-IP": "203.0.113.9"}
+    assert _get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers=outside)[0] == 401  # tunnel: login first
+    assert _get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers={**_login("wrong"), "CF-Connecting-IP": "203.0.113.9"})[0] == 401
     status, headers, body = _get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers=_login())
     model = json.loads(body)
     assert headers["Cache-Control"] == "no-store"
-    assert json.loads(_get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m")[2])["plans"] == []  # the member's answer is not reused
+    assert json.loads(_get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers={"Authorization": ""})[2])["plans"] == []
     assert [(p["id"], p["group"], p["label"]) for p in model["plans"]] == [("abc123def456", "plans_old", "Structure 30m")]
     plan = model["plans"][0]
     assert plan["fill_t"] <= plan["close_t"] and plan["net_r"] == -1.18 and plan["entry"] == 113000.0
@@ -477,18 +478,23 @@ def test_chart_page_text_names_plans_only_after_login(server, monkeypatch):
     monkeypatch.setattr(analysis_summary, "build_summary", lambda series, journals, trades=None: {"journals": journals})
     monkeypatch.setattr(analysis_summary, "render_en", lambda summary: "<p>Paper plans: 1 running.</p>" if summary["journals"]
                         else "<p>Value area today.</p><p>No open paper plans: TIM is waiting.</p>")
-    status, headers, page = _get(base + "/chart")
+    # Only the Mac's own deploy check reaches the chart without a login (loopback, no tunnel header), without plans.
+    status, headers, page = _get(base + "/chart", headers={"Authorization": ""})
     assert status == 200 and "Value area today." in page and "paper plans" not in page.lower()
-    assert "no-store" not in headers["Cache-Control"]
     status, headers, member = _get(base + "/chart", headers=_login())
     assert status == 200 and "Paper plans: 1 running." in member and headers["Cache-Control"] == "no-store"
-    assert "paper plans" not in _get(base + "/chart")[2].lower()  # the member's page is not reused
+    assert "paper plans" not in _get(base + "/chart", headers={"Authorization": ""})[2].lower()  # not reused
+    tunnel = {"Authorization": "", "CF-Connecting-IP": "203.0.113.9"}
+    assert _get(base + "/chart", headers=tunnel)[0] == 401  # a visitor through the tunnel must log in
+    assert _get(base + "/chart", headers={"Authorization": "", "X-Forwarded-For": "203.0.113.9"})[0] == 401
+    assert _get(base + "/guide", headers=tunnel)[0] == 401
+    assert _get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers=tunnel)[0] == 401
 
 
 def test_plan_guessing_through_the_chart_is_paused_too(server):
     public, base = server
     for _ in range(5):
-        assert _get(base + "/api/chart/live?symbol=BTCUSDT&tf=1h", headers=_login("wrong"))[0] == 200
+        assert json.loads(_get(base + "/api/chart/live?symbol=BTCUSDT&tf=1h", headers=_login("wrong"))[2])["plans"] == []
     assert _get(base + "/live", headers=_login())[0] == 429
 
 
@@ -540,9 +546,9 @@ def test_chart_reading_needs_login_and_comes_in_two_languages(server, monkeypatc
 
 def test_chart_overlay_is_sent_only_after_login(server):
     public, base = server
-    anonymous = json.loads(_get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m")[2])
-    member = json.loads(_get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers=_login())[2])
+    anonymous = json.loads(_get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers={"Authorization": ""})[2])
     assert "reading" not in anonymous
+    member = json.loads(_get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers=_login())[2])
     assert member["reading"] and {"en", "de"} <= set(member["reading"])
     assert {"reading", "reading_de"} <= set(member["groups"]) and "reading" not in member["default_groups"]
 
@@ -595,7 +601,8 @@ def test_member_login_opens_chart_analyses_journal_but_not_live_or_group(server,
         assert _get(base + path, headers=member)[0] in (200, 404), path  # 404 only for the unknown trade id
     assert _get(base + "/journal", headers=member)[0] == 200 and _get(base + "/analyses", headers=member)[0] == 200
     assert _get(base + "/analyses/img/btc-2.png", headers=member)[0] == 200
-    for path in ("/live", "/group"):
+    assert _get(base + "/group", headers={**member, "Cookie": public_auth.make_device_cookie("Max")[0]})[0] == 200
+    for path in ("/live", "/logins"):
         status, _, body = _get(base + path, headers=member)
         assert status == 401 and "No live data" not in body, path  # 401: the browser offers another login
     assert "plans" in _get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers=member)[2]
@@ -628,7 +635,8 @@ def test_member_file_rules(tmp_path, monkeypatch):
     (tmp_path / public_auth.MEMBERS_FILE_NAME).write_text("{broken")
     assert public_auth.load_members() == []  # a broken file lets no member in
     assert public_auth.may_open("owner", "/live") and not public_auth.may_open("member", "/live")
-    assert not public_auth.may_open("member", "/group") and public_auth.may_open("member", "/journal")
+    assert public_auth.may_open("member", "/group") and public_auth.may_open("member", "/journal")
+    assert not public_auth.may_open("member", "/logins") and public_auth.may_open("member", "/chart")
 
 
 def test_logins_are_recorded_with_device_and_shown_only_to_the_owner(server, tmp_path):

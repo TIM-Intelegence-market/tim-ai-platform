@@ -30,7 +30,8 @@ from src.dashboard.layout import _content_security_policy
 from src.dashboard.security import _require_loopback_host
 
 DEFAULT_PORT = 8780
-PLAN_PATHS = frozenset({"/chart", "/api/chart/live"})  # open, but TIM's plans on them need the login
+PLAN_PATHS = frozenset({"/chart", "/api/chart/live"})
+LOCAL_OPEN = frozenset({"/chart", "/guide", "/api/chart/live", "/api/chart/depth", "/api/chart/tick"})  # open, but TIM's plans on them need the login
 PAGES = ("/chart", "/guide", "/journal", "/journal/trade", "/live", "/reading", "/analyses", "/group", "/logins", "/name")
 # Query keys a public page or API may pass on; everything else is dropped before rendering.
 QUERY_KEYS = {"/chart": ("symbol", "tf"), "/guide": ("lang",), "/journal": ("rule",), "/journal/trade": ("rule", "id"), "/live": (), "/reading": ("tf", "lang"), "/analyses": ("m", "lang"), "/group": ("lang",), "/logins": (), "/name": ("n",), "/api/chart/live": ("symbol", "tf", "market"), "/api/chart/depth": ("symbol", "market", "tf"), "/api/chart/tick": ("symbol", "tf", "market"), "/api/plan-journal": ("rule",)}
@@ -207,7 +208,7 @@ class PublicDashboardServer:
 
                 if path not in QUERY_KEYS or (path == "/reading" and not pages_en.READING_PAGE_ON):
                     return self.respond(404, b'{"error":"not found"}', "application/json", head=head)
-                if path in public_auth.PROTECTED:
+                if path in public_auth.PROTECTED and not self.health_probe(path):
                     denied = outer.login_gate(self.client(), self.headers.get("Authorization"), path, self.headers.get("User-Agent"), self.headers.get("Cookie"))
                     if denied:
                         return self.respond(denied, b'{"error":"login required"}', "application/json", head=head,
@@ -258,6 +259,14 @@ class PublicDashboardServer:
                     return self.respond(302, b"", "text/plain", location="/chart", head=head, private=True, cookie=value)
                 page = name_page(bool(query.get("n")))
                 return self.respond(200, page.encode(), "text/html; charset=utf-8", csp=name_csp(), head=head, private=True)
+
+            def health_probe(self, path: str) -> bool:
+                """The Mac itself still sees the chart (market data, no plans) without a login: its deploy check asks for
+                /chart and rolls the deploy back on anything but 200, and the local chart checks load its data. Such a
+                request comes on the loopback address without the tunnel's headers; every visitor through the tunnel
+                carries them."""
+                return path in LOCAL_OPEN and self.client_address[0] in ("127.0.0.1", "::1") and \
+                    not self.headers.get("CF-Connecting-IP") and not self.headers.get("X-Forwarded-For")
 
             def deny(self):
                 self.respond(405, b'{"error":"read-only"}', "application/json")

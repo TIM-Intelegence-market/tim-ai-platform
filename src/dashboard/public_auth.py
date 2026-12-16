@@ -33,11 +33,15 @@ from typing import Callable
 
 AUTH_FILE_ENV = "TIM_PUBLIC_AUTH_FILE"
 AUTH_FILE = Path.home() / "Library/Application Support/TIM/public-auth.json"
-PROTECTED = frozenset({"/journal", "/journal/trade", "/live", "/reading", "/analyses", "/group", "/logins", "/name", "/api/plan-journal"})
+# Uzi 16.12.2026 11:33: every page asks for the login first, the chart too; once logged in a member sees everything
+# except the live account and the login list.
+PROTECTED = frozenset({"/chart", "/guide", "/journal", "/journal/trade", "/live", "/reading", "/analyses", "/group", "/logins",
+                       "/name", "/api/plan-journal", "/api/chart/live", "/api/chart/depth", "/api/chart/tick"})
 MEMBERS_FILE_ENV = "TIM_PUBLIC_MEMBERS_FILE"
 MEMBERS_FILE_NAME = "public-auth-members.json"
-# What a member login opens (Uzi 16.12.2026): the chart with plans, the analysis log, the paper journal.
-MEMBER_PAGES = frozenset({"/chart", "/api/chart/live", "/analyses", "/journal", "/journal/trade", "/api/plan-journal", "/name"})
+# What a member login opens: everything but the live account and the login list (Uzi 16.12.2026).
+OWNER_ONLY = frozenset({"/live", "/logins"})
+MEMBER_PAGES = PROTECTED - OWNER_ONLY
 MAX_MEMBERS, MAX_MEMBERS_FILE_BYTES = 50, 65_536
 MEMBER_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 KEYCHAIN_SERVICE = "tim-online-member"
