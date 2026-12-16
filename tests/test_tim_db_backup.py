@@ -555,6 +555,8 @@ def test_own_data_sources_names_the_four_recorder_raw_roots(tmp_path: Path, monk
     # the older sources keep their archive names; the new names do not collide with them
     assert sources["perp_flow"] == tmp_path / "data/perp_flow" and sources["options"] == tmp_path / "data/options"
     assert len(set(sources.values())) == len(sources)
+    # the Mac code bundle goes into the daily full archive, not the recorder copy
+    assert sources["mac_code"] == home / "TIM-mac-code-sicherung" and not backup.is_recorder("mac_code")
     monkeypatch.setenv("TIM_OPTIONS_DATA_DIR", str(tmp_path / "elsewhere"))
     assert backup.own_data_sources(root=tmp_path, home=home)["options_raw"] == tmp_path / "elsewhere"
 

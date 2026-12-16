@@ -615,6 +615,8 @@ def own_data_sources(root: Path = ROOT, home: Path | None = None) -> dict[str, P
         "bitunix": home / "TIM-research/bitunix",
         "options_flow": home / "TIM-research/options-flow",
         "options_raw": options_raw_root(home),
+        # git bundle of the Mac code kept outside git (~/TIM-mac-code/auffrischen.sh writes it here)
+        "mac_code": home / "TIM-mac-code-sicherung",
         **{f"{name}{VARIANT}documents": home / rel for name, rel in RECORDER_ALTERNATES.items()},
         **{f"{name}{VARIANT}shared": shared_data_root(home) / rel for name, rel in SHARED_RECORDERS.items()},
         **_configured_roots(home),
