@@ -408,7 +408,7 @@ def _marks(candles: Sequence[Mapping[str, Any]], pivots: Sequence[tuple], price:
 
 
 def build(model: Mapping[str, Any], htf_4h: str | None = None, gamma: Mapping[str, Any] | None = None,
-          mood: str | None = None, now: datetime | None = None) -> dict[str, Any]:
+          mood: str | None = None, now: datetime | None = None, usd: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """The whole read from one 1h perp chart model (English labels). Pure: same input, same answer."""
     now = now or datetime.now(timezone.utc)
     candles_all = [c for c in model.get("candles") or [] if c.get("high") is not None]
@@ -520,6 +520,7 @@ def build(model: Mapping[str, Any], htf_4h: str | None = None, gamma: Mapping[st
                         "funding": (model.get("funding") or {}).get("current_8h"),
                         "oi_last_usd": oi.get("last_usd"), "oi_stale": bool(oi.get("stale"))},
         "group_mood": mood if mood in ("up", "down", "mixed") else None,
+        "usd": dict(usd) if usd and usd.get("status") == "OK" else None,  # USDT.D, DXY, US stocks (usd_context)
         "series": {"cvd_perp": _series((model.get("cvd") or {}).get("perp") or [], since),
                    "cvd_spot": _series((model.get("cvd") or {}).get("spot") or [], since),
                    "oi": _series(oi.get("points") or [], since),
@@ -758,8 +759,8 @@ def chart_lines(desk: Mapping[str, Any] | None, lang: str = "en") -> list[dict[s
 
 
 # The short answer on top of /desk (Uzi 16.12.2026 17:41: "TIM ist so gestimmt, das ist der Trade. Fertig. Nächste
-# Zone, wie sieht's aktuell aus?"). Rules only, no AI call, so a recompute costs nothing: the lean is three votes
-# (structure, value migration, the last move's flow), the trade is if-then 1, the status says where the price is.
+# Zone, wie sieht's aktuell aus?"). Rules only, no AI call, so a recompute costs nothing: the lean is four votes
+# (structure, value migration, the last move's flow, the dollar side: USDT.D / DXY / US stocks), the trade is if-then 1, the status says where the price is.
 AT_LEVEL = 0.003   # within 0.3 % of the if-then level: "at the level now"
 CROSS_GAP = 60.0   # seconds: a level crossed again within a minute does not start another recompute
 
@@ -773,7 +774,8 @@ def verdict(desk: Mapping[str, Any] | None, lang: str = "en") -> dict[str, Any] 
     a, p, f = desk["auction"], desk["price_read"], desk.get("flow") or {}
     votes = {"structure": {"down": -1, "up": 1}.get(p.get("structure"), 0),
              "value": {"down": -1, "up": 1}.get((a.get("migration") or {}).get("direction"), 0) if a.get("state") == "migrating" else 0,
-             "flow": _FLOW_VOTE.get(f.get("kind"), 0)}
+             "flow": _FLOW_VOTE.get(f.get("kind"), 0),
+             "usd": int((desk.get("usd") or {}).get("vote") or 0)}  # Uzi 17.12.2026: the dollar side as a fourth voice
     score = sum(votes.values())
     lean = "short" if score < 0 else "long" if score > 0 else "neutral"
     price = desk["price"]

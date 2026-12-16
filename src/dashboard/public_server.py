@@ -512,7 +512,9 @@ class PublicDashboardServer:
             gamma = prep_block((self.state.gamma or {}).get("BTCUSDT"))
         view = group_view.load(self.group_view_dir)
         fresh = view.get("built") and time.time() - float(view["built"]) < 12 * 3600
-        return market_desk.build(model, htf, gamma, view.get("mood") if fresh else None)
+        from src.dashboard import usd_context
+
+        return market_desk.build(model, htf, gamma, view.get("mood") if fresh else None, usd=usd_context.CACHE.get())
 
     def desk_price(self) -> float | None:
         from src.dashboard.shell import _last_price
