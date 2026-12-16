@@ -186,7 +186,7 @@ class PublicDashboardServer:
                     return self.respond(200, body, kind, head=head)
 
                 if path.startswith(BOARD_IMAGES):  # the chart pictures of /analyses, behind the same login
-                    denied = outer.login_gate(self.client(), self.headers.get("Authorization"))
+                    denied = outer.login_gate(self.client(), self.headers.get("Authorization"), "/analyses")
                     if denied:
                         return self.respond(denied, b'{"error":"login required"}', "application/json", head=head,
                                             challenge=denied == 401)
@@ -204,14 +204,14 @@ class PublicDashboardServer:
                 if path not in QUERY_KEYS or (path == "/reading" and not pages_en.READING_PAGE_ON):
                     return self.respond(404, b'{"error":"not found"}', "application/json", head=head)
                 if path in public_auth.PROTECTED:
-                    denied = outer.login_gate(self.client(), self.headers.get("Authorization"))
+                    denied = outer.login_gate(self.client(), self.headers.get("Authorization"), path)
                     if denied:
                         return self.respond(denied, b'{"error":"login required"}', "application/json", head=head,
                                             challenge=denied == 401)
                 # The open chart shows TIM's plans only to a logged-in visitor (Uzi 21.11.2026); a wrong or missing
                 # login simply gets the chart without them, and still counts as a failed attempt.
                 member = path in PLAN_PATHS and bool(self.headers.get("Authorization")) and \
-                    outer.login_gate(self.client(), self.headers.get("Authorization")) is None
+                    outer.login_gate(self.client(), self.headers.get("Authorization"), path) is None
                 query = clean_query(path, parse_qs(parsed.query))
                 if not outer.busy.acquire(blocking=False):
                     return self.respond(503, b'{"error":"busy"}', "application/json", head=head)
@@ -245,15 +245,19 @@ class PublicDashboardServer:
         self.httpd.daemon_threads = True
         self.thread = threading.Thread(target=self.httpd.serve_forever, name="tim-public-dashboard", daemon=True)
 
-    def login_gate(self, client: str, authorization: str | None) -> int | None:
-        """None when the visitor may pass; 401 asks for the login, 429 pauses a guesser, 503 means no login is set up."""
-        credentials = public_auth.load_credentials()
-        if credentials is None:
+    def login_gate(self, client: str, authorization: str | None, path: str) -> int | None:
+        """None when the visitor may open ``path``; 401 asks for the login, 403 is a member login on an owner-only
+        page, 429 pauses a guesser, 503 means no login is set up."""
+        owner = public_auth.load_credentials()
+        if owner is None:
             return 503  # fail closed: without a login file the private pages stay shut
         if not authorization:
             return 401  # no password sent: nothing to check, nothing to count
-        if self.known_logins.has(authorization, credentials):
-            return None  # checked a moment ago: an open chart asks every few seconds, the slow check runs once
+        found = public_auth.match_login(authorization, owner, public_auth.load_members())
+        credentials, role = found or (owner, "")  # an unknown name is checked against the owner and fails
+        if role and self.known_logins.has(authorization, credentials):
+            # checked a moment ago: an open chart asks every few seconds, the slow check runs once
+            return None if public_auth.may_open(role, path) else 403
         if not self.login_failures.reserve(client):
             return 429
         if not self.check_slot.acquire(timeout=public_auth.CHECK_WAIT):
@@ -263,10 +267,10 @@ class PublicDashboardServer:
             passed = public_auth.check_login(authorization, credentials)
         finally:
             self.check_slot.release()
-        if passed:
+        if passed and role:
             self.login_failures.release(client)
             self.known_logins.add(authorization, credentials)
-            return None
+            return None if public_auth.may_open(role, path) else 403
         return 401
 
     def journal_paths(self) -> dict[str, Any]:
