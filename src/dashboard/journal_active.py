@@ -90,7 +90,7 @@ def sniper_summary(text: str, seen: float | None = None) -> dict[str, Any]:
     for line in text.splitlines():
         try:
             row = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):  # broken or absurdly nested line: skip it
             continue
         if not isinstance(row, dict) or row.get("variant") != SNIPER_VARIANT:
             continue
@@ -226,7 +226,7 @@ def _method_parts(key: str, state: Mapping[str, Any] | None) -> str:
                  if isinstance(ai_trades._ai_leg(t), Mapping) and ai_trades._ai_leg(t).get("status") == "OFFEN"]
         cards.append(ai_trades._guard(ai_trades._latest_view, state, "Latest AI view"))
         return (_open_section("Open trades and the AI's latest view", cards, "No trade open right now.")
-                + _finished(_rows(ai_trades._gehirn_row, trades, label),
+                + _finished(_rows(_ai_row, trades, label),
                             "Only the AI's own trades; the coin-flip twin is counted on the card above, not here."))
     if key == "sniper":
         return _finished(_rows_sniper(state), "Only the counted version of the Sniper live test.")
@@ -234,10 +234,16 @@ def _method_parts(key: str, state: Mapping[str, Any] | None) -> str:
 
 
 def _rows_sniper(state: Mapping[str, Any]) -> list[tuple[datetime | None, str]]:
-    try:
-        return _sniper_rows(state)
-    except Exception:  # noqa: BLE001 - a broken Sniper copy only hides its rows
-        return []
+    return _sniper_rows(state)  # every row guards itself
+
+
+def _ai_row(trade: Mapping[str, Any], label: str) -> tuple[datetime | None, str] | None:
+    """Only finished AI trades with a result: exactly what the card counts."""
+    leg = ai_trades._ai_leg(trade)
+    value = (leg or {}).get("netto_r")
+    if not leg or leg.get("status") == "OFFEN" or not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    return ai_trades._gehirn_row(trade, label)
 
 
 def method_body(key: str, active: Mapping[str, Any], now: float | None = None) -> str:
@@ -366,17 +372,18 @@ def _num(value: Any) -> str:
 
 
 def _sniper_rows(sniper: Mapping[str, Any] | None) -> list[tuple[datetime | None, str]]:
-    rows = []
-    for trade in (sniper or {}).get("trades") or []:
-        side = "LONG" if trade.get("dir") == 1 else "SHORT" if trade.get("dir") == -1 else "–"
-        end = trade.get("exit_ms")
-        moment = datetime.fromtimestamp(end / 1000, tz=timezone.utc) if isinstance(end, (int, float)) else None
-        start = trade.get("entry_ms")
-        reason = SNIPER_EXIT_EN.get(str(trade.get("reason")), str(trade.get("reason") or "–").lower())
-        rows.append((moment, f"<tr><td>{_safe(_when(start / 1000 if isinstance(start, (int, float)) else None))}</td><td>Sniper</td>"
-                             f"<td>{ai_trades._side(side)}</td><td><b class='{ai_trades._tone(trade.get('net_r'))}'>"
-                             f"{_safe(_r(trade.get('net_r')))}</b></td><td>{_safe(reason)}</td></tr>"))
-    return rows
+    return _rows(_sniper_row, (sniper or {}).get("trades"))
+
+
+def _sniper_row(trade: Mapping[str, Any]) -> tuple[datetime | None, str]:
+    side = "LONG" if trade.get("dir") == 1 else "SHORT" if trade.get("dir") == -1 else "–"
+    end = trade.get("exit_ms")
+    moment = ai_trades._time(end / 1000) if isinstance(end, (int, float)) and not isinstance(end, bool) else None
+    start = trade.get("entry_ms")
+    reason = SNIPER_EXIT_EN.get(str(trade.get("reason")), str(trade.get("reason") or "–").lower())
+    return (moment, (f"<tr><td>{_safe(_when(start / 1000 if isinstance(start, (int, float)) and not isinstance(start, bool) else None))}</td><td>Sniper</td>"
+                     f"<td>{ai_trades._side(side)}</td><td><b class='{ai_trades._tone(trade.get('net_r'))}'>"
+                     f"{_safe(_r(trade.get('net_r')))}</b></td><td>{_safe(reason)}</td></tr>"))
 
 
 def page_body(active: Mapping[str, Any], archive: str, now: float | None = None) -> str:

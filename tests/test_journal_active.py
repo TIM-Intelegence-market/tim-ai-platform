@@ -135,3 +135,40 @@ def test_strategy_journal_survives_broken_data() -> None:
         page = public_en.journal_page({}, key, active={"lagebild": {"trades": 5}, "gehirn": {"trades": [1, {"beine": 2}]},
                                                       "sniper": {"trades": [{"dir": 1}]}, "coins": {"A": 1}})
         assert "Journal ·" in page
+
+
+def test_one_broken_sniper_trade_does_not_empty_the_table() -> None:
+    sniper = {"trades": [{"dir": 1, "entry_ms": 1797301000000, "exit_ms": 1797309000000, "net_r": 1.5},
+                         {"dir": -1, "exit_ms": "kaputt", "net_r": -1.0},
+                         {"dir": 1, "exit_ms": True, "entry_ms": True, "net_r": 0.5}]}
+    body = journal_active.method_body("sniper", {"sniper": sniper}, NOW)
+    assert "+1.50 R" in body and "-1.00 R" in body
+
+
+def test_deeply_nested_sniper_line_is_skipped() -> None:
+    text = "[" * 100000 + "\n" + _sniper_text()
+    summary = journal_active.sniper_summary(text, seen=NOW)
+    assert [t["net_r"] for t in summary["trades"]] == [1.63]
+
+
+def test_ai_table_counts_what_the_card_counts() -> None:
+    gehirn = {"_seen": NOW, "trades": [
+        {"zeit_s": 1797300000, "beine": [{"gruppe": "KI", "richtung": "SHORT", "status": "ZU", "netto_r": 2.0, "ende_s": 1797310000}]},
+        {"zeit_s": 1797301000, "beine": [{"gruppe": "KI", "richtung": "LONG", "status": "OFFEN", "netto_r": None}]},
+        {"zeit_s": 1797302000, "beine": [{"gruppe": "KI", "richtung": "LONG", "status": "ZU", "netto_r": "x"}]}]}
+    body = journal_active.method_body("ai-first", {"gehirn": gehirn}, NOW)
+    assert "All finished trades (1)" in body and "1 finished trade" in body
+
+
+def test_broken_file_only_hides_its_own_strategy(tmp_path, monkeypatch) -> None:
+    from src.dashboard import public_server
+
+    def boom(path):
+        raise RecursionError("too deep")
+
+    monkeypatch.setattr(journal_active, "load_sniper", boom)
+    monkeypatch.setattr("src.dashboard.state.active_method_paths",
+                        lambda: {"gehirn_v2": None, "sniper": tmp_path / "s.jsonl", "coins": None})
+    holder = type("H", (), {"journal_paths": lambda self: {}})()
+    found = public_server.PublicDashboardServer.active_methods(holder)
+    assert found["sniper"] is None and "logbook" in found
