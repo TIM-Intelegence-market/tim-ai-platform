@@ -17,7 +17,8 @@ beiden Einstiege nicht auseinander.
 2. `CI.md` (Worker-PRs, gesperrte Pfade, Merge-Kriterien).
 3. `docs/SYSTEMSTAND.md` (aktueller Stand, mit Datum lesen, kein Betriebsnachweis).
 4. `docs/TIM_GESAMTPLAN.md` und `docs/TIM_LINUX_QUBE_PLAN.md` (Ziele, Missionen, Gates).
-5. Zum Thema: unten im Themenindex.
+5. Die 30 `TIM_*.md` im Wurzelordner: erst `docs/GRUNDSATZ_UEBERSICHT.md` (was gilt, was historisch ist).
+6. Zum Thema: unten im Themenindex.
 
 ## Themenindex
 
