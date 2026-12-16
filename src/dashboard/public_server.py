@@ -513,10 +513,13 @@ class PublicDashboardServer:
     def desk_loop(self) -> None:
         while not self.desk_stop.is_set():
             try:
-                self.desk = self.build_desk()
-            except Exception as exc:  # noqa: BLE001 - keep the last read, try again next round
-                self.desk = self.desk or {"status": "ERROR", "error": type(exc).__name__}
-            self.desk_stop.wait(DESK_EVERY)
+                fresh = self.build_desk()
+            except Exception as exc:  # noqa: BLE001 - keep the last read, try again soon
+                fresh = {"status": "ERROR", "error": type(exc).__name__}
+            ok = fresh.get("status") == "OK"
+            if ok or not (self.desk or {}).get("status") == "OK":  # a short gap in the data never hides the last good read
+                self.desk = fresh
+            self.desk_stop.wait(DESK_EVERY if ok else 30.0)
 
     def start(self) -> None:
         self.thread.start()

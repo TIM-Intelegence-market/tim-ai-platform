@@ -238,7 +238,7 @@ def _liq_clusters(model: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def _series(points: Sequence[Sequence[float]], since: float, col: int = 1) -> list[list[float]]:
-    return [[float(p[0]), float(p[col])] for p in points if p and p[0] >= since and p[col] is not None]
+    return [[float(p[0]), float(p[col])] for p in points if p and len(p) > col and p[0] >= since and p[col] is not None]
 
 
 def build(model: Mapping[str, Any], htf_4h: str | None = None, gamma: Mapping[str, Any] | None = None,
@@ -270,6 +270,8 @@ def build(model: Mapping[str, Any], htf_4h: str | None = None, gamma: Mapping[st
                   key=lambda z: min(abs(z[0] - price), abs(z[1] - price)))[:2]
 
     closed = [c for c in candles_all if c.get("closed", True)][-168:]
+    if len(closed) < 2:
+        return {"status": "EMPTY", "generated_at": now.isoformat()}
     pivots = _zigzag(closed, SWING)
     highs = [x for x in pivots if x[0] == "H"]
     lows = [x for x in pivots if x[0] == "L"]
@@ -350,7 +352,7 @@ def build(model: Mapping[str, Any], htf_4h: str | None = None, gamma: Mapping[st
         "series": {"cvd_perp": _series((model.get("cvd") or {}).get("perp") or [], since),
                    "cvd_spot": _series((model.get("cvd") or {}).get("spot") or [], since),
                    "oi": _series(oi.get("points") or [], since),
-                   "funding": _series((model.get("funding") or {}).get("points") or [], since),
+                   "funding": _series((model.get("funding") or {}).get("points") or [], since, col=2),
                    "price": [[c["time"], c["close"]] for c in candles_all if c["time"] >= since]},
     }
 

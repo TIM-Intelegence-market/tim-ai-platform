@@ -65,6 +65,14 @@ def test_overlapping_days_are_read_as_one_range_traded_at_its_edges():
 
 def test_empty_model_gives_an_empty_read_and_a_waiting_page():
     assert market_desk.build({"candles": []}, now=NOW)["status"] == "EMPTY"
+    open_only = _model([50_000, 49_000, 48_000])
+    for candle in open_only["candles"]:
+        candle["closed"] = False
+    assert market_desk.build(open_only, now=NOW)["status"] == "EMPTY"
+    bare = _model([50_000, 49_000, 48_000, 47_000])
+    bare.pop("oi"), bare.pop("cvd"), bare.pop("funding")
+    desk = market_desk.build(bare, now=NOW)
+    assert desk["status"] == "OK" and "<p class='dk-none'>–</p>" in desk_page(desk, "en")
     assert "being computed" in desk_page(None, "en") and "Die Rechnung läuft noch" in desk_page({"status": "EMPTY"}, "de")
 
 
