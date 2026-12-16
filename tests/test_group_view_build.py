@@ -51,6 +51,8 @@ def test_interest_file_shapes_and_dead_coins(tmp_path):
     path.write_text(json.dumps([{"coin": "xau", "interest": 4}]))
     assert gb.load_interest(path) == {"GOLD": 4.0}
     assert gb.load_interest(tmp_path / "missing.json") == {}
+    assert {gb.norm_coin(c) for c in ("XAUUSD", "xauusdt", "PAXG", "BTCUSDT", "USDT", "XAGUSD")} == {"GOLD", "BTC", "USDT", "SILVER"}
+    assert gb.coins_in("fc xauusdt 15m and $btcusdt") == {"GOLD", "BTC"}
 
 
 def test_prompt_keeps_the_newest_posts_within_budget(tmp_path, monkeypatch):
@@ -69,6 +71,7 @@ def test_model_texts_win_but_counts_stay_and_bad_answers_are_ignored(tmp_path):
     view = gb.merge(rules, gb.parse_json(answer))
     assert view["source"] == "model" and view["summary"]["de"] == "Vorsichtig." and view["coins"][0]["coin"] == "XYZ"
     assert view["coins"][0]["who"] == "Autor A" and view["coins"][0]["note"]["de"] == "Short-Idee."
+    assert [c["coin"] for c in view["coins"]] == ["XYZ"]  # coins the model left out are not shown with raw quotes
     assert [v["name"] for v in view["voices"]] == ["Autor A"] and view["voices"][0]["note"]["de"] == "Wartet auf Retest."
     assert gb.merge(rules, gb.parse_json("no json here")) is rules
 
@@ -79,6 +82,7 @@ def test_main_writes_a_view_the_page_can_read_and_respects_stop_and_interval(tmp
     config.write_text(json.dumps({"voices": ["Autor A"], "title": {"de": "Gruppe X", "en": "Group X"}}))
     assert gb.main(["--feed", str(feed), "--config", str(config), "--out", str(out), "--no-model"]) == 0
     view = group_view.load(out)
+    assert (out / "view.json").stat().st_mode & 0o777 == 0o600
     assert view["built"] and view["title"]["de"] == "Gruppe X" and view["every_h"] == 3
     before = (out / "view.json").read_text()
     assert gb.main(["--feed", str(feed), "--out", str(out), "--no-model"]) == 0  # young enough: skipped

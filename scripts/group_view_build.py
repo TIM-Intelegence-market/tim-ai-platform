@@ -48,6 +48,16 @@ STOP = {"THE", "AND", "FOR", "YOU", "ARE", "NOT", "BUT", "ALL", "CAN", "NOW", "G
 ALIAS = {"XAU": "GOLD", "PAXG": "GOLD", "XAG": "SILVER"}
 
 
+def norm_coin(raw: str) -> str:
+    """One name per market: BTCUSDT and BTC are the same coin, XAUUSD and PAXG are gold."""
+    coin = raw.upper()
+    for quote in ("USDT", "USDC", "USD", "PERP"):
+        if coin.endswith(quote) and len(coin) > len(quote) + 1:
+            coin = coin[: -len(quote)]
+            break
+    return ALIAS.get(coin, coin)
+
+
 def _parse_time(value: Any) -> datetime | None:
     try:
         stamp = datetime.fromisoformat(str(value))
@@ -91,7 +101,7 @@ def coins_in(text: str, known: Iterable[str] = ()) -> set[str]:
     known = set(known) | MAJORS
     found = {m.upper() for m in TAGGED.findall(text)}
     found |= {m for m in UPPER.findall(text) if m in known}
-    return {ALIAS.get(c, c) for c in found if c not in STOP and not c.isdigit()}
+    return {norm_coin(c) for c in found if c not in STOP and not c.isdigit()} - STOP
 
 
 def _lean_word(score: float, count: int) -> str | None:
@@ -130,7 +140,7 @@ def load_interest(path: Path | None) -> dict[str, float]:
                 continue  # no longer discussed
             value = value.get("interesse", value.get("interest", value.get("score")))
         if isinstance(coin, str) and isinstance(value, (int, float)) and not isinstance(value, bool):
-            out[ALIAS.get(coin.upper(), coin.upper())] = float(value)
+            out[norm_coin(coin)] = float(value)
     return out
 
 
@@ -261,14 +271,14 @@ def merge(rules: dict[str, Any], model: dict[str, Any] | None) -> dict[str, Any]
     for raw in model.get("coins") or []:
         if not isinstance(raw, dict):
             continue
-        coin = ALIAS.get(str(raw.get("coin") or "").upper(), str(raw.get("coin") or "").upper())
+        coin = norm_coin(str(raw.get("coin") or ""))
         if not re.fullmatch(r"[A-Z0-9]{1,16}", coin):
             continue
         entry = by_coin.pop(coin, {"coin": coin, "interest": None, "lean": None, "who": "", "last": "", "note": {}})
         entry["lean"] = raw.get("lean") if raw.get("lean") in leans else entry["lean"]
         entry["note"] = _texts(raw.get("note")) or entry["note"]
         ordered.append(entry)
-    view["coins"] = (ordered + list(by_coin.values()))[:12]
+    view["coins"] = (ordered or list(by_coin.values()))[:12]  # the model's coins only, when it named any
     by_name = {v["name"]: v for v in view["voices"]}
     for raw in model.get("voices") or []:
         if isinstance(raw, dict) and raw.get("name") in by_name:
@@ -283,6 +293,7 @@ def write_view(out: Path, view: dict[str, Any]) -> Path:
     target = out / "view.json"
     tmp = out / ".view.json.tmp"
     tmp.write_text(json.dumps(view, ensure_ascii=False, indent=1), encoding="utf-8")
+    tmp.chmod(0o600)  # private group content
     os.replace(tmp, target)
     return target
 
