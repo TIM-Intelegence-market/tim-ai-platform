@@ -31,9 +31,9 @@ from src.dashboard.security import _require_loopback_host
 
 DEFAULT_PORT = 8780
 PLAN_PATHS = frozenset({"/chart", "/api/chart/live"})  # open, but TIM's plans on them need the login
-PAGES = ("/chart", "/guide", "/journal", "/journal/trade", "/live", "/reading", "/analyses")
+PAGES = ("/chart", "/guide", "/journal", "/journal/trade", "/live", "/reading", "/analyses", "/group")
 # Query keys a public page or API may pass on; everything else is dropped before rendering.
-QUERY_KEYS = {"/chart": ("symbol", "tf"), "/guide": ("lang",), "/journal": ("rule",), "/journal/trade": ("rule", "id"), "/live": (), "/reading": ("tf", "lang"), "/analyses": ("m", "lang"), "/api/chart/live": ("symbol", "tf", "market"), "/api/chart/depth": ("symbol", "market", "tf"), "/api/chart/tick": ("symbol", "tf", "market"), "/api/plan-journal": ("rule",)}
+QUERY_KEYS = {"/chart": ("symbol", "tf"), "/guide": ("lang",), "/journal": ("rule",), "/journal/trade": ("rule", "id"), "/live": (), "/reading": ("tf", "lang"), "/analyses": ("m", "lang"), "/group": ("lang",), "/api/chart/live": ("symbol", "tf", "market"), "/api/chart/depth": ("symbol", "market", "tf"), "/api/chart/tick": ("symbol", "tf", "market"), "/api/plan-journal": ("rule",)}
 PAGE_TTL = 10.0        # seconds a rendered public page is reused
 API_TTL = 5.0          # seconds a data answer is reused
 # The live price and the order book are asked every second (Uzi 10.12.2026, "kurs live"): kept one second only.
@@ -123,6 +123,9 @@ class PublicDashboardServer:
         from src.dashboard.watch_board import board_dir
 
         self.watch_board_dir = board_dir()  # pictures and observations per market for /analyses (Uzi 15.12.2026)
+        from src.dashboard.group_view import view_dir
+
+        self.group_view_dir = view_dir()  # the signal group's summed-up view for /group (Uzi 16.12.2026)
         self.recorder = None
         outer = self
 
@@ -221,7 +224,7 @@ class PublicDashboardServer:
                         from src.dashboard.public_en import archive_csp, journal_csp, reading_csp
 
                         csp = CHART_CSP if path == "/chart" else reading_csp() if path == "/reading" else \
-                            archive_csp() if path == "/analyses" else journal_csp()
+                            archive_csp() if path in ("/analyses", "/group") else journal_csp()
                         return self.respond(200, page.encode(), "text/html; charset=utf-8", csp=csp, head=head, private=member)
                     payload = outer.cache.get(key, FAST_API_TTL.get(path, API_TTL), lambda: outer.render_api(path, query, member))
                     return self.respond(200, payload, "application/json", head=head, private=member)
@@ -341,6 +344,10 @@ class PublicDashboardServer:
 
             lang = query.get("lang") if query.get("lang") in ("en", "de") else "en"
             return public_en.board_page(watch_board.load(self.watch_board_dir), query.get("m"), lang)
+        if path == "/group":  # Uzi 16.12.2026: the group's theses and lean, prepared by a local job, behind the login
+            from src.dashboard import group_view
+
+            return public_en.group_page(group_view.load(self.group_view_dir), "de" if query.get("lang") == "de" else "en")
         if path == "/journal/trade":
             return public_en.trade_page(self.journals(), query.get("rule", ""), query.get("id", ""))
         return public_en.journal_page(self.journals(), query.get("rule"), active=self.active_methods())

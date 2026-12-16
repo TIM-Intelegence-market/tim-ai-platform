@@ -1,0 +1,55 @@
+"""Group view for /group (Uzi 16.12.2026): read only what the local job wrote, refuse anything else."""
+
+import json
+
+from src.dashboard import group_view, public_en
+
+
+def _view(**extra):
+    return {"built": 1797360000, "every_h": 3, "mood": "down", "messages": 412, "source": "model",
+            "summary": {"de": "Die Gruppe ist vorsichtig.", "en": "The group is careful."},
+            "themes": {"de": ["Bärenmarkt hält", "Kleine Coins shorten"], "en": ["Bear market holds"]},
+            "coins": [{"coin": "BTC", "interest": 9.6, "lean": "down", "who": "Autor A", "note": {"de": "Short am Band."},
+                       "last": "2026-12-15T19:38+01:00"}],
+            "voices": [{"name": "Autor A", "lean": "mixed", "note": {"en": "Waits for a retest."}, "last": "2026-12-15T19:00+01:00"}],
+            **extra}
+
+
+def write_view(path, view=None):
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "view.json").write_text(json.dumps(view or _view()))
+    return path
+
+
+def test_load_keeps_valid_entries_and_drops_bad_ones(tmp_path):
+    bad_coins = [{"coin": "evil<"}, "x", {"coin": "ETH", "lean": "sideways", "interest": 99}]
+    view = group_view.load(write_view(tmp_path, _view(coins=[*_view()["coins"], *bad_coins], voices=[{"name": " "}, "y"],
+                                                      mood="moon", source="other", messages=True)))
+    assert [c["coin"] for c in view["coins"]] == ["BTC", "ETH"]
+    assert view["coins"][0]["interest"] == 10 and view["coins"][1]["interest"] == 10 and view["coins"][1]["lean"] is None
+    assert view["voices"] == [] and view["mood"] is None and view["source"] is None and view["messages"] is None
+
+
+def test_missing_language_falls_back_to_the_other(tmp_path):
+    view = group_view.load(write_view(tmp_path))
+    assert view["coins"][0]["note"]["en"] == "Short am Band." and view["voices"][0]["note"]["de"] == "Waits for a retest."
+    assert view["themes"]["en"] == ["Bear market holds"]
+
+
+def test_missing_broken_or_huge_view_is_empty(tmp_path):
+    assert group_view.load(tmp_path)["built"] is None
+    (tmp_path / "view.json").write_text("{nope")
+    assert group_view.load(tmp_path)["coins"] == []
+    (tmp_path / "view.json").write_text(json.dumps([1, 2]))
+    assert group_view.load(tmp_path)["voices"] == []
+    (tmp_path / "view.json").write_text(" " * (group_view.MAX_VIEW_BYTES + 1))
+    assert group_view.load(tmp_path)["built"] is None
+
+
+def test_page_escapes_text_and_shows_an_empty_state(tmp_path):
+    view = group_view.load(write_view(tmp_path, _view(summary={"de": "<script>x</script>"}, title={"de": "Meine Gruppe"})))
+    page = public_en.group_page(view, "de")
+    assert "<script>x" not in page and "&lt;script&gt;" in page and "Meine Gruppe" in page and "Eher bärisch" in page
+    assert "Gemischt" in page and "Interesse 10/10" in page
+    empty = public_en.group_page(group_view.load(tmp_path / "none"), "en")
+    assert "No summary prepared right now." in empty

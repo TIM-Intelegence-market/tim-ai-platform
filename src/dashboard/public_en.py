@@ -34,7 +34,7 @@ DISCLAIMER = ("Research, not financial advice. Observation and paper tracking on
 # Uzi 07.12.2026 ("die seite rausnehmen"): the chart reading page is switched off, not deleted. True brings back
 # its menu entry and the page; the AI overlay layout, its data and the analysis log (/analyses) stay as they are.
 READING_PAGE_ON = False
-NAV = (("/chart", "Chart"), ("/guide", "Layout guide"), ("/reading", "Chart reading"), ("/analyses", "Analysis log"), ("/journal", "Paper journal"), ("/live", "Live account"))
+NAV = (("/chart", "Chart"), ("/guide", "Layout guide"), ("/reading", "Chart reading"), ("/analyses", "Analysis log"), ("/group", "Group view"), ("/journal", "Paper journal"), ("/live", "Live account"))
 REPO = "https://github.com/TIM-Intelegence-market/tim-ai-platform"
 
 GROUPS_EN = {
@@ -998,6 +998,11 @@ ARCHIVE_CSS = READING_CSS + (
     ".wb-a{border-left-color:#ff6b6b}.wb-b{border-left-color:#3ddc97}.wb-warn{border-left-color:#ffc53d}"
     ".wb-more{align-self:flex-start;margin-top:auto;padding:6px 12px;border:1px solid var(--line);border-radius:8px;text-decoration:none}"
     ".wb-deep .wb-img{margin:0 0 12px}"
+    ".gv-mood{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:0 0 10px}"
+    ".gv-sum{margin:0 0 10px;line-height:1.55;font-size:1.02rem}"
+    ".gv-themes{margin:0;padding-left:20px;display:grid;gap:4px}"
+    ".gv-mixed{color:#ffc53d;border-color:#ffc53d}"
+    ".gv-score{font-family:var(--font-mono);font-size:.85rem;color:var(--text-soft)}"
 )
 ARCHIVE_STYLE = CSS + EXTRA_CSS + ARCHIVE_CSS
 
@@ -1079,6 +1084,60 @@ def board_page(board: Mapping[str, Any], market: str | None, lang: str) -> str:
         cards.append(f"<p class='pj-empty'>{'Gerade keine Beobachtung vorbereitet.' if de else 'No observation prepared right now.'}</p>")
     body = _hero(title, intro) + f"<section class='cc-section'>{bar}<div class='wb-grid'>{''.join(cards)}</div></section>"
     return shell(title, "/analyses", body, extra_css=ARCHIVE_CSS, disclaimer=READING_DISCLAIMER)
+
+
+def _group_lean(lean: str | None, de: bool) -> str:
+    if lean == "mixed":
+        return f"<span class='wb-lean gv-mixed'>{'Gemischt' if de else 'Mixed'}</span>"
+    label = {"up": ("Eher bullisch", "Leaning bullish"), "down": ("Eher bärisch", "Leaning bearish")}.get(lean or "", ("Keine klare Richtung", "No clear lean"))
+    return f"<span class='wb-lean wb-{_safe(lean or 'none')}'>{label[0] if de else label[1]}</span>"
+
+
+def group_page(view: Mapping[str, Any], lang: str) -> str:
+    """The signal group's view (Uzi 16.12.2026): how the group leans, what it thinks, which coins are current and
+    what the main voices say. Everything comes from the local job's file; community opinion, no signal."""
+    de = lang == "de"
+    lg = "de" if de else "en"
+    named = (view.get("title") or {}).get(lg)
+    title = named or ("Gruppen-Sicht" if de else "Group view")
+    every = view.get("every_h")
+    when = _board_stamp(datetime.fromtimestamp(view["built"], ZoneInfo("Europe/Berlin")).isoformat()) if view.get("built") else "–"
+    intro = ((f"Was die Signalgruppe gerade denkt: Richtung, Thesen, aktuelle Coins und die wichtigsten Stimmen, "
+              f"zusammengefasst aus ihren Beiträgen. Meinung der Gruppe, kein Signal von TIM. Neu alle {every:g} Stunden, zuletzt {when}."
+              if every else "Was die Signalgruppe gerade denkt, zusammengefasst aus ihren Beiträgen.") if de else
+             (f"What the signal group thinks right now: direction, theses, current coins and the main voices, summed up from "
+              f"their posts. Group opinion, not a TIM signal. Refreshed every {every:g} hours, last {when}."
+              if every else "What the signal group thinks right now, summed up from their posts."))
+    links = "".join(f"<a href='/group?lang={code}'" + (" aria-current='page'" if code == lg else "") + f">{label}</a>"
+                    for code, label in (("en", "English"), ("de", "Deutsch")))
+    bar = f"<div class='rd-bar'>{links}</div>"
+    if not view.get("built"):
+        body = _hero(title, intro) + f"<section class='cc-section'>{bar}<p class='pj-empty'>" + \
+            ("Gerade keine Zusammenfassung vorbereitet." if de else "No summary prepared right now.") + "</p></section>"
+        return shell(title, "/group", body, extra_css=ARCHIVE_CSS, disclaimer=READING_DISCLAIMER)
+    summary = (view.get("summary") or {}).get(lg) or ""
+    themes = (view.get("themes") or {}).get(lg) or []
+    count = view.get("messages")
+    basis = (f"<span class='gv-score'>{count} {'Beiträge gelesen' if de else 'posts read'}</span>" if count else "")
+    head = (f"<section class='cc-section wb-card'><div class='gv-mood'><h3>{'Stimmung der Gruppe' if de else 'Group mood'}</h3>"
+            f"{_group_lean(view.get('mood'), de)}{basis}</div><p class='gv-sum'>{_safe(summary)}</p>"
+            + (f"<h3>{'Wie die Gruppe gerade denkt' if de else 'How the group thinks right now'}</h3><ul class='gv-themes'>"
+               + "".join(f"<li>{_safe(t)}</li>" for t in themes) + "</ul>" if themes else "") + "</section>")
+    coins = []
+    for c in view.get("coins") or []:
+        score = f"<span class='gv-score'>{'Interesse' if de else 'Interest'} {c['interest']}/10</span>" if c.get("interest") is not None else ""
+        who = f"<p class='wb-soft'>{'Genannt von' if de else 'Named by'} {_safe(c['who'])} · {_board_stamp(c['last'])}</p>" if c.get("who") else ""
+        coins.append(f"<article class='wb-card'><div class='wb-head'><h3>{_safe(c['coin'])}</h3>{score}</div>"
+                     f"<p class='wb-p'>{_group_lean(c['lean'], de)}</p><p class='wb-p'>{_safe(c['note'][lg])}</p>{who}</article>")
+    voices = []
+    for v in view.get("voices") or []:
+        voices.append(f"<article class='wb-card'><div class='wb-head'><h3>{_safe(v['name'])}</h3>"
+                      f"<span class='wb-price'>{_board_stamp(v['last'])}</span></div>"
+                      f"<p class='wb-p'>{_group_lean(v['lean'], de)}</p><p class='wb-p'>{_safe(v['note'][lg])}</p></article>")
+    body = (_hero(title, intro) + f"<section class='cc-section'>{bar}</section>{head}"
+            + (f"<section class='cc-section'><h2>{'Aktuelle Coins' if de else 'Current coins'}</h2><div class='wb-grid'>{''.join(coins)}</div></section>" if coins else "")
+            + (f"<section class='cc-section'><h2>{'Stimmen' if de else 'Voices'}</h2><div class='wb-grid'>{''.join(voices)}</div></section>" if voices else ""))
+    return shell(title, "/group", body, extra_css=ARCHIVE_CSS, disclaimer=READING_DISCLAIMER)
 
 
 def guide_page(lang: str | None) -> str:
