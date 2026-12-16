@@ -6,6 +6,12 @@ never a plain password. Fails closed: no file, a broken file or an empty hash me
 
 Create or replace the login on the Mac: ``python -m src.dashboard.public_auth init`` (writes the file with
 mode 0600 and prints the generated password once; nothing is stored in the repo or in logs).
+
+Member logins (Uzi 16.12.2026: members of the signal group may look, nothing more): a second file next to the
+owner's login holds view-only logins. A member sees the chart with TIM's plans, the analysis log and the paper
+journal (``MEMBER_PAGES``); never the live account or the group view. ``add-member NAME`` writes a member with a
+generated password straight into the macOS keychain (service ``tim-online-member``), never on screen;
+``remove-member NAME`` takes the login away at once. Member names live only in that local file.
 """
 
 from __future__ import annotations
@@ -16,7 +22,9 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
+import subprocess
 import sys
 import threading
 import time
@@ -26,6 +34,13 @@ from typing import Callable
 AUTH_FILE_ENV = "TIM_PUBLIC_AUTH_FILE"
 AUTH_FILE = Path.home() / "Library/Application Support/TIM/public-auth.json"
 PROTECTED = frozenset({"/journal", "/journal/trade", "/live", "/reading", "/analyses", "/group", "/api/plan-journal"})
+MEMBERS_FILE_ENV = "TIM_PUBLIC_MEMBERS_FILE"
+MEMBERS_FILE_NAME = "public-auth-members.json"
+# What a member login opens (Uzi 16.12.2026): the chart with plans, the analysis log, the paper journal.
+MEMBER_PAGES = frozenset({"/chart", "/api/chart/live", "/analyses", "/journal", "/journal/trade", "/api/plan-journal"})
+MAX_MEMBERS, MAX_MEMBERS_FILE_BYTES = 50, 65_536
+MEMBER_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+KEYCHAIN_SERVICE = "tim-online-member"
 ITERATIONS = 600_000
 MAX_AUTH_FILE_BYTES = 4096
 MAX_HEADER = 512
@@ -44,6 +59,21 @@ def hash_password(password: str, salt: bytes | None = None, iterations: int = IT
     return {"user": "", "salt": salt.hex(), "hash": digest.hex(), "iterations": iterations}
 
 
+def members_file() -> Path:
+    """The member logins sit next to the owner's login unless named on their own."""
+    return Path(os.environ.get(MEMBERS_FILE_ENV) or auth_file().with_name(MEMBERS_FILE_NAME))
+
+
+def _record(raw: object) -> dict | None:
+    try:
+        user, salt, digest, rounds = str(raw["user"]), bytes.fromhex(raw["salt"]), bytes.fromhex(raw["hash"]), int(raw["iterations"])  # type: ignore[index]
+    except (ValueError, KeyError, TypeError):
+        return None
+    if not user or not salt or not digest or rounds < 100_000:
+        return None
+    return {"user": user, "salt": salt, "hash": digest, "iterations": rounds}
+
+
 def load_credentials(path: Path | None = None) -> dict | None:
     """User, salt, hash and iterations; ``None`` when the file is missing, too big or incomplete."""
     path = path or auth_file()
@@ -51,12 +81,47 @@ def load_credentials(path: Path | None = None) -> dict | None:
         if path.stat().st_size > MAX_AUTH_FILE_BYTES:
             return None
         raw = json.loads(path.read_text(encoding="utf-8"))
-        user, salt, digest, rounds = str(raw["user"]), bytes.fromhex(raw["salt"]), bytes.fromhex(raw["hash"]), int(raw["iterations"])
+    except (OSError, ValueError):
+        return None
+    return _record(raw)
+
+
+def load_members(path: Path | None = None) -> list[dict]:
+    """The view-only member logins; none when the file is missing, too big or broken (members stay out)."""
+    path = path or members_file()
+    try:
+        if path.stat().st_size > MAX_MEMBERS_FILE_BYTES:
+            return []
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        entries = raw["members"][:MAX_MEMBERS]
     except (OSError, ValueError, KeyError, TypeError):
+        return []
+    records = [_record(entry) for entry in entries] if isinstance(entries, list) else []
+    return [record for record in records if record]
+
+
+def match_login(authorization: str | None, owner: dict | None, members: list[dict]) -> tuple[dict, str] | None:
+    """Which stored login the header names (owner first), with its role; the password is not checked here."""
+    if not owner or not authorization or len(authorization) > MAX_HEADER:
         return None
-    if not user or not salt or not digest or rounds < 100_000:
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "basic":
         return None
-    return {"user": user, "salt": salt, "hash": digest, "iterations": rounds}
+    try:
+        user = base64.b64decode(token.strip(), validate=True).decode().partition(":")[0]
+    except (binascii.Error, ValueError):
+        return None
+    if hmac.compare_digest(user.encode(), owner["user"].encode()):
+        return owner, "owner"
+    for member in members:
+        if hmac.compare_digest(user.encode(), member["user"].encode()):
+            return member, "member"
+    return None
+
+
+def may_open(role: str, path: str) -> bool:
+    """The owner opens everything; a member only ``MEMBER_PAGES``."""
+    return role == "owner" or (role == "member" and path in MEMBER_PAGES)
 
 
 def check_login(authorization: str | None, credentials: dict | None) -> bool:
@@ -149,10 +214,64 @@ def init_login(path: Path | None = None, user: str = "uzi") -> str:
     return password
 
 
+def _write_members(path: Path, records: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump({"members": records}, handle)
+    os.replace(tmp, path)
+
+
+def _raw_members(path: Path) -> list[dict]:
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8"))["members"]
+    except FileNotFoundError:
+        return []
+    if not isinstance(entries, list):
+        raise TypeError("member file is broken; not touching it")
+    return entries
+
+
+def add_member(name: str, path: Path | None = None) -> str:
+    """Add or renew one member login (0600 file) and return its generated password."""
+    path = path or members_file()
+    owner = load_credentials()
+    if not MEMBER_NAME.fullmatch(name) or (owner and name == owner["user"]):
+        raise ValueError("member name: 1-32 of a-z 0-9 _ -, not the owner's name")
+    entries = [entry for entry in _raw_members(path) if entry.get("user") != name]
+    if len(entries) >= MAX_MEMBERS:
+        raise ValueError(f"at most {MAX_MEMBERS} members")
+    password = secrets.token_urlsafe(18)
+    _write_members(path, entries + [{**hash_password(password), "user": name}])
+    return password
+
+
+def remove_member(name: str, path: Path | None = None) -> bool:
+    path = path or members_file()
+    entries = _raw_members(path)
+    kept = [entry for entry in entries if entry.get("user") != name]
+    if len(kept) != len(entries):
+        _write_members(path, kept)
+    return len(kept) != len(entries)
+
+
+def store_in_keychain(name: str, password: str) -> None:
+    """Put the member password into the macOS login keychain; sent on stdin, so it is never in a process list."""
+    command = f"add-generic-password -U -s {KEYCHAIN_SERVICE} -a {name} -l 'TIM Online Mitglied {name}' -w {password}\n"
+    subprocess.run(["/usr/bin/security", "-i"], input=command, text=True, check=True, capture_output=True)
+
+
 if __name__ == "__main__":
-    if sys.argv[1:] == ["init"]:
+    args = sys.argv[1:]
+    if args == ["init"]:
         target = auth_file()
         print(f"login file: {target}\nuser: uzi\npassword (shown once): {init_login(target)}")
+    elif len(args) == 2 and args[0] == "add-member":
+        store_in_keychain(args[1], add_member(args[1]))
+        print(f"member {args[1]} added; password is in the keychain (service {KEYCHAIN_SERVICE}), not shown here")
+    elif len(args) == 2 and args[0] == "remove-member":
+        print(f"member {args[1]} " + ("removed" if remove_member(args[1]) else "not found"))
     else:
-        print("usage: python -m src.dashboard.public_auth init")
+        print("usage: python -m src.dashboard.public_auth init | add-member NAME | remove-member NAME")
         sys.exit(2)

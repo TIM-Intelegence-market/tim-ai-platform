@@ -581,3 +581,47 @@ def test_group_page_needs_login_and_shows_the_local_view(server, tmp_path):
     assert base64.b64encode(hashlib.sha256(style.encode()).digest()).decode() in headers["Content-Security-Policy"]
     assert "Group mood" in _get(base + "/group?lang=xx")[2]
     assert "href='/group'" in _get(base + "/chart")[2]
+
+
+def test_member_login_opens_chart_analyses_journal_but_not_live_or_group(server, tmp_path):
+    """Uzi 16.12.2026: members of the signal group get their own view-only login (chart, analyses, journal)."""
+    public, base = server
+    from tests.test_watch_board import write_board
+
+    public.watch_board_dir = write_board(tmp_path)
+    member = _login(public_auth.add_member("gast1"), user="gast1")
+    assert (tmp_path / public_auth.MEMBERS_FILE_NAME).stat().st_mode & 0o777 == 0o600
+    for path in ("/journal", "/journal/trade?rule=mid&id=abc", "/api/plan-journal", "/analyses", "/analyses/img/btc-2.png"):
+        assert _get(base + path, headers=member)[0] in (200, 404), path  # 404 only for the unknown trade id
+    assert _get(base + "/journal", headers=member)[0] == 200 and _get(base + "/analyses", headers=member)[0] == 200
+    assert _get(base + "/analyses/img/btc-2.png", headers=member)[0] == 200
+    for path in ("/live", "/group"):
+        status, _, body = _get(base + path, headers=member)
+        assert status == 403 and "No live data" not in body, path
+    assert "plans" in _get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers=member)[2]
+    assert _get(base + "/live", headers=_login())[0] == 200  # the owner still opens everything
+    assert _get(base + "/journal", headers=_login(PASSWORD[0], user="gast1"))[0] == 401  # owner password, member name
+
+
+def test_removed_or_wrong_member_login_is_refused(server, tmp_path):
+    _, base = server
+    password = public_auth.add_member("gast2")
+    assert _get(base + "/journal", headers=_login("wrong", user="gast2"))[0] == 401
+    assert public_auth.remove_member("gast2") and not public_auth.remove_member("gast2")
+    assert _get(base + "/journal", headers=_login(password, user="gast2"))[0] == 401
+
+
+def test_member_file_rules(tmp_path, monkeypatch):
+    monkeypatch.setenv(public_auth.AUTH_FILE_ENV, str(tmp_path / "auth.json"))
+    public_auth.init_login(tmp_path / "auth.json")
+    for bad in ("uzi", "Gast", "", "a b", "x" * 33, "../x"):
+        with pytest.raises(ValueError):
+            public_auth.add_member(bad)
+    password = public_auth.add_member("gast3")
+    text = (tmp_path / public_auth.MEMBERS_FILE_NAME).read_text()
+    assert password not in text and "gast3" in text
+    assert public_auth.add_member("gast3") != password and len(public_auth.load_members()) == 1  # renew, no double
+    (tmp_path / public_auth.MEMBERS_FILE_NAME).write_text("{broken")
+    assert public_auth.load_members() == []  # a broken file lets no member in
+    assert public_auth.may_open("owner", "/live") and not public_auth.may_open("member", "/live")
+    assert not public_auth.may_open("member", "/group") and public_auth.may_open("member", "/journal")
