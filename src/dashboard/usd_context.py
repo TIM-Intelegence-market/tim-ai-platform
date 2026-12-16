@@ -117,7 +117,7 @@ def build(fetch: Fetch = _http, usdt_samples: Sequence[Mapping[str, Any]] | None
     voices = {r["key"]: r["btc"] for r in rows}
     total = sum(voices.values())
     usdt = voices.get("usdt_d", 0)
-    # two voices agree, or USDT.D alone speaks and nobody disagrees (Broncx reads USDT.D first)
+    # two voices agree, or USDT.D alone speaks and nobody disagrees (USDT.D is read first)
     vote = (1 if total > 0 else -1) if abs(total) >= 2 else usdt if usdt and total == usdt else 0
     return {"status": "OK" if rows else "EMPTY", "rows": rows, "voices": voices, "vote": vote,
             "generated_at": datetime.fromtimestamp(now_s, timezone.utc).isoformat()}
