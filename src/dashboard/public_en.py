@@ -1493,7 +1493,16 @@ def group_page(view: Mapping[str, Any], lang: str) -> str:
         voices.append(f"<article class='wb-card'><div class='wb-head'><h3>{_safe(v['name'])}</h3>"
                       f"<span class='wb-price'>{_board_stamp(v['last'])}</span></div>"
                       f"<p class='wb-p'>{_group_lean(v['lean'], de)}</p><p class='wb-p'>{_safe(v['note'][lg])}</p></article>")
-    body = (_hero(title, intro) + f"<section class='cc-section'>{bar}</section>{head}"
+    extra = []
+    for sec in view.get("sections") or []:  # extra sections a local job adds (Uzi 16.12.2026)
+        stamp = f"<span class='wb-price'>{_board_stamp(sec['last'])}</span>" if sec.get("last") else ""
+        lists = "".join((f"<h3>{_safe(sec[key + '_title'][lg])}</h3>" if sec[key + "_title"][lg] else "")
+                        + "<ul class='gv-themes'>" + "".join(f"<li>{_safe(i)}</li>" for i in sec[key][lg]) + "</ul>"
+                        for key in ("items", "more") if sec[key][lg])
+        extra.append(f"<section class='cc-section wb-card'><div class='wb-head'><h2>{_safe(sec['title'][lg])}</h2>{stamp}</div>"
+                     + (f"<p class='wb-p'>{_group_lean(sec['lean'], de)}</p>" if sec.get("lean") else "")
+                     + (f"<p class='gv-sum'>{_safe(sec['text'][lg])}</p>" if sec["text"][lg] else "") + lists + "</section>")
+    body = (_hero(title, intro) + f"<section class='cc-section'>{bar}</section>{head}" + "".join(extra)
             + (f"<section class='cc-section'><h2>{'Aktuelle Coins' if de else 'Current coins'}</h2><div class='wb-grid'>{''.join(coins)}</div></section>" if coins else "")
             + (f"<section class='cc-section'><h2>{'Stimmen' if de else 'Voices'}</h2><div class='wb-grid'>{''.join(voices)}</div></section>" if voices else ""))
     return shell(title, "/group", body, extra_css=ARCHIVE_CSS, disclaimer=READING_DISCLAIMER)

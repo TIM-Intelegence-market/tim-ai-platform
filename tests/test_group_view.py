@@ -53,3 +53,23 @@ def test_page_escapes_text_and_shows_an_empty_state(tmp_path):
     assert "Gemischt" in page and "Interesse 10/10" in page
     empty = public_en.group_page(group_view.load(tmp_path / "none"), "en")
     assert "No summary prepared right now." in empty
+
+
+def test_extra_sections_are_kept_escaped_and_bounded(tmp_path):
+    good = {"title": {"de": "Autor A zu BTC"}, "lean": "down", "text": {"de": "Eher abwärts <b>"},
+            "items_title": {"de": "Level"}, "items": {"de": ["43.700 Zone", " ", 5]}, "more": {"de": ["Unter 43.700: 40k"]},
+            "last": "2026-12-16T20:52+01:00"}
+    sections = [good, {"title": "x"}, {"title": {"de": ""}}, "y", *[good] * 6]
+    view = group_view.load(write_view(tmp_path, _view(sections=sections)))
+    assert len(view["sections"]) == 1  # only the first four are looked at, three of those are bad
+    assert len(group_view.load(write_view(tmp_path, _view(sections=[good] * 6)))["sections"]) == 4
+    first = view["sections"][0]
+    assert first["items"]["en"] == ["43.700 Zone"] and first["title"]["en"] == "Autor A zu BTC" and first["lean"] == "down"
+    page = public_en.group_page(view, "de")
+    assert "Autor A zu BTC" in page and "Eher abwärts &lt;b&gt;" in page and "<li>Unter 43.700: 40k</li>" in page
+    assert "<b>" not in page.split("Eher abwärts")[1][:20]
+
+
+def test_view_without_sections_still_renders(tmp_path):
+    view = group_view.load(write_view(tmp_path))
+    assert view["sections"] == [] and "Autor A" in public_en.group_page(view, "en")

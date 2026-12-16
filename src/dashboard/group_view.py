@@ -24,6 +24,8 @@ MAX_VIEW_BYTES = 512_000
 MAX_COINS = 14
 MAX_VOICES = 12
 MAX_THEMES = 8
+MAX_SECTIONS = 4
+MAX_SECTION_ITEMS = 20
 COIN_KEY = re.compile(r"[A-Z0-9]{1,16}")
 LEANS = ("up", "down", "mixed")
 LANGS = ("de", "en")
@@ -80,8 +82,35 @@ def _voice(raw: Any) -> dict[str, Any] | None:
     }
 
 
+def _section(raw: Any) -> dict[str, Any] | None:
+    """An extra section a local job adds to the view, e.g. one voice's view on one market: a title, a lean,
+    a short text and up to two bullet lists (Uzi 16.12.2026). Only text; anything else is dropped."""
+    if not isinstance(raw, dict) or not isinstance(raw.get("title"), dict):
+        return None
+    title = _texts(raw["title"], 80)
+    if not title["de"]:
+        return None
+
+    def items(value: Any) -> dict[str, list[str]]:
+        value = value if isinstance(value, dict) else {}
+        out = {lang: [str(item)[:300] for item in (value.get(lang) or []) if isinstance(item, str) and item.strip()][:MAX_SECTION_ITEMS]
+               for lang in LANGS}
+        return {lang: out[lang] or out["en" if lang == "de" else "de"] for lang in LANGS}
+
+    return {
+        "title": title,
+        "lean": _lean(raw.get("lean")),
+        "text": _texts(raw.get("text"), 1600),
+        "items": items(raw.get("items")),
+        "items_title": _texts(raw.get("items_title"), 80),
+        "more": items(raw.get("more")),
+        "more_title": _texts(raw.get("more_title"), 80),
+        "last": str(raw.get("last") or "")[:32],
+    }
+
+
 EMPTY: dict[str, Any] = {"built": None, "every_h": None, "title": None, "mood": None, "summary": None, "themes": None,
-                         "coins": [], "voices": [], "messages": None, "source": None}
+                         "coins": [], "voices": [], "sections": [], "messages": None, "source": None}
 
 
 def load(directory: Path | None = None) -> dict[str, Any]:
@@ -105,6 +134,7 @@ def load(directory: Path | None = None) -> dict[str, Any]:
         "themes": _lists(data.get("themes")),
         "coins": [c for c in (_coin(raw) for raw in (data.get("coins") or [])[:MAX_COINS]) if c],
         "voices": [v for v in (_voice(raw) for raw in (data.get("voices") or [])[:MAX_VOICES]) if v],
+        "sections": [s for s in (_section(raw) for raw in (data.get("sections") or [])[:MAX_SECTIONS]) if s],
         "messages": int(data["messages"]) if isinstance(data.get("messages"), int) and not isinstance(data.get("messages"), bool) else None,
         "source": data.get("source") if data.get("source") in ("model", "rules") else None,
     }

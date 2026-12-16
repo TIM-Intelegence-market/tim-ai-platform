@@ -30,7 +30,9 @@ jobs:
     # service container on port 5434, database tim_test, role tim. The password is CI-only.
     services:
       postgres:
-        image: postgres:16
+        # Official Docker library image via the AWS ECR Public mirror: Docker Hub rate-limits
+        # anonymous pulls on shared GitHub runners (429 on auth.docker.io, 16.12.2026).
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_USER: tim
           POSTGRES_PASSWORD: tim_ci_only
