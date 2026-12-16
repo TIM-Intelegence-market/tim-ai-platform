@@ -107,6 +107,17 @@ def upload(local: Path, target: str, remote_dir: str, keep: int, pattern: str, *
     return {"remote": f"{target}:{remote_dir}/{local.name}", "bytes": local.stat().st_size, "sha256": checksum}
 
 
+def previous_pass(report: Path) -> str | None:
+    """``last_pass_at`` of the existing report (or its ``completed_at`` when it was a PASS); None if unknown."""
+    try:
+        old = json.loads(report.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(old, dict):
+        return None
+    return old.get("last_pass_at") or (old.get("completed_at") if old.get("status") == "PASS" else None)
+
+
 def main(argv: list[str] | None = None, runner: Runner = run) -> int:
     p = argparse.ArgumentParser(description="TIM offsite upload (OBSERVE only)")
     p.add_argument("command", choices=("files", "dump"))
@@ -138,8 +149,10 @@ def main(argv: list[str] | None = None, runner: Runner = run) -> int:
                    "encrypted": local is not src, **info}
     except Exception as exc:  # fail closed, leave evidence, never a secret
         payload = {"status": "FAIL", "command": a.command, "reason": f"{type(exc).__name__}: {exc}"[:300]}
-    payload |= {"started_at": started.isoformat(), "completed_at": datetime.now(timezone.utc).isoformat(),
-                "trading_actions": 0}
+    completed = datetime.now(timezone.utc).isoformat()
+    payload |= {"started_at": started.isoformat(), "completed_at": completed, "trading_actions": 0}
+    # A FAIL overwrites the report; keep when the last upload passed, so the health check can age it.
+    payload["last_pass_at"] = completed if payload["status"] == "PASS" else previous_pass(REPORT_PATH)
     atomic_json(REPORT_PATH, payload)
     print(json.dumps(payload, indent=2, sort_keys=True))
     return 0 if payload["status"] == "PASS" else 2

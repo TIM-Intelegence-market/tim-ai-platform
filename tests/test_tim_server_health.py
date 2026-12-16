@@ -108,3 +108,36 @@ def test_backup_check_reports_unreadable_directory(monkeypatch, tmp_path) -> Non
     monkeypatch.setattr(tim_db_backup, "dumps", denied)
     result = health.backup_check(tmp_path, health.datetime.now(health.UTC))
     assert result["status"] == "RED" and "unreadable" in result["reason"]
+
+
+def test_offsite_check_reds_after_36_hours_without_a_pass(tmp_path: Path) -> None:
+    import json
+
+    report = tmp_path / "backup_offsite.json"
+    assert health.offsite_check(report, NOW)["status"] == "RED"            # no report at all
+    report.write_text("{broken", encoding="utf-8")
+    assert "unreadable" in health.offsite_check(report, NOW)["reason"]
+    passed = (NOW - timedelta(hours=10)).isoformat()
+    report.write_text(json.dumps({"status": "PASS", "completed_at": passed}), encoding="utf-8")
+    assert health.offsite_check(report, NOW)["status"] == "GREEN"
+    # one failed night after a pass 10 h ago is still GREEN, but the failure is shown
+    report.write_text(json.dumps({"status": "FAIL", "reason": "OffsiteError: login", "last_pass_at": passed}),
+                      encoding="utf-8")
+    result = health.offsite_check(report, NOW)
+    assert result["status"] == "GREEN" and result["last_status"] == "FAIL" and "login" in result["last_reason"]
+    old = (NOW - timedelta(hours=37)).isoformat()
+    report.write_text(json.dumps({"status": "FAIL", "reason": "x", "last_pass_at": old}), encoding="utf-8")
+    assert health.offsite_check(report, NOW)["status"] == "RED"
+    report.write_text(json.dumps({"status": "FAIL", "reason": "x"}), encoding="utf-8")   # never passed
+    assert health.offsite_check(report, NOW)["reason"] == "no successful offsite upload recorded"
+
+
+def test_offsite_check_only_counts_on_the_mac(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(health, "command_output", lambda command: None)
+    monkeypatch.setattr(health, "OFFSITE_REPORT_PATH", tmp_path / "missing.json")
+    monkeypatch.setenv("TIM_DATABASE_SECRET_PROVIDER", "file")
+    monkeypatch.setenv("TIM_DATABASE_SECRET_FILE", str(tmp_path / "missing"))
+    monkeypatch.setattr(health.sys, "platform", "linux")
+    assert health.collect(tmp_path, tmp_path)["checks"]["offsite"]["status"] == health.NOT_APPLICABLE
+    monkeypatch.setattr(health.sys, "platform", "darwin")
+    assert health.collect(tmp_path, tmp_path)["checks"]["offsite"]["status"] == "RED"
