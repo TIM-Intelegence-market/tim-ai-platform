@@ -1073,7 +1073,9 @@ def board_page(board: Mapping[str, Any], market: str | None, lang: str) -> str:
     for m in markets:
         t = m["text"]["de" if de else "en"]
         name = m["name"]["de" if de else "en"]
-        pic = img(m["images"][1] if len(m["images"]) > 1 else m["images"][0], name) if m["images"] else ""
+        # the job may name the overview picture ("card", Uzi 16.12.: BTC map first in the deeper analysis); else the 2nd
+        card = m.get("card") or (m["images"][1] if len(m["images"]) > 1 else m["images"][0] if m["images"] else None)
+        pic = img(card, name) if card else ""
         follow = f"<p class='wb-soft'>{_safe(m['follow']['de' if de else 'en'])}</p>" if m.get("follow") else ""
         cards.append(
             f"<article class='wb-card'><div class='wb-head'><h3>{_safe(name)}</h3><span class='wb-price'>{_safe(m['price'])}</span></div>"

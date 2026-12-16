@@ -44,6 +44,7 @@ def _market(raw: Any) -> dict[str, Any] | None:
     names = raw.get("name") if isinstance(raw.get("name"), dict) else {}
     follow = raw.get("follow") if isinstance(raw.get("follow"), dict) else None
     lean = raw.get("lean") if raw.get("lean") in ("up", "down") else None
+    images = [n for n in (raw.get("images") or []) if isinstance(n, str) and IMAGE_NAME.fullmatch(n)][:4]
     return {
         "market": raw["market"],
         "name": {lang: str(names.get(lang) or raw["market"])[:40] for lang in ("en", "de")},
@@ -54,7 +55,8 @@ def _market(raw: Any) -> dict[str, Any] | None:
         "lean": lean,
         "text": _text(raw.get("text")),
         "follow": {lang: str(follow.get(lang) or "")[:300] for lang in ("en", "de")} if follow else None,
-        "images": [n for n in (raw.get("images") or []) if isinstance(n, str) and IMAGE_NAME.fullmatch(n)][:4],
+        "images": images,
+        "card": raw.get("card") if raw.get("card") in images else None,
         "as_of": str(raw.get("as_of") or "")[:32],
     }
 
