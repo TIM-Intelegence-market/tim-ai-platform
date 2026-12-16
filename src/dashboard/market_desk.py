@@ -360,7 +360,7 @@ def _sessions(model: Mapping[str, Any], now: datetime) -> list[dict[str, Any]]:
     return out
 
 
-# ---------------- reference marks (Broncx' posts name these often: pdh/pdl, 200 ema, OTE, monthly open) ----------------
+# ---------------- reference marks traders often use: pdh/pdl, 200 ema, OTE, monthly open ----------------
 EMA_LEN = 200
 OTE_FIB = (0.618, 0.786)   # retracement of the last big leg: the "optimal trade entry" band
 
