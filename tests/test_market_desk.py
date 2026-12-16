@@ -1,0 +1,101 @@
+"""Market read /desk (Uzi 16.12.2026): auction, flow, price and the IF-THEN reading from one chart model."""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import re
+from datetime import datetime, timezone
+
+from src.dashboard import market_desk, public_auth
+from src.dashboard.public_en import desk_page
+from tests.test_public_dashboard import _get, _login, server  # noqa: F401
+
+DAY = 86400
+T0 = 1_797_000_000 - 1_797_000_000 % DAY
+NOW = datetime.fromtimestamp(T0 + 6 * DAY + 15 * 3600, timezone.utc)
+
+
+def _profile(day: int, poc: float, half: float = 400, running: bool = False) -> dict:
+    rows = [{"price": poc + d, "volume": 100.0 - abs(d) / 20} for d in range(-1200, 1201, 100)]
+    return {"label": f"{day + 1:02d}.12.", "start": T0 + day * DAY, "end": T0 + (day + 1) * DAY, "running": running,
+            "complete": not running, "step": 100.0, "delta": -50.0, "poc": poc, "val": poc - half, "vah": poc + half, "rows": rows}
+
+
+def _model(pocs: list[float], wave: float = 0.02, drift: float = -0.0006) -> dict:
+    """Hourly candles: a slow drift with 2 % waves (swings), one profile per day, rising open interest."""
+    candles, price = [], 50_000.0
+    for i in range(6 * 24 + 15):
+        price *= 1 + drift + (wave / 6 if (i // 6) % 2 == 0 else -wave / 6)
+        candles.append({"time": T0 + i * 3600, "open": price, "high": price * 1.002, "low": price * 0.998, "close": price, "closed": True})
+    profiles = [_profile(i, p) for i, p in enumerate(pocs)] + [_profile(len(pocs), pocs[-1] - 900, running=True)]
+    return {"symbol": "BTCUSDT", "last": candles[-1]["close"], "candles": candles, "volume_profile": profiles,
+            "oi": {"points": [[c["time"], 100_000 + i * 50] for i, c in enumerate(candles)], "stale": False},
+            "cvd": {"perp": [[c["time"], -i * 10.0] for i, c in enumerate(candles)], "spot": [[c["time"], -i * 2.0] for i, c in enumerate(candles)]},
+            "funding": {"points": [[T0 + i * 28800, 0.005, 0.005] for i in range(20)], "current_8h": 0.005},
+            "liquidations": {"items": []}, "drawings": [{"group": "naked", "name": "nPOC 02.12.", "price": 47_000.0}],
+            "tpo": [{"label": "06.12.", "running": True, "poc": 45_000, "vah": 45_400, "val": 44_600, "high": 46_000, "low": 44_000,
+                     "rows": [{"price": 44_000, "count": 3}, {"price": 46_000, "count": 1}]}]}
+
+
+def test_value_moving_lower_gives_a_short_with_the_trend_first():
+    desk = market_desk.build(_model([50_000, 49_000, 48_000, 47_000, 46_000, 45_000]), "DOWN", None, "down", now=NOW)
+    assert desk["status"] == "OK"
+    assert desk["auction"]["state"] == "migrating" and desk["auction"]["migration"]["direction"] == "down"
+    assert desk["price_read"]["structure"] == "down"
+    sides = [(p["kind"], p["side"]) for p in desk["plans"]]
+    assert sides[0] == ("with_trend", "short") and ("against_trend", "long") in sides  # never two longs in a downtrend
+    tpo = desk["auction"]["tpo"][0]
+    assert tpo["poor_low"] and not tpo["poor_high"]
+    assert desk["auction"]["naked"][0]["price"] == 47_000.0 and desk["group_mood"] == "down"
+    en, de = market_desk.reading(desk, "en"), market_desk.reading(desk, "de")
+    assert "Value moving lower" in en["auction"] and "WITH THE TREND" in en["plans"][0]["text"]
+    assert "Wert wandert tiefer" in de["auction"] and "MIT DEM TREND" in de["plans"][0]["text"]
+    assert "open interest" in en["flow"] or en["flow"].startswith("No move")
+
+
+def test_overlapping_days_are_read_as_one_range_traded_at_its_edges():
+    desk = market_desk.build(_model([45_000, 45_100, 44_950, 45_050, 45_000, 45_020], wave=0.02, drift=0.0), None, None, None, now=NOW)
+    a = desk["auction"]
+    assert a["state"] == "balance" and a["range"]["days"] >= 3
+    assert {p["kind"] for p in desk["plans"]} == {"fail_down", "fail_up"}
+    assert any(day["in_range"] for day in a["days"])
+    assert "ONE range" in market_desk.reading(desk, "en")["auction"]
+
+
+def test_empty_model_gives_an_empty_read_and_a_waiting_page():
+    assert market_desk.build({"candles": []}, now=NOW)["status"] == "EMPTY"
+    open_only = _model([50_000, 49_000, 48_000])
+    for candle in open_only["candles"]:
+        candle["closed"] = False
+    assert market_desk.build(open_only, now=NOW)["status"] == "EMPTY"
+    bare = _model([50_000, 49_000, 48_000, 47_000])
+    bare.pop("oi"), bare.pop("cvd"), bare.pop("funding")
+    desk = market_desk.build(bare, now=NOW)
+    assert desk["status"] == "OK" and "<p class='dk-none'>–</p>" in desk_page(desk, "en")
+    assert "being computed" in desk_page(None, "en") and "Die Rechnung läuft noch" in desk_page({"status": "EMPTY"}, "de")
+
+
+def test_page_has_reading_chart_and_three_columns_and_no_script_in_the_numbers():
+    desk = market_desk.build(_model([50_000, 49_000, 48_000, 47_000, 46_000, 45_000]), "DOWN", None, "down", now=NOW)
+    html = desk_page(desk, "en")
+    for word in ("1 Auction", "2 Flow", "3 Price", "If-then 1", "data-layout='tim:desk'", "Value per day", "TPO per day",
+                 "Last big move measured", "Open interest, 3 days", "Price and positioning", "Paper map, not a signal"):
+        assert word in html, word
+    assert html.count("<script") == 2  # only the chart library and the chart app
+
+
+def test_desk_needs_login_members_see_it_and_csp_fits(server, tmp_path):  # noqa: F811
+    public, base = server
+    public.desk_stop.set()
+    public.desk_thread.join(timeout=30)  # the background read of the test data must not overwrite this one
+    public.desk = market_desk.build(_model([50_000, 49_000, 48_000, 47_000, 46_000, 45_000]), "DOWN", None, None, now=NOW)
+    assert _get(base + "/desk", headers={"Authorization": ""})[0] == 401
+    status, headers, body = _get(base + "/desk?lang=de")
+    assert status == 200 and "Markt-Read BTC" in body and "MIT DEM TREND" in body
+    style = re.search(r"<style>(.*?)</style>", body, re.S).group(1)
+    assert base64.b64encode(hashlib.sha256(style.encode()).digest()).decode() in headers["Content-Security-Policy"]
+    assert public_auth.may_open("member", "/desk") and "/desk" in public_auth.PROTECTED
+    member = {**_login(public_auth.add_member("gast2"), user="gast2"), "Cookie": public_auth.make_device_cookie("Max")[0]}
+    assert _get(base + "/desk", headers=member)[0] == 200
+    assert "href='/desk'" in _get(base + "/chart")[2]
