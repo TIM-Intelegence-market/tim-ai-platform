@@ -247,8 +247,9 @@ class PublicDashboardServer:
         self.thread = threading.Thread(target=self.httpd.serve_forever, name="tim-public-dashboard", daemon=True)
 
     def login_gate(self, client: str, authorization: str | None, path: str, user_agent: str | None = None) -> int | None:
-        """None when the visitor may open ``path``; 401 asks for the login, 403 is a member login on an owner-only
-        page, 429 pauses a guesser, 503 means no login is set up."""
+        """None when the visitor may open ``path``; 401 asks for the login (also for a member login on an owner-only
+        page, so the browser offers to log in as someone else; Uzi 16.12.2026 was stuck on a bare error), 429 pauses
+        a guesser, 503 means no login is set up."""
         owner = public_auth.load_credentials()
         if owner is None:
             return 503  # fail closed: without a login file the private pages stay shut
@@ -258,7 +259,7 @@ class PublicDashboardServer:
         credentials, role = found or (owner, "")  # an unknown name is checked against the owner and fails
         if role and self.known_logins.has(authorization, credentials):
             # checked a moment ago: an open chart asks every few seconds, the slow check runs once
-            return None if public_auth.may_open(role, path) else 403
+            return None if public_auth.may_open(role, path) else 401
         if not self.login_failures.reserve(client):
             return 429
         if not self.check_slot.acquire(timeout=public_auth.CHECK_WAIT):
@@ -272,7 +273,7 @@ class PublicDashboardServer:
             self.login_failures.release(client)
             self.known_logins.add(authorization, credentials)
             self.login_log.record(credentials["user"], role, user_agent, client)
-            return None if public_auth.may_open(role, path) else 403
+            return None if public_auth.may_open(role, path) else 401
         return 401
 
     def journal_paths(self) -> dict[str, Any]:

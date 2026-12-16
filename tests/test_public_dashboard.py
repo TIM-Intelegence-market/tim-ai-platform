@@ -597,7 +597,7 @@ def test_member_login_opens_chart_analyses_journal_but_not_live_or_group(server,
     assert _get(base + "/analyses/img/btc-2.png", headers=member)[0] == 200
     for path in ("/live", "/group"):
         status, _, body = _get(base + path, headers=member)
-        assert status == 403 and "No live data" not in body, path
+        assert status == 401 and "No live data" not in body, path  # 401: the browser offers another login
     assert "plans" in _get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers=member)[2]
     with_plans = json.loads(_get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers=member)[2])["plans"]
     assert json.loads(_get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m")[2])["plans"] == []  # cache: anonymous gets none
@@ -638,7 +638,7 @@ def test_logins_are_recorded_with_device_and_shown_only_to_the_owner(server, tmp
     phone = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1"
     assert _get(base + "/journal", headers={**member, "User-Agent": phone})[0] == 200
     assert _get(base + "/journal", headers={**member, "User-Agent": phone})[0] == 200  # remembered: no second line
-    assert _get(base + "/logins", headers=member)[0] == 403
+    assert _get(base + "/logins", headers=member)[0] == 401
     status, headers, body = _get(base + "/logins")
     assert status == 200 and "gast4" in body and "iPhone · Safari" in body and "Mitglied" in body
     assert headers["Cache-Control"] == "no-store" and "script-src 'none'" in headers["Content-Security-Policy"]
