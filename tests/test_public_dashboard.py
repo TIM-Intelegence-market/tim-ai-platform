@@ -597,7 +597,7 @@ def test_member_login_opens_chart_analyses_journal_but_not_live_or_group(server,
     assert _get(base + "/analyses/img/btc-2.png", headers=member)[0] == 200
     for path in ("/live", "/group"):
         status, _, body = _get(base + path, headers=member)
-        assert status == 403 and "No live data" not in body, path
+        assert status == 401 and "No live data" not in body, path  # 401: the browser offers another login
     assert "plans" in _get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers=member)[2]
     with_plans = json.loads(_get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers=member)[2])["plans"]
     assert json.loads(_get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m")[2])["plans"] == []  # cache: anonymous gets none
@@ -629,3 +629,99 @@ def test_member_file_rules(tmp_path, monkeypatch):
     assert public_auth.load_members() == []  # a broken file lets no member in
     assert public_auth.may_open("owner", "/live") and not public_auth.may_open("member", "/live")
     assert not public_auth.may_open("member", "/group") and public_auth.may_open("member", "/journal")
+
+
+def test_logins_are_recorded_with_device_and_shown_only_to_the_owner(server, tmp_path):
+    """Uzi 16.12.2026: every user and device should identify itself; the owner sees who logged in."""
+    public, base = server
+    member = _login(public_auth.add_member("gast4"), user="gast4")
+    phone = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1"
+    assert _get(base + "/journal", headers={**member, "User-Agent": phone})[0] == 200
+    assert _get(base + "/journal", headers={**member, "User-Agent": phone})[0] == 200  # remembered: no second line
+    assert _get(base + "/logins", headers=member)[0] == 401
+    status, headers, body = _get(base + "/logins")
+    assert status == 200 and "gast4" in body and "iPhone · Safari" in body and "Mitglied" in body
+    assert headers["Cache-Control"] == "no-store" and "script-src 'none'" in headers["Content-Security-Policy"]
+    assert _get(base + "/logins", headers={"Authorization": ""})[0] == 401
+    log = public_auth.read_login_log(tmp_path / public_auth.LOGIN_LOG_NAME)
+    assert [e["user"] for e in log].count("gast4") == 1 and PASSWORD[0] not in (tmp_path / public_auth.LOGIN_LOG_NAME).read_text()
+    assert (tmp_path / public_auth.LOGIN_LOG_NAME).stat().st_mode & 0o777 == 0o600
+
+
+def test_login_log_names_devices_and_stays_small(tmp_path):
+    assert public_auth.device_name("Mozilla/5.0 (Linux; Android 14) Chrome/120 Mobile Safari/537.36") == "Android · Chrome"
+    assert public_auth.device_name("Mozilla/5.0 (Windows NT 10.0) Chrome/120 Safari/537.36 Edg/120") == "Windows · Edge"
+    assert public_auth.device_name(None) == "unbekannt"
+    clock = [0.0]
+    log, path = public_auth.LoginLog(clock=lambda: clock[0]), tmp_path / "log.jsonl"
+    log.record("a", "member", "iPhone Safari/1", "1.2.3.4", path)
+    log.record("a", "member", "iPhone Safari/1", "1.2.3.4", path)
+    clock[0] = public_auth.LOG_QUIET + 1
+    log.record("a", "member", "iPhone Safari/1", "1.2.3.4", path)
+    log.record("<b>x</b>", "member", "", "5.6.7.8", path)
+    assert len(public_auth.read_login_log(path)) == 3
+    path.write_text("broken\n" + path.read_text())
+    assert len(public_auth.read_login_log(path)) == 3
+    assert "&lt;b&gt;" in __import__("src.dashboard.public_en", fromlist=["x"]).logins_page(public_auth.read_login_log(path))
+
+
+def test_shared_member_login_asks_each_device_for_a_name_once(server, tmp_path):
+    """Uzi 16.12.2026: one shared login, each person types a name, the device is recognised, the owner sees who."""
+    public, base = server
+    member = _login(public_auth.add_member("gruppe"), user="gruppe")
+    status, headers, body = _get(base + "/journal", headers=member)
+    assert status == 200 and "Wer bist du?" in body and "action='/name'" in body
+    assert "form-action 'self'" in headers["Content-Security-Policy"] and headers["Cache-Control"] == "no-store"
+    assert "Wer bist du?" in _get(base + "/chart", headers=member)[2]
+    assert "Bitte nur Buchstaben" in _get(base + "/name?n=%3Cb%3E", headers=member)[2]
+    status, headers, _ = _raw_name(base + "/name?n=Max%20M.", member)
+    assert status == 302 and headers["Location"] == "/chart"
+    cookie = headers["Set-Cookie"].split(";")[0]
+    assert "HttpOnly" in headers["Set-Cookie"] and "Secure" in headers["Set-Cookie"] and "SameSite=Lax" in headers["Set-Cookie"]
+    assert public_auth.read_device_cookie(cookie)["person"] == "Max M."
+    assert "Paper" in _get(base + "/journal", headers={**member, "Cookie": cookie})[2]  # named device goes straight in
+    forged = cookie[:-3] + ("AAA" if not cookie.endswith("AAA") else "BBB")
+    assert "Wer bist du?" in _get(base + "/journal", headers={**member, "Cookie": forged})[2]
+    assert "Wer bist du?" not in _get(base + "/journal")[2]  # the owner is never asked
+    page = _get(base + "/logins")[2]
+    assert "Max M." in page and "#" + public_auth.read_device_cookie(cookie)["device"] in page
+    again = _raw_name(base + "/name?n=Tom", {**member, "Cookie": cookie})[1]["Set-Cookie"].split(";")[0]
+    assert public_auth.read_device_cookie(again)["device"] == public_auth.read_device_cookie(cookie)["device"]
+
+
+def _raw_name(url: str, headers: dict):
+    import http.client
+    from urllib.parse import urlparse as _up
+
+    part = _up(url)
+    conn = http.client.HTTPConnection(part.hostname, part.port, timeout=10)
+    conn.request("GET", part.path + "?" + part.query, headers=headers)
+    response = conn.getresponse()
+    result = response.status, dict(response.getheaders()), response.read().decode()
+    conn.close()
+    return result
+
+
+def test_person_names_and_device_cookies(tmp_path, monkeypatch):
+    monkeypatch.setenv(public_auth.AUTH_FILE_ENV, str(tmp_path / "auth.json"))
+    for good in ("Max", "Jörg M.", "O'Neil", "a"):
+        assert public_auth.clean_person(good) == good
+    assert public_auth.clean_person("  Max   M  ") == "Max M"
+    for bad in ("", " ", "<b>", "x" * 33, "-x", "a;b"):
+        assert public_auth.clean_person(bad) is None
+    value, device = public_auth.make_device_cookie("Max")
+    assert public_auth.read_device_cookie(f"other=1; tim_device={value}") == {"device": device, "person": "Max"}
+    assert (tmp_path / public_auth.DEVICE_SECRET_NAME).stat().st_mode & 0o777 == 0o600
+    assert public_auth.read_device_cookie("tim_device=abc.def") is None and public_auth.read_device_cookie(None) is None
+    assert public_auth.read_device_cookie(f"tim_device={value}", secret=b"x" * 32) is None
+
+
+def test_login_log_cannot_be_flooded_by_one_visitor(tmp_path):
+    log, path = public_auth.LoginLog(clock=lambda: 100.0), tmp_path / "log.jsonl"
+    for i in range(100):
+        log.record("gruppe", "member", "", "9.9.9.9", path, person=f"n{i}", device_id=f"d{i}")
+    log.record("gruppe", "member", "", "8.8.8.8", path, person="other")
+    entries = public_auth.read_login_log(path)
+    assert len(entries) == public_auth.LoginLog.PER_CLIENT_HOUR + 1 and entries[0]["person"] == "other"
+    path.write_bytes(path.read_bytes() + b"\xff\xfe broken\n")
+    assert len(public_auth.read_login_log(path)) == public_auth.LoginLog.PER_CLIENT_HOUR + 1

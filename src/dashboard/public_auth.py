@@ -33,14 +33,20 @@ from typing import Callable
 
 AUTH_FILE_ENV = "TIM_PUBLIC_AUTH_FILE"
 AUTH_FILE = Path.home() / "Library/Application Support/TIM/public-auth.json"
-PROTECTED = frozenset({"/journal", "/journal/trade", "/live", "/reading", "/analyses", "/group", "/api/plan-journal"})
+PROTECTED = frozenset({"/journal", "/journal/trade", "/live", "/reading", "/analyses", "/group", "/logins", "/name", "/api/plan-journal"})
 MEMBERS_FILE_ENV = "TIM_PUBLIC_MEMBERS_FILE"
 MEMBERS_FILE_NAME = "public-auth-members.json"
 # What a member login opens (Uzi 16.12.2026): the chart with plans, the analysis log, the paper journal.
-MEMBER_PAGES = frozenset({"/chart", "/api/chart/live", "/analyses", "/journal", "/journal/trade", "/api/plan-journal"})
+MEMBER_PAGES = frozenset({"/chart", "/api/chart/live", "/analyses", "/journal", "/journal/trade", "/api/plan-journal", "/name"})
 MAX_MEMBERS, MAX_MEMBERS_FILE_BYTES = 50, 65_536
 MEMBER_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 KEYCHAIN_SERVICE = "tim-online-member"
+# Who logged in from which device (Uzi 16.12.2026: "alle Geräte und Benutzer sollten sich identifizieren").
+LOGIN_LOG_NAME = "public-login-log.jsonl"
+LOG_KEEP, LOG_MAX_BYTES, LOG_QUIET = 500, 262_144, 6 * 3600  # entries kept, file cap, same user+device+IP once per 6 h
+# Uzi 16.12.2026: one shared member login; each person types a name once and the device keeps it in a signed cookie.
+DEVICE_COOKIE, DEVICE_SECRET_NAME, COOKIE_DAYS = "tim_device", "public-device-secret", 365
+PERSON_NAME = re.compile(r"[^\W_][\w .'-]{0,31}")
 ITERATIONS = 600_000
 MAX_AUTH_FILE_BYTES = 4096
 MAX_HEADER = 512
@@ -212,6 +218,148 @@ def init_login(path: Path | None = None, user: str = "uzi") -> str:
         json.dump(record, handle)
     os.replace(tmp, path)
     return password
+
+
+def login_log_file() -> Path:
+    return auth_file().with_name(LOGIN_LOG_NAME)
+
+
+def clean_person(raw: str | None) -> str | None:
+    """A typed name, trimmed; None when empty, too long or with odd characters."""
+    name = " ".join((raw or "").split())
+    return name if PERSON_NAME.fullmatch(name) else None
+
+
+_SECRET_LOCK = threading.Lock()
+_SECRET: list[tuple[Path, bytes]] = []
+
+
+def device_secret(path: Path | None = None) -> bytes:
+    """The key that signs device cookies; made once and kept next to the login file (0600). If the file cannot be
+    written the key lives in memory until the next restart, so nobody is locked out."""
+    path = path or auth_file().with_name(DEVICE_SECRET_NAME)
+    with _SECRET_LOCK:
+        for known_path, known in _SECRET:
+            if known_path == path:
+                return known
+        try:
+            secret = bytes.fromhex(path.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            secret = b""
+        if len(secret) < 32:
+            secret = secrets.token_bytes(32)
+            try:
+                _write_private(path, secret.hex())
+            except OSError:
+                pass
+        _SECRET.append((path, secret))
+        return secret
+
+
+def _sign(body: bytes, secret: bytes) -> str:
+    return base64.urlsafe_b64encode(hmac.new(secret, body, "sha256").digest()[:18]).decode()
+
+
+def make_device_cookie(person: str, device: str | None = None, secret: bytes | None = None) -> tuple[str, str]:
+    """Cookie value for this person on this device, and the device id (kept when the device already had one)."""
+    device = device or secrets.token_hex(6)
+    body = base64.urlsafe_b64encode(json.dumps({"d": device, "n": person}, ensure_ascii=False).encode()).decode()
+    return body + "." + _sign(body.encode(), secret or device_secret()), device
+
+
+def read_device_cookie(header: str | None, secret: bytes | None = None) -> dict | None:
+    """``{"device", "person"}`` from a valid, untampered cookie; else None."""
+    if not header or len(header) > 4096:
+        return None
+    for part in header.split(";"):
+        key, _, value = part.strip().partition("=")
+        if key != DEVICE_COOKIE or "." not in value:
+            continue
+        body, _, mac = value.rpartition(".")
+        if not hmac.compare_digest(mac.encode(), _sign(body.encode(), secret or device_secret()).encode()):
+            return None
+        try:
+            raw = json.loads(base64.urlsafe_b64decode(body.encode()))
+            device, person = str(raw["d"])[:16], clean_person(raw["n"])
+        except (ValueError, KeyError, TypeError):
+            return None
+        return {"device": device, "person": person} if person else None
+    return None
+
+
+def device_name(user_agent: str | None) -> str:
+    """A short, readable device from the browser's own description, e.g. ``iPhone · Safari``."""
+    ua = (user_agent or "")[:400]
+    system = next((name for key, name in (("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"),
+                                          ("Windows", "Windows"), ("Macintosh", "Mac"), ("CrOS", "ChromeOS"),
+                                          ("Linux", "Linux")) if key in ua), "unbekannt")
+    browser = next((name for key, name in (("Edg/", "Edge"), ("OPR/", "Opera"), ("Firefox/", "Firefox"), ("FxiOS", "Firefox"),
+                                           ("CriOS", "Chrome"), ("Chrome/", "Chrome"), ("Safari/", "Safari"), ("curl/", "curl"))
+                    if key in ua), "")
+    return f"{system} · {browser}" if browser else system
+
+
+class LoginLog:
+    """Appends one line per login to a local file (0600), at most once per user, device and address in six hours."""
+
+    PER_CLIENT_HOUR, MAX_KEYS = 30, 2000
+
+    def __init__(self, clock: Callable[[], float] = time.time) -> None:
+        self.clock, self.lock, self.last = clock, threading.Lock(), {}
+        self.per_client: dict[str, list[float]] = {}
+
+    def record(self, user: str, role: str, user_agent: str | None, client: str, path: Path | None = None,
+               person: str = "", device_id: str = "") -> None:
+        path = path or login_log_file()
+        device, now = device_name(user_agent), self.clock()
+        key = (user, device, client, person)
+        with self.lock:
+            if now - self.last.get(key, -LOG_QUIET) < LOG_QUIET:
+                return
+            recent = [t for t in self.per_client.get(client, []) if now - t < 3600]
+            if len(recent) >= self.PER_CLIENT_HOUR:  # one visitor cannot flood the list
+                return
+            if len(self.last) > self.MAX_KEYS or len(self.per_client) > self.MAX_KEYS:
+                self.last, self.per_client = {}, {}
+            self.last[key], self.per_client[client] = now, recent + [now]
+            line = json.dumps({"t": round(now), "user": user, "role": role, "device": device, "ip": client[:64],
+                               "person": person, "device_id": device_id}, ensure_ascii=False) + "\n"
+            try:
+                if path.exists() and path.stat().st_size > LOG_MAX_BYTES:
+                    kept = path.read_text(encoding="utf-8", errors="replace").splitlines()[-LOG_KEEP:]
+                    _write_private(path, "\n".join(kept) + "\n")
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                with os.fdopen(fd, "a", encoding="utf-8") as handle:
+                    handle.write(line)
+            except OSError:
+                pass  # a full disk must not lock anybody out
+
+
+def read_login_log(path: Path | None = None, limit: int = 200) -> list[dict]:
+    """Newest first; broken lines are skipped."""
+    path = path or login_log_file()
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()[-LOG_KEEP:]
+    except OSError:
+        return []
+    entries = []
+    for line in reversed(lines):
+        try:
+            entry = json.loads(line)
+            entries.append({"t": int(entry["t"]), "user": str(entry["user"]), "role": str(entry.get("role", "")),
+                            "device": str(entry.get("device", "")), "ip": str(entry.get("ip", "")),
+                            "person": str(entry.get("person") or ""), "device_id": str(entry.get("device_id") or "")})
+        except (ValueError, KeyError, TypeError):
+            continue
+    return entries[:limit]
+
+
+def _write_private(path: Path, text: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.replace(tmp, path)
 
 
 def _write_members(path: Path, records: list[dict]) -> None:

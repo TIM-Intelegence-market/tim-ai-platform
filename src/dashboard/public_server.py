@@ -31,9 +31,9 @@ from src.dashboard.security import _require_loopback_host
 
 DEFAULT_PORT = 8780
 PLAN_PATHS = frozenset({"/chart", "/api/chart/live"})  # open, but TIM's plans on them need the login
-PAGES = ("/chart", "/guide", "/journal", "/journal/trade", "/live", "/reading", "/analyses", "/group")
+PAGES = ("/chart", "/guide", "/journal", "/journal/trade", "/live", "/reading", "/analyses", "/group", "/logins", "/name")
 # Query keys a public page or API may pass on; everything else is dropped before rendering.
-QUERY_KEYS = {"/chart": ("symbol", "tf"), "/guide": ("lang",), "/journal": ("rule",), "/journal/trade": ("rule", "id"), "/live": (), "/reading": ("tf", "lang"), "/analyses": ("m", "lang"), "/group": ("lang",), "/api/chart/live": ("symbol", "tf", "market"), "/api/chart/depth": ("symbol", "market", "tf"), "/api/chart/tick": ("symbol", "tf", "market"), "/api/plan-journal": ("rule",)}
+QUERY_KEYS = {"/chart": ("symbol", "tf"), "/guide": ("lang",), "/journal": ("rule",), "/journal/trade": ("rule", "id"), "/live": (), "/reading": ("tf", "lang"), "/analyses": ("m", "lang"), "/group": ("lang",), "/logins": (), "/name": ("n",), "/api/chart/live": ("symbol", "tf", "market"), "/api/chart/depth": ("symbol", "market", "tf"), "/api/chart/tick": ("symbol", "tf", "market"), "/api/plan-journal": ("rule",)}
 PAGE_TTL = 10.0        # seconds a rendered public page is reused
 API_TTL = 5.0          # seconds a data answer is reused
 # The live price and the order book are asked every second (Uzi 10.12.2026, "kurs live"): kept one second only.
@@ -59,7 +59,7 @@ def path_is_private(raw_path: str) -> bool:
 
 def clean_query(path: str, query: dict[str, list[str]]) -> dict[str, str]:
     """Only the allowed keys, one short value each."""
-    return {key: query[key][0][:32 if key == "id" else 16] for key in QUERY_KEYS.get(path, ()) if query.get(key) and query[key][0]}
+    return {key: query[key][0][:32 if key in ("id", "n") else 16] for key in QUERY_KEYS.get(path, ()) if query.get(key) and query[key][0]}
 
 
 class RateLimiter:
@@ -115,6 +115,7 @@ class PublicDashboardServer:
         self.limiter, self.cache = limiter or RateLimiter(), cache or TTLCache()
         self.login_failures = public_auth.FailureLimiter()
         self.known_logins = public_auth.KnownLogins()
+        self.login_log = public_auth.LoginLog()
         self.check_slot = threading.Lock()  # one slow password check at a time
         self.busy = threading.BoundedSemaphore(MAX_BUSY)
         from src.dashboard.reading_archive import ReadingArchive
@@ -135,7 +136,7 @@ class PublicDashboardServer:
 
             def respond(self, status: int, payload: bytes, content_type: str, csp: str | None = None,
                         location: str | None = None, head: bool = False, challenge: bool = False,
-                        private: bool = False) -> None:
+                        private: bool = False, cookie: str | None = None) -> None:
                 if len(payload) > MAX_RESPONSE_BYTES:
                     status, payload, content_type = 413, b'{"error":"too large"}', "application/json"
                 self.send_response(status)
@@ -154,6 +155,9 @@ class PublicDashboardServer:
                 self.send_header("Cross-Origin-Resource-Policy", "same-origin")
                 if location:
                     self.send_header("Location", location)
+                if cookie:
+                    self.send_header("Set-Cookie", f"{public_auth.DEVICE_COOKIE}={cookie}; Max-Age={public_auth.COOKIE_DAYS * 86400}; "
+                                     "Path=/; HttpOnly; Secure; SameSite=Lax")
                 self.end_headers()
                 if not head:
                     self.wfile.write(payload)
@@ -186,7 +190,7 @@ class PublicDashboardServer:
                     return self.respond(200, body, kind, head=head)
 
                 if path.startswith(BOARD_IMAGES):  # the chart pictures of /analyses, behind the same login
-                    denied = outer.login_gate(self.client(), self.headers.get("Authorization"), "/analyses")
+                    denied = outer.login_gate(self.client(), self.headers.get("Authorization"), "/analyses", self.headers.get("User-Agent"), self.headers.get("Cookie"))
                     if denied:
                         return self.respond(denied, b'{"error":"login required"}', "application/json", head=head,
                                             challenge=denied == 401)
@@ -204,15 +208,21 @@ class PublicDashboardServer:
                 if path not in QUERY_KEYS or (path == "/reading" and not pages_en.READING_PAGE_ON):
                     return self.respond(404, b'{"error":"not found"}', "application/json", head=head)
                 if path in public_auth.PROTECTED:
-                    denied = outer.login_gate(self.client(), self.headers.get("Authorization"), path)
+                    denied = outer.login_gate(self.client(), self.headers.get("Authorization"), path, self.headers.get("User-Agent"), self.headers.get("Cookie"))
                     if denied:
                         return self.respond(denied, b'{"error":"login required"}', "application/json", head=head,
                                             challenge=denied == 401)
                 # The open chart shows TIM's plans only to a logged-in visitor (Uzi 21.11.2026); a wrong or missing
                 # login simply gets the chart without them, and still counts as a failed attempt.
                 member = path in PLAN_PATHS and bool(self.headers.get("Authorization")) and \
-                    outer.login_gate(self.client(), self.headers.get("Authorization"), path) is None
+                    outer.login_gate(self.client(), self.headers.get("Authorization"), path, self.headers.get("User-Agent"), self.headers.get("Cookie")) is None
                 query = clean_query(path, parse_qs(parsed.query))
+                # Uzi 16.12.2026: one shared member login; each person names themselves once per device.
+                logged_in = path in public_auth.PROTECTED or member
+                role = outer.role_of(self.headers.get("Authorization")) if logged_in else ""
+                if path == "/name" or (role == "member" and path in PAGES and
+                                       not public_auth.read_device_cookie(self.headers.get("Cookie"))):
+                    return self.name_step(path, query, role, head)
                 if not outer.busy.acquire(blocking=False):
                     return self.respond(503, b'{"error":"busy"}', "application/json", head=head)
                 try:
@@ -224,7 +234,7 @@ class PublicDashboardServer:
                         from src.dashboard.public_en import archive_csp, journal_csp, reading_csp
 
                         csp = CHART_CSP if path == "/chart" else reading_csp() if path == "/reading" else \
-                            archive_csp() if path in ("/analyses", "/group") else journal_csp()
+                            archive_csp() if path in ("/analyses", "/group", "/logins") else journal_csp()
                         return self.respond(200, page.encode(), "text/html; charset=utf-8", csp=csp, head=head, private=member)
                     payload = outer.cache.get(key, FAST_API_TTL.get(path, API_TTL), lambda: outer.render_api(path, query, member))
                     return self.respond(200, payload, "application/json", head=head, private=member)
@@ -232,6 +242,22 @@ class PublicDashboardServer:
                     return self.respond(500, json.dumps({"error": type(exc).__name__}).encode(), "application/json", head=head)
                 finally:
                     outer.busy.release()
+
+            def name_step(self, path: str, query: dict[str, str], role: str, head: bool):
+                """Ask for the name, or keep a typed one in a signed cookie for this device and go on to the chart."""
+                from src.dashboard.public_en import name_csp, name_page
+
+                person = public_auth.clean_person(query.get("n")) if path == "/name" else None
+                if person:
+                    seen = public_auth.read_device_cookie(self.headers.get("Cookie")) or {}
+                    value, device = public_auth.make_device_cookie(person, seen.get("device"))
+                    user = (public_auth.match_login(self.headers.get("Authorization"), public_auth.load_credentials(),
+                                                    public_auth.load_members()) or ({"user": "?"}, ""))[0]["user"]
+                    outer.login_log.record(user, role or "owner", self.headers.get("User-Agent"), self.client(),
+                                           person=person, device_id=device)
+                    return self.respond(302, b"", "text/plain", location="/chart", head=head, private=True, cookie=value)
+                page = name_page(bool(query.get("n")))
+                return self.respond(200, page.encode(), "text/html; charset=utf-8", csp=name_csp(), head=head, private=True)
 
             def deny(self):
                 self.respond(405, b'{"error":"read-only"}', "application/json")
@@ -245,9 +271,16 @@ class PublicDashboardServer:
         self.httpd.daemon_threads = True
         self.thread = threading.Thread(target=self.httpd.serve_forever, name="tim-public-dashboard", daemon=True)
 
-    def login_gate(self, client: str, authorization: str | None, path: str) -> int | None:
-        """None when the visitor may open ``path``; 401 asks for the login, 403 is a member login on an owner-only
-        page, 429 pauses a guesser, 503 means no login is set up."""
+    def role_of(self, authorization: str | None) -> str:
+        """Owner or member for a header that already passed ``login_gate``; empty otherwise."""
+        found = public_auth.match_login(authorization, public_auth.load_credentials(), public_auth.load_members())
+        return found[1] if found else ""
+
+    def login_gate(self, client: str, authorization: str | None, path: str, user_agent: str | None = None,
+                   cookie: str | None = None) -> int | None:
+        """None when the visitor may open ``path``; 401 asks for the login (also for a member login on an owner-only
+        page, so the browser offers to log in as someone else; Uzi 16.12.2026 was stuck on a bare error), 429 pauses
+        a guesser, 503 means no login is set up."""
         owner = public_auth.load_credentials()
         if owner is None:
             return 503  # fail closed: without a login file the private pages stay shut
@@ -257,7 +290,7 @@ class PublicDashboardServer:
         credentials, role = found or (owner, "")  # an unknown name is checked against the owner and fails
         if role and self.known_logins.has(authorization, credentials):
             # checked a moment ago: an open chart asks every few seconds, the slow check runs once
-            return None if public_auth.may_open(role, path) else 403
+            return None if public_auth.may_open(role, path) else 401
         if not self.login_failures.reserve(client):
             return 429
         if not self.check_slot.acquire(timeout=public_auth.CHECK_WAIT):
@@ -270,7 +303,10 @@ class PublicDashboardServer:
         if passed and role:
             self.login_failures.release(client)
             self.known_logins.add(authorization, credentials)
-            return None if public_auth.may_open(role, path) else 403
+            seen = public_auth.read_device_cookie(cookie) or {}
+            self.login_log.record(credentials["user"], role, user_agent, client,
+                                  person=seen.get("person", ""), device_id=seen.get("device", ""))
+            return None if public_auth.may_open(role, path) else 401
         return 401
 
     def journal_paths(self) -> dict[str, Any]:
@@ -358,6 +394,8 @@ class PublicDashboardServer:
             from src.dashboard import group_view
 
             return public_en.group_page(group_view.load(self.group_view_dir), "de" if query.get("lang") == "de" else "en")
+        if path == "/logins":  # Uzi 16.12.2026: who logged in with which device, owner only
+            return public_en.logins_page(public_auth.read_login_log())
         if path == "/journal/trade":
             return public_en.trade_page(self.journals(), query.get("rule", ""), query.get("id", ""))
         return public_en.journal_page(self.journals(), query.get("rule"), active=self.active_methods())
