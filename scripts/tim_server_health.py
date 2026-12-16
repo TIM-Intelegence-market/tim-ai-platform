@@ -39,6 +39,9 @@ GAP_SETTLE_MINUTES = 2
 DISK_AMBER_PERCENT = 85.0
 DISK_RED_PERCENT = 95.0
 BACKUP_MAX_AGE_HOURS = 26.0
+# The nightly offsite copy (Mac -> other machine) must have passed within this window.
+OFFSITE_MAX_AGE_HOURS = 36.0
+OFFSITE_REPORT_PATH = ROOT / "data/operational/backup_offsite.json"
 
 
 def check(status: str, **details: Any) -> dict[str, Any]:
@@ -116,6 +119,35 @@ def backup_check(directory: Path, now: datetime) -> dict[str, Any]:
     return check(status, newest=newest.name, age_hours=round(age_hours, 2), max_age_hours=BACKUP_MAX_AGE_HOURS)
 
 
+def offsite_check(report: Path, now: datetime) -> dict[str, Any]:
+    """RED when the last successful offsite upload (``last_pass_at`` of tim_offsite_upload) is older than 36 h.
+
+    A local dump alone stayed GREEN for 15 failed nights in December 2026; this makes such a gap visible."""
+    try:
+        data = json.loads(report.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return check("RED", report=str(report), reason="no offsite report yet")
+    except (OSError, ValueError) as exc:
+        return check("RED", report=str(report), reason=f"offsite report unreadable ({type(exc).__name__})")
+    if not isinstance(data, dict):
+        return check("RED", report=str(report), reason="offsite report unreadable (not an object)")
+    last = data.get("last_pass_at") or (data.get("completed_at") if data.get("status") == "PASS" else None)
+    details = {"last_status": data.get("status"), "max_age_hours": OFFSITE_MAX_AGE_HOURS}
+    if data.get("status") != "PASS" and data.get("reason"):
+        details["last_reason"] = str(data["reason"])[:200]
+    if not last:
+        return check("RED", reason="no successful offsite upload recorded", **details)
+    try:
+        passed = datetime.fromisoformat(last)
+    except (TypeError, ValueError):
+        return check("RED", reason="offsite pass time unreadable", **details)
+    if passed.tzinfo is None:
+        passed = passed.replace(tzinfo=UTC)
+    age_hours = (now - passed).total_seconds() / 3600
+    status = "GREEN" if age_hours <= OFFSITE_MAX_AGE_HOURS else "RED"
+    return check(status, last_pass_at=passed.isoformat(), age_hours=round(age_hours, 2), **details)
+
+
 def overall(checks: dict[str, dict[str, Any]]) -> str:
     """Worst status of all checks; NOT_APPLICABLE checks do not count. No measured check at all is RED."""
     measured = [entry["status"] for entry in checks.values() if entry["status"] != NOT_APPLICABLE]
@@ -186,6 +218,9 @@ def collect(backup_dir: Path, disk_path: Path) -> dict[str, Any]:
         checks["time_sync"] = time_sync_check(
             command_output(["timedatectl", "show", "-p", "NTPSynchronized", "--value"]))
     checks["backup"] = backup_check(backup_dir, now)
+    # The offsite upload runs on the Mac mini only (com.tim.offsite-upload).
+    checks["offsite"] = (offsite_check(OFFSITE_REPORT_PATH, now) if darwin
+                         else check(NOT_APPLICABLE, reason="offsite upload runs on the Mac mini"))
     return {"timestamp": now.isoformat(), "status": overall(checks), "checks": checks,
             "mode": "OBSERVE", "trading_actions": 0}
 

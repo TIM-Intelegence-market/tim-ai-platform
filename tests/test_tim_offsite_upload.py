@@ -102,3 +102,17 @@ def test_files_upload_takes_the_archive_with_the_recorder_roots(tmp_path, monkey
     assert off.main(["files", "--dir", str(backups), "--target", "u@h", "--remote-dir", "tim-backup"], fake) == 0
     uploaded = [c for c in fake.calls if c[0] == "scp"]
     assert uploaded and str(archive) in uploaded[0] and "20200101" not in " ".join(uploaded[0])
+
+
+def test_report_keeps_the_last_pass_time_across_failures(tmp_path, monkeypatch) -> None:
+    import json
+
+    report = tmp_path / "r.json"
+    monkeypatch.setattr(off, "REPORT_PATH", report)
+    make_backup(tmp_path, "tim_files_20261117T020000Z.tar.gz")
+    assert off.main(args(tmp_path, "files"), Fake(hashlib.sha256(b"abc").hexdigest())) == 0
+    first = json.loads(report.read_text())
+    assert first["last_pass_at"] == first["completed_at"]
+    assert off.main(args(tmp_path, "files"), Fake("0" * 64)) == 2            # checksum mismatch -> FAIL
+    second = json.loads(report.read_text())
+    assert second["status"] == "FAIL" and second["last_pass_at"] == first["completed_at"]
