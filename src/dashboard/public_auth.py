@@ -33,7 +33,7 @@ from typing import Callable
 
 AUTH_FILE_ENV = "TIM_PUBLIC_AUTH_FILE"
 AUTH_FILE = Path.home() / "Library/Application Support/TIM/public-auth.json"
-PROTECTED = frozenset({"/journal", "/journal/trade", "/live", "/reading", "/analyses", "/group", "/api/plan-journal"})
+PROTECTED = frozenset({"/journal", "/journal/trade", "/live", "/reading", "/analyses", "/group", "/logins", "/api/plan-journal"})
 MEMBERS_FILE_ENV = "TIM_PUBLIC_MEMBERS_FILE"
 MEMBERS_FILE_NAME = "public-auth-members.json"
 # What a member login opens (Uzi 16.12.2026): the chart with plans, the analysis log, the paper journal.
@@ -41,6 +41,9 @@ MEMBER_PAGES = frozenset({"/chart", "/api/chart/live", "/analyses", "/journal", 
 MAX_MEMBERS, MAX_MEMBERS_FILE_BYTES = 50, 65_536
 MEMBER_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 KEYCHAIN_SERVICE = "tim-online-member"
+# Who logged in from which device (Uzi 16.12.2026: "alle Geräte und Benutzer sollten sich identifizieren").
+LOGIN_LOG_NAME = "public-login-log.jsonl"
+LOG_KEEP, LOG_MAX_BYTES, LOG_QUIET = 500, 262_144, 6 * 3600  # entries kept, file cap, same user+device+IP once per 6 h
 ITERATIONS = 600_000
 MAX_AUTH_FILE_BYTES = 4096
 MAX_HEADER = 512
@@ -212,6 +215,74 @@ def init_login(path: Path | None = None, user: str = "uzi") -> str:
         json.dump(record, handle)
     os.replace(tmp, path)
     return password
+
+
+def login_log_file() -> Path:
+    return auth_file().with_name(LOGIN_LOG_NAME)
+
+
+def device_name(user_agent: str | None) -> str:
+    """A short, readable device from the browser's own description, e.g. ``iPhone · Safari``."""
+    ua = (user_agent or "")[:400]
+    system = next((name for key, name in (("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"),
+                                          ("Windows", "Windows"), ("Macintosh", "Mac"), ("CrOS", "ChromeOS"),
+                                          ("Linux", "Linux")) if key in ua), "unbekannt")
+    browser = next((name for key, name in (("Edg/", "Edge"), ("OPR/", "Opera"), ("Firefox/", "Firefox"), ("FxiOS", "Firefox"),
+                                           ("CriOS", "Chrome"), ("Chrome/", "Chrome"), ("Safari/", "Safari"), ("curl/", "curl"))
+                    if key in ua), "")
+    return f"{system} · {browser}" if browser else system
+
+
+class LoginLog:
+    """Appends one line per login to a local file (0600), at most once per user, device and address in six hours."""
+
+    def __init__(self, clock: Callable[[], float] = time.time) -> None:
+        self.clock, self.lock, self.last = clock, threading.Lock(), {}
+
+    def record(self, user: str, role: str, user_agent: str | None, client: str, path: Path | None = None) -> None:
+        path = path or login_log_file()
+        device, now = device_name(user_agent), self.clock()
+        key = (user, device, client)
+        with self.lock:
+            if now - self.last.get(key, -LOG_QUIET) < LOG_QUIET:
+                return
+            self.last[key] = now
+            line = json.dumps({"t": round(now), "user": user, "role": role, "device": device, "ip": client[:64]}) + "\n"
+            try:
+                if path.exists() and path.stat().st_size > LOG_MAX_BYTES:
+                    kept = path.read_text(encoding="utf-8").splitlines()[-LOG_KEEP:]
+                    _write_private(path, "\n".join(kept) + "\n")
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                with os.fdopen(fd, "a", encoding="utf-8") as handle:
+                    handle.write(line)
+            except OSError:
+                pass  # a full disk must not lock anybody out
+
+
+def read_login_log(path: Path | None = None, limit: int = 200) -> list[dict]:
+    """Newest first; broken lines are skipped."""
+    path = path or login_log_file()
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()[-LOG_KEEP:]
+    except OSError:
+        return []
+    entries = []
+    for line in reversed(lines):
+        try:
+            entry = json.loads(line)
+            entries.append({"t": int(entry["t"]), "user": str(entry["user"]), "role": str(entry.get("role", "")),
+                            "device": str(entry.get("device", "")), "ip": str(entry.get("ip", ""))})
+        except (ValueError, KeyError, TypeError):
+            continue
+    return entries[:limit]
+
+
+def _write_private(path: Path, text: str) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.replace(tmp, path)
 
 
 def _write_members(path: Path, records: list[dict]) -> None:

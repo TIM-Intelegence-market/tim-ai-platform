@@ -629,3 +629,37 @@ def test_member_file_rules(tmp_path, monkeypatch):
     assert public_auth.load_members() == []  # a broken file lets no member in
     assert public_auth.may_open("owner", "/live") and not public_auth.may_open("member", "/live")
     assert not public_auth.may_open("member", "/group") and public_auth.may_open("member", "/journal")
+
+
+def test_logins_are_recorded_with_device_and_shown_only_to_the_owner(server, tmp_path):
+    """Uzi 16.12.2026: every user and device should identify itself; the owner sees who logged in."""
+    public, base = server
+    member = _login(public_auth.add_member("gast4"), user="gast4")
+    phone = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1"
+    assert _get(base + "/journal", headers={**member, "User-Agent": phone})[0] == 200
+    assert _get(base + "/journal", headers={**member, "User-Agent": phone})[0] == 200  # remembered: no second line
+    assert _get(base + "/logins", headers=member)[0] == 403
+    status, headers, body = _get(base + "/logins")
+    assert status == 200 and "gast4" in body and "iPhone · Safari" in body and "Mitglied" in body
+    assert headers["Cache-Control"] == "no-store" and "script-src 'none'" in headers["Content-Security-Policy"]
+    assert _get(base + "/logins", headers={"Authorization": ""})[0] == 401
+    log = public_auth.read_login_log(tmp_path / public_auth.LOGIN_LOG_NAME)
+    assert [e["user"] for e in log].count("gast4") == 1 and PASSWORD[0] not in (tmp_path / public_auth.LOGIN_LOG_NAME).read_text()
+    assert (tmp_path / public_auth.LOGIN_LOG_NAME).stat().st_mode & 0o777 == 0o600
+
+
+def test_login_log_names_devices_and_stays_small(tmp_path):
+    assert public_auth.device_name("Mozilla/5.0 (Linux; Android 14) Chrome/120 Mobile Safari/537.36") == "Android · Chrome"
+    assert public_auth.device_name("Mozilla/5.0 (Windows NT 10.0) Chrome/120 Safari/537.36 Edg/120") == "Windows · Edge"
+    assert public_auth.device_name(None) == "unbekannt"
+    clock = [0.0]
+    log, path = public_auth.LoginLog(clock=lambda: clock[0]), tmp_path / "log.jsonl"
+    log.record("a", "member", "iPhone Safari/1", "1.2.3.4", path)
+    log.record("a", "member", "iPhone Safari/1", "1.2.3.4", path)
+    clock[0] = public_auth.LOG_QUIET + 1
+    log.record("a", "member", "iPhone Safari/1", "1.2.3.4", path)
+    log.record("<b>x</b>", "member", "", "5.6.7.8", path)
+    assert len(public_auth.read_login_log(path)) == 3
+    path.write_text("broken\n" + path.read_text())
+    assert len(public_auth.read_login_log(path)) == 3
+    assert "&lt;b&gt;" in __import__("src.dashboard.public_en", fromlist=["x"]).logins_page(public_auth.read_login_log(path))

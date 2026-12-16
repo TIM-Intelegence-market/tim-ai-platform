@@ -1093,6 +1093,28 @@ def _group_lean(lean: str | None, de: bool) -> str:
     return f"<span class='wb-lean wb-{_safe(lean or 'none')}'>{label[0] if de else label[1]}</span>"
 
 
+def logins_page(entries: list[Mapping[str, Any]]) -> str:
+    """Who logged in with which device (Uzi 16.12.2026), newest first; only the owner sees this page."""
+    users: dict[str, dict[str, Any]] = {}
+    for e in entries:
+        u = users.setdefault(e["user"], {"last": e["t"], "role": e["role"], "devices": set()})
+        u["devices"].add(e["device"])
+    stamp = lambda t: _board_stamp(datetime.fromtimestamp(t, ZoneInfo("Europe/Berlin")).isoformat())  # noqa: E731
+    who = "".join(f"<tr><td>{_safe(name)}</td><td>{'Besitzer' if u['role'] == 'owner' else 'Mitglied'}</td>"
+                  f"<td>{stamp(u['last'])}</td><td>{_safe(', '.join(sorted(u['devices'])))}</td></tr>" for name, u in users.items())
+    rows = "".join(f"<tr><td>{stamp(e['t'])}</td><td>{_safe(e['user'])}</td><td>{_safe(e['device'])}</td><td>{_safe(e['ip'])}</td></tr>"
+                   for e in entries)
+    intro = ("Wer sich mit welchem Gerät angemeldet hat. Ein Eintrag je Benutzer, Gerät und Adresse höchstens alle 6 Stunden. "
+             "Nur für dich sichtbar.")
+    body = _hero("Anmeldungen", intro)
+    if not entries:
+        body += "<section class='cc-section'><p class='pj-empty'>Noch keine Anmeldung aufgezeichnet.</p></section>"
+    else:
+        body += (f"<section class='cc-section'><h3>Benutzer</h3><table><tr><th>Name</th><th>Rolle</th><th>Zuletzt</th><th>Geräte</th></tr>{who}</table>"
+                 f"<h3>Verlauf</h3><table><tr><th>Zeit</th><th>Name</th><th>Gerät</th><th>Adresse</th></tr>{rows}</table></section>")
+    return shell("Anmeldungen", "/logins", body, extra_css=ARCHIVE_CSS, disclaimer=READING_DISCLAIMER)
+
+
 def group_page(view: Mapping[str, Any], lang: str) -> str:
     """The signal group's view (Uzi 16.12.2026): how the group leans, what it thinks, which coins are current and
     what the main voices say. Everything comes from the local job's file; community opinion, no signal."""
