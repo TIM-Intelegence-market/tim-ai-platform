@@ -312,7 +312,7 @@ class Workshop:
         folder = self.research / "reports"
         folder.mkdir(parents=True, exist_ok=True)
         history = folder / lernschleife.HISTORY
-        report = lernschleife.build(lernschleife.collect(self.root), lernschleife.read_history(history), now.astimezone(LOCAL))
+        report = lernschleife.build(lernschleife.collect(self.root, now), lernschleife.read_history(history), now.astimezone(LOCAL))
         name = f"tag_{report['tag']}"
         (folder / f"{name}.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         (folder / f"{name}.md").write_text(lernschleife.render(report), encoding="utf-8")

@@ -151,7 +151,7 @@ def test_lernschleife_sieht_lsob(tmp_path):
 
     pfad = tmp_path / ls.DEFAULT_PATH
     ls.update(pfad, {"as_of": ls.zu._iso(ende(11))}, minuten(LONG[:11]))
-    fams = {f["key"]: f for f in lernschleife.collect(tmp_path)}
+    fams = {f["key"]: f for f in lernschleife.collect(tmp_path, ende(11))}
     assert "lsob" in fams and fams["lsob"]["status"] != "FEHLER"
 
 
