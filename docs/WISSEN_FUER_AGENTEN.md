@@ -13,7 +13,7 @@ beiden Einstiege nicht auseinander.
 
 ## Lesereihenfolge vor größerer Arbeit
 
-1. `AGENTS.md` und `CLAUDE.md` (Arbeitsregeln, GitHub-Arbeit).
+1. `docs/TIM_REGELN.md` (zentrale Regeln, gehen allem vor), dann `AGENTS.md` und `CLAUDE.md`.
 2. `CI.md` (Worker-PRs, gesperrte Pfade, Merge-Kriterien).
 3. `docs/SYSTEMSTAND.md` (aktueller Stand, mit Datum lesen, kein Betriebsnachweis).
 4. `docs/TIM_GESAMTPLAN.md` und `docs/TIM_LINUX_QUBE_PLAN.md` (Ziele, Missionen, Gates).
@@ -30,7 +30,7 @@ beiden Einstiege nicht auseinander.
 | Kontext vor dem Coden (Graph, Serena) | `docs/tooling/agent-context-preflight.md`, `docs/tooling/tool-router.md`, `docs/tooling/serena.md` |
 | Forschung und Studien | `docs/research_lab/` (Register, Logbuch, Protokolle) |
 | Datenqualität | `docs/DATA_QUALITY.md` |
-| Projektchat-Wissen | `docs/TIM_CHAT_KNOWLEDGE_INDEX.md` |
+| Projektchat-Wissen | `docs/TIM_CHAT_KNOWLEDGE_INDEX.md` (Stand 27.09.2026, veraltet) |
 | Gemeinsame KI-Ressourcen, Playbooks | `ai-resources/KI-Ressourcen.md` |
 
 ## Obsidian-Vault

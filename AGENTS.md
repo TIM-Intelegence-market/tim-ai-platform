@@ -1,3 +1,8 @@
+# Zentrale Regeln
+
+Alle Freigabe-, Merge- und Grenzregeln für TIM stehen an einer Stelle: [docs/TIM_REGELN.md](docs/TIM_REGELN.md).
+Sie gelten für Claude, Codex, ChatGPT und die CCB-Agenten und gehen jeder anderen Regeldatei vor.
+
 # GitHub-Arbeit
 
 Für neue und bearbeitete GitHub-Issues gilt [docs/ISSUE_WORKFLOW.md](docs/ISSUE_WORKFLOW.md).

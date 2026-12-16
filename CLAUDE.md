@@ -2,6 +2,8 @@
 
 @AGENTS.md
 
+Zentrale Regeln (Freigaben, Merge, Grenzen, Datenorte): `docs/TIM_REGELN.md`. Sie gehen dieser Datei vor.
+
 Wissensindex für Claude und Codex: `docs/WISSEN_FUER_AGENTEN.md`.
 
 Gemeinsame, modellübergreifende Arbeitsgrundlage: `ai-resources/KI-Ressourcen.md`
