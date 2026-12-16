@@ -8,6 +8,7 @@ journal from the PS5, the coin follow-up). A missing or broken file only hides i
 from __future__ import annotations
 
 import json
+import math
 import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -102,15 +103,26 @@ def sniper_summary(text: str, seen: float | None = None) -> dict[str, Any]:
         elif row.get("kind") == "ergebnis":
             pending.pop(str(row.get("signal_hash")), None)
             trade = row.get("trade")
-            if isinstance(trade, dict) and isinstance(trade.get("net_r"), (int, float)) and not isinstance(trade.get("net_r"), bool):
+            if isinstance(trade, dict) and _number(trade.get("net_r")) is not None:
                 legs = trade.get("legs") if isinstance(trade.get("legs"), list) else []
                 reason = legs[-1][0] if legs and isinstance(legs[-1], list) and legs[-1] else None
                 trades.append({"dir": trade.get("dir"), "entry_ms": trade.get("entry_ms"), "exit_ms": trade.get("exit_ms"),
-                               "net_r": float(trade["net_r"]), "reason": reason})
+                               "net_r": _number(trade["net_r"]), "reason": reason})
     return {"trades": trades, "pending": sorted(pending.values()), "last_s": last_ms / 1000 if last_ms else None, "_seen": seen}
 
 
 # --- helpers --------------------------------------------------------------------------
+
+def _number(value: Any) -> float | None:
+    """A real, finite number (no bool, no absurdly large int), else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
 
 def _epoch(value: Any) -> float | None:
     moment = ai_trades._time(value)
@@ -241,7 +253,7 @@ def _ai_row(trade: Mapping[str, Any], label: str) -> tuple[datetime | None, str]
     """Only finished AI trades with a result: exactly what the card counts."""
     leg = ai_trades._ai_leg(trade)
     value = (leg or {}).get("netto_r")
-    if not leg or leg.get("status") == "OFFEN" or not isinstance(value, (int, float)) or isinstance(value, bool):
+    if not leg or leg.get("status") == "OFFEN" or _number(value) is None:
         return None
     return ai_trades._gehirn_row(trade, label)
 
@@ -256,7 +268,8 @@ def method_body(key: str, active: Mapping[str, Any], now: float | None = None) -
             "sniper": lambda: _sniper_card(active.get("sniper"), now),
             "coins": lambda: _coins_card(active.get("coins"), now)}[key]
     body = _switcher(key) + f"<div class='ja-grid ja-one'>{ai_trades._guard(card)}</div>"
-    return body + (ai_trades._guard(_method_parts, key, active.get(data_key)) or "")
+    body += ai_trades._guard(_method_parts, key, active.get(data_key)) or ""
+    return body.encode("utf-8", "replace").decode("utf-8")  # a broken character in a file must not break the page
 
 
 def _missing(title: str, what: str) -> str:
@@ -286,10 +299,10 @@ def _gehirn_card(state: Mapping[str, Any] | None, now: float, title: str, what: 
     legs = [ai_trades._ai_leg(t) for t in state.get("trades") or [] if isinstance(t, Mapping)]
     legs = [leg for leg in legs if isinstance(leg, Mapping)]
     running = sum(leg.get("status") == "OFFEN" for leg in legs)
-    closed = [leg.get("netto_r") for leg in legs if leg.get("status") != "OFFEN" and isinstance(leg.get("netto_r"), (int, float))]
+    closed = [leg.get("netto_r") for leg in legs if leg.get("status") != "OFFEN" and _number(leg.get("netto_r")) is not None]
     asked = [q for q in state.get("fragen") or [] if isinstance(q, Mapping)]
     twin = [b.get("netto_r") for t in state.get("trades") or [] if isinstance(t, Mapping) and isinstance(t.get("beine"), list)
-            for b in t["beine"] if isinstance(b, Mapping) and b.get("gruppe") == "ZUFALL" and isinstance(b.get("netto_r"), (int, float))]
+            for b in t["beine"] if isinstance(b, Mapping) and b.get("gruppe") == "ZUFALL" and _number(b.get("netto_r")) is not None]
     foot = f"Asked at {len(asked)} zone{'s' if len(asked) != 1 else ''} so far."
     if twin:
         foot += f" A coin-flip twin trading the same moments: {_safe(_r(sum(twin)))}."
@@ -400,7 +413,7 @@ def page_body(active: Mapping[str, Any], archive: str, now: float | None = None)
     body += ai_trades.section(active.get("lagebild"), active.get("gehirn"), active.get("gehirn_v2"), with_closed=False)
     body += ai_trades._guard(_running_tests, active) or ""
     body += ai_trades._guard(_backtests, active.get("logbook")) or ""
-    return body + archive
+    return (body + archive).encode("utf-8", "replace").decode("utf-8")  # broken characters never break the page
 
 
 

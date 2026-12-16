@@ -140,9 +140,18 @@ def test_strategy_journal_survives_broken_data() -> None:
 def test_one_broken_sniper_trade_does_not_empty_the_table() -> None:
     sniper = {"trades": [{"dir": 1, "entry_ms": 1797301000000, "exit_ms": 1797309000000, "net_r": 1.5},
                          {"dir": -1, "exit_ms": "kaputt", "net_r": -1.0},
-                         {"dir": 1, "exit_ms": True, "entry_ms": True, "net_r": 0.5}]}
+                         {"dir": 1, "exit_ms": True, "entry_ms": True, "net_r": 0.5},
+                         {"dir": 1, "exit_ms": 10 ** 30, "entry_ms": -(10 ** 30), "net_r": 0.25, "reason": chr(0xD800)}]}
     body = journal_active.method_body("sniper", {"sniper": sniper}, NOW)
-    assert "+1.50 R" in body and "-1.00 R" in body
+    assert "+1.50 R" in body and "-1.00 R" in body and "+0.25 R" in body
+    body.encode("utf-8")  # a broken character in the file must not break the page
+
+
+def test_huge_sniper_result_skips_only_that_trade() -> None:
+    rows = [{"kind": "ergebnis", "variant": "HAUPT", "trade": {"net_r": 10 ** 400}},
+            {"kind": "ergebnis", "variant": "HAUPT", "trade": {"net_r": 1.0}}]
+    summary = journal_active.sniper_summary("\n".join(json.dumps(r) for r in rows), seen=NOW)
+    assert [t["net_r"] for t in summary["trades"]] == [1.0]
 
 
 def test_deeply_nested_sniper_line_is_skipped() -> None:
@@ -155,7 +164,8 @@ def test_ai_table_counts_what_the_card_counts() -> None:
     gehirn = {"_seen": NOW, "trades": [
         {"zeit_s": 1797300000, "beine": [{"gruppe": "KI", "richtung": "SHORT", "status": "ZU", "netto_r": 2.0, "ende_s": 1797310000}]},
         {"zeit_s": 1797301000, "beine": [{"gruppe": "KI", "richtung": "LONG", "status": "OFFEN", "netto_r": None}]},
-        {"zeit_s": 1797302000, "beine": [{"gruppe": "KI", "richtung": "LONG", "status": "ZU", "netto_r": "x"}]}]}
+        {"zeit_s": 1797302000, "beine": [{"gruppe": "KI", "richtung": "LONG", "status": "ZU", "netto_r": "x"}]},
+        {"zeit_s": 1797303000, "beine": [{"gruppe": "KI", "richtung": "LONG", "status": "ZU", "netto_r": True}]}]}
     body = journal_active.method_body("ai-first", {"gehirn": gehirn}, NOW)
     assert "All finished trades (1)" in body and "1 finished trade" in body
 
