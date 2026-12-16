@@ -266,14 +266,14 @@ def store_in_keychain(name: str, password: str) -> None:
     command = f"add-generic-password -U -s {KEYCHAIN_SERVICE} -a {name} -l 'TIM Online Mitglied {name}' -w '{password}'\n"
     subprocess.run(["/usr/bin/security", "-i"], input=command, text=True, check=True, capture_output=True)
     found = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name, "-w"],
-                           text=True, capture_output=True)
+                           text=True, capture_output=True, check=False)
     if found.returncode != 0 or found.stdout.strip() != password:
         raise RuntimeError("keychain entry could not be written; member not added")
 
 
 def drop_from_keychain(name: str) -> None:
     subprocess.run(["/usr/bin/security", "delete-generic-password", "-s", KEYCHAIN_SERVICE, "-a", name],
-                   capture_output=True)
+                   capture_output=True, check=False)
 
 
 if __name__ == "__main__":
