@@ -1032,6 +1032,8 @@ DESK_CSS = READING_CSS + (
     ".dk-sw--val{border-top:2px dashed #4c8dff}.dk-sw--rng{border-top:2px solid #ff9f43}.dk-sw--wall{border-top:2px dashed #3ddc97}"
     ".dk-sw--mon{border-top:2px solid #3ddc97}.dk-sw--wk{border-top:2px dashed #9aa4b2}.dk-sw--imb{border-top:2px dotted #ef5350}"
     ".dk-sw--abs{border-top:2px dashed #e8ecf3}.dk-sw--sess{border-top:2px dashed #f5c542}"
+    ".dk-sw--pdh{border-top:2px solid #56c8f5}.dk-sw--ema{border-top:3px solid #c792ea}.dk-sw--ote{border-top:2px dotted #ffb86b}"
+    ".dk-sw--mopen{border-top:2px dashed #a3be8c}.dk-dim{color:var(--muted,#8b95a5);font-size:.9em}"
     ".dk-sw--cvd{border-top:2px solid #ffb020}.dk-sw--oi{border-top:2px solid #c3cad6}"
 )
 DESK_STYLE = CSS + EXTRA_CSS + DESK_CSS
@@ -1149,6 +1151,12 @@ def chart_key(t: Any) -> str:
                                                         "absorption: one side pushed, price still went against it")),
         ("sess", t("Gelb gestrichelt mit Namen", "Yellow dashed with a name"), t("POC der letzten Sitzung (Asien, London, New York)",
                                                                               "POC of the last session (Asia, London, New York)")),
+        ("pdh", t("Hellblau", "Light blue"), t("Vortag-Hoch / Vortag-Tief (PDH / PDL)", "previous day high / low (PDH / PDL)")),
+        ("ema", t("Lila", "Purple"), t("EMA 200: dick = 4h, gestrichelt = 1h (Durchschnitt der letzten 200 Kerzen)",
+                                       "EMA 200: thick = 4h, dashed = 1h (average of the last 200 candles)")),
+        ("ote", t("Hellorange gepunktet", "Light orange dotted"), t("OTE-Zone: 61,8–78,6 % Rücklauf der letzten großen Bewegung",
+                                                                   "OTE zone: 61.8–78.6 % pullback of the last big move")),
+        ("mopen", t("Olivgrün gestrichelt", "Olive dashed"), t("Monatsanfang: Eröffnungskurs des Monats", "monthly open")),
         ("wall", t("Grün / rot gestrichelt", "Green / red dashed"), t("Call-Wand / Put-Wand (Optionen), nur wenn nah",
                                                                      "call wall / put wall (options), only when near")),
         ("cvd", t("Unten orange / türkis", "Below orange / cyan"), t("CVD Perp / Spot: fällt = mehr Verkäufe mit Market-Order",
@@ -1276,6 +1284,22 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
     pr = desk["price_read"]
     struct = {"down": t("runter", "down"), "up": t("hoch", "up"), "mixed": t("gemischt", "mixed")}[pr["structure"]]
     fund = pos.get("funding")
+    mk = desk.get("marks") or {}
+    ote = mk.get("ote")
+    ote_where = {"inside": t("Kurs ist drin", "price is inside"), "above": t("Kurs darüber", "price above"),
+                 "below": t("Kurs darunter", "price below"), "broken": t("Bewegung ganz zurückgelaufen, ungültig", "leg fully undone, void")}
+    def _rel(v: Any) -> str:
+        return "" if not isinstance(v, (int, float)) else f" <span class='dk-dim'>({(v / desk['price'] - 1) * 100:+.1f} %)</span>"
+    marks_rows = "".join(
+        f"<tr><td>{_safe(name)}</td><td class='dk-num'>{md._k(v)}{_rel(v)}</td></tr>" for name, v in (
+            (t("Vortag-Hoch (PDH)", "Previous day high (PDH)"), mk.get("pdh")), (t("Vortag-Tief (PDL)", "Previous day low (PDL)"), mk.get("pdl")),
+            ("EMA 200 (1h)", mk.get("ema_1h")), (t("EMA 200 (4h, ungefähr)", "EMA 200 (4h, approx.)"), mk.get("ema_4h")),
+            (t("Monatsanfang", "Monthly open"), mk.get("month_open"))))
+    if ote:
+        marks_rows += (f"<tr><td>OTE {'Long' if ote['side'] == 'long' else 'Short'} (0.618–0.786)</td>"
+                       f"<td class='dk-num'>{md._k(ote['low'])}–{md._k(ote['high'])}</td></tr>"
+                       f"<tr><td colspan='2' class='dk-dim'>{t('aus der Bewegung', 'from the move')} {md._k(ote['leg_from'])} → {md._k(ote['leg_to'])}, "
+                       f"{_safe(ote_where[ote['where']])}</td></tr>")
     position = (
         f"<div class='dk-col'><h2>{t('Preis und Positionierung', 'Price and positioning')}</h2>"
         f"<div class='dk-box'><h3>{t('Struktur', 'Structure')}</h3><table class='dk-table'>"
@@ -1283,6 +1307,8 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
         f"<tr><td>{t('Letztes Hoch', 'Last swing high')}</td><td class='dk-num'>{md._k(pr['last_high'])}</td></tr>"
         f"<tr><td>{t('Letztes Tief', 'Last swing low')}</td><td class='dk-num'>{md._k(pr['last_low'])}</td></tr>"
         f"<tr><td>{t('Spanne 36 h', 'Range 36 h')}</td><td class='dk-num'>{md._k(pr['low_edge'])}–{md._k(pr['high_edge'])}</td></tr></table></div>"
+        f"<div class='dk-box'><h3>{t('Marken: Vortag, 200er-Linie, OTE, Monat', 'Marks: previous day, 200 EMA, OTE, month')}</h3>"
+        + (f"<table class='dk-table'>{marks_rows}</table>" if marks_rows else "<p class='dk-none'>–</p>") + "</div>"
         f"<div class='dk-box'><h3>{t('Gamma (Deribit-Optionen)', 'Gamma (Deribit options)')}"
         + (f" · {_safe(str(gamma.get('regime') or '').replace('_', ' ').lower())}" if gamma else "") + "</h3>"
         + (f"<table class='dk-table'>{grow}</table>" if grow else f"<p class='dk-none'>{t('kein frischer Stand', 'no fresh snapshot')}</p>") + "</div>"
