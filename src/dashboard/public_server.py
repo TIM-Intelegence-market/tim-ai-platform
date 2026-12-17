@@ -65,6 +65,29 @@ def clean_query(path: str, query: dict[str, list[str]]) -> dict[str, str]:
     return {key: query[key][0][:32 if key in ("id", "n") else 16] for key in QUERY_KEYS.get(path, ()) if query.get(key) and query[key][0]}
 
 
+
+def desk_now_path() -> Path:
+    raw = os.environ.get("TIM_DESK_NOW_FILE")
+    return Path(raw) if raw else Path.home() / "Library" / "Application Support" / "TIM" / "desk" / "desk_now.json"
+
+
+def write_desk_now(desk: dict[str, Any], path: Path | None = None) -> bool:
+    """The fresh market read plus the "TIM jetzt" verdict as a file for the Bitunix bot (Uzi 17.12.2026: TIM trades
+    BTC on Bitunix). Written atomically; any error is swallowed so the page never suffers from it."""
+    from src.dashboard import market_desk
+
+    path = path or desk_now_path()
+    try:
+        doc = {"generated_at": desk.get("generated_at"), "price": desk.get("price"), "plans": desk.get("plans") or [],
+               "verdict": market_desk.verdict(desk, "de")}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(doc, ensure_ascii=False, default=str), encoding="utf-8")
+        os.replace(tmp, path)
+        return True
+    except Exception:  # noqa: BLE001 - the file is extra, the page comes first
+        return False
+
 class RateLimiter:
     """Fixed one-minute window per client key."""
 
@@ -552,6 +575,8 @@ class PublicDashboardServer:
                     last_cross = now
                 if ok or not (self.desk or {}).get("status") == "OK":  # a short gap in the data never hides the last good read
                     self.desk = fresh
+                if ok:
+                    write_desk_now(fresh)
                 due = now + (DESK_EVERY if ok else 30.0)
             last_px = px or last_px
             self.desk_stop.wait(DESK_TICK)
