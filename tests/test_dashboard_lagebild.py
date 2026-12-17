@@ -276,3 +276,37 @@ def test_kaputte_these_bricht_den_schritt_nicht_ab():
     stand["trades"][0]["these"] = None
     lb.schritt(stand, [besuch(closed="2026-12-11T15:00:30Z")], EINSTIEG, T0, AUF, VIEW)
     assert stand["trades"][0]["these"][0]["art"] == "bestaetigt" and stand["trades"][1]["status"] == "UEBERSPRUNGEN"
+
+
+def test_nachziehen_zieht_ab_3r_nach_und_laeufer_bleibt_unberuehrt():
+    stand = neu()
+    t = stand["trades"][0]
+    r = t["risiko"]
+    assert t["nachziehen"]["stop_aktiv"] == t["laeufer"]["stop_aktiv"] and t["nachziehen"]["ziel_rest"] == 47700.0
+    # hoch bis 6 R (unter der Ziel-Zone), dann zurück bis 2 R
+    oben = 45740.0 + 6 * r
+    weg = [kerze(1, 45740.0 + 2 * r, 45735.0, 45740.0 + 2 * r), kerze(2, oben, 45740.0 + 2 * r, oben - 5),
+           kerze(3, oben - 5, 45740.0 + 2 * r, 45740.0 + 2 * r)]
+    lb.schritt(stand, [], weg, T0 + timedelta(minutes=4), AUF, VIEW)
+    n = t["nachziehen"]
+    assert n["status"] == "GESCHLOSSEN" and n["grund"] == "NACHGEZOGEN"
+    assert abs(n["ausstieg"] - (45740.0 + 4.5 * r)) < 0.02
+    assert abs(n["brutto_r"] - (lb.DRITTEL * 1.5 + (1 - lb.DRITTEL) * 4.5)) < 1e-2
+    assert t["laeufer"]["status"] == "OFFEN" and t["laeufer"]["stop_aktiv"] == t["laeufer"]["einstand_kosten"]
+    b = lb.bilanz(stand)
+    assert b["vergleich"]["n"] == 0 and b["nachziehen"]["offen"] == 0
+
+
+def test_nachziehen_stop_aus_frueherer_minute_und_alter_trade_ohne_bein():
+    stand = neu()
+    t = stand["trades"][0]
+    r = t["risiko"]
+    oben = 45740.0 + 4 * r
+    lb.schritt(stand, [], [kerze(1, oben, 45735.0, oben - 1)], T0 + timedelta(minutes=2), AUF, VIEW)
+    assert t["nachziehen"]["stop_aktiv"] == round(45740.0 + 2.5 * r, 2) and t["nachziehen"]["status"] == "OFFEN"
+    lb.schritt(stand, [], [kerze(2, oben - 1, 45740.0 + 2 * r, 45740.0 + 2 * r)], T0 + timedelta(minutes=3), AUF, VIEW)
+    assert t["nachziehen"]["grund"] == "NACHGEZOGEN" and t["nachziehen"]["ausstieg"] == round(45740.0 + 2.5 * r, 2)
+    alt = neu()
+    alt["trades"][0].pop("nachziehen")
+    lb.schritt(alt, [], [kerze(1, oben, 45735.0, oben - 1)], T0 + timedelta(minutes=2), AUF, VIEW)
+    assert "nachziehen" not in alt["trades"][0] and lb.bilanz(alt)["nachziehen"]["n"] == 0
