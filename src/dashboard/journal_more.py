@@ -34,7 +34,8 @@ SYSTEMS = (  # journal key, title, what it does, owner login only
 KEYS = tuple(key for key, _, _, _ in SYSTEMS)
 OWNER_ONLY = frozenset(key for key, _, _, owner in SYSTEMS if owner)
 WHY_EN = {"ZIEL": "target reached", "ZIEL_1": "target 1 reached", "ZIEL_2": "target 2 reached", "STOP": "stop hit",
-          "ZEIT": "time limit reached", "ZEITSTOPP": "time limit reached", "EINSTAND": "stopped at entry"}
+          "ZEIT": "time limit reached", "ZEITSTOPP": "time limit reached", "EINSTAND": "stopped at entry",
+          "STOP_NACH_ZIEL_1": "stopped after target 1"}
 
 
 def _number(value: Any) -> float | None:
@@ -74,7 +75,8 @@ def _row(opened: Any, what: Any, side: Any, r: Any, why: Any) -> dict[str, Any] 
     value = _number(r)
     if value is None:
         return None
-    return {"opened": opened, "what": _word(what), "side": _word(side) or "–", "r": value, "why": _word(why)}
+    return {"opened": opened, "what": _word(what), "side": _word(side) or "–", "r": value,
+            "why": WHY_EN.get(why.strip().upper().replace(" ", "_"), "") if isinstance(why, str) else ""}  # known reasons only
 
 
 def _state(rows: list[dict[str, Any] | None], open_count: int = 0, note: str = "") -> dict[str, Any]:
@@ -149,7 +151,9 @@ def load_group_calls(folder: Any) -> dict[str, Any] | None:
     if not isinstance(trades, list):
         return None
     trades = [t for t in trades if isinstance(t, dict)]
-    rows = [_row(t.get("t"), t.get("coin"), "SHORT", t.get("r"), t.get("status")) for t in trades if t.get("status") != "OFFEN"]
+    # the coin counts only when it matches the trading pair next to it: nothing else from the call is ever shown
+    rows = [_row(t.get("t"), t.get("coin") if isinstance(t.get("coin"), str) and t.get("pair") == t["coin"] + "USDT" else "",
+                 "SHORT", t.get("r"), t.get("status")) for t in trades if t.get("status") != "OFFEN"]
     return _state(rows, sum(t.get("status") == "OFFEN" for t in trades))
 
 
@@ -217,7 +221,7 @@ def _table_row(row: Mapping[str, Any]) -> tuple[Any, str]:
         moment, when = ai_trades._time(row.get("opened")), ai_trades._when(row.get("opened"))
     except (OverflowError, OSError, ValueError):  # a date the calendar cannot show: keep the trade, drop the date
         moment, when = None, "–"
-    why = WHY_EN.get(row["why"].upper(), row["why"].lower() or "–")
+    why = row["why"] or "–"
     html = (f"<tr><td>{_safe(when)}</td><td>{_safe(row['what'] or '–')}</td>"
             f"<td>{ai_trades._side(row['side'])}</td><td><b class='{ai_trades._tone(row['r'])}'>{_safe(_r(row['r']))}</b></td>"
             f"<td>{_safe(why)}</td></tr>")

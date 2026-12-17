@@ -23,7 +23,7 @@ def _files(tmp_path):
         {"zeit": "2026-12-15T13:40:00+00:00", "status": "ZIEL", "r": 10 ** 400}]}))
     (shorts / "zonen" / "broken_trades.json").write_text("{nope")
     (shorts / "shorts.json").write_text(json.dumps({"trades": [
-        {"t": "2026-12-16T14:47:02+00:00", "coin": "PIEVERSE", "who": "Geheimer Name", "text": "geheimer text", "status": "STOP", "r": -1.01},
+        {"t": "2026-12-16T14:47:02+00:00", "coin": "PIEVERSE", "pair": "PIEVERSEUSDT", "who": "Geheimer Name", "text": "geheimer text", "status": "STOP", "r": -1.01},
         {"t": "2026-12-16T15:00:00+00:00", "coin": "ABC", "who": "Geheimer Name", "status": "OFFEN"}]}))
     return {"snipe1": snipe, "zones": zones, "coin-shorts": shorts / "zonen", "group-calls": shorts}
 
@@ -76,8 +76,16 @@ def test_only_short_plain_labels_and_odd_dates_keep_the_trade(tmp_path) -> None:
     shorts = tmp_path / "shorts"
     shorts.mkdir()
     (shorts / "shorts.json").write_text(json.dumps({"trades": [
-        {"t": "9999-12-31T23:59:59+00:00", "coin": {"who": "Geheimer Name"}, "status": "ein langer geheimer text aus der gruppe", "r": 1.0}]}))
+        {"t": "9999-12-31T23:59:59+00:00", "coin": {"who": "Geheimer Name"}, "status": "ein langer geheimer text aus der gruppe", "r": 1.0},
+        {"t": "2026-12-16T14:47:02+00:00", "coin": "Vorname", "pair": "ABCUSDT", "status": "Nachname", "r": 0.5}]}))
     active = {"more": journal_more.load_all({"group-calls": shorts}, owner=True), "owner": True}
     page = public_en.journal_page({}, "group-calls", active=active)
-    assert "All finished trades (1)" in page and "1 finished trade" in page and "+1.00 R" in page
-    assert "Geheimer" not in page and "geheimer text" not in page
+    assert "All finished trades (2)" in page and "2 finished trades" in page and "+1.00 R" in page
+    assert "Geheimer" not in page and "geheimer text" not in page and "Vorname" not in page and "Nachname" not in page
+
+
+def test_snipe_exit_reasons_with_spaces_are_kept(tmp_path) -> None:
+    log = tmp_path / "s.jsonl"
+    log.write_text("\n".join(json.dumps({"kind": "result", "action": "LONG", "outcome": o, "r": 1.0})
+                             for o in ("Stop nach Ziel 1", "Ziel 2", "Zeitstopp")))
+    assert [r["why"] for r in journal_more.load_snipe1(log)["rows"]] == ["stopped after target 1", "target 2 reached", "time limit reached"]
