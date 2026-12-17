@@ -70,3 +70,14 @@ def test_missing_and_broken_sources_hide_only_themselves(tmp_path) -> None:
     assert "id='more'" in public_en.journal_page({}, None, active={"more": 5})
     assert "Strategies running now" in public_en.journal_page({}, "zones", active={"more": 5})
     assert "No data on this computer" in public_en.journal_page({}, "zones", active={"more": {"zones": 5}})
+
+
+def test_only_short_plain_labels_and_odd_dates_keep_the_trade(tmp_path) -> None:
+    shorts = tmp_path / "shorts"
+    shorts.mkdir()
+    (shorts / "shorts.json").write_text(json.dumps({"trades": [
+        {"t": "9999-12-31T23:59:59+00:00", "coin": {"who": "Geheimer Name"}, "status": "ein langer geheimer text aus der gruppe", "r": 1.0}]}))
+    active = {"more": journal_more.load_all({"group-calls": shorts}, owner=True), "owner": True}
+    page = public_en.journal_page({}, "group-calls", active=active)
+    assert "All finished trades (1)" in page and "1 finished trade" in page and "+1.00 R" in page
+    assert "Geheimer" not in page and "geheimer text" not in page

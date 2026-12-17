@@ -65,11 +65,16 @@ def _json(path: Any) -> Any:
         return None
 
 
+def _word(value: Any) -> str:
+    """A short plain label (coin, side, exit reason); anything else, such as nested data or a long text, is dropped."""
+    return value if isinstance(value, str) and len(value) <= 24 and value.replace("_", "").replace("-", "").isalnum() else ""
+
+
 def _row(opened: Any, what: Any, side: Any, r: Any, why: Any) -> dict[str, Any] | None:
     value = _number(r)
     if value is None:
         return None
-    return {"opened": opened, "what": str(what or ""), "side": str(side or "–"), "r": value, "why": str(why or "")}
+    return {"opened": opened, "what": _word(what), "side": _word(side) or "–", "r": value, "why": _word(why)}
 
 
 def _state(rows: list[dict[str, Any] | None], open_count: int = 0, note: str = "") -> dict[str, Any]:
@@ -208,9 +213,12 @@ def section(more: Mapping[str, Any] | None, owner: bool) -> str:
 
 
 def _table_row(row: Mapping[str, Any]) -> tuple[Any, str]:
-    moment = ai_trades._time(row.get("opened"))
+    try:
+        moment, when = ai_trades._time(row.get("opened")), ai_trades._when(row.get("opened"))
+    except (OverflowError, OSError, ValueError):  # a date the calendar cannot show: keep the trade, drop the date
+        moment, when = None, "–"
     why = WHY_EN.get(row["why"].upper(), row["why"].lower() or "–")
-    html = (f"<tr><td>{_safe(ai_trades._when(row.get('opened')))}</td><td>{_safe(row['what'] or '–')}</td>"
+    html = (f"<tr><td>{_safe(when)}</td><td>{_safe(row['what'] or '–')}</td>"
             f"<td>{ai_trades._side(row['side'])}</td><td><b class='{ai_trades._tone(row['r'])}'>{_safe(_r(row['r']))}</b></td>"
             f"<td>{_safe(why)}</td></tr>")
     return moment, html
