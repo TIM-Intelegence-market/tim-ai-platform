@@ -402,16 +402,16 @@ def _sniper_row(trade: Mapping[str, Any]) -> tuple[datetime | None, str]:
                      f"{_safe(_r(trade.get('net_r')))}</b></td><td>{_safe(reason)}</td></tr>"))
 
 
-def _contents(active: Mapping[str, Any], archive: str) -> str:
-    """Table of contents (Uzi 17.12.2026: paper trades, studies, live tests and shadows, all sorted in one place)."""
-    logbook = active.get("logbook") or []
-    tests = 1 + sum(1 for k in ("sniper", "gehirn", "gehirn_v2") if active.get(k)) + len(active.get("shadows") or [])
+def _contents(archive: str, tests: str, backtests: str) -> str:
+    """Table of contents (Uzi 17.12.2026: paper trades, studies, live tests and shadows, all sorted in one place).
+    Only parts that are really on the page get a link."""
     items = [("running", "1 · Strategies running now", f"{len(METHODS)} strategies, each with its own journal of paper trades")]
-    if archive:
+    if "id='earlier'" in archive:
         items.append(("earlier", "2 · Earlier strategies", "TIM's first rule plans, each with its own journal of paper trades"))
-    items.append(("tests", "3 · Live and shadow tests", f"{tests} tests collecting trades until their verdict"))
-    if logbook:
-        items.append(("backtests", "4 · Finished studies", f"{len(logbook)} ideas tested on past prices, one line each"))
+    if "id='tests'" in tests:
+        items.append(("tests", "3 · Live and shadow tests", "Tests collecting trades until their verdict"))
+    if "id='backtests'" in backtests:
+        items.append(("backtests", "4 · Finished studies", "Every idea tested on past prices, one line each"))
     links = "".join(f"<a href='#{anchor}' class='pj-tab'><b>{_safe(title)}</b><small>{_safe(text)}</small></a>" for anchor, title, text in items)
     return f"<p class='pj-label'>Everything TIM tests or has tested, sorted</p><nav class='pj-tabs ja-switch' aria-label='Contents'>{links}</nav>"
 
@@ -423,15 +423,16 @@ def page_body(active: Mapping[str, Any], archive: str, now: float | None = None)
             "judged only after enough finished trades (about 30); a few trades say little.</p>"
             "<p class='ja-r'><b>How to read the numbers:</b> R = the amount risked on one trade. "
             "+2 R means it won twice what it risked, −1 R means it lost what it risked. Costs are already taken off.</p>")
-    body += _contents(active, archive)
+    tests = ai_trades._guard(_running_tests, active) or ""
+    backtests = ai_trades._guard(_backtests, active.get("logbook")) or ""
+    body += _contents(archive, tests, backtests)
     body += ("<section class='cc-section' id='running'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>1 · Active</p>"
              "<h2>Strategies running now</h2><p class='cc-section__note'>Each strategy keeps its own journal with all its "
              "trades: tap <b>Open journal</b> on its card. The names are the same as the tick boxes on the chart.</p></div></div>"
              + _switcher(None) + methods(active, now) + "</section>")
     body += ai_trades.section(active.get("lagebild"), active.get("gehirn"), active.get("gehirn_v2"), with_closed=False)
     body += archive
-    body += ai_trades._guard(_running_tests, active) or ""
-    body += ai_trades._guard(_backtests, active.get("logbook")) or ""
+    body += tests + backtests
     return body.encode("utf-8", "replace").decode("utf-8")  # broken characters never break the page
 
 

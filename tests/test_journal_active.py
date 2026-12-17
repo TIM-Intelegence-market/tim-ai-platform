@@ -201,3 +201,10 @@ def test_start_page_is_sorted_and_uses_the_chart_names() -> None:
     order = [page.index(f"id='{anchor}'") for anchor in ("running", "earlier", "tests", "backtests")]
     assert order == sorted(order) and all(f"href='#{a}'" in page for a in ("running", "earlier", "tests", "backtests"))
     assert "Market picture" in page and "AI brain · first cards" in page and "Trend trade" not in page and "AI judge" not in page
+
+
+def test_contents_link_only_parts_that_are_on_the_page() -> None:
+    page = public_en.journal_page({}, None, active={"gehirn": {"trades": 42}, "logbook": 7, "shadows": 3})
+    for anchor in ("earlier", "tests", "backtests"):
+        assert (f"href='#{anchor}'" in page) == (f"id='{anchor}'" in page)
+    assert "href='#running'" in page and "id='running'" in page
