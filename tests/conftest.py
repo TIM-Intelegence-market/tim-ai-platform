@@ -72,6 +72,12 @@ def pytest_unconfigure(config):
 
 
 @pytest.fixture(autouse=True)
+def desk_now_file_in_tmp(monkeypatch: pytest.MonkeyPatch, tmp_path):
+    """The market read file for the Bitunix bot is never written to the real home folder from a test."""
+    monkeypatch.setenv("TIM_DESK_NOW_FILE", str(tmp_path / "desk_now.json"))
+
+
+@pytest.fixture(autouse=True)
 def enforce_database_isolation(monkeypatch: pytest.MonkeyPatch):
     """Reapply around test-local fakes while retaining the session guard."""
     _install_database_isolation(monkeypatch)

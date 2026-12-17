@@ -229,3 +229,22 @@ def test_marks_previous_day_ema_month_open_and_ote() -> None:
     assert {"OTE Long 0.618", "OTE Long 0.786"} <= titles
     near_pd = {x["title"] for x in market_desk.chart_lines(dict(desk, price=49_000.0), "de")}
     assert {"Vortag-Hoch (PDH)", "Vortag-Tief (PDL)", "Monatsanfang"} <= near_pd
+
+
+def test_desk_now_file_for_the_bitunix_bot(tmp_path) -> None:
+    """Uzi 17.12.2026 (TIM trades BTC on Bitunix): every good read lands atomically in one file with the verdict."""
+    import json
+
+    from src.dashboard import public_server
+
+    desk = market_desk.build(_model([50_000, 49_000, 48_000, 47_000, 46_000, 45_000]), "DOWN", None, "down", now=NOW)
+    target = tmp_path / "sub" / "desk_now.json"
+    assert public_server.write_desk_now(desk, target)
+    doc = json.loads(target.read_text(encoding="utf-8"))
+    assert doc["generated_at"] == desk["generated_at"] and doc["price"] == desk["price"]
+    assert doc["verdict"]["trade"]["side"] == "short" and doc["verdict"]["status"] in ("wait", "at_level", "target_done")
+    assert not (tmp_path / "sub" / "desk_now.json.tmp").exists()
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    assert public_server.write_desk_now(desk, blocker / "desk_now.json") is False  # an error never escapes
+    assert public_server.desk_now_path().parent == tmp_path  # tests never touch the real home folder
