@@ -44,6 +44,13 @@ FUTURE_SLACK = timedelta(minutes=10)
 class DatenFehler(Exception):
     """Eingangsdaten fehlen, sind veraltet oder widersprechen sich: sichtbar melden, nie als Fortschritt zählen."""
 
+    def __init__(self, text: str, art: str = "widerspruch") -> None:
+        super().__init__(text)
+        self.art = art  # fehlt | veraltet | widerspruch (alles andere, was nicht lesbar ist: defekt)
+
+
+FEHLERARTEN = (("fehlt", "fehlen"), ("defekt", "defekt"), ("veraltet", "veraltet"), ("widerspruch", "widersprüchlich"))
+
 
 def _stamp(value: Any) -> datetime | None:
     if not isinstance(value, str) or not value:
@@ -84,12 +91,16 @@ def _stop(state: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     fam = _family("stop_15m", "Stop", "engerer / weiterer Stop (15m-Pläne)", s["complete"], s["target"])
     verdicts = s.get("verdicts") or {}
     looks = {str(x) for x in stop_shadow.LOOKS}
-    valid = {k: v for k, v in verdicts.items()
-             if k in looks and isinstance(v, Mapping) and v.get("trades") == int(k) and s["complete"] >= int(k)}
-    if verdicts and len(valid) != len(verdicts):  # z.B. Urteil "40" bei 0 vollständigen Fällen: Datei ist kaputt
-        raise DatenFehler(f"Urteil gespeichert ({', '.join(sorted(verdicts))}), aber nur {s['complete']} von "
-                          f"{s['target']} Fällen vollständig: unplausibel, kein Vorschlag")
-    verdicts = valid
+    for key, got in verdicts.items():  # dieselben Nachweise wie bei der Urteilsrechnung, sonst ist die Datei kaputt
+        if key not in looks:
+            why = "kein vorab festgelegter Prüfzeitpunkt"
+        elif not isinstance(got, Mapping) or got.get("trades") != int(key):
+            why = "Umfang des Urteils fehlt oder passt nicht"
+        elif stop_shadow.sample(state, int(key)) is None:
+            why = (f"die ersten {key} Fälle sind nicht alle abgeschlossen ({s['complete']} fertig)")
+        else:
+            continue
+        raise DatenFehler(f"Urteil bei {key} gespeichert, aber {why}: unplausibel, kein Vorschlag")
     if s.get("ended"):
         fam["status"] = "BEENDET"
     if verdicts:
@@ -150,26 +161,26 @@ def collect(root: Path, now: datetime | None = None) -> list[dict[str, Any]]:
         try:
             return [f for f in make() if f]
         except DatenFehler as exc:
-            return [{"key": key, "status": "FEHLER", "fehler": str(exc)[:200]}]
+            return [{"key": key, "status": "FEHLER", "fehlerart": exc.art, "fehler": str(exc)[:200]}]
         except Exception as exc:  # noqa: BLE001 - sichtbar machen statt still verschwinden
-            return [{"key": key, "status": "FEHLER", "fehler": f"{type(exc).__name__}: {exc}"[:160]}]
+            return [{"key": key, "status": "FEHLER", "fehlerart": "defekt", "fehler": f"{type(exc).__name__}: {exc}"[:160]}]
 
     def read(module: Any) -> dict[str, Any] | None:
         """Nur lesen: die ``laden()`` der Schatten verschieben eine kaputte Datei nach .bak, das darf der Bericht nie."""
         path = journal / module.DEFAULT_PATH
         if not path.is_file():
-            raise DatenFehler(f"{path.name} fehlt: keine Eingangsdaten")
+            raise DatenFehler(f"{path.name} fehlt: keine Eingangsdaten", "fehlt")
         state = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(state, dict) or state.get("schema") != module.SCHEMA:
             raise ValueError(f"{path.name}: kein {module.SCHEMA}")
         stamp = _stamp(state.get("updated_at") or state.get("checked_at"))
         if stamp is None:
-            raise DatenFehler(f"{path.name}: ohne Zeitstempel, Alter unbekannt")
+            raise DatenFehler(f"{path.name}: ohne Zeitstempel, Alter unbekannt", "veraltet")
         if stamp > now + FUTURE_SLACK:
-            raise DatenFehler(f"{path.name}: Zeitstempel {stamp.isoformat()} liegt in der Zukunft")
+            raise DatenFehler(f"{path.name}: Zeitstempel {stamp.isoformat()} liegt in der Zukunft", "veraltet")
         if now - stamp > MAX_AGE:
             hours = (now - stamp).total_seconds() / 3600
-            raise DatenFehler(f"{path.name}: veraltet, letzter Stand vor {hours:.0f} Stunden")
+            raise DatenFehler(f"{path.name}: veraltet, letzter Stand vor {hours:.0f} Stunden", "veraltet")
         return state
 
     def frueh() -> list[dict[str, Any]]:
@@ -285,7 +296,7 @@ def render(report: Mapping[str, Any]) -> str:
         lines.append("**Ergebnis:** Kein Vorschlag. " + tail)
         lines.append("")
     if errors:
-        lines += [f"**Datenfehler:** {len(errors)} Variante(n) nicht lesbar oder veraltet, sie zählen heute nicht.", ""]
+        lines += [f"**Datenfehler:** {fehler_text(rows)}. Diese Varianten zählen heute nicht.", ""]
     lines.append(f"Neu seit gestern: {report['neu_gesamt']} Fälle.")
     lines.append("")
     for r in rows:
@@ -314,16 +325,26 @@ def render(report: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def fehler_text(rows: Sequence[Mapping[str, Any]]) -> str:
+    """Ausfälle getrennt gezählt, z. B. "2 fehlen, 1 defekt"."""
+    count: dict[str, int] = {}
+    for r in rows:
+        if r.get("status") == "FEHLER":
+            art = r.get("fehlerart") or "defekt"
+            count[art] = count.get(art, 0) + 1
+    return ", ".join(f"{count[art]} {word}" for art, word in FEHLERARTEN if count.get(art))
+
+
 def push_text(report: Mapping[str, Any]) -> tuple[str, str]:
     """(Titel, Text) für die Handy-Meldung."""
     rows = [r for r in report["varianten"] if "n" in r]
-    errors = sum(1 for r in report["varianten"] if r.get("status") == "FEHLER")
+    errors = fehler_text(report["varianten"])
     if not rows:
         return ("TIM lernt: Datenausfall",
-                f"Keine Variante lesbar ({errors} Fehler). Heute kein Lernstand, Schatten-Dateien prüfen.")
+                f"Keine Variante lesbar ({errors}). Heute kein Lernstand, Schatten-Dateien prüfen.")
     if errors:
-        return ("TIM lernt: Datenfehler",
-                f"{errors} Variante(n) nicht lesbar oder veraltet, {len(rows)} lesbar. "
+        title = "TIM lernt: Vorschlag, aber Datenfehler" if report["vorschlaege"] else "TIM lernt: Datenfehler"
+        return (title, f"Ausfälle: {errors}. {len(rows)} Variante(n) lesbar. "
                 + (" ".join(report["vorschlaege"]) if report["vorschlaege"] else "Kein Vorschlag.")[:300])
     if report["vorschlaege"]:
         return "TIM lernt: Vorschlag", " ".join(report["vorschlaege"])[:400]
