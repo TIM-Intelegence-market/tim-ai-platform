@@ -83,7 +83,7 @@ def test_gehirn_trade_shows_reasons_and_closed_table() -> None:
         {"id": "g2", "zeit_s": 1765700000, "beine": [{"gruppe": "KI", "richtung": "SHORT", "status": "ZU", "grund": "STOP",
                                                      "ende_s": 1765710000, "ende_preis": 45300.0, "netto_r": -1.07}]}]}
     html = ai_trades.section(None, gehirn)
-    assert "AI judgement" in html and "Absorption" in html and "Trend abwärts" in html
+    assert "AI brain" in html and "Absorption" in html and "Trend abwärts" in html
     assert "&lt;b&gt;" in html and "onmouseover='y" not in html and "<b>" not in html.split("Käufer")[1][:5]
     assert "Latest closed" in html and "-1.07 R" in html and "stop hit" in html
 
@@ -166,7 +166,7 @@ def test_old_trade_without_any_check_still_says_signals_were_not_recorded() -> N
 
 def test_broken_ai_leg_does_not_hide_the_trend_card() -> None:
     html = ai_trades.section(_lagebild(), {"trades": [{"beine": 1}]})
-    assert "Trend trade" in html and "could not be read" not in html
+    assert "Market picture" in html and "could not be read" not in html
 
 
 def test_broken_records_do_not_steal_or_add_confirmations() -> None:

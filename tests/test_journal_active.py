@@ -41,10 +41,10 @@ def test_ai_tracks_are_counted_apart_with_a_coin_flip_twin() -> None:
         {"gruppe": "ZUFALL", "richtung": "LONG", "status": "ZU", "netto_r": -1.0}]}]}
     new = {"_seen": NOW, "fragen": [{}], "trades": []}
     html = journal_active.methods({"gehirn": old, "gehirn_v2": new}, NOW)
-    assert "AI judge · first cards" in html and "AI judge · new cards" in html
+    assert "AI brain · first cards" in html and "AI brain · new cards" in html
     assert "+2.00 R" in html and "coin-flip twin trading the same moments: -1.00 R" in html and "Asked at 1 zone so far" in html
     body = journal_active.method_body("ai-first", {"gehirn": old, "gehirn_v2": new}, NOW)
-    assert "All finished trades (1)" in body and "<td>AI judge · first cards</td>" in body
+    assert "All finished trades (1)" in body and "<td>AI brain · first cards</td>" in body
     assert "All finished trades (0)" in journal_active.method_body("ai-new", {"gehirn": old, "gehirn_v2": new}, NOW)
 
 
@@ -66,7 +66,7 @@ def test_broken_inputs_never_break_the_start_page() -> None:
 
 def test_start_page_puts_old_rules_into_the_archive() -> None:
     page = public_en.journal_page({"mid": {"entries": []}, "tim": {"entries": []}}, None, active={})
-    assert page.index("Strategies running now") < page.index("Archive: older methods")
+    assert page.index("Strategies running now") < page.index("<h2>Earlier strategies</h2>")
     assert "/journal?rule=tim" in page and "class='pj-tab pj-tab--active'" not in page
     detail = public_en.journal_page({"mid": {"entries": []}}, "tim", active={})
     assert "<b>Archive.</b>" in detail and "Strategies running now" not in detail
@@ -124,10 +124,10 @@ def test_every_strategy_has_its_own_journal_linked_from_its_card() -> None:
         assert f"href='/journal?rule={key}'" in start
     assert "Open journal →" in start and "All finished trades" not in start  # no mixed table on the start page
     trend = public_en.journal_page({}, "trend", active=active)
-    assert "Journal · Trend trade" in trend and "All finished trades (1)" in trend and "+4.30 R" in trend
+    assert "Journal · Market picture" in trend and "All finished trades (1)" in trend and "+4.30 R" in trend
     assert "aria-current='page'" in trend and "← All strategies" in trend and "Sniper</td>" not in trend
     snip = public_en.journal_page({}, "sniper", active=active)
-    assert "All finished trades (1)" in snip and "+1.63 R" in snip and "Trend trade</td>" not in snip
+    assert "All finished trades (1)" in snip and "+1.63 R" in snip and "Market picture</td>" not in snip
 
 
 def test_strategy_journal_survives_broken_data() -> None:
@@ -194,3 +194,17 @@ def test_absurd_times_and_results_never_hide_valid_trades() -> None:
     gehirn = {"_seen": NOW, "trades": [{"zeit_s": 1797300000 + i, "beine": [{"gruppe": "KI", "status": "ZU", "netto_r": 1e308}]}
                                        for i in range(2)]}
     assert "All finished trades (0)" in journal_active.method_body("ai-first", {"gehirn": gehirn}, NOW)
+
+
+def test_start_page_is_sorted_and_uses_the_chart_names() -> None:
+    page = public_en.journal_page({"mid": {"entries": []}}, None, active={"logbook": [{"id": "S1", "status": "failed"}], "shadows": []})
+    order = [page.index(f"id='{anchor}'") for anchor in ("running", "earlier", "tests", "backtests")]
+    assert order == sorted(order) and all(f"href='#{a}'" in page for a in ("running", "earlier", "tests", "backtests"))
+    assert "Market picture" in page and "AI brain · first cards" in page and "Trend trade" not in page and "AI judge" not in page
+
+
+def test_contents_link_only_parts_that_are_on_the_page() -> None:
+    page = public_en.journal_page({}, None, active={"gehirn": {"trades": 42}, "logbook": 7, "shadows": 3})
+    for anchor in ("earlier", "tests", "backtests"):
+        assert (f"href='#{anchor}'" in page) == (f"id='{anchor}'" in page)
+    assert "href='#running'" in page and "id='running'" in page

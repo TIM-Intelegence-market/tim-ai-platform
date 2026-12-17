@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 
 from src.dashboard.ai_trades import CSS as AI_TRADES_CSS
 from src.dashboard.journal_active import CSS as JOURNAL_ACTIVE_CSS
+from src.dashboard import journal_more
 from src.dashboard.journal_active import METHOD_KEYS, METHODS, method_body
 from src.dashboard.journal_active import page_body as active_page_body
 from src.dashboard.chart_live import SYMBOL_NAMES, SYMBOLS, VIEW_TIMEFRAMES, tab_label
@@ -700,11 +701,12 @@ def _archive(journals: Mapping[str, Mapping[str, Any]], shown: str | None = None
                    if key in journals or key == shown)
     if not tabs:
         return ""
-    return ("<section class='cc-section ja-archive'>" + _more(
-        "Archive: older methods", "TIM's first rule-based plans (15 minutes, 1 hour, 1 day and three 30-minute versions). They are "
-        "not part of TIM's active tests any more and are not shown on the chart. Some still write plans in the background "
-        "so that nothing is lost. Open one to see all its trades.", f"<nav class='pj-tabs pj-tabs--small' aria-label='Archive'>{tabs}</nav>",
-        sum(1 for key, _, _ in HORIZONS_EN + EARLIER_EN if key in journals)) + "</section>")
+    return ("<section class='cc-section ja-archive' id='earlier'><div class='cc-section__head'><div>"
+            "<p class='cc-section__eyebrow'>3 · Earlier</p><h2>Earlier strategies</h2><p class='cc-section__note'>TIM's first "
+            "rule-based plans (15 minutes, 1 hour, 1 day and three 30-minute versions). Each has its own journal with all its "
+            "paper trades: tap one to open it. They are not part of TIM's active tests any more; some still write plans in "
+            "the background so that nothing is lost. On the chart: the \"Old rule plans\" tick boxes.</p></div></div>"
+            f"<nav class='pj-tabs pj-tabs--small' aria-label='Earlier strategies'>{tabs}</nav></section>")
 
 
 def journal_page(journals: Mapping[str, Mapping[str, Any]], shown: str | None = None,
@@ -720,6 +722,10 @@ def journal_page(journals: Mapping[str, Mapping[str, Any]], shown: str | None = 
         title = next(t for k, t, _ in METHODS if k == shown)
         body = _hero(f"Journal · {title}", "All trades of this one strategy, on paper. No real money, no orders.")
         return shell(f"Journal · {title}", "/journal", body + method_body(shown, active), extra_css=JOURNAL_CSS)
+    if active is not None and shown in journal_more.KEYS and isinstance(active.get("more"), Mapping) and shown in active["more"]:  # Uzi 17.12.2026
+        title = next(s[1] for s in journal_more.SYSTEMS if s[0] == shown)
+        body = _hero(f"Journal · {title}", "All paper trades of this one system. No real money, no orders.")
+        return shell(f"Journal · {title}", "/journal", body + journal_more.body(shown, active.get("more")), extra_css=JOURNAL_CSS)
     known = ALIASES.get(shown, shown) in JOURNAL_KEYS if shown else False
     if active is not None and not known:
         keyed, _ = _normal(journals, DEFAULT_JOURNAL)
