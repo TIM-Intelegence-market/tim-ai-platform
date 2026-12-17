@@ -1075,7 +1075,9 @@ def desk_now(desk: Mapping[str, Any], t: Any) -> str:
            ("value", -1): t("fairer Preis wandert runter", "fair price moving lower"),
            ("value", 1): t("fairer Preis wandert hoch", "fair price moving higher"),
            ("flow", -1): t("Verkäufer führen die letzte Bewegung", "sellers led the last move"),
-           ("flow", 1): t("Käufer führen die letzte Bewegung", "buyers led the last move")}
+           ("flow", 1): t("Käufer führen die letzte Bewegung", "buyers led the last move"),
+           ("usd", -1): t("Dollar-Seite drückt (USDT.D / DXY / US-Aktien)", "dollar side weighs (USDT.D / DXY / US stocks)"),
+           ("usd", 1): t("Dollar-Seite hilft (USDT.D / DXY / US-Aktien)", "dollar side helps (USDT.D / DXY / US stocks)")}
     reasons = [why[(key, vote)] for key, vote in v["votes"].items() if vote]
     tr = v["trade"]
     rows = []
@@ -1110,6 +1112,11 @@ def desk_now(desk: Mapping[str, Any], t: Any) -> str:
         f"{t('unten', 'below')}: {_safe(v['below']['title'])} {k(v['below']['price'])}" if v["below"] else "") if x)
     if zone:
         rows.append((t("Nächste Zone", "Next zone"), zone))
+    from src.dashboard import usd_context
+
+    usd = usd_context.text(desk.get("usd"), t("de", "en"))
+    if usd:
+        rows.append((t("Dollar & US-Märkte", "Dollar & US markets"), usd))
     week = md.week_text(desk, t("de", "en"))
     if week:
         rows.append((t("Woche", "Week"), week))
