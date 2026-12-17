@@ -172,9 +172,9 @@ def _card(title: str, what: str, status: str, numbers: str, foot: str = "") -> s
 # sortieren") -----------------------------------------------------------------------------------------------------
 
 METHODS = (  # journal key, title (as on its card), the state it reads
-    ("trend", "Trend trade", "lagebild"),
-    ("ai-first", "AI judge · first cards", "gehirn"),
-    ("ai-new", "AI judge · new cards", "gehirn_v2"),
+    ("trend", "Market picture", "lagebild"),
+    ("ai-first", "AI brain · first cards", "gehirn"),
+    ("ai-new", "AI brain · new cards", "gehirn_v2"),
     ("sniper", "Sniper", "sniper"),
     ("coins", "Coin follow-up", "coins"),
 )
@@ -190,7 +190,7 @@ def _switcher(shown: str | None) -> str:
     links = "".join(f"<a href='{method_href(key)}' class='pj-tab{' pj-tab--active' if key == shown else ''}'"
                     + (" aria-current='page'" if key == shown else "") + f"><b>{_safe(title)}</b></a>" for key, title, _ in METHODS)
     first = "<a href='/journal' class='pj-tab'><b>← All strategies</b></a>" if shown else ""
-    return f"<p class='pj-label'>Strategies, each with its own journal</p><nav class='pj-tabs pj-tabs--small ja-switch' aria-label='Strategy'>{first}{links}</nav>"
+    return f"<p class='pj-label'>Open one journal</p><nav class='pj-tabs pj-tabs--small ja-switch' aria-label='Strategy'>{first}{links}</nav>"
 
 
 def _finished(rows: list[tuple[datetime | None, str]], note: str) -> str:
@@ -236,7 +236,7 @@ def _method_parts(key: str, state: Mapping[str, Any] | None) -> str:
                             "Every trade has two exits side by side: fixed (half at 1.5 R, rest at 3 R) and runner (a third at "
                             "1.5 R, the rest runs with the trend). The runner result is the one that counts."))
     if key in ("ai-first", "ai-new"):
-        label = "AI judge · first cards" if key == "ai-first" else "AI judge · new cards"
+        label = "AI brain · first cards" if key == "ai-first" else "AI brain · new cards"
         trades = [t for t in state.get("trades") or [] if isinstance(t, Mapping)]
         cards = [ai_trades._guard(ai_trades._gehirn_card, t, label) for t in reversed(trades)
                  if isinstance(ai_trades._ai_leg(t), Mapping) and ai_trades._ai_leg(t).get("status") == "OFFEN"]
@@ -283,8 +283,8 @@ def _missing(title: str, what: str) -> str:
 # --- the five active methods ---------------------------------------------------------
 
 def _lagebild_card(state: Mapping[str, Any] | None, now: float) -> str:
-    title, what = ("Trend trade", "Only trades in the direction of the daily and 4-hour trend, at a strong price zone. "
-                   "Takes some profit early and lets the rest run.")
+    title, what = ("Market picture", "Only trades in the direction of the daily and 4-hour trend, at a strong price zone. "
+                   "Takes some profit early and lets the rest run. On the chart: tick \"Market picture trades\".")
     if not state:
         return _missing(title, what)
     trades = [t for t in state.get("trades") or [] if isinstance(t, Mapping)]
@@ -342,10 +342,10 @@ def _coins_card(coins: Mapping[str, Any] | None, now: float) -> str:
 
 
 _AI_TEXT = {
-    "ai-first": ("AI judge · first cards", ("An AI looks at all of TIM's indicators at a strong zone and decides: long, "
-                                            "short or wait. Uses the first 9 strategy cards.")),
-    "ai-new": ("AI judge · new cards", ("Same AI judge, but with 20 new strategy cards from the course material (since 15 "
-                                        "Dec, 23:28). Counted on its own, so both can be compared.")),
+    "ai-first": ("AI brain · first cards", ("An AI looks at all of TIM's indicators at a strong zone and decides: long, "
+                                            "short or wait. Uses the first 9 strategy cards. On the chart: tick \"AI brain trades\".")),
+    "ai-new": ("AI brain · new cards", ("Same AI, but with 20 new strategy cards from the course material (since 15 "
+                                        "Dec, 23:28). Counted on its own, so both can be compared. On the chart: tick \"AI brain trades\".")),
 }
 
 
@@ -402,6 +402,20 @@ def _sniper_row(trade: Mapping[str, Any]) -> tuple[datetime | None, str]:
                      f"{_safe(_r(trade.get('net_r')))}</b></td><td>{_safe(reason)}</td></tr>"))
 
 
+def _contents(active: Mapping[str, Any], archive: str) -> str:
+    """Table of contents (Uzi 17.12.2026: paper trades, studies, live tests and shadows, all sorted in one place)."""
+    logbook = active.get("logbook") or []
+    tests = 1 + sum(1 for k in ("sniper", "gehirn", "gehirn_v2") if active.get(k)) + len(active.get("shadows") or [])
+    items = [("running", "1 · Strategies running now", f"{len(METHODS)} strategies, each with its own journal of paper trades")]
+    if archive:
+        items.append(("earlier", "2 · Earlier strategies", "TIM's first rule plans, each with its own journal of paper trades"))
+    items.append(("tests", "3 · Live and shadow tests", f"{tests} tests collecting trades until their verdict"))
+    if logbook:
+        items.append(("backtests", "4 · Finished studies", f"{len(logbook)} ideas tested on past prices, one line each"))
+    links = "".join(f"<a href='#{anchor}' class='pj-tab'><b>{_safe(title)}</b><small>{_safe(text)}</small></a>" for anchor, title, text in items)
+    return f"<p class='pj-label'>Everything TIM tests or has tested, sorted</p><nav class='pj-tabs ja-switch' aria-label='Contents'>{links}</nav>"
+
+
 def page_body(active: Mapping[str, Any], archive: str, now: float | None = None) -> str:
     """Everything below the page title: active methods, running trades, coins, finished trades, archive."""
     now = time.time() if now is None else now
@@ -409,14 +423,16 @@ def page_body(active: Mapping[str, Any], archive: str, now: float | None = None)
             "judged only after enough finished trades (about 30); a few trades say little.</p>"
             "<p class='ja-r'><b>How to read the numbers:</b> R = the amount risked on one trade. "
             "+2 R means it won twice what it risked, −1 R means it lost what it risked. Costs are already taken off.</p>")
-    body += _switcher(None)
-    body += ("<section class='cc-section'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>Active</p>"
+    body += _contents(active, archive)
+    body += ("<section class='cc-section' id='running'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>1 · Active</p>"
              "<h2>Strategies running now</h2><p class='cc-section__note'>Each strategy keeps its own journal with all its "
-             "trades: tap <b>Open journal</b> on its card.</p></div></div>" + methods(active, now) + "</section>")
+             "trades: tap <b>Open journal</b> on its card. The names are the same as the tick boxes on the chart.</p></div></div>"
+             + _switcher(None) + methods(active, now) + "</section>")
     body += ai_trades.section(active.get("lagebild"), active.get("gehirn"), active.get("gehirn_v2"), with_closed=False)
+    body += archive
     body += ai_trades._guard(_running_tests, active) or ""
     body += ai_trades._guard(_backtests, active.get("logbook")) or ""
-    return (body + archive).encode("utf-8", "replace").decode("utf-8")  # broken characters never break the page
+    return body.encode("utf-8", "replace").decode("utf-8")  # broken characters never break the page
 
 
 
@@ -433,7 +449,7 @@ SHADOW_EN = {
     "stop_15m": ("Tighter / wider stop", "Same 15-minute plans, once with a tighter and once with a wider stop."),
     "einstieg_frueh": ("Early entry", "Enters when a move runs out of steam at a zone, before TIM's usual zone check."),
     "pullback": ("Pullback with the trend", "Buys dips in an uptrend and sells bounces in a downtrend."),
-    "lagebild": ("Trend trade runner", "The trend trade's last part runs to the next big zone instead of a fixed 1.5 / 3 R."),
+    "lagebild": ("Market picture runner", "The market picture trade's last part runs to the next big zone instead of a fixed 1.5 / 3 R."),
     "lsob": ("Liquidity sweep + order block", "A popular indicator idea: price grabs stops, then returns to a big order area."),
     "setup_fav": ("False breakout at yesterday's edge", "Price breaks yesterday's high or low, fails and comes back."),
     "setup_aar": ("Breakout with retest", "Price breaks a level, comes back to test it and goes on."),
@@ -500,7 +516,7 @@ def _running_tests(active: Mapping[str, Any]) -> str:
         rows.append(_test_row("Sniper live test", "Range-edge entries on live prices (second computer).",
                               _progress(len(sniper.get("trades") or []), SNIPER_TARGET), _pill("wait", "Collecting"),
                               "Stopped early if it loses more than 0.2 R per trade after 75 trades."))
-    for key, name in (("gehirn", "AI judge · first cards"), ("gehirn_v2", "AI judge · new cards")):
+    for key, name in (("gehirn", "AI brain · first cards"), ("gehirn_v2", "AI brain · new cards")):
         n = _pairs(active.get(key))
         if n is not None:
             rows.append(_test_row(name, "Each AI trade against a coin-flip twin at the same moment.",
@@ -511,7 +527,7 @@ def _running_tests(active: Mapping[str, Any]) -> str:
             rows.append(ai_trades._guard(_shadow_row, fam) or "")
     rows.append(_test_row("News pause", "Would TIM do better by not trading around big news? Written down only, slows nothing.",
                           "–", _pill("wait", f"Checked on {NEWS_SHADOW_CHECK}")))
-    return ("<section class='cc-section'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>Tests</p>"
+    return ("<section class='cc-section' id='tests'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>3 · Tests</p>"
             "<h2>Live and shadow tests running now</h2><p class='cc-section__note'>A shadow test runs a changed rule next to "
             "the real one, on the same moments, on paper. Results are shown only once a test reaches its target number: "
             "looking at half-finished numbers every day tricks you into trusting luck.</p></div></div>"
@@ -541,7 +557,7 @@ def _backtests(logbook: list[Mapping[str, Any]] | None) -> str:
         groups.append(f"<details class='pj-more'{' open' if open_ else ''}><summary>{_safe(title)} <small>({len(items)})</small>"
                       f"</summary><div class='pj-more__body'><p>{_safe(note)}</p><ul class='ja-bt'>{lines}</ul></div></details>")
     failed = sum(1 for e in logbook if e.get("status") == "failed")
-    return ("<section class='cc-section'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>Backtests</p>"
+    return ("<section class='cc-section' id='backtests'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>4 · Finished studies</p>"
             f"<h2>All backtests done ({total})</h2><p class='cc-section__note'>Every idea TIM tested on past prices, one line "
             f"each, newest first. {failed} failed. <b>So far no trade rule has a proven edge</b>; new ideas are only "
             "tested forward, on paper.</p></div></div>" + "".join(groups) + "</section>")

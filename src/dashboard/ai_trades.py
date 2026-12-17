@@ -207,7 +207,7 @@ def _lagebild_card(trade: Mapping[str, Any], trades: list[Mapping[str, Any]], no
     found = checks(trade, trades)
     state = "running" if running else "closed"
     return (f"<article class='ai-card ai-card--{_safe(side.lower())}'><header>{_side(side)}"
-            f"<span class='cc-note'>Trend trade · {state} · since {_safe(_when(trade.get('eroeffnet')))}</span></header>"
+            f"<span class='cc-note'>Market picture · {state} · since {_safe(_when(trade.get('eroeffnet')))}</span></header>"
             f"<h3>Why TIM entered</h3><p>{_safe(_why(trade))}</p>"
             f"<h3>The plan</h3>{_plan(trade)}"
             f"<h3>What happened since</h3><ul>{_leg_line('Fixed', trade.get('fest') or {})}{_leg_line('Runner', trade.get('laeufer') or {})}</ul>"
@@ -231,7 +231,7 @@ def _list(items: Any) -> str:
     return f"<ul>{rows}</ul>" if rows else "<p>–</p>"
 
 
-def _gehirn_card(trade: Mapping[str, Any], label: str = "AI judgement") -> str:
+def _gehirn_card(trade: Mapping[str, Any], label: str = "AI brain") -> str:
     leg = _ai_leg(trade) or {}
     side = str(leg.get("richtung") or "")
     if leg.get("status") == "OFFEN":
@@ -281,13 +281,13 @@ def _lagebild_row(trade: Mapping[str, Any]) -> tuple[datetime | None, str] | Non
         return None
     fixed, runner = trade.get("fest") or {}, trade.get("laeufer") or {}
     return (_time(runner.get("geschlossen") or fixed.get("geschlossen")),
-            (f"<tr><td>{_safe(_when(trade.get('eroeffnet')))}</td><td>Trend trade</td><td>{_side(trade.get('richtung'))}</td>"
+            (f"<tr><td>{_safe(_when(trade.get('eroeffnet')))}</td><td>Market picture</td><td>{_side(trade.get('richtung'))}</td>"
             f"<td>fixed <b class='{_tone(fixed.get('netto_r'))}'>{_safe(_r(fixed.get('netto_r')))}</b> · runner "
             f"<b class='{_tone(runner.get('netto_r'))}'>{_safe(_r(runner.get('netto_r')))}</b></td>"
             f"<td>{_safe(EXIT_EN.get(str(runner.get('grund')), str(runner.get('grund') or '').lower()))}</td></tr>"))
 
 
-def _gehirn_row(trade: Mapping[str, Any], label: str = "AI judgement") -> tuple[datetime | None, str] | None:
+def _gehirn_row(trade: Mapping[str, Any], label: str = "AI brain") -> tuple[datetime | None, str] | None:
     leg = _ai_leg(trade)
     if not leg or leg.get("status") == "OFFEN":
         return None
@@ -300,9 +300,9 @@ def _gehirn_row(trade: Mapping[str, Any], label: str = "AI judgement") -> tuple[
 def _closed_rows(lagebild: Mapping[str, Any], gehirn: Mapping[str, Any],
                  gehirn_v2: Mapping[str, Any] | None = None) -> list[tuple[datetime | None, str]]:
     rows = []
-    v2_label = "AI judge · new cards"
+    v2_label = "AI brain · new cards"
     for render, items, label in ((_lagebild_row, lagebild.get("trades"), None),
-                                 (_gehirn_row, gehirn.get("trades"), "AI judgement" if gehirn_v2 is None else "AI judge · first cards"),
+                                 (_gehirn_row, gehirn.get("trades"), "AI brain" if gehirn_v2 is None else "AI brain · first cards"),
                                  (_gehirn_row, (gehirn_v2 or {}).get("trades"), v2_label)):
         for trade in items if isinstance(items, list) else []:
             try:
@@ -325,7 +325,7 @@ def _guard(render: Any, *args: Any) -> Any:
 
 def closed_rows(lagebild: Mapping[str, Any] | None, gehirn: Mapping[str, Any] | None,
                 gehirn_v2: Mapping[str, Any] | None = None) -> list[tuple[datetime | None, str]]:
-    """Finished trades of the trend trade and both AI judge tracks as (end time, table row); never raises."""
+    """Finished trades of the market picture and both AI brain tracks as (end time, table row); never raises."""
     try:
         return _closed_rows(lagebild or {}, gehirn or {}, gehirn_v2)
     except Exception:  # noqa: BLE001 - files come from other processes
@@ -348,8 +348,8 @@ def _section(lagebild: Mapping[str, Any] | None, gehirn: Mapping[str, Any] | Non
     trades = [t for t in lagebild.get("trades") or [] if isinstance(t, Mapping)]
     now = _now(lagebild)
     cards = [_guard(_lagebild_card, t, trades, now) for t in reversed(trades) if t.get("status") == "OFFEN"]
-    tracks = [(gehirn, "AI judgement", "Latest AI view")] if gehirn_v2 is None else [
-        (gehirn, "AI judge · first cards", "Latest AI view · first cards"), (gehirn_v2, "AI judge · new cards", "Latest AI view · new cards")]
+    tracks = [(gehirn, "AI brain", "Latest AI view")] if gehirn_v2 is None else [
+        (gehirn, "AI brain · first cards", "Latest AI view · first cards"), (gehirn_v2, "AI brain · new cards", "Latest AI view · new cards")]
     for state, label, _ in tracks:
         cards += [_guard(_gehirn_card, t, label) for t in reversed(state.get("trades") or [])
                   if isinstance(t, Mapping) and isinstance(_ai_leg(t), Mapping) and _ai_leg(t).get("status") == "OFFEN"]
@@ -364,10 +364,10 @@ def _section(lagebild: Mapping[str, Any] | None, gehirn: Mapping[str, Any] | Non
         body = head + (f"<div class='ai-grid'>{''.join(cards)}</div>" if cards else "<p class='pj-empty'>No trade open right now.</p>")
         return body + "</section>"
     body = ("<section class='cc-section'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>TIM AI</p>"
-            "<h2>TIM AI trades</h2><p class='cc-section__note'>The trades TIM's own judgement takes: the <b>trend trade</b> "
-            "combines daily trend, 4h trend, zones and order flow into one view and lets winners run; the <b>AI judgement</b> "
-            "weighs every indicator at strong zones. Paper only, no orders. Fill: trend trade = last finished 1-minute close, "
-            "AI judgement = last price when it was asked; costs 0.07 % per side. Times in Central European time."
+            "<h2>TIM AI trades</h2><p class='cc-section__note'>The trades TIM's own judgement takes: the <b>market picture</b> "
+            "combines daily trend, 4h trend, zones and order flow into one view and lets winners run; the <b>AI brain</b> "
+            "weighs every indicator at strong zones. Paper only, no orders. Fill: market picture = last finished 1-minute close, "
+            "AI brain = last price when it was asked; costs 0.07 % per side. Times in Central European time."
             f"{picture}</p></div></div>")
     body += f"<div class='ai-grid'>{''.join(cards)}</div>" if cards else "<p class='pj-empty'>No TIM AI trade running right now.</p>"
     closed = (_guard(_closed_rows, lagebild, gehirn, gehirn_v2) or [])[:CLOSED_SHOWN] if with_closed else []

@@ -700,11 +700,12 @@ def _archive(journals: Mapping[str, Mapping[str, Any]], shown: str | None = None
                    if key in journals or key == shown)
     if not tabs:
         return ""
-    return ("<section class='cc-section ja-archive'>" + _more(
-        "Archive: older methods", "TIM's first rule-based plans (15 minutes, 1 hour, 1 day and three 30-minute versions). They are "
-        "not part of TIM's active tests any more and are not shown on the chart. Some still write plans in the background "
-        "so that nothing is lost. Open one to see all its trades.", f"<nav class='pj-tabs pj-tabs--small' aria-label='Archive'>{tabs}</nav>",
-        sum(1 for key, _, _ in HORIZONS_EN + EARLIER_EN if key in journals)) + "</section>")
+    return ("<section class='cc-section ja-archive' id='earlier'><div class='cc-section__head'><div>"
+            "<p class='cc-section__eyebrow'>2 · Earlier</p><h2>Earlier strategies</h2><p class='cc-section__note'>TIM's first "
+            "rule-based plans (15 minutes, 1 hour, 1 day and three 30-minute versions). Each has its own journal with all its "
+            "paper trades: tap one to open it. They are not part of TIM's active tests any more; some still write plans in "
+            "the background so that nothing is lost. On the chart: the \"Old rule plans\" tick boxes.</p></div></div>"
+            f"<nav class='pj-tabs pj-tabs--small' aria-label='Earlier strategies'>{tabs}</nav></section>")
 
 
 def journal_page(journals: Mapping[str, Mapping[str, Any]], shown: str | None = None,

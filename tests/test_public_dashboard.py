@@ -108,7 +108,7 @@ def test_journal_page_english_and_empty_journals(server):
     _, base = server
     status, _, body = _get(base + "/journal?rule=level")  # retired rule (Uzi 30.10.2026): falls back to the start page
     assert status == 200 and "Paper journal" in body and "Level rule" not in body and "MID · 1h" in body and "Research, not financial advice. Observation and paper tracking only" in body
-    assert "Strategies running now" in body and "Archive: older methods" in body  # Uzi 16.12.2026: active methods first
+    assert "Strategies running now" in body and "<h2>Earlier strategies</h2>" in body  # Uzi 16.12.2026: active methods first
     status, _, body = _get(base + "/journal?rule=mid")  # an old rule journal, opened from the archive
     assert status == 200 and "No plans yet." in body and "<b>Archive.</b>" in body and "Strategies running now" not in body
     status, _, body = _get(base + "/api/plan-journal?rule=struct")
