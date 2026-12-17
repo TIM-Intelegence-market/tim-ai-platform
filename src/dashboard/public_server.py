@@ -232,9 +232,10 @@ class PublicDashboardServer:
                 if not outer.busy.acquire(blocking=False):
                     return self.respond(503, b'{"error":"busy"}', "application/json", head=head)
                 try:
-                    key = path + ("!member" if member else "") + "?" + urlencode(sorted(query.items()))
+                    owner = role == "owner"  # owner-only parts of a page (group calls on /journal) get their own cache entry
+                    key = path + ("!member" if member else "") + ("!owner" if owner else "") + "?" + urlencode(sorted(query.items()))
                     if path in PAGES:
-                        page = outer.cache.get(key, PAGE_TTL, lambda: outer.render_page(path, query, member))
+                        page = outer.cache.get(key, PAGE_TTL, lambda: outer.render_page(path, query, member, owner))
                         if page is None:
                             return self.respond(404, b'{"error":"not found"}', "application/json", head=head)
                         from src.dashboard.public_en import archive_csp, desk_csp, journal_csp, reading_csp
@@ -335,7 +336,7 @@ class PublicDashboardServer:
         # A horizon journal that has not started yet (no file) still gets its tab.
         return {key: load_view(path) for key, path in self.journal_paths().items()}
 
-    def active_methods(self) -> dict[str, Any]:
+    def active_methods(self, owner: bool = False) -> dict[str, Any]:
         """State of the methods TIM tests right now (journal start page); a missing or broken file only hides its part."""
         from src.dashboard import journal_active
         from src.dashboard.state import active_method_paths
@@ -357,6 +358,11 @@ class PublicDashboardServer:
                 found[key] = loader(path)
             except Exception:  # noqa: BLE001
                 found[key] = None
+        from src.dashboard import journal_more
+
+        short = journal.get("short")  # the zone verdict lies next to the horizon journals
+        more = dict(paths, zones=Path(short).parent / "tim_zonen_urteil.json" if short is not None else None)
+        found["more"], found["owner"] = journal_more.load_all(more, owner), owner
         return found
 
     def summary_html(self, member: bool = False) -> str:
@@ -391,7 +397,7 @@ class PublicDashboardServer:
             return None
         return data if isinstance(data, dict) else None
 
-    def render_page(self, path: str, query: dict[str, str], member: bool = False) -> str | None:
+    def render_page(self, path: str, query: dict[str, str], member: bool = False, owner: bool = False) -> str | None:
         from src.dashboard import public_en
 
         if path == "/chart":
@@ -417,7 +423,7 @@ class PublicDashboardServer:
             return public_en.logins_page(public_auth.read_login_log())
         if path == "/journal/trade":
             return public_en.trade_page(self.journals(), query.get("rule", ""), query.get("id", ""))
-        return public_en.journal_page(self.journals(), query.get("rule"), active=self.active_methods())
+        return public_en.journal_page(self.journals(), query.get("rule"), active=self.active_methods(owner))
 
     def chart_model(self, query: dict[str, str], member: bool = False) -> dict[str, Any]:
         """The interactive chart's data (German labels; ``english_chart_model`` translates them)."""

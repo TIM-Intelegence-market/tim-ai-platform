@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from src.dashboard import ai_trades
+from src.dashboard import ai_trades, journal_more
 from src.dashboard.helpers import _safe
 
 MAX_FILE_BYTES = 5_000_000
@@ -402,16 +402,18 @@ def _sniper_row(trade: Mapping[str, Any]) -> tuple[datetime | None, str]:
                      f"{_safe(_r(trade.get('net_r')))}</b></td><td>{_safe(reason)}</td></tr>"))
 
 
-def _contents(archive: str, tests: str, backtests: str) -> str:
+def _contents(more: str, archive: str, tests: str, backtests: str) -> str:
     """Table of contents (Uzi 17.12.2026: paper trades, studies, live tests and shadows, all sorted in one place).
     Only parts that are really on the page get a link."""
     items = [("running", "1 · Strategies running now", f"{len(METHODS)} strategies, each with its own journal of paper trades")]
+    if "id='more'" in more:
+        items.append(("more", "2 · More paper trading", "Further paper systems, running on the side or stopped, each with its own journal"))
     if "id='earlier'" in archive:
-        items.append(("earlier", "2 · Earlier strategies", "TIM's first rule plans, each with its own journal of paper trades"))
+        items.append(("earlier", "3 · Earlier strategies", "TIM's first rule plans, each with its own journal of paper trades"))
     if "id='tests'" in tests:
-        items.append(("tests", "3 · Live and shadow tests", "Tests collecting trades until their verdict"))
+        items.append(("tests", "4 · Live and shadow tests", "Tests collecting trades until their verdict"))
     if "id='backtests'" in backtests:
-        items.append(("backtests", "4 · Finished studies", "Every idea tested on past prices, one line each"))
+        items.append(("backtests", "5 · Finished studies", "Every idea tested on past prices, one line each"))
     links = "".join(f"<a href='#{anchor}' class='pj-tab'><b>{_safe(title)}</b><small>{_safe(text)}</small></a>" for anchor, title, text in items)
     return f"<p class='pj-label'>Everything TIM tests or has tested, sorted</p><nav class='pj-tabs ja-switch' aria-label='Contents'>{links}</nav>"
 
@@ -425,14 +427,14 @@ def page_body(active: Mapping[str, Any], archive: str, now: float | None = None)
             "+2 R means it won twice what it risked, −1 R means it lost what it risked. Costs are already taken off.</p>")
     tests = ai_trades._guard(_running_tests, active) or ""
     backtests = ai_trades._guard(_backtests, active.get("logbook")) or ""
-    body += _contents(archive, tests, backtests)
+    more = ai_trades._guard(journal_more.section, active.get("more"), bool(active.get("owner"))) or ""
+    body += _contents(more, archive, tests, backtests)
     body += ("<section class='cc-section' id='running'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>1 · Active</p>"
              "<h2>Strategies running now</h2><p class='cc-section__note'>Each strategy keeps its own journal with all its "
              "trades: tap <b>Open journal</b> on its card. The names are the same as the tick boxes on the chart.</p></div></div>"
              + _switcher(None) + methods(active, now) + "</section>")
     body += ai_trades.section(active.get("lagebild"), active.get("gehirn"), active.get("gehirn_v2"), with_closed=False)
-    body += archive
-    body += tests + backtests
+    body += more + archive + tests + backtests
     return body.encode("utf-8", "replace").decode("utf-8")  # broken characters never break the page
 
 
@@ -528,7 +530,7 @@ def _running_tests(active: Mapping[str, Any]) -> str:
             rows.append(ai_trades._guard(_shadow_row, fam) or "")
     rows.append(_test_row("News pause", "Would TIM do better by not trading around big news? Written down only, slows nothing.",
                           "–", _pill("wait", f"Checked on {NEWS_SHADOW_CHECK}")))
-    return ("<section class='cc-section' id='tests'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>3 · Tests</p>"
+    return ("<section class='cc-section' id='tests'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>4 · Tests</p>"
             "<h2>Live and shadow tests running now</h2><p class='cc-section__note'>A shadow test runs a changed rule next to "
             "the real one, on the same moments, on paper. Results are shown only once a test reaches its target number: "
             "looking at half-finished numbers every day tricks you into trusting luck.</p></div></div>"
@@ -558,7 +560,7 @@ def _backtests(logbook: list[Mapping[str, Any]] | None) -> str:
         groups.append(f"<details class='pj-more'{' open' if open_ else ''}><summary>{_safe(title)} <small>({len(items)})</small>"
                       f"</summary><div class='pj-more__body'><p>{_safe(note)}</p><ul class='ja-bt'>{lines}</ul></div></details>")
     failed = sum(1 for e in logbook if e.get("status") == "failed")
-    return ("<section class='cc-section' id='backtests'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>4 · Finished studies</p>"
+    return ("<section class='cc-section' id='backtests'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>5 · Finished studies</p>"
             f"<h2>All backtests done ({total})</h2><p class='cc-section__note'>Every idea TIM tested on past prices, one line "
             f"each, newest first. {failed} failed. <b>So far no trade rule has a proven edge</b>; new ideas are only "
             "tested forward, on paper.</p></div></div>" + "".join(groups) + "</section>")

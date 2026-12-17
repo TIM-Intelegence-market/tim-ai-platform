@@ -495,7 +495,11 @@ def active_method_paths() -> dict[str, Path]:
     support = Path.home() / "Library" / "Application Support" / "TIM"
     return {"gehirn_v2": Path(os.environ.get("TIM_GEHIRN_V2_DIR") or support / "gehirn-v2") / "tim_gehirn.json",
             "sniper": Path(os.environ.get("TIM_SNIPER_JOURNAL") or support / "sniper-live" / "journal.jsonl"),
-            "coins": Path(os.environ.get("TIM_COIN_TRACK") or support / "setups" / "coin_track.json")}
+            "coins": Path(os.environ.get("TIM_COIN_TRACK") or support / "setups" / "coin_track.json"),
+            # further paper systems with their own journal (Uzi 17.12.2026)
+            "snipe1": Path(os.environ.get("TIM_SNIPE1_LOG") or support / "snipe" / "snipe_log.jsonl"),
+            "coin-shorts": Path(os.environ.get("TIM_COIN_SHORTS_DIR") or support / "shorts" / "zonen"),
+            "group-calls": Path(os.environ.get("TIM_GROUP_CALLS_DIR") or support / "shorts")}
 
 
 def plan_journal_paths(state: Any) -> dict[str, Path]:
