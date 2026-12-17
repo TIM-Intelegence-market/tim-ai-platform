@@ -98,7 +98,7 @@ def load_snipe1(path: Any) -> dict[str, Any] | None:
             continue
         if item.get("kind") == "decision" and isinstance(item.get("id"), str):
             decisions[item["id"]] = item
-        elif item.get("kind") == "result":
+        elif item.get("kind") == "result" and str(item.get("outcome")).lower() != "weggelaufen":  # never filled: no trade
             decision = decisions.pop(str(item.get("decision_id")), {})
             rows.append(_row(decision.get("candle_epoch"), "BTC", item.get("action") or decision.get("action"),
                              item.get("r"), item.get("outcome")))

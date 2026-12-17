@@ -87,5 +87,5 @@ def test_only_short_plain_labels_and_odd_dates_keep_the_trade(tmp_path) -> None:
 def test_snipe_exit_reasons_with_spaces_are_kept(tmp_path) -> None:
     log = tmp_path / "s.jsonl"
     log.write_text("\n".join(json.dumps({"kind": "result", "action": "LONG", "outcome": o, "r": 1.0})
-                             for o in ("Stop nach Ziel 1", "Ziel 2", "Zeitstopp")))
+                             for o in ("Stop nach Ziel 1", "Ziel 2", "Zeitstopp", "weggelaufen")))
     assert [r["why"] for r in journal_more.load_snipe1(log)["rows"]] == ["stopped after target 1", "target 2 reached", "time limit reached"]
