@@ -42,6 +42,16 @@ nachgestellt; der Rückblick vor dem Start ist kein Beleg):
 - Urteil ab 30 geschlossenen Läufer-Trades: bestanden nur, wenn der Läufer nach Kosten mehr bringt als FEST und die
   Summe über 0 R liegt. Bekannte Grenze: Ziel-Zone und Lage werden zum Laufzeit-Schritt gemessen (bis zu einige Minuten
   nach dem Besuchsende); der Läufer sieht die Lage nur zu Schritten, nicht jede Minute.
+
+Zusatz-Schatten ``nachziehen/1`` (Uzi 17.12.2026 "go nachziehen ja unberührt lassen"; Anlass: der Short vom 14.12. stand am
+16.12. bei rund 6 R, der Läufer hatte keine Ziel-Zone und keinen nachziehenden Stop und fiel auf rund 2 R zurück): ein
+drittes Bein ``nachziehen`` auf demselben Einstieg, nur für neue Trades. Wie ``LAEUFER`` (ein Drittel bei 1,5 R, Stop auf
+Einstand nach Kosten, Rest bis Ziel-Zone, Lage kippt oder 72 h), dazu: sobald der beste Kurs seit dem Einstieg
+``NACHZIEH_AB_R`` (3 R) erreicht, steht der Stop ``NACHZIEH_ABSTAND_R`` (1,5 R) hinter dem besten Kurs und geht nur in
+Gewinnrichtung (Ausstieg ``NACHGEZOGEN``). Je Minute zuerst der alte Stop, dann Ziele, dann neuer bester Kurs; schließt
+dieselbe Minute schon jenseits des neuen Stops, endet das Bein dort. lagebild/1 bleibt unberührt: Status des Trades,
+"ein laufender je Richtung", Urteil und Vergleich hängen weiter nur an FEST und LAEUFER. Eigener Vergleich nachziehen
+gegen Läufer ab 30 Trades mit beiden Beinen geschlossen, nichts vorher nachstellen.
 """
 from __future__ import annotations
 
@@ -62,6 +72,7 @@ URTEIL_AB = 30
 FEST_Z1_R, FEST_Z2_R, FEST_STUNDEN = 1.5, 3.0, 24
 LAEUFER_Z1_R, LAEUFER_MIN_ZIEL_R, LAEUFER_STUNDEN = 1.5, 3.0, 72
 DRITTEL = 1.0 / 3.0
+NACHZIEH_AB_R, NACHZIEH_ABSTAND_R = 3.0, 1.5
 BLOCK = timedelta(minutes=15)
 BLOECKE, MIN_BLOECKE = 16, 4
 MIN_MINUTEN_JE_BLOCK = 10  # Block zählt nur mit so vielen 1-Minuten-Kerzen
@@ -164,6 +175,10 @@ def eroeffnen(besuch: Mapping[str, Any], seite: str, kurs: float, spanne: float 
                     "ziel_1_preis": round(kurs + vor * LAEUFER_Z1_R * abstand, 2),
                     "einstand_kosten": round(kurs + vor * kosten_preis, 2),
                     "ziel_rest": None if ziel is None else ziel["preis"]},
+        "nachziehen": {**basis, "status": "OFFEN", "ziel_1": None, "stop_aktiv": round(stop, 2), "bestes_r": 0.0,
+                       "ziel_1_preis": round(kurs + vor * LAEUFER_Z1_R * abstand, 2),
+                       "einstand_kosten": round(kurs + vor * kosten_preis, 2),
+                       "ziel_rest": None if ziel is None else ziel["preis"]},
     }
 
 
@@ -230,6 +245,28 @@ def folgen_laeufer(bein: dict[str, Any], hoch: float, tief: float, schluss: floa
         return
     if at - start >= timedelta(hours=LAEUFER_STUNDEN):
         _zu(bein, _laeufer_brutto(bein, schluss), schluss, "ZEIT", at)
+
+
+def folgen_nachziehen(bein: dict[str, Any], hoch: float, tief: float, schluss: float, at: datetime, start: datetime) -> None:
+    """Wie ``folgen_laeufer``; zusätzlich zieht der Stop ab ``NACHZIEH_AB_R`` mit ``NACHZIEH_ABSTAND_R`` hinter dem besten Kurs nach."""
+    if bein["status"] != "OFFEN" or at - start > timedelta(hours=LAEUFER_STUNDEN):
+        return
+    vorher = bein["stop_aktiv"]
+    folgen_laeufer(bein, hoch, tief, schluss, at, start)
+    if bein["status"] != "OFFEN":
+        if bein.get("grund") == "EINSTAND" and vorher != bein.get("einstand_kosten"):
+            bein["grund"] = "NACHGEZOGEN"  # alter, schon nachgezogener Stop getroffen
+        return
+    long = bein["richtung"] == "LONG"
+    bestes = max(float(bein.get("bestes_r") or 0.0), _r(bein, hoch if long else tief))
+    bein["bestes_r"] = round(bestes, 3)
+    if bestes < NACHZIEH_AB_R:
+        return
+    neu = bein["einstieg"] + (1 if long else -1) * (bestes - NACHZIEH_ABSTAND_R) * bein["risiko"]
+    if (neu > bein["stop_aktiv"]) if long else (neu < bein["stop_aktiv"]):
+        bein["stop_aktiv"] = round(neu, 2)
+        if (schluss <= neu) if long else (schluss >= neu):  # neuer Stop in derselben Minute schon unterschritten
+            _zu(bein, _laeufer_brutto(bein, bein["stop_aktiv"]), bein["stop_aktiv"], "NACHGEZOGEN", at)
 
 
 def lage_kippt(bein: dict[str, Any], jetzt: str, kurs: tuple[datetime, float] | None, at: datetime) -> None:
@@ -330,7 +367,9 @@ def schritt(stand: dict[str, Any], besuche: Sequence[Mapping[str, Any]], kerzen:
     kurs = zu.letzter_kurs(liste, at)
     _bild(stand, jetzt, view, at)
     for trade in stand["trades"]:
-        if trade["status"] != "OFFEN":
+        nach = trade.get("nachziehen")
+        nach_offen = isinstance(nach, dict) and nach.get("status") == "OFFEN"
+        if trade["status"] != "OFFEN" and not nach_offen:
             continue
         start = zu._zeit(trade["eroeffnet"])
         ab = zu._zeit(trade.get("geprueft_bis") or trade["eroeffnet"])
@@ -338,11 +377,16 @@ def schritt(stand: dict[str, Any], besuche: Sequence[Mapping[str, Any]], kerzen:
         for beginn, hoch, tief, schluss in fenster:
             folgen_fest(trade["fest"], hoch, tief, schluss, beginn + zu.MINUTE, start)
             folgen_laeufer(trade["laeufer"], hoch, tief, schluss, beginn + zu.MINUTE, start)
+            if nach_offen:
+                folgen_nachziehen(nach, hoch, tief, schluss, beginn + zu.MINUTE, start)
         if fenster:
             trade["geprueft_bis"] = zu._iso(fenster[-1][0] + zu.MINUTE)
         frist(trade["fest"], start, FEST_STUNDEN, at, _fest_brutto)
         frist(trade["laeufer"], start, LAEUFER_STUNDEN, at, _laeufer_brutto)
         lage_kippt(trade["laeufer"], jetzt, kurs, schritt_zeit)
+        if nach_offen:
+            frist(nach, start, LAEUFER_STUNDEN, at, _laeufer_brutto)
+            lage_kippt(nach, jetzt, kurs, schritt_zeit)
         if trade["fest"]["status"] != "OFFEN" and trade["laeufer"]["status"] != "OFFEN":
             trade["status"] = "GESCHLOSSEN"
     fertig = list(stand.get("verarbeitet") or [])
@@ -392,7 +436,7 @@ def schritt(stand: dict[str, Any], besuche: Sequence[Mapping[str, Any]], kerzen:
                 _these(laufend[-1], "bestaetigt", besuch, seite, kurs, schritt_zeit)  # These prüfen, Eintrag bleibt wie bisher
         if grund:
             neu.update(status="UEBERSPRUNGEN", grund=grund)
-            neu["fest"]["status"] = neu["laeufer"]["status"] = "UEBERSPRUNGEN"
+            neu["fest"]["status"] = neu["laeufer"]["status"] = neu["nachziehen"]["status"] = "UEBERSPRUNGEN"
         stand["trades"].append(neu)
     stand["verarbeitet"] = fertig[-zu.MAX_VERARBEITET:]
     stand["trades"] = stand["trades"][-zu.MAX_TRADES:]
@@ -436,24 +480,34 @@ def bilanz(stand: Mapping[str, Any] | None) -> dict[str, Any]:
     bestanden = None
     if len(beide) >= URTEIL_AB:
         bestanden = laeufer["summe_r"] > fest["summe_r"] and laeufer["summe_r"] > 0
+    paare = [t for t in (stand or {}).get("trades") or [] if t.get("laeufer", {}).get("status") == "GESCHLOSSEN"
+             and (t.get("nachziehen") or {}).get("status") == "GESCHLOSSEN"]
+    nachziehen = {"n": len(paare), "nachziehen": gruppe(paare, "nachziehen"), "laeufer": gruppe(paare, "laeufer"),
+                  "offen": sum(1 for t in (stand or {}).get("trades") or [] if (t.get("nachziehen") or {}).get("status") == "OFFEN")}
     letztes = ((stand or {}).get("bilder") or [None])[-1]
     return {"ruleset": RULESET, "alle": alle, "vergleich": {"n": len(beide), "laeufer": laeufer, "fest": fest},
             "offen": sum(1 for t in (stand or {}).get("trades") or [] if t.get("status") == "OFFEN"),
             "zaehler": dict((stand or {}).get("zaehler") or {}), "urteil_ab": URTEIL_AB, "bestanden": bestanden,
-            "lagebild": letztes}
+            "lagebild": letztes, "nachziehen": nachziehen}
 
 
 def render(b: Mapping[str, Any]) -> list[str]:
     out = []
+
+    def z(x: Any) -> str:
+        return f"{x or 0:+.2f}".replace(".", ",")
+
     if b.get("lagebild"):
         out.append(f"Lagebild: {b['lagebild']['satz']}")
     v = b.get("vergleich") or {}
     if v.get("n") or b.get("offen"):
-        def z(x: Any) -> str:
-            return f"{x or 0:+.2f}".replace(".", ",")
         out.append(f"Lagebild-Trades (Papier-Schatten): {v.get('n', 0)} geschlossen (offen {b.get('offen', 0)}); "
                    f"Läufer bis Zone {z((v.get('laeufer') or {}).get('summe_r'))} R, fest 1,5/3 R "
                    f"{z((v.get('fest') or {}).get('summe_r'))} R nach Kosten.")
         if (v.get("n") or 0) < b.get("urteil_ab", URTEIL_AB):
             out.append(f"- Ein Urteil gibt es erst ab {b.get('urteil_ab', URTEIL_AB)} Trades; an anderen Trades ändert der Schatten nichts.")
+    n = b.get("nachziehen") or {}
+    if n.get("n") or n.get("offen"):
+        out.append(f"- Nachziehender Stop (ab 3 R, 1,5 R Abstand): {n.get('n', 0)} geschlossen (offen {n.get('offen', 0)}); "
+                   f"nachgezogen {z((n.get('nachziehen') or {}).get('summe_r'))} R, Läufer {z((n.get('laeufer') or {}).get('summe_r'))} R.")
     return out
