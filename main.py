@@ -1019,8 +1019,10 @@ class TIMApplication:
                     kontext = quellen_aus_state(self.dashboard_state)
                 except Exception:  # noqa: BLE001 - only a note
                     kontext = None
-                await asyncio.to_thread(update_watch, watch_path, series, lage or None, trades=footprint or None,
-                                        kontext=kontext)
+                # Fresh candles here (17.12.2026): the snapshot from the top of the loop is minutes old after the
+                # journals and shadows above, and the zone shadows skip entries without a 1-minute price <= 3 min old.
+                await asyncio.to_thread(update_watch, watch_path, self.dashboard_state.chart_series(), lage or None,
+                                        trades=footprint or None, kontext=kontext)
             except asyncio.CancelledError:
                 raise
             except Exception as error:  # noqa: BLE001 - a shadow must not stop the runtime
