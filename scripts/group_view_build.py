@@ -298,6 +298,14 @@ def write_view(out: Path, view: dict[str, Any]) -> Path:
     return target
 
 
+def built_at(view_path: Path) -> float:
+    """Build time of the last view; other jobs rewrite the file, so its mtime is not the build time."""
+    try:
+        return float(json.loads(view_path.read_text(encoding="utf-8"))["built"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return view_path.stat().st_mtime
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--feed", type=Path, required=True)
@@ -319,7 +327,7 @@ def main(argv: list[str] | None = None) -> int:
         print("stopped (STOP file)")
         return 0
     view_path = args.out / "view.json"
-    if not args.now and view_path.exists() and time.time() - view_path.stat().st_mtime < every * 3600 - 300:
+    if not args.now and view_path.exists() and time.time() - built_at(view_path) < every * 3600 - 300:
         print("fresh enough, skipped")
         return 0
     now = datetime.now(timezone.utc)

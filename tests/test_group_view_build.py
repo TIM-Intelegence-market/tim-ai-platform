@@ -90,3 +90,15 @@ def test_main_writes_a_view_the_page_can_read_and_respects_stop_and_interval(tmp
     (out / "STOP").write_text("")
     assert gb.main(["--feed", str(feed), "--out", str(out), "--no-model", "--now"]) == 0
     assert (out / "view.json").read_text() == before
+
+
+def test_interval_uses_the_built_stamp_not_the_file_time(tmp_path):
+    # Another job rewrites view.json (extra sections) every 30 min; that must not block the rebuild.
+    out, feed = tmp_path / "out", _feed(tmp_path)
+    assert gb.main(["--feed", str(feed), "--out", str(out), "--no-model"]) == 0
+    view = json.loads((out / "view.json").read_text())
+    view["built"] -= 4 * 3600
+    view["sections"] = [{"title": "extra"}]
+    (out / "view.json").write_text(json.dumps(view))  # fresh file time, old build
+    assert gb.main(["--feed", str(feed), "--out", str(out), "--no-model"]) == 0
+    assert json.loads((out / "view.json").read_text())["built"] > view["built"]
