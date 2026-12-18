@@ -18,7 +18,7 @@ Keine Befehle ausführen, kein Netzwerk, keine Dateien schreiben (`test_package_
 2. **Merge** des PR (Uzi).
 3. **Datenbank-Rolle** anlegen: ein Administrator führt `ops/postgres/tim_ops_ro.sql` aus (`\password` interaktiv), danach den Prüfblock am Ende; alle Abfragen müssen 0 Zeilen/false liefern. DSN im Schlüsselbund ablegen: Dienst `tim-ops-ro-dsn`.
 4. **Code-Kopie** des abgenommenen Commits nach `~/TIM-readonly/repo` (nur Lesen; nicht `~/TIM-live`).
-5. **Vorab-Prüfung der Ordner:** `python -m src.ops_mcp.preflight --read-roots "..." --data-roots "..."` (Werte wie in `run_tim_ops_readonly.sh.template`). Befunde `secret_like_content` und Ordner mit unbenannten Holdout-Daten prüfen; erst bei PASS weiter.
+5. **Vorab-Prüfung der Ordner:** `python -m src.ops_mcp.preflight --read-roots "..." --data-roots "..."` (Werte wie in `run_tim_ops_readonly.sh.template`). Status PASS oder REVIEW (Liste `secret_like_content` durchsehen, Treffer werden bei der Ausgabe geschwärzt) und Ordner mit unbenannten Holdout-Daten prüfen; bei FAIL nicht weiter.
 6. **Neuer OpenAI-Tunnel + Runtime-Schlüssel** (Uzi): Tunnel anlegen unter https://platform.openai.com/settings/organization/tunnels; Schlüssel unter https://platform.openai.com/settings/organization/api-keys mit den Rechten "Tunnels Read" und "Use". Schlüssel nur über `save-key-readonly.sh` (verdeckter Dialog) ablegen, nie in Chat oder Repo.
 7. **Dateien installieren:** `run_tim_ops_readonly.sh`, `chatgpt-readonly.yaml`, `com.tim.chatgpt-readonly-tunnel.plist` aus den Vorlagen (Platzhalter ersetzen), `tunnel-client doctor` laufen lassen, dann `launchctl bootstrap`.
 8. **ChatGPT-Plugin** auf den neuen Tunnel anlegen, `tool_health` und `data_catalog` aufrufen.

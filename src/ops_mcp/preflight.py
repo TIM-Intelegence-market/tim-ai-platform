@@ -6,13 +6,14 @@ For every root: how many files the server would serve, how many its rules hide (
 which served text files still contain secret-like strings (they would be redacted on the way out, but the operator
 should know), and which served files could hold holdout data without saying so (names or folders that mention
 "holdout" or the year 2025 are already hidden; anything else is the operator's call).
-Exit code 1 when a root is unusable or a risk was found. Nothing is written or changed.
+Exit code 1 when a root is unusable, 2 when served files need a look (REVIEW), 0 when clean. Nothing is written or changed.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import re
 import stat
 import sys
 from pathlib import Path
@@ -24,12 +25,13 @@ from src.ops_mcp.readers import SourceError
 
 SAMPLE_BYTES = 256 * 1024
 TEXT_SUFFIXES = {".py", ".md", ".txt", ".json", ".jsonl", ".csv", ".log", ".yaml", ".yml", ".toml", ".sql", ".rs", ".sh", ".ini"}
-MAX_LISTED = 25
+MAX_LISTED = 40
+HEX64 = re.compile(r"\b[A-Fa-f0-9]{64}\b")
 
 
 def scan_root(name: str, root: Path) -> dict[str, Any]:
     report: dict[str, Any] = {"root": name, "path": str(root), "served": 0, "hidden_by_rules": 0, "symlinks": 0,
-                              "hard_links": 0, "secret_like_content": [], "problems": []}
+                              "hard_links": 0, "secret_like_content": [], "hash_only_files": 0, "problems": []}
     if root.is_symlink() or not root.is_dir():
         report["problems"].append("root is missing, a symlink or not a folder")
         return report
@@ -64,10 +66,13 @@ def scan_root(name: str, root: Path) -> dict[str, Any]:
                         text = path.open("rb").read(SAMPLE_BYTES).decode("utf-8", errors="replace")
                     except OSError:
                         continue
-                    if redact_text(text) != text:
+                    plain = HEX64.sub("0", text)
+                    if redact_text(plain) != plain:
                         report["secret_like_content"].append(path.relative_to(real).as_posix())
+                    elif redact_text(text) != text:
+                        report["hash_only_files"] += 1   # only 64-character hex values (hashes), replaced on output
     if report["secret_like_content"]:
-        report["problems"].append("served files contain secret-like strings (redacted on output); review the list")
+        report["review"] = "served files contain words like password/token/api_key or key-shaped strings (redacted on output); check the list"
     return report
 
 
@@ -83,10 +88,11 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"status": "FAIL", "problem": str(error)}))
         return 1
     reports = [scan_root(name, path) for name, path in sorted(roots.items())]
-    risky = [r for r in reports if r["problems"]]
-    print(json.dumps({"status": "FAIL" if risky else ("PASS" if reports else "NO_DATA"), "roots": reports},
-                     indent=2, ensure_ascii=False))
-    return 1 if risky else 0
+    broken = [r for r in reports if r["problems"]]
+    review = [r for r in reports if r.get("review")]
+    status = "FAIL" if broken else "REVIEW" if review else "PASS" if reports else "NO_DATA"
+    print(json.dumps({"status": status, "roots": reports}, indent=2, ensure_ascii=False))
+    return 1 if broken else 2 if review else 0
 
 
 if __name__ == "__main__":

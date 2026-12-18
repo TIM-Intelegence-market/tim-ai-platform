@@ -133,7 +133,7 @@ def test_preflight_reports_hidden_links_and_secret_like_content(tmp_path, capsys
     code = preflight.main(["--read-roots", f"code={root}"])
     out = json.loads(capsys.readouterr().out)
     report = out["roots"][0]
-    assert code == 1 and out["status"] == "FAIL"
+    assert code == 2 and out["status"] == "REVIEW"
     assert report["served"] == 2 and report["hidden_by_rules"] == 2 and report["symlinks"] == 1
     assert report["secret_like_content"] == ["oops.txt"]
     (root / "oops.txt").unlink()
