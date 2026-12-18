@@ -5,12 +5,12 @@
   <key>Label</key><string>com.tim.chatgpt-readonly-tunnel</string>
   <key>ProgramArguments</key>
   <array>
-    <string>__HOME__/CCB-TIM-Bridge/tunnel/bin/tunnel-client</string>
+    <string>__HOME__/TIM-readonly/bin/tunnel-client</string>
     <string>run</string>
-    <string>--profile-file</string><string>__HOME__/CCB-TIM-Bridge/tunnel/profiles/chatgpt-readonly.yaml</string>
-    <string>--health.url-file</string><string>__HOME__/CCB-TIM-Bridge/tunnel/health-readonly.url</string>
-    <string>--pid.file</string><string>__HOME__/CCB-TIM-Bridge/tunnel/tunnel-readonly.pid</string>
-    <string>--log.file</string><string>__HOME__/CCB-TIM-Bridge/tunnel/logs/tunnel-readonly.log</string>
+    <string>--profile-file</string><string>__HOME__/TIM-readonly/tunnel/profile.yaml</string>
+    <string>--health.url-file</string><string>__HOME__/TIM-readonly/run/health.url</string>
+    <string>--pid.file</string><string>__HOME__/TIM-readonly/run/tunnel.pid</string>
+    <string>--log.file</string><string>__HOME__/TIM-readonly/logs/tunnel.log</string>
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>

@@ -1,8 +1,11 @@
 #!/bin/zsh
-# Fragt den NEUEN OpenAI-Tunnelschluessel verdeckt per Mac-Dialog ab und speichert ihn nur lokal (Rechte 600).
-# Der Schluessel wird nie ausgegeben, nie protokolliert und nie in den Chat kopiert.
+# Fragt den NEUEN OpenAI-Tunnelschluessel verdeckt per Mac-Dialog ab und speichert ihn nur lokal (Rechte 600)
+# in ~/TIM-readonly/secret (Ordner 700, getrennt von ~/CCB-TIM-Bridge). Der Schluessel wird nie ausgegeben,
+# nie protokolliert und nie in den Chat kopiert.
 umask 077
-OUT="$HOME/CCB-TIM-Bridge/tunnel/secret/runtime_key_readonly"
+DIR="$HOME/TIM-readonly/secret"
+mkdir -p "$DIR" && chmod 700 "$DIR"
+OUT="$DIR/runtime_key"
 KEY=$(osascript -e 'text returned of (display dialog "TIM Nur-Lese-Tunnel: neuen OpenAI-Schluessel hier einfuegen (bleibt nur auf diesem Mac)." default answer "" with hidden answer with title "TIM Lesezugang" giving up after 1800)' 2>/dev/null)
 KEY=$(print -r -- "$KEY" | tr -d '[:space:]')
 if [[ "$KEY" == sk-* ]]; then

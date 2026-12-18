@@ -55,10 +55,13 @@ SOURCE_TRADES = "postgres.agg_trades (Binance spot aggTrade, live)"
 SOURCE_CANDLES = "postgres.candles (Binance spot, TIM-built from trades)"
 
 SQL_NOW = "SELECT clock_timestamp()"
+# every schema that is not a system schema counts: a writable object in "billing" is as bad as one in "public"
+_USER_SCHEMA = ("n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\\_toast%' "
+                "AND n.nspname NOT LIKE 'pg\\_temp\\_%'")
 SQL_ROLE = ("SELECT current_user::text AS role, "
             "(SELECT rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls "
             "FROM pg_roles WHERE rolname = current_user) AS privileged, "
-            "has_schema_privilege(current_user, 'public', 'CREATE') AS can_create, "
+            "EXISTS (SELECT 1 FROM pg_namespace n WHERE " + _USER_SCHEMA + " AND has_schema_privilege(current_user, n.oid, 'CREATE')) AS can_create, "
             "has_database_privilege(current_user, current_database(), 'CREATE') AS can_create_schema, "
             "EXISTS (SELECT 1 FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member "
             "WHERE r.rolname = current_user) AS has_memberships, "
@@ -68,19 +71,20 @@ SQL_ROLE = ("SELECT current_user::text AS role, "
 # these strings only ASK Postgres whether a right exists, they never write.
 _WRITE_RIGHTS = ("IN" + "SERT", "UP" + "DATE", "DE" + "LETE", "TRUNCATE")
 SQL_WRITABLE = (
-    "SELECT c.relname::text AS relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
-    "WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND ("
+    "SELECT (n.nspname || '.' || c.relname)::text AS relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE " + _USER_SCHEMA + " AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND ("
     + " OR ".join(f"has_table_privilege(current_user, c.oid, '{right}')" for right in _WRITE_RIGHTS)
-    + ") ORDER BY 1")
+    + " OR has_any_column_privilege(current_user, c.oid, '" + "IN" + "SERT') OR has_any_column_privilege(current_user, c.oid, '"
+    + "UP" + "DATE')) ORDER BY 1")
 # Sequences change state when used (nextval) and security-definer functions run with the owner's rights:
 # neither may be reachable. has_*_privilege includes rights that come from PUBLIC.
 SQL_SEQUENCES = (
-    "SELECT c.relname::text AS relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
-    "WHERE n.nspname = 'public' AND c.relkind = 'S' AND (has_sequence_privilege(current_user, c.oid, 'USAGE') "
+    "SELECT (n.nspname || '.' || c.relname)::text AS relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE " + _USER_SCHEMA + " AND c.relkind = 'S' AND (has_sequence_privilege(current_user, c.oid, 'USAGE') "
     "OR has_sequence_privilege(current_user, c.oid, '" + "UP" + "DATE')) ORDER BY 1")
 SQL_DEFINER_FUNCTIONS = (
-    "SELECT p.proname::text AS relname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
-    "WHERE p.prosecdef AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
+    "SELECT (n.nspname || '.' || p.proname)::text AS relname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+    "WHERE p.prosecdef AND " + _USER_SCHEMA + " "
     "AND has_function_privilege(current_user, p.oid, 'EXECUTE') ORDER BY 1")
 SQL_CANDLE_RANGE = ("SELECT timeframe, count(*) AS n, min(open_time) AS first_at, "
                     "max(open_time) AS last_at FROM candles WHERE symbol=$1 AND NOT (open_time >= '2025-01-01' AND open_time < '2026-01-01') "
@@ -508,7 +512,8 @@ class MarketDataReader:
         gap_times = sorted(g["to"] for g in gaps)
         segment, seg_cvd, rows = 0, Decimal(0), []
         for m in metrics:
-            if any(m.window_start < t <= m.window_end for t in gap_times):
+            # metric windows are [start, end): a trade at exactly window_start belongs to THIS window
+            if any(m.window_start <= t < m.window_end for t in gap_times):
                 segment += 1
                 seg_cvd = Decimal(0)
             seg_cvd += m.net_delta

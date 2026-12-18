@@ -1,20 +1,21 @@
 #!/bin/zsh
 # Startet den Nur-Lese-Server tim-ops fuer ChatGPT (Vorlage, NICHT installiert).
-# Platzhalter __HOME__ und __CHECKOUT__ vor der Installation ersetzen. Der Datenbank-Zugang liegt im Schluesselbund
-# (Dienst tim-ops-ro-dsn), er steht nie in dieser Datei und wird nie ausgegeben.
+# Platzhalter __HOME__, __PYTHON__, __LAB_DIR__ vor der Installation ersetzen. Alles liegt unter ~/TIM-readonly
+# (eigener Ordner, getrennt von ~/CCB-TIM-Bridge). Der Datenbank-Zugang liegt im Schluesselbund (Dienst tim-ops-ro-dsn),
+# er steht nie in dieser Datei und wird nie ausgegeben.
 set -eu
 umask 077
-CHECKOUT="__CHECKOUT__"            # Kopie des abgenommenen Commits, nur zum Lesen, nicht ~/TIM-live
+BASE="__HOME__/TIM-readonly"
+CHECKOUT="$BASE/repo"              # Kopie des abgenommenen Commits, nur zum Lesen, nicht ~/TIM-live
 cd "$CHECKOUT"
 export PYTHONPATH="$CHECKOUT"
 export TIM_OPS_MCP_ROOT="$CHECKOUT"
+export TIM_OPS_PROFILE="chatgpt_readonly"          # ohne tool_health; Lesebereiche NUR aus der Freigabeliste
+export TIM_OPS_APPROVED_ROOTS="$BASE/config/approved_roots.json"
 export TIM_OPS_COVERAGE_DSN="$(security find-generic-password -s tim-ops-ro-dsn -w)"
 export TIM_OPS_DB_ROLE="tim_ops_ro"
-# Lesebereiche (Code, Doku, Forschung, Journal, Systemzustand, Protokolle). Pfade vorher mit preflight pruefen.
-export TIM_OPS_READ_ROOTS="code=$CHECKOUT;research=__HOME__/TIM-live/data/research;journal=__HOME__/TIM-live/data/journal;runtime=__HOME__/TIM-live/data/runtime;ops=__HOME__/TIM-live/data/ops;logs=__HOME__/TIM-live/data/operational;ccb_reports=__HOME__/CCB-TIM-Pilot/arbeit/ergebnisse"
-# Aufgezeichnete Daten (nur lesen): Perp-Fluss, Bybit-Fluss, Gamma-Zonen, Orderbuch, Bitunix, historische Tagesdateien.
-export TIM_OPS_DATA_ROOTS="perp_flow=__HOME__/TIM-live/data/perp_flow;bybit_flow=__HOME__/TIM-live/data/bybit_flow;gamma=__HOME__/TIM-live/data/options;orderflow_live=__HOME__/TIM-live/data/orderflow;orderbook_binance=__HOME__/Documents/TIM/orderbook/binance/BTCUSDT;bitunix=__HOME__/Documents/TIM/bitunix-check/rec;daily_trades=__DAILY_TRADES_DIR__"
+# Feste Dateiquellen der Marktdaten-Werkzeuge (Inventar/Liquidationen); Dateibereiche fuer files_*/data_* stehen NUR in approved_roots.json.
 export TIM_OPS_LAB_DIR="__LAB_DIR__"
 export TIM_OPS_ORDERBOOK_DIR="__HOME__/Documents/TIM/orderbook/binance"
 export TIM_OPS_BITUNIX_DIR="__HOME__/Documents/TIM/bitunix-check/rec"
-exec "__PYTHON__" -m src.ops_mcp.mcp_server
+exec "__PYTHON__" -m src.ops_mcp.mcp_server 2>>"$BASE/logs/tim-ops-readonly.err.log"

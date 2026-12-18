@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "roots": [
+    {"kind": "read", "name": "code", "path": "__HOME__/TIM-readonly/repo",
+     "allow": ["src/*.py", "tests/*.py", "scripts/*.py", "docs/*.md", "ops/*.md", "ops/*.sql", "*.md", "pyproject.toml"],
+     "approved_by": "Uzi", "approved_on": "__DATE__"},
+    {"kind": "read", "name": "ccb_reports", "path": "__HOME__/TIM-readonly/export/ccb_reports",
+     "allow": ["*.md"], "approved_by": "Uzi", "approved_on": "__DATE__"},
+    {"kind": "read", "name": "research", "path": "__HOME__/TIM-live/data/research",
+     "allow": ["*.md", "*.json", "*.jsonl", "*.csv"], "approved_by": "Uzi", "approved_on": "__DATE__"},
+    {"kind": "read", "name": "journal", "path": "__HOME__/TIM-live/data/journal",
+     "allow": ["*.md", "*.json", "*.jsonl"], "approved_by": "Uzi", "approved_on": "__DATE__"},
+    {"kind": "read", "name": "runtime", "path": "__HOME__/TIM-live/data/runtime",
+     "allow": ["*.json", "*.jsonl"], "approved_by": "Uzi", "approved_on": "__DATE__"},
+    {"kind": "read", "name": "logs", "path": "__HOME__/TIM-live/data/operational",
+     "allow": ["*.log", "*.jsonl", "*.txt"], "approved_by": "Uzi", "approved_on": "__DATE__"},
+    {"kind": "data", "name": "perp_flow", "path": "__HOME__/TIM-live/data/perp_flow",
+     "allow": ["*.json", "*.jsonl", "*.json.gz", "*.jsonl.gz"], "approved_by": "Uzi", "approved_on": "__DATE__"},
+    {"kind": "data", "name": "bybit_flow", "path": "__HOME__/TIM-live/data/bybit_flow",
+     "allow": ["*.json", "*.jsonl", "*.json.gz", "*.jsonl.gz"], "approved_by": "Uzi", "approved_on": "__DATE__"},
+    {"kind": "data", "name": "gamma", "path": "__HOME__/TIM-live/data/options",
+     "allow": ["*.json", "*.jsonl"], "approved_by": "Uzi", "approved_on": "__DATE__"},
+    {"kind": "data", "name": "orderflow_live", "path": "__HOME__/TIM-live/data/orderflow",
+     "allow": ["*.json", "*.jsonl"], "approved_by": "Uzi", "approved_on": "__DATE__"},
+    {"kind": "data", "name": "orderbook_binance", "path": "__HOME__/Documents/TIM/orderbook/binance/BTCUSDT",
+     "allow": ["*.jsonl", "*.jsonl.gz", "*.json.gz"], "approved_by": "Uzi", "approved_on": "__DATE__"},
+    {"kind": "data", "name": "bitunix", "path": "__HOME__/Documents/TIM/bitunix-check/rec",
+     "allow": ["*.jsonl", "*.jsonl.gz", "*.json"], "approved_by": "Uzi", "approved_on": "__DATE__"}
+  ]
+}

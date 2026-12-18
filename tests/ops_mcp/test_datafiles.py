@@ -25,10 +25,11 @@ def area(tmp_path: Path):
             json.dump({"day": day, "rows": [[i, i * 2] for i in range(10)], "tick": 5}, f)
         touch(flow / f"perp-{day}.json.gz", NOW - timedelta(minutes=5))
     (flow / "perp-2025-06-01.json.gz").write_bytes(gzip.compress(b'{"day":"2025-06-01"}'))   # holdout, must stay hidden
-    (flow / "state.json").write_text(json.dumps({"gaps": [], "checks": {"ok": True}}))
+    (flow / "state.json").write_text(json.dumps({"gaps": [], "checks": {"ok": True}, "as_of": "2026-12-18T11:00:00Z"}))
+    touch(flow / "state.json", NOW - timedelta(minutes=5))
     gamma = tmp_path / "gamma"
     gamma.mkdir()
-    (gamma / "gamma_levels.jsonl").write_text("\n".join(json.dumps({"as_of": f"t{i}", "regime": "long"}) for i in range(50)) + "\n")
+    (gamma / "gamma_levels.jsonl").write_text("\n".join(json.dumps({"as_of": f"2026-12-13T10:{i:02d}:00Z", "i": i, "regime": "long"}) for i in range(50)) + "\n")
     touch(gamma / "gamma_levels.jsonl", NOW - timedelta(days=5))
     old = tmp_path / "orderbook"
     old.mkdir()
@@ -50,7 +51,7 @@ def test_catalog_reports_days_missing_days_freshness_and_hides_holdout(area):
 
 def test_read_lines_and_json_slices(area):
     page = area.read_data("gamma", "gamma_levels.jsonl", offset=3, limit=2)
-    assert page["returned_lines"] == 2 and json.loads(page["lines"][0])["as_of"] == "t2" and page["next_offset"] == 5
+    assert page["returned_lines"] == 2 and json.loads(page["lines"][0])["i"] == 2 and page["next_offset"] == 5
     last = area.read_data("gamma", "gamma_levels.jsonl", offset=49, limit=10)
     assert last["returned_lines"] == 2 and last["next_offset"] is None
     doc = area.read_data("perp_flow", "perp-2026-12-17.json.gz")
@@ -96,6 +97,6 @@ def test_gzip_bomb_is_bounded(tmp_path, monkeypatch):
 
 def test_secrets_inside_file_text_are_redacted(tmp_path):
     (tmp_path / "d").mkdir()
-    (tmp_path / "d" / "a.jsonl").write_text('{"note":"api_key=sk-abcdefghijklmnopqrstuvwxyz123456"}\n')
-    out = DataArea({"d": tmp_path / "d"}).read_data("d", "a.jsonl")
+    (tmp_path / "d" / "a-2026-12-01.jsonl").write_text('{"note":"api_key=sk-abcdefghijklmnopqrstuvwxyz123456"}\n')
+    out = DataArea({"d": tmp_path / "d"}).read_data("d", "a-2026-12-01.jsonl")
     assert "sk-abcdef" not in json.dumps(out)

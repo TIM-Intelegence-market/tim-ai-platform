@@ -12,6 +12,7 @@ from typing import Any, Callable
 from src.graph_mcp.mcp_server import PROTOCOL_VERSION, ToolError, _validate_arguments
 from src.ops_mcp import SCHEMA_VERSION, SERVER_NAME
 from src.ops_mcp.coverage import MAX_HOURS, SYMBOL, TIMEFRAMES, CoverageReader
+from src.ops_mcp.approvals import load_approved
 from src.ops_mcp.datafiles import DataArea
 from src.ops_mcp.filearea import FileArea, parse_roots
 from src.ops_mcp.marketdata import TIMEFRAMES as MD_TIMEFRAMES, MarketDataReader
@@ -129,6 +130,12 @@ TOOLS += [
 ]
 
 
+PROFILE_FULL = "full"
+PROFILE_CHATGPT = "chatgpt_readonly"
+# tools that start local probes (pgrep, a request to the local model server): not part of the ChatGPT read-only access
+NOT_IN_CHATGPT_PROFILE = {"tool_health"}
+
+
 def _default_health() -> dict:
     from src.agent_infra.health import ToolHealthRegistry
     return ToolHealthRegistry().refresh()
@@ -140,7 +147,10 @@ class OpsMcpServer:
                  coverage: CoverageReader | None = None,
                  trading: TradingReader | None = None,
                  market: MarketDataReader | None = None, files: FileArea | None = None,
-                 data: DataArea | None = None) -> None:
+                 data: DataArea | None = None, profile: str = PROFILE_FULL) -> None:
+        if profile not in (PROFILE_FULL, PROFILE_CHATGPT):
+            raise ValueError("unknown profile")
+        self.profile = profile
         self.tasks = tasks
         self.trading = trading or TradingReader(None, None, None)
         self.research = research
@@ -178,15 +188,20 @@ class OpsMcpServer:
             raise ToolError("server not initialized")
         if method == "tools/list":
             return {"tools": [{**tool, "annotations": {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}}
-                              for tool in TOOLS]}
+                              for tool in self._tools()]}
         if method == "tools/call":
             return self._call_tool(params.get("name"), params.get("arguments") or {})
         if method == "ping":
             return {}
         raise ToolError(f"unknown method: {method}")
 
+    def _tools(self) -> list[dict[str, Any]]:
+        if self.profile == PROFILE_CHATGPT:
+            return [tool for tool in TOOLS if tool["name"] not in NOT_IN_CHATGPT_PROFILE]
+        return TOOLS
+
     def _call_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        schema = next((tool for tool in TOOLS if tool["name"] == name), None)
+        schema = next((tool for tool in self._tools() if tool["name"] == name), None)
         if schema is None:
             raise ToolError(f"unknown tool: {name}")
         _validate_arguments(schema["inputSchema"], arguments)
@@ -307,13 +322,21 @@ def main() -> int:
     dsn = os.environ.get("TIM_OPS_COVERAGE_DSN")
     trading = TradingReader(_path("TIM_OPS_JOURNAL_DIR"), _path("TIM_OPS_LIVE_STATUS"), _path("TIM_OPS_KI_LOG"),
                             market=MarketReader(dsn), orderflow_live=_path("TIM_OPS_ORDERFLOW_LIVE"))
+    profile = os.environ.get("TIM_OPS_PROFILE", PROFILE_FULL) or PROFILE_FULL
+    if profile == PROFILE_CHATGPT:
+        # ChatGPT profile: only the approved, curated areas of the manifest; the free-form root variables are not read
+        approved = load_approved(os.environ.get("TIM_OPS_APPROVED_ROOTS"))
+        files = FileArea(approved["read"].roots, approved["read"].allow)
+        data = DataArea(approved["data"].roots, approved["data"].allow)
+    else:
+        files = FileArea(parse_roots(os.environ.get("TIM_OPS_READ_ROOTS")))
+        data = DataArea(parse_roots(os.environ.get("TIM_OPS_DATA_ROOTS")))
     OpsMcpServer(TaskReader(Path(task_db) if task_db else None), ResearchReader(root),
                  coverage=CoverageReader(dsn), trading=trading,
                  market=MarketDataReader(dsn, _path("TIM_OPS_LAB_DIR"), _path("TIM_OPS_ORDERBOOK_DIR"),
                                          _path("TIM_OPS_BITUNIX_DIR"),
                                          expected_role=os.environ.get("TIM_OPS_DB_ROLE", "tim_ops_ro") or "tim_ops_ro"),
-                 files=FileArea(parse_roots(os.environ.get("TIM_OPS_READ_ROOTS"))),
-                 data=DataArea(parse_roots(os.environ.get("TIM_OPS_DATA_ROOTS")))).serve()
+                 files=files, data=data, profile=profile).serve()
     return 0
 
 
