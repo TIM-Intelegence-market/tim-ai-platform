@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from src.ops_mcp.datafiles import MAX_SCAN_BYTES, DataArea
+from src.ops_mcp.datafiles import DataArea
 from src.ops_mcp.readers import SourceError
 
 NOW = datetime(2026, 12, 18, 12, 0, tzinfo=UTC)
@@ -81,15 +81,17 @@ def test_holdout_symlinks_hardlinks_and_unknown_types_are_refused(area, tmp_path
         area.read_data("gamma", "../perp_flow/state.json")
 
 
-def test_gzip_bomb_is_bounded(tmp_path):
+def test_gzip_bomb_is_bounded(tmp_path, monkeypatch):
+    from src.ops_mcp import datafiles
+    monkeypatch.setattr(datafiles, "MAX_SCAN_BYTES", 300_000)
     folder = tmp_path / "ob"
     folder.mkdir()
     with gzip.open(folder / "2026-12-15.jsonl.gz", "wb") as f:
         line = b'{"x":"' + b"a" * 1000 + b'"}\n'
-        for _ in range(MAX_SCAN_BYTES // len(line) + 50):
+        for _ in range(300_000 // len(line) + 50):
             f.write(line)
     out = DataArea({"ob": folder}).read_data("ob", "2026-12-15.jsonl.gz", offset=10 ** 9, limit=10)
-    assert out["status"] == "NO_DATA" and "scan limit" in out["stopped_because"]
+    assert out["status"] == "PARTIAL" and out["returned_lines"] == 0 and "scan limit" in out["stopped_because"]
 
 
 def test_secrets_inside_file_text_are_redacted(tmp_path):

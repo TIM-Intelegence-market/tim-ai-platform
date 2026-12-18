@@ -98,8 +98,8 @@ SQL_TRADES = (
     "FROM agg_trades WHERE symbol=$1 AND trade_time >= $2 AND trade_time < $3 "
     "ORDER BY trade_time, aggregate_trade_id LIMIT $4")
 SQL_VWAP_HOURS = (
-    "SELECT date_trunc('hour', trade_time) AS hour, count(*) AS n, sum(price * quantity) AS pv, sum(quantity) AS q, "
-    "sum(price * price * quantity) AS ppq, min(aggregate_trade_id) AS lo, max(aggregate_trade_id) AS hi, "
+    "SELECT date_trunc('hour', trade_time) AS hour, count(*) AS n, sum(price::numeric * quantity::numeric) AS pv, "
+    "sum(quantity::numeric) AS q, sum(price::numeric * price::numeric * quantity::numeric) AS ppq, min(aggregate_trade_id) AS lo, max(aggregate_trade_id) AS hi, "
     "min(trade_time) AS first_at, max(trade_time) AS last_at FROM agg_trades "
     "WHERE symbol=$1 AND trade_time >= $2 AND trade_time < $3 GROUP BY 1 ORDER BY 1")
 SQL_OBSERVATIONS = (
@@ -471,7 +471,10 @@ class MarketDataReader:
         tick = check_decimal(bin_size, "bin_size", "0.01", "10000")
         trades, gaps = self._load_trades(symbol, first, last)
         window = Candle(symbol, "window", first, last, 0.0, 0.0, 0.0, 0.0, 0.0, 0)
-        series = footprint_from_trades(trades, [window], tick) if trades else None
+        try:
+            series = footprint_from_trades(trades, [window], tick) if trades else None
+        except ValueError:
+            raise SourceError("too many price levels for this bin_size, use a larger bin_size or a shorter window") from None
         checks = self._trade_checks(trades, gaps, first, last)
         if series is None:
             return _answer(SOURCE_TRADES, quality(checks, 0), symbol=symbol, window=[iso(first), iso(last)])
@@ -588,7 +591,7 @@ class MarketDataReader:
             running_q += Decimal(str(h["q"]))
             series.append([iso(h["hour"]), _text(Decimal(str(h["pv"])) / Decimal(str(h["q"]))), _text(Decimal(str(h["q"]))),
                            h["n"], _text(running_pv / running_q)])
-        return _answer("computed from postgres.agg_trades: sum(price*quantity)/sum(quantity), exact numeric", quality(checks, count),
+        return _answer("computed from postgres.agg_trades (stored as double precision): sum(price*quantity)/sum(quantity) in exact numeric", quality(checks, count),
                        symbol=symbol, window=[iso(first), iso(last)], trades=count, total_volume=_text(qty),
                        vwap=_text(vwap), sigma=_text(sigma), band_1=[_text(vwap - sigma), _text(vwap + sigma)],
                        method="trade-weighted: every executed aggregated trade counts with its quantity; no candle approximation; "

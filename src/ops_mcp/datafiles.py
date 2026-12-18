@@ -27,7 +27,7 @@ MAX_CATALOG_DEPTH = 3
 MAX_LINES = 500
 MAX_LINE_CHARS = 20_000
 MAX_RETURN_BYTES = 512 * 1024
-MAX_SCAN_BYTES = 64 * 1024 * 1024        # decompressed bytes scanned per call
+MAX_SCAN_BYTES = 512 * 1024 * 1024       # decompressed bytes scanned per call (a few seconds of gzip)
 MAX_JSON_BYTES = 32 * 1024 * 1024        # a whole JSON document is loaded only up to this size
 STALE_AFTER = timedelta(days=2)
 LINE_SUFFIXES = (".jsonl", ".csv", ".txt", ".log", ".ndjson")
@@ -179,7 +179,7 @@ class DataArea(FileArea):
         except (OSError, EOFError) as error:
             raise SourceError(f"file cannot be read: {type(error).__name__}") from None
         more = stopped is not None
-        status = "NO_DATA" if not rows else ("PARTIAL" if stopped and stopped.startswith("scan") else "PASS")
+        status = ("PARTIAL" if stopped and stopped.startswith("scan") else "PASS") if (rows or (stopped and stopped.startswith("scan"))) else "NO_DATA"
         return {"status": status, "read_only_verified": True, "dataset": dataset, "path": path, "packed": packed,
                 "file_bytes": size, "first_line": first, "returned_lines": len(rows), "next_offset": first + len(rows) if more else None,
                 "stopped_because": stopped, "lines": rows}

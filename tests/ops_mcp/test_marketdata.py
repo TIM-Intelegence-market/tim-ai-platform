@@ -260,3 +260,10 @@ def test_vwap_is_trade_based_exact_and_flags_gaps():
         r.vwap("BTCUSDT", "2025-06-01T00:00:00Z", "2025-06-02T00:00:00Z")
     with pytest.raises(SourceError, match="too long"):
         r.vwap("BTCUSDT", "2026-12-01T00:00:00Z", "2026-12-17T00:00:00Z")
+
+
+def test_too_many_price_levels_is_a_clear_refusal():
+    trades = [trade(i, i, 100 + i * 0.01, 1.0, False) for i in range(1, 5200)]
+    r, _ = reader(FakeConn(trades=trades))
+    with pytest.raises(SourceError, match="too many price levels"):
+        r.volume_profile("BTCUSDT", "2026-12-17T12:00:00Z", "2026-12-17T13:00:00Z", "0.01")
