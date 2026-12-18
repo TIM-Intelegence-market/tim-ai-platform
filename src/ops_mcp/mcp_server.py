@@ -12,6 +12,7 @@ from typing import Any, Callable
 from src.graph_mcp.mcp_server import PROTOCOL_VERSION, ToolError, _validate_arguments
 from src.ops_mcp import SCHEMA_VERSION, SERVER_NAME
 from src.ops_mcp.coverage import MAX_HOURS, SYMBOL, TIMEFRAMES, CoverageReader
+from src.ops_mcp.filearea import FileArea, parse_roots
 from src.ops_mcp.marketdata import TIMEFRAMES as MD_TIMEFRAMES, MarketDataReader
 from src.ops_mcp.readers import MAX_LIMIT, ResearchReader, SourceError, TaskReader
 from src.ops_mcp.trading import JOURNALS, TradingReader
@@ -91,6 +92,25 @@ TOOLS += [
      "description": "Liquidation events and totals from the recorded forceOrder stream, window at most 2 days",
      "inputSchema": _schema({"venue": {"type": "string", "enum": ["binance", "bybit"]}, **_SYM, **_WIN,
                              "limit": {"type": "integer", "minimum": 1, "maximum": 500}}, ["start", "end"])},
+    {"name": "market_footprint",
+     "description": "Footprint bars (bid/ask volume per price level and candle), window at most 2 hours",
+     "inputSchema": _schema({**_SYM, **_TF, **_WIN, "tick": {"type": "number", "minimum": 0.01, "maximum": 10000}},
+                            ["timeframe", "start", "end", "tick"])},
+    {"name": "market_vwap", "description": "VWAP with volume-weighted sigma bands from candles, window at most 31 days",
+     "inputSchema": _schema({**_SYM, **_TF, **_WIN}, ["timeframe", "start", "end"])},
+    {"name": "files_roots", "description": "Readable roots (code, docs, studies, logs) and the rules for them",
+     "inputSchema": _schema({}, [])},
+    {"name": "files_list", "description": "List a folder inside a root (secrets, .git, 2025 holdout data are hidden)",
+     "inputSchema": _schema({"root": {"type": "string", "minLength": 2}, "path": {"type": "string"},
+                             "limit": {"type": "integer", "minimum": 1, "maximum": 500}}, ["root"])},
+    {"name": "files_read", "description": "Read a text file by line range (max 2000 lines, 256 KB), secrets redacted",
+     "inputSchema": _schema({"root": {"type": "string", "minLength": 2}, "path": {"type": "string", "minLength": 1},
+                             "offset": {"type": "integer", "minimum": 1}, "limit": {"type": "integer", "minimum": 1, "maximum": 2000}},
+                            ["root", "path"])},
+    {"name": "files_search", "description": "Literal text search inside a root or folder, bounded",
+     "inputSchema": _schema({"root": {"type": "string", "minLength": 2}, "query": {"type": "string", "minLength": 2},
+                             "path": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 100}},
+                            ["root", "query"])},
     {"name": "market_gaps",
      "description": "Missing candles and trade-stream pauses in a window of at most 31 days",
      "inputSchema": _schema({**_SYM, **_TF, **_WIN}, ["timeframe", "start", "end"])},
@@ -107,12 +127,13 @@ class OpsMcpServer:
                  health: Callable[[], dict] = _default_health,
                  coverage: CoverageReader | None = None,
                  trading: TradingReader | None = None,
-                 market: MarketDataReader | None = None) -> None:
+                 market: MarketDataReader | None = None, files: FileArea | None = None) -> None:
         self.tasks = tasks
         self.trading = trading or TradingReader(None, None, None)
         self.research = research
         self.coverage = coverage or CoverageReader(None)
         self.market = market or MarketDataReader(None)
+        self.files = files or FileArea({})
         self.health = health
         self._initialized = False
 
@@ -192,6 +213,8 @@ class OpsMcpServer:
                 raise ToolError("argument symbol must match [A-Z0-9]{2,20}")
             payload = self.trading.market_snapshot(symbol, arguments.get("timeframe", "15m"),
                                                    arguments.get("candles", 24))
+        elif name.startswith("files_"):
+            payload = self._files(name, arguments)
         elif name.startswith("market_") and name != "market_snapshot":
             payload = self._market(name, arguments)
         else:
@@ -199,6 +222,15 @@ class OpsMcpServer:
         return {"content": [{"type": "text",
                              "text": json.dumps(payload, indent=2, sort_keys=True, default=str)}],
                 "isError": False}
+
+    def _files(self, name: str, a: dict[str, Any]) -> dict[str, Any]:
+        if name == "files_roots":
+            return self.files.list_roots()
+        if name == "files_list":
+            return self.files.list_dir(a["root"], a.get("path", ""), a.get("limit"))
+        if name == "files_read":
+            return self.files.read(a["root"], a["path"], a.get("offset", 1), a.get("limit"))
+        return self.files.search(a["root"], a["query"], a.get("path", ""), a.get("limit"))
 
     def _market(self, name: str, a: dict[str, Any]) -> dict[str, Any]:
         symbol = a.get("symbol", "BTCUSDT")
@@ -215,6 +247,10 @@ class OpsMcpServer:
         if name == "market_liquidations":
             return self.market.liquidations(a["start"], a["end"], a.get("venue", "binance"), a.get("symbol"),
                                             a.get("limit"))
+        if name == "market_footprint":
+            return self.market.footprint(symbol, a["timeframe"], a["start"], a["end"], a["tick"])
+        if name == "market_vwap":
+            return self.market.vwap(symbol, a["timeframe"], a["start"], a["end"])
         return self.market.gaps(symbol, a["timeframe"], a["start"], a["end"])
 
     @staticmethod
@@ -255,7 +291,9 @@ def main() -> int:
     OpsMcpServer(TaskReader(Path(task_db) if task_db else None), ResearchReader(root),
                  coverage=CoverageReader(dsn), trading=trading,
                  market=MarketDataReader(dsn, _path("TIM_OPS_LAB_DIR"), _path("TIM_OPS_ORDERBOOK_DIR"),
-                                         _path("TIM_OPS_BITUNIX_DIR"))).serve()
+                                         _path("TIM_OPS_BITUNIX_DIR"),
+                                         expected_role=os.environ.get("TIM_OPS_DB_ROLE", "tim_ops_ro") or "tim_ops_ro"),
+                 files=FileArea(parse_roots(os.environ.get("TIM_OPS_READ_ROOTS")))).serve()
     return 0
 
 

@@ -85,12 +85,22 @@ runs one test against the isolated CI database
 (`TIM_DURABLE_TEST_DATABASE_URL`): real coverage numbers and a session that
 rejects writes. It does not prove the server role.
 
-## Market data read tools (ChatGPT read-only access)
+## Market data and file read tools (ChatGPT read-only access)
 
-Seven read-only tools in `src/ops_mcp/marketdata.py`: `market_inventory`, `market_candles`,
-`market_trades`, `market_volume_profile`, `market_orderflow`, `market_liquidations`, `market_gaps`.
-Each answer names its source, first/last timestamp and known gaps. Postgres is read in a
-read-only session and read-only transaction; file sources come from `TIM_OPS_LAB_DIR`
-(`aggtrades/manifest.json`, `liquidations/raw/<venue>`), `TIM_OPS_ORDERBOOK_DIR`, `TIM_OPS_BITUNIX_DIR`
-(inventory only). Windows touching the 2025 holdout are refused. No account, key or trading tool exists.
-Recommended DSN: a dedicated SELECT-only role (not the `tim` runtime role).
+Tools: `market_inventory`, `market_candles`, `market_trades`, `market_volume_profile`, `market_footprint`,
+`market_orderflow`, `market_vwap`, `market_liquidations`, `market_gaps`, and `files_roots`, `files_list`,
+`files_read`, `files_search`. All run without an LLM call.
+
+* Every market answer has `data_quality` (PASS, PARTIAL, NO_DATA, FAIL) with the checks behind it, plus source,
+  first/last timestamp and known gaps. Empty results are NO_DATA, never "ok".
+* Maths comes from the reference modules: `src.orderflow.metrics` (delta, CVD, Decimal), `src.orderflow_scenario.footprint`
+  (Decimal price buckets, POC), `src.dashboard.market_desk._value_area`, `src.dashboard.htf_levels.vwap`.
+  CVD is withheld across trade-id gaps; a segment CVD restarts after each gap.
+* Database: dedicated role `tim_ops_ro` (`ops/postgres/tim_ops_ro.sql`, run by an admin only after Uzi's word). The
+  reader refuses any other role, a privileged role, a role that may create objects or one with a write right.
+  DSN in `TIM_OPS_COVERAGE_DSN`, expected role in `TIM_OPS_DB_ROLE` (default `tim_ops_ro`).
+* Files: roots from `TIM_OPS_READ_ROOTS="code=/path;docs=/path"`. No symlinks, no `..`, no secrets, no `.git`,
+  no 2025 holdout dates, text only, size-capped, secrets redacted. Market file sources: `TIM_OPS_LAB_DIR`,
+  `TIM_OPS_ORDERBOOK_DIR`, `TIM_OPS_BITUNIX_DIR` (the last two inventory only).
+* Windows touching the 2025 holdout are refused everywhere.
+* Not served yet (listed in `market_inventory.not_served_yet`): TPO, gamma zones, order book depth, Bitunix, perp data.

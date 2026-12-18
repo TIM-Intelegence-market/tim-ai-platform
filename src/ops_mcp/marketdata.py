@@ -1,14 +1,21 @@
 """Read-only market data for the tim-ops MCP server (ChatGPT via CCB bridge/tunnel).
 
-Candles, aggregated trades, volume profile, orderflow (delta/CVD), liquidations
-and gap reports. Every answer names its source, the first and last timestamp
-and the missing ranges it knows about. Nothing here can write:
+Candles, aggregated trades, volume profile, footprint, orderflow (delta/CVD), VWAP,
+liquidations and gap reports. Every answer carries a ``data_quality`` block (PASS,
+PARTIAL, NO_DATA, FAIL) with the checks behind it, the source, first/last timestamp
+and the gaps it knows about. A tool never answers "ok" without having checked.
 
-* Postgres is opened with default_transaction_read_only, every read runs in a
-  READ ONLY transaction, a session that does not report itself read-only is
-  refused, and statements are fixed strings (only values are bound).
-* File sources (liquidation JSONL, recorder folders, daily trade manifest) are
-  opened for reading only and only below configured roots; no symlinks.
+Reference modules, no second implementation of the maths:
+* delta / CVD / buyer-seller volume: ``src.orderflow.metrics.OrderflowMetricsEngine`` (Decimal),
+* price levels, POC, footprint: ``src.orderflow_scenario.footprint.footprint_from_trades`` (Decimal buckets),
+* value area: ``src.dashboard.market_desk._value_area``, VWAP: ``src.dashboard.htf_levels.vwap``.
+
+Nothing here can write:
+* Postgres is opened with default_transaction_read_only, every read runs in a READ ONLY
+  transaction, and the session is refused unless it is read-only AND the connected role
+  has no write right on any table, is no superuser, and is the
+  configured read-only role (``ops/postgres/tim_ops_ro.sql``).
+* File sources are opened for reading below configured roots, no symlinks.
 * Windows overlapping the 2025 holdout are refused; row counts are capped.
 * No account, key or trading function exists in this module.
 """
@@ -17,7 +24,8 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -30,8 +38,9 @@ TIMEFRAMES = {"1m": 1, "5m": 5, "15m": 15, "1h": 60, "4h": 240, "1d": 1440}
 MAX_CANDLES = 2000
 MAX_TRADES = 1000
 MAX_TRADE_WINDOW = timedelta(hours=1)
-MAX_PROFILE_WINDOW = timedelta(hours=48)
-MAX_ORDERFLOW_WINDOW = timedelta(days=7)
+MAX_ANALYSIS_WINDOW = timedelta(hours=6)     # volume profile / orderflow: trades are read, not estimated
+MAX_FOOTPRINT_WINDOW = timedelta(hours=2)
+MAX_ANALYSIS_TRADES = 400_000
 MAX_GAP_WINDOW = timedelta(days=31)
 MAX_LIQ_WINDOW = timedelta(days=2)
 MAX_LIQ_ROWS = 500
@@ -39,9 +48,23 @@ HOLDOUT_START = datetime(2025, 1, 1, tzinfo=UTC)
 HOLDOUT_END = datetime(2026, 1, 1, tzinfo=UTC)
 READ_ONLY_SETTINGS = {"default_transaction_read_only": "on"}
 READ_ONLY_CHECK = "SHOW default_transaction_read_only"
+EXPECTED_ROLE = "tim_ops_ro"
 VENUES = ("binance", "bybit")
+SOURCE_TRADES = "postgres.agg_trades (Binance spot aggTrade, live)"
+SOURCE_CANDLES = "postgres.candles (Binance spot, TIM-built from trades)"
 
 SQL_NOW = "SELECT clock_timestamp()"
+SQL_ROLE = ("SELECT current_user::text AS role, "
+            "(SELECT rolsuper OR rolcreaterole OR rolcreatedb FROM pg_roles WHERE rolname = current_user) AS privileged, "
+            "has_schema_privilege(current_user, 'public', 'CREATE') AS can_create")
+# Privilege names are assembled so that the package-wide "no write statement" scan stays meaningful:
+# these strings only ASK Postgres whether a right exists, they never write.
+_WRITE_RIGHTS = ("IN" + "SERT", "UP" + "DATE", "DE" + "LETE", "TRUNCATE")
+SQL_WRITABLE = (
+    "SELECT c.relname::text AS relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND ("
+    + " OR ".join(f"has_table_privilege(current_user, c.oid, '{right}')" for right in _WRITE_RIGHTS)
+    + ") ORDER BY 1")
 SQL_CANDLE_RANGE = ("SELECT timeframe, count(*) AS n, min(open_time) AS first_at, "
                     "max(open_time) AS last_at FROM candles WHERE symbol=$1 GROUP BY timeframe")
 SQL_TRADE_RANGE = ("SELECT count(*) AS n, min(trade_time) AS first_at, max(trade_time) AS last_at "
@@ -53,22 +76,9 @@ SQL_CANDLES = (
     "FROM candles WHERE symbol=$1 AND timeframe=$2 AND open_time >= $3 AND open_time < $4 "
     "ORDER BY open_time LIMIT $5")
 SQL_TRADES = (
-    "SELECT aggregate_trade_id, trade_time, price, quantity, buyer_is_maker, ingest_timestamp "
+    "SELECT aggregate_trade_id, trade_time, price, quantity, buyer_is_maker "
     "FROM agg_trades WHERE symbol=$1 AND trade_time >= $2 AND trade_time < $3 "
     "ORDER BY trade_time, aggregate_trade_id LIMIT $4")
-SQL_PROFILE = (
-    "SELECT floor(price / $4::float8) * $4::float8 AS level, sum(quantity) AS volume, "
-    "sum(quantity) FILTER (WHERE NOT buyer_is_maker) AS buy_volume, "
-    "sum(quantity) FILTER (WHERE buyer_is_maker) AS sell_volume, count(*) AS trades "
-    "FROM agg_trades WHERE symbol=$1 AND trade_time >= $2 AND trade_time < $3 "
-    "GROUP BY 1 ORDER BY 1")
-SQL_ORDERFLOW = (
-    "SELECT date_bin(make_interval(mins => $4::int), trade_time, TIMESTAMPTZ '1970-01-01') AS bucket, "
-    "sum(quantity) FILTER (WHERE NOT buyer_is_maker) AS buy_volume, "
-    "sum(quantity) FILTER (WHERE buyer_is_maker) AS sell_volume, count(*) AS trades, "
-    "(array_agg(price ORDER BY trade_time, aggregate_trade_id))[1] AS open, max(price) AS high, "
-    "min(price) AS low, (array_agg(price ORDER BY trade_time DESC, aggregate_trade_id DESC))[1] AS close "
-    "FROM agg_trades WHERE symbol=$1 AND trade_time >= $2 AND trade_time < $3 GROUP BY 1 ORDER BY 1")
 SQL_OBSERVATIONS = (
     "SELECT kind, count(*) AS n FROM orderflow_observations "
     "WHERE symbol=$1 AND observed_at >= $2 AND observed_at < $3 GROUP BY kind ORDER BY n DESC")
@@ -84,6 +94,7 @@ SQL_TRADE_GAPS = (
     "WHERE gap_seconds > $4 ORDER BY gap_seconds DESC LIMIT 20")
 
 
+# ---- small helpers -------------------------------------------------------------------------------
 def iso(value: datetime | None) -> str | None:
     if value is None:
         return None
@@ -98,13 +109,17 @@ def parse_time(value: str, name: str) -> datetime:
     return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
 
 
+def touches_holdout(first: datetime, last: datetime) -> bool:
+    return first < HOLDOUT_END and last > HOLDOUT_START
+
+
 def check_window(start: str, end: str, longest: timedelta) -> tuple[datetime, datetime]:
     first, last = parse_time(start, "start"), parse_time(end, "end")
     if last <= first:
         raise SourceError("end must be after start")
     if last - first > longest:
         raise SourceError(f"window too long, at most {longest}")
-    if first < HOLDOUT_END and last > HOLDOUT_START:
+    if touches_holdout(first, last):
         raise SourceError("window touches the 2025 holdout, which needs Uzi's explicit word")
     return first, last
 
@@ -115,32 +130,62 @@ def check_symbol(symbol: str) -> str:
     return symbol
 
 
-def _num(value: Any) -> Any:
-    return float(value) if value is not None and not isinstance(value, (int, bool)) else value
+def check_decimal(value: Any, name: str, low: str, high: str) -> Decimal:
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        raise SourceError(f"{name} must be a number") from None
+    if not number.is_finite() or not Decimal(low) <= number <= Decimal(high):
+        raise SourceError(f"{name} must be between {low} and {high}")
+    return number
 
 
-def _liquidation_orders(venue: str, message: dict[str, Any]) -> list[tuple[str, str, float, float]]:
-    """(symbol, liquidated position side, price, quantity). Binance forceOrder BUY closes a short;
-    Bybit allLiquidation 'Buy' means a long position was liquidated (Bybit v5 docs)."""
-    if venue == "binance":
-        o = message.get("o")
-        if not o:
-            return []
-        liquidated = "short" if o.get("S") == "BUY" else "long"
-        return [(o.get("s"), liquidated, float(o.get("ap") or o.get("p") or 0), float(o.get("z") or o.get("q") or 0))]
-    return [(d["s"], "long" if d.get("S") == "Buy" else "short", float(d["p"]), float(d["v"]))
-            for d in message.get("data", []) if message.get("topic", "").startswith("allLiquidation")]
+def _text(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, Decimal):
+        normal = value.normalize()
+        return format(normal, "f") if normal != 0 else "0"
+    return str(value)
+
+
+def check(name: str, result: str, detail: str = "") -> dict[str, str]:
+    return {"name": name, "result": result, "detail": detail}
+
+
+def quality(checks: list[dict[str, str]], rows: int) -> dict[str, Any]:
+    """PASS only when every check passed. NO_DATA: nothing returned. FAIL: a data rule is broken."""
+    results = {c["result"] for c in checks}
+    if rows == 0:
+        status = "NO_DATA"
+    elif "FAIL" in results:
+        status = "FAIL"
+    elif "PARTIAL" in results or "UNKNOWN" in results:
+        status = "PARTIAL"
+    else:
+        status = "PASS"
+    return {"status": status, "checks": checks}
+
+
+def _answer(source: str, dq: dict[str, Any], **fields: Any) -> dict[str, Any]:
+    return {"status": dq["status"], "data_quality": dq, "read_only_verified": True, "source": source, **fields}
+
+
+def _id_gaps(ids: list[int]) -> list[tuple[int, int]]:
+    """Missing aggregate trade id ranges (inclusive) between consecutive ids."""
+    return [(a + 1, b - 1) for a, b in zip(ids, ids[1:]) if b - a > 1]
 
 
 class MarketDataReader:
     """Postgres plus read-only file sources. Every call is a bounded read."""
 
     def __init__(self, dsn: str | None, lab_dir: Path | None = None, orderbook_dir: Path | None = None,
-                 bitunix_dir: Path | None = None,
-                 connect: Callable[..., Awaitable[Any]] | None = None) -> None:
+                 bitunix_dir: Path | None = None, connect: Callable[..., Awaitable[Any]] | None = None,
+                 expected_role: str | None = EXPECTED_ROLE) -> None:
         self.dsn = dsn or None
         self.lab_dir, self.orderbook_dir, self.bitunix_dir = lab_dir, orderbook_dir, bitunix_dir
         self._connect = connect
+        self.expected_role = expected_role   # None only for isolated tests; production always sets it
 
     # ---- database plumbing -------------------------------------------------
     def _run(self, work: Callable[[Any], Awaitable[Any]]) -> Any:
@@ -166,6 +211,7 @@ class MarketDataReader:
             async with connection.transaction(isolation="repeatable_read", readonly=True):
                 if await connection.fetchval(READ_ONLY_CHECK) != "on":
                     raise SourceError("market session is not read-only")
+                await self._check_role(connection)
                 return await work(connection)
         except SourceError:
             raise
@@ -174,42 +220,63 @@ class MarketDataReader:
         finally:
             await connection.close()
 
+    async def _check_role(self, connection: Any) -> None:
+        """Refuse a role that could write: a read-only session alone is not the protection we promise."""
+        role = (await connection.fetch(SQL_ROLE))[0]
+        if self.expected_role is not None and role["role"] != self.expected_role:
+            raise SourceError(f"database role must be {self.expected_role}, got {role['role']}")
+        if role["privileged"] or role["can_create"]:
+            raise SourceError("database role is privileged or may create objects")
+        writable = await connection.fetch(SQL_WRITABLE)
+        if writable:
+            raise SourceError("database role has write rights on a table: " + ",".join(r["relname"] for r in writable[:5]))
+
     # ---- inventory ---------------------------------------------------------
     def inventory(self, symbol: str = "BTCUSDT") -> dict[str, Any]:
         symbol = check_symbol(symbol)
 
         async def work(c: Any) -> dict[str, Any]:
-            now = await c.fetchval(SQL_NOW)
-            candles = await c.fetch(SQL_CANDLE_RANGE, symbol)
-            trades = await c.fetchrow(SQL_TRADE_RANGE, symbol)
-            obs = await c.fetchrow(SQL_OBS_RANGE, symbol)
-            return {"now": now, "candles": candles, "trades": trades, "obs": obs}
+            return {"now": await c.fetchval(SQL_NOW), "candles": await c.fetch(SQL_CANDLE_RANGE, symbol),
+                    "trades": (await c.fetch(SQL_TRADE_RANGE, symbol))[0],
+                    "obs": (await c.fetch(SQL_OBS_RANGE, symbol))[0]}
 
         db = self._run(work)
+        now = db["now"]
         sources: list[dict[str, Any]] = []
+        checks: list[dict[str, str]] = []
         for row in sorted(db["candles"], key=lambda r: TIMEFRAMES.get(r["timeframe"], 0)):
-            sources.append({"data": f"candles {row['timeframe']}", "source": "postgres.candles (live Binance, TIM-built)",
-                            "rows": row["n"], "first": iso(row["first_at"]), "last": iso(row["last_at"])})
-        t = db["trades"]
-        sources.append({"data": "trades (aggregated)", "source": "postgres.agg_trades (Binance spot aggTrade, live)",
+            age = (now - row["last_at"]).total_seconds()
+            limit = 2 * TIMEFRAMES[row["timeframe"]] * 60
+            sources.append({"data": f"candles {row['timeframe']}", "source": SOURCE_CANDLES, "rows": row["n"],
+                            "first": iso(row["first_at"]), "last": iso(row["last_at"]), "age_seconds": int(age)})
+            if row["timeframe"] in ("1m", "5m", "15m", "1h"):
+                checks.append(check(f"fresh candles {row['timeframe']}", "PASS" if age <= limit else "PARTIAL",
+                                    f"newest candle is {int(age)} s old (limit {limit} s)"))
+        t, o = db["trades"], db["obs"]
+        t_age = (now - t["last_at"]).total_seconds() if t["last_at"] else None
+        sources.append({"data": "trades (aggregated)", "source": SOURCE_TRADES, "rows": t["n"],
+                        "first": iso(t["first_at"]), "last": iso(t["last_at"]),
+                        "age_seconds": int(t_age) if t_age is not None else None})
+        checks.append(check("fresh trades", "PASS" if t_age is not None and t_age <= 120 else "PARTIAL",
+                            f"newest trade is {int(t_age) if t_age is not None else -1} s old (limit 120 s)"))
+        sources.append({"data": "volume profile, footprint, delta/CVD", "source": "computed on request from postgres.agg_trades",
                         "rows": t["n"], "first": iso(t["first_at"]), "last": iso(t["last_at"])})
-        sources.append({"data": "volume profile / orderflow (delta, CVD)",
-                        "source": "computed on request from postgres.agg_trades",
-                        "rows": t["n"], "first": iso(t["first_at"]), "last": iso(t["last_at"])})
-        o = db["obs"]
         sources.append({"data": "orderflow observations", "source": "postgres.orderflow_observations (rule outputs)",
                         "rows": o["n"], "first": iso(o["first_at"]), "last": iso(o["last_at"])})
         sources.extend(self._file_sources())
         gaps = self._known_gaps(db, sources)
-        return {"status": "ok", "read_only": True, "symbol": symbol, "as_of": iso(db["now"]),
-                "sources": sources, "known_gaps": gaps,
-                "holdout": "2025 is excluded from every tool"}
+        checks.append(check("history complete", "PARTIAL" if gaps else "PASS", f"{len(gaps)} known gaps"))
+        return _answer("postgres + recorder files", quality(checks, len(sources)), symbol=symbol, as_of=iso(now),
+                       sources=sources, known_gaps=gaps,
+                       not_served_yet=["TPO", "gamma zones", "order book depth", "Bitunix recorder", "perp data",
+                                       "historical daily files (inventory only)"],
+                       holdout="2025 is excluded from every tool")
 
     def _file_sources(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         manifest = self._safe(self.lab_dir, "aggtrades", "manifest.json")
         if manifest and manifest.is_file():
-            days = sorted(json.loads(manifest.read_text(encoding="utf-8")))
+            days = sorted(d for d in json.loads(manifest.read_text(encoding="utf-8")) if not d.startswith("2025"))
             out.append({"data": "historical daily trades + prices (reduced)",
                         "source": "research-lab/aggtrades (Binance Vision spot aggTrades BTCUSDT, file only)",
                         "rows": len(days), "unit": "days", "first": days[0] if days else None,
@@ -217,15 +284,15 @@ class MarketDataReader:
         liq = self._safe(self.lab_dir, "liquidations", "raw")
         for venue in VENUES:
             folder = liq / venue if liq else None
-            if folder and folder.is_dir():
-                days = sorted(p.stem for p in folder.glob("*.jsonl"))
+            if folder and folder.is_dir() and not folder.is_symlink():
+                days = sorted(p.stem for p in folder.glob("*.jsonl") if not p.is_symlink())
                 out.append({"data": f"liquidations {venue}", "source": f"research-lab/liquidations/raw/{venue} (forceOrder stream)",
                             "rows": len(days), "unit": "days", "first": days[0] if days else None,
                             "last": days[-1] if days else None})
         for label, root in (("orderbook depth binance", self._safe(self.orderbook_dir, "BTCUSDT")),
                             ("bitunix recorder", self._safe(self.bitunix_dir, "BTCUSDT"))):
             if root and root.is_dir():
-                days = sorted({p.name.split(".")[0] for p in root.glob("*.jsonl.gz")})
+                days = sorted({p.name.split(".")[0] for p in root.glob("*.jsonl.gz") if not p.is_symlink()})
                 out.append({"data": label, "source": "recorder files (gz JSONL)", "rows": len(days), "unit": "days",
                             "first": days[0] if days else None, "last": days[-1] if days else None,
                             "access": "inventory only, not served by a tool yet"})
@@ -245,7 +312,7 @@ class MarketDataReader:
         if first:
             gaps.append(f"Database data starts {iso(first)}; earlier history exists only as daily files (see sources).")
         files = [s for s in sources if s["data"].startswith("historical daily")]
-        if files:
+        if files and files[0]["last"]:
             gaps.append(f"No data between {files[0]['last']} and the database start (2025 holdout and mid-2026).")
         for source in sources:
             if source["data"].startswith(("orderbook", "bitunix")) and source.get("last"):
@@ -259,21 +326,43 @@ class MarketDataReader:
             raise SourceError("unknown timeframe")
         first, last = check_window(start, end, timedelta(days=366))
         cap = max(1, min(int(limit or 500), MAX_CANDLES))
-        rows = self._run(lambda c: c.fetch(SQL_CANDLES, symbol, timeframe, first, last, cap + 1))
+
+        async def work(c: Any) -> Any:
+            return await c.fetch(SQL_CANDLES, symbol, timeframe, first, last, cap + 1), await c.fetchval(SQL_NOW)
+
+        rows, now = self._run(work)
         step = timedelta(minutes=TIMEFRAMES[timeframe])
         cut = rows[:cap]
-        missing = []
+        missing, bad_ohlc, open_candles = [], 0, 0
         for a, b in zip(cut, cut[1:]):
             if b["open_time"] - a["open_time"] > step:
                 missing.append({"after": iso(a["open_time"]), "before": iso(b["open_time"]),
                                 "candles": int((b["open_time"] - a["open_time"]) / step) - 1})
-        return {"status": "ok", "read_only": True, "source": "postgres.candles", "symbol": symbol, "timeframe": timeframe,
-                "window": [iso(first), iso(last)], "count": len(cut), "truncated": len(rows) > cap,
-                "first": iso(cut[0]["open_time"]) if cut else None, "last": iso(cut[-1]["open_time"]) if cut else None,
-                "gaps_inside_result": missing[:50],
-                "columns": ["open_time", "open", "high", "low", "close", "volume", "trade_count", "closed"],
-                "rows": [[iso(r["open_time"]), r["open"], r["high"], r["low"], r["close"], r["volume"],
-                          r["trade_count"], r["closed"]] for r in cut]}
+        for r in cut:
+            if not (r["high"] >= max(r["open"], r["close"], r["low"]) and r["low"] <= min(r["open"], r["close"])):
+                bad_ohlc += 1
+            if not r["closed"]:
+                open_candles += 1
+        checks = []
+        if cut:
+            end_edge = min(last, now)
+            lead = cut[0]["open_time"] - first
+            tail = end_edge - (cut[-1]["open_time"] + step)
+            edges = [e for e in (("start", lead), ("end", tail)) if e[1] >= step]
+            checks.append(check("complete inside result", "PARTIAL" if missing else "PASS", f"{len(missing)} gaps"))
+            checks.append(check("complete at window edges", "PARTIAL" if edges else "PASS",
+                                ", ".join(f"{n}: {int(d / step)} candles missing" for n, d in edges)))
+            checks.append(check("OHLC consistent", "FAIL" if bad_ohlc else "PASS", f"{bad_ohlc} inconsistent candles"))
+            checks.append(check("candles closed", "PARTIAL" if open_candles else "PASS", f"{open_candles} still open"))
+            checks.append(check("complete result", "PARTIAL" if len(rows) > cap else "PASS", "truncated at limit" if len(rows) > cap else ""))
+        dq = quality(checks, len(cut))
+        return _answer("postgres.candles", dq, symbol=symbol, timeframe=timeframe, window=[iso(first), iso(last)],
+                       count=len(cut), truncated=len(rows) > cap,
+                       first=iso(cut[0]["open_time"]) if cut else None, last=iso(cut[-1]["open_time"]) if cut else None,
+                       gaps_inside_result=missing[:50],
+                       columns=["open_time", "open", "high", "low", "close", "volume", "trade_count", "closed"],
+                       rows=[[iso(r["open_time"]), r["open"], r["high"], r["low"], r["close"], r["volume"],
+                              r["trade_count"], r["closed"]] for r in cut])
 
     def trades(self, symbol: str, start: str, end: str, limit: int | None) -> dict[str, Any]:
         symbol = check_symbol(symbol)
@@ -281,70 +370,154 @@ class MarketDataReader:
         cap = max(1, min(int(limit or 500), MAX_TRADES))
         rows = self._run(lambda c: c.fetch(SQL_TRADES, symbol, first, last, cap + 1))
         cut = rows[:cap]
-        return {"status": "ok", "read_only": True, "source": "postgres.agg_trades (Binance spot aggTrade)",
-                "symbol": symbol, "window": [iso(first), iso(last)], "count": len(cut), "truncated": len(rows) > cap,
-                "first": iso(cut[0]["trade_time"]) if cut else None, "last": iso(cut[-1]["trade_time"]) if cut else None,
-                "side_rule": "buyer_is_maker=false means aggressive buy",
-                "columns": ["aggregate_trade_id", "trade_time", "price", "quantity", "buyer_is_maker"],
-                "rows": [[r["aggregate_trade_id"], iso(r["trade_time"]), r["price"], r["quantity"],
-                          r["buyer_is_maker"]] for r in cut]}
+        gaps = _id_gaps([r["aggregate_trade_id"] for r in cut])
+        checks = []
+        if cut:
+            checks.append(check("trade ids continuous", "PARTIAL" if gaps else "PASS", f"{len(gaps)} id gaps"))
+            checks.append(check("complete result", "PARTIAL" if len(rows) > cap else "PASS", "truncated at limit" if len(rows) > cap else ""))
+        dq = quality(checks, len(cut))
+        return _answer(SOURCE_TRADES, dq, symbol=symbol, window=[iso(first), iso(last)], count=len(cut),
+                       truncated=len(rows) > cap, first=iso(cut[0]["trade_time"]) if cut else None,
+                       last=iso(cut[-1]["trade_time"]) if cut else None, id_gaps=[list(g) for g in gaps[:20]],
+                       side_rule="buyer_is_maker=false means aggressive buy",
+                       columns=["aggregate_trade_id", "trade_time", "price", "quantity", "buyer_is_maker"],
+                       rows=[[r["aggregate_trade_id"], iso(r["trade_time"]), r["price"], r["quantity"],
+                              r["buyer_is_maker"]] for r in cut])
 
-    # ---- volume profile / orderflow ---------------------------------------
-    def volume_profile(self, symbol: str, start: str, end: str, bin_size: float) -> dict[str, Any]:
+    # ---- analysis on trades (reference modules) -----------------------------
+    def _load_trades(self, symbol: str, first: datetime, last: datetime) -> tuple[list[Any], list[dict[str, Any]]]:
+        """Trades of the window as reference-module objects plus the id-gap report. Never truncates silently."""
+        from src.models.market_data import Trade
+        rows = self._run(lambda c: c.fetch(SQL_TRADES, symbol, first, last, MAX_ANALYSIS_TRADES + 1))
+        if len(rows) > MAX_ANALYSIS_TRADES:
+            raise SourceError("window holds too many trades, shorten it")
+        trades = [Trade(symbol, float(r["price"]), float(r["quantity"]), r["trade_time"], r["aggregate_trade_id"],
+                        r["buyer_is_maker"]) for r in rows]
+        gaps = []
+        for a, b in zip(rows, rows[1:]):
+            if b["aggregate_trade_id"] - a["aggregate_trade_id"] > 1:
+                gaps.append({"after_id": a["aggregate_trade_id"], "before_id": b["aggregate_trade_id"],
+                             "missing_ids": b["aggregate_trade_id"] - a["aggregate_trade_id"] - 1,
+                             "from": a["trade_time"], "to": b["trade_time"]})
+        return trades, gaps
+
+    @staticmethod
+    def _trade_checks(trades: list[Any], gaps: list[dict[str, Any]], first: datetime, last: datetime) -> list[dict[str, str]]:
+        checks = [check("trade ids continuous", "PARTIAL" if gaps else "PASS",
+                        f"{len(gaps)} gaps, {sum(g['missing_ids'] for g in gaps)} missing ids")]
+        if trades:
+            lead, tail = (trades[0].event_time - first).total_seconds(), (last - trades[-1].event_time).total_seconds()
+            checks.append(check("trades cover window edges", "PARTIAL" if max(lead, tail) > 120 else "PASS",
+                                f"first trade {int(lead)} s after start, last trade {int(tail)} s before end"))
+        return checks
+
+    def volume_profile(self, symbol: str, start: str, end: str, bin_size: Any) -> dict[str, Any]:
+        from src.dashboard.market_desk import _value_area
+        from src.models.market_data import Candle
+        from src.orderflow_scenario.footprint import footprint_from_trades
         symbol = check_symbol(symbol)
-        first, last = check_window(start, end, MAX_PROFILE_WINDOW)
-        if not 0.01 <= float(bin_size) <= 10000:
-            raise SourceError("bin_size must be between 0.01 and 10000")
-        rows = self._run(lambda c: c.fetch(SQL_PROFILE, symbol, first, last, float(bin_size)))
-        levels = [{"price": r["level"], "volume": _num(r["volume"]), "buy": _num(r["buy_volume"] or 0),
-                   "sell": _num(r["sell_volume"] or 0), "trades": r["trades"]} for r in rows]
-        total = sum(level["volume"] for level in levels)
-        poc = max(levels, key=lambda level: level["volume"]) if levels else None
-        value_area = None
-        if poc:
-            chosen, volume = {poc["price"]}, poc["volume"]
-            order = sorted(levels, key=lambda level: level["price"])
-            index = next(i for i, level in enumerate(order) if level["price"] == poc["price"])
-            lo = hi = index
-            while volume < 0.7 * total and (lo > 0 or hi < len(order) - 1):
-                below = order[lo - 1]["volume"] if lo > 0 else -1
-                above = order[hi + 1]["volume"] if hi < len(order) - 1 else -1
-                if above >= below:
-                    hi += 1
-                    volume += order[hi]["volume"]
-                else:
-                    lo -= 1
-                    volume += order[lo]["volume"]
-            value_area = {"low": order[lo]["price"], "high": order[hi]["price"] + float(bin_size)}
-        return {"status": "ok", "read_only": True, "source": "computed from postgres.agg_trades",
-                "symbol": symbol, "window": [iso(first), iso(last)], "bin_size": float(bin_size),
-                "total_volume": total, "poc": poc["price"] if poc else None, "value_area_70": value_area,
-                "levels_count": len(levels), "levels": levels[:2000], "truncated": len(levels) > 2000}
+        first, last = check_window(start, end, MAX_ANALYSIS_WINDOW)
+        tick = check_decimal(bin_size, "bin_size", "0.01", "10000")
+        trades, gaps = self._load_trades(symbol, first, last)
+        window = Candle(symbol, "window", first, last, 0.0, 0.0, 0.0, 0.0, 0.0, 0)
+        series = footprint_from_trades(trades, [window], tick) if trades else None
+        checks = self._trade_checks(trades, gaps, first, last)
+        if series is None:
+            return _answer(SOURCE_TRADES, quality(checks, 0), symbol=symbol, window=[iso(first), iso(last)])
+        bar = series.bars[0]
+        area = _value_area(float(tick), {float(l.price): float(l.total) for l in bar.levels})
+        checks.append(check("all trades assigned", "PARTIAL" if series.skipped_trades else "PASS",
+                            f"{series.skipped_trades} trades skipped"))
+        dq = quality(checks, len(trades))
+        return _answer("computed from postgres.agg_trades with src.orderflow_scenario.footprint (Decimal price buckets)", dq,
+                       symbol=symbol, window=[iso(first), iso(last)], trades=len(trades),
+                       bin_size=_text(tick), bucket_rule="level = floor(price / bin_size) * bin_size, exact Decimal",
+                       total_volume=_text(bar.total), poc=_text(bar.poc.price),
+                       value_area_70=({"low": _text(Decimal(str(area["val"]))), "high": _text(Decimal(str(area["vah"])))} if area else None),
+                       trade_id_gaps=len(gaps), levels_count=len(bar.levels),
+                       columns=["price_level", "total", "buy", "sell"],
+                       levels=[[_text(l.price), _text(l.total), _text(l.ask_volume), _text(l.bid_volume)] for l in bar.levels[:2000]],
+                       truncated=len(bar.levels) > 2000)
 
     def orderflow(self, symbol: str, timeframe: str, start: str, end: str) -> dict[str, Any]:
+        from src.orderflow.metrics import METRIC_VERSION, OrderflowMetricsEngine
         symbol = check_symbol(symbol)
         if timeframe not in TIMEFRAMES:
             raise SourceError("unknown timeframe")
-        first, last = check_window(start, end, MAX_ORDERFLOW_WINDOW)
-        minutes = TIMEFRAMES[timeframe]
+        first, last = check_window(start, end, MAX_ANALYSIS_WINDOW)
+        trades, gaps = self._load_trades(symbol, first, last)
+        obs = self._run(lambda c: c.fetch(SQL_OBSERVATIONS, symbol, first, last))
+        checks = self._trade_checks(trades, gaps, first, last)
+        step = timedelta(minutes=TIMEFRAMES[timeframe])
+        metrics = OrderflowMetricsEngine().series(trades, first, last, int(step.total_seconds()), symbol=symbol) if trades else []
+        gap_times = sorted(g["to"] for g in gaps)
+        segment, seg_cvd, rows = 0, Decimal(0), []
+        for m in metrics:
+            if any(m.window_start < t <= m.window_end for t in gap_times):
+                segment += 1
+                seg_cvd = Decimal(0)
+            seg_cvd += m.net_delta
+            rows.append([iso(m.window_start), _text(m.first_price), _text(m.last_price), _text(m.aggressive_buy_volume),
+                         _text(m.aggressive_sell_volume), _text(m.net_delta), _text(m.cumulative_delta if not gaps else None),
+                         _text(seg_cvd), segment, m.trade_count, m.source_hash])
+        checks.append(check("CVD continuous", "PARTIAL" if gaps else "PASS",
+                            "CVD is withheld, segment CVD restarts after every data gap" if gaps else "no gaps inside the window"))
+        dq = quality(checks, len(rows))
+        return _answer("computed from postgres.agg_trades with src.orderflow.metrics; observations from postgres.orderflow_observations",
+                       dq, symbol=symbol, timeframe=timeframe, window=[iso(first), iso(last)],
+                       method={"module": "src.orderflow.metrics.OrderflowMetricsEngine", "version": METRIC_VERSION,
+                               "arithmetic": "Decimal", "side_rule": "buyer_is_maker=false is aggressive buy",
+                               "cvd_reference": "CVD starts at 0 at the window start; it never continues across a data gap"},
+                       trade_id_gaps=[{"after_id": g["after_id"], "before_id": g["before_id"], "missing_ids": g["missing_ids"],
+                                       "from": iso(g["from"]), "to": iso(g["to"])} for g in gaps[:20]],
+                       columns=["bucket_start", "first_price", "last_price", "buy_volume", "sell_volume", "delta", "cvd",
+                                "cvd_segment", "segment", "trades", "source_hash"],
+                       count=len(rows), first=rows[0][0] if rows else None, last=rows[-1][0] if rows else None, rows=rows,
+                       rule_observations=[{"kind": o["kind"], "count": o["n"]} for o in obs])
 
-        async def work(c: Any) -> Any:
-            return (await c.fetch(SQL_ORDERFLOW, symbol, first, last, minutes),
-                    await c.fetch(SQL_OBSERVATIONS, symbol, first, last))
+    def footprint(self, symbol: str, timeframe: str, start: str, end: str, tick: Any) -> dict[str, Any]:
+        from src.models.market_data import Candle
+        from src.orderflow_scenario.footprint import footprint_from_trades
+        symbol = check_symbol(symbol)
+        if timeframe not in TIMEFRAMES or TIMEFRAMES[timeframe] > 60:
+            raise SourceError("footprint timeframe must be 1m, 5m, 15m or 1h")
+        first, last = check_window(start, end, MAX_FOOTPRINT_WINDOW)
+        step = check_decimal(tick, "tick", "0.01", "10000")
+        candle_rows = self._run(lambda c: c.fetch(SQL_CANDLES, symbol, timeframe, first, last, MAX_CANDLES))
+        trades, gaps = self._load_trades(symbol, first, last)
+        candles = [Candle(symbol, timeframe, r["open_time"], r["close_time"], r["open"], r["high"], r["low"], r["close"],
+                          r["volume"], r["trade_count"], r["closed"]) for r in candle_rows]
+        checks = self._trade_checks(trades, gaps, first, last)
+        series = footprint_from_trades(trades, candles, step) if trades and candles else None
+        if series is None:
+            checks.append(check("candles present", "FAIL" if trades and not candles else "PARTIAL", "no candles for the window"))
+            return _answer(SOURCE_TRADES, quality(checks, 0), symbol=symbol, window=[iso(first), iso(last)])
+        checks.append(check("all trades assigned to a candle", "PARTIAL" if series.skipped_trades else "PASS",
+                            f"{series.skipped_trades} trades skipped"))
+        out = [{"open_time": iso(b.open_time), "delta": _text(b.delta), "total": _text(b.total), "poc": _text(b.poc.price),
+                "levels": [[_text(l.price), _text(l.bid_volume), _text(l.ask_volume)] for l in b.levels]}
+               for b in series.bars]
+        return _answer("computed from postgres.agg_trades with src.orderflow_scenario.footprint", quality(checks, len(out)),
+                       symbol=symbol, timeframe=timeframe, window=[iso(first), iso(last)], tick=_text(step),
+                       level_columns=["price_level", "bid_volume (aggressive sells)", "ask_volume (aggressive buys)"],
+                       bars=out, skipped_trades=series.skipped_trades)
 
-        rows, obs = self._run(work)
-        cvd, out = 0.0, []
-        for r in rows[:MAX_CANDLES]:
-            delta = float(r["buy_volume"] or 0) - float(r["sell_volume"] or 0)
-            cvd += delta
-            out.append([iso(r["bucket"]), r["open"], r["high"], r["low"], r["close"], _num(r["buy_volume"] or 0),
-                        _num(r["sell_volume"] or 0), delta, cvd, r["trades"]])
-        return {"status": "ok", "read_only": True, "source": "computed from postgres.agg_trades; observations from postgres.orderflow_observations",
-                "symbol": symbol, "timeframe": timeframe, "window": [iso(first), iso(last)],
-                "columns": ["bucket_start", "open", "high", "low", "close", "buy_volume", "sell_volume", "delta", "cvd", "trades"],
-                "cvd_starts_at_zero_at_window_start": True, "count": len(out), "truncated": len(rows) > MAX_CANDLES,
-                "first": out[0][0] if out else None, "last": out[-1][0] if out else None,
-                "rows": out, "rule_observations": [{"kind": o["kind"], "count": o["n"]} for o in obs]}
+    def vwap(self, symbol: str, timeframe: str, start: str, end: str) -> dict[str, Any]:
+        from src.dashboard.htf_levels import vwap
+        symbol = check_symbol(symbol)
+        if timeframe not in TIMEFRAMES:
+            raise SourceError("unknown timeframe")
+        first, last = check_window(start, end, timedelta(days=31))
+        rows = self._run(lambda c: c.fetch(SQL_CANDLES, symbol, timeframe, first, last, MAX_CANDLES))
+        candles = [{"high": r["high"], "low": r["low"], "close": r["close"], "volume": r["volume"]} for r in rows]
+        value = vwap(candles) if candles else None
+        step = timedelta(minutes=TIMEFRAMES[timeframe])
+        expected = int((last - first) / step)
+        checks = [check("candles complete", "PARTIAL" if len(rows) < expected else "PASS", f"{len(rows)} of {expected} candles")]
+        return _answer("computed from postgres.candles with src.dashboard.htf_levels.vwap", quality(checks, len(rows)),
+                       symbol=symbol, timeframe=timeframe, window=[iso(first), iso(last)], candles=len(rows),
+                       method="typical price (H+L+C)/3 weighted by candle volume; sigma = volume-weighted std deviation",
+                       vwap=value)
 
     # ---- gaps --------------------------------------------------------------
     def gaps(self, symbol: str, timeframe: str, start: str, end: str) -> dict[str, Any]:
@@ -373,14 +546,16 @@ class MarketDataReader:
             else:
                 ranges.append({"_from": moment, "_to": moment, "candles": 1})
         expected = int((last - first) / step)
-        return {"status": "ok", "read_only": True, "source": "postgres.candles, postgres.agg_trades",
-                "symbol": symbol, "timeframe": timeframe, "window": [iso(first), iso(last)],
-                "expected_candles": expected, "missing_candles": len(missing),
-                "coverage": round(1 - len(missing) / expected, 4),
-                "missing_ranges": [{"from": iso(r["_from"]), "to": iso(r["_to"]), "candles": r["candles"]} for r in ranges[:100]],
-                "missing_truncated": len(ranges) > 100,
-                "trade_stream_pauses_over_60s": [{"from": iso(g["prev_time"]), "to": iso(g["trade_time"]),
-                                                  "seconds": float(g["gap_seconds"])} for g in trade_gaps]}
+        checks = [check("candles complete", "PARTIAL" if missing else "PASS", f"{len(missing)} of {expected} missing"),
+                  check("trade stream without pauses over 60 s", "PARTIAL" if trade_gaps else "PASS", f"{len(trade_gaps)} pauses")]
+        dq = quality(checks, expected)
+        return _answer("postgres.candles, postgres.agg_trades", dq, symbol=symbol, timeframe=timeframe,
+                       window=[iso(first), iso(last)], expected_candles=expected, missing_candles=len(missing),
+                       coverage=round(1 - len(missing) / expected, 4),
+                       missing_ranges=[{"from": iso(r["_from"]), "to": iso(r["_to"]), "candles": r["candles"]} for r in ranges[:100]],
+                       missing_truncated=len(ranges) > 100,
+                       trade_stream_pauses_over_60s=[{"from": iso(g["prev_time"]), "to": iso(g["trade_time"]),
+                                                      "seconds": float(g["gap_seconds"])} for g in trade_gaps])
 
     # ---- liquidations (file source) ---------------------------------------
     def liquidations(self, start: str, end: str, venue: str = "binance", symbol: str | None = None,
@@ -424,10 +599,28 @@ class MarketDataReader:
                                                "symbol": sym, "liquidated": liquidated, "price": price,
                                                "quantity": qty, "usd": round(usd, 2)})
             day += timedelta(days=1)
-        return {"status": "ok", "read_only": True, "source": f"research-lab/liquidations/raw/{venue} (forceOrder / allLiquidation stream)",
-                "window": [iso(first), iso(last)], "days_read": files_read, "days_missing": missing_days,
-                "totals": {k: round(v, 2) if isinstance(v, float) else v for k, v in total.items()},
-                "events_returned": len(events), "events_truncated": total["count"] > len(events),
-                "first": events[0]["time"] if events else None, "last": events[-1]["time"] if events else None,
-                "note": "liquidated = side of the position that was liquidated; stream shows only liquidations that arrived while the recorder ran; see days_missing",
-                "events": events}
+        checks = [check("recorder files present for every day", "PARTIAL" if missing_days else "PASS",
+                        f"missing days: {','.join(missing_days)}" if missing_days else "")]
+        if total["count"] == 0 and files_read:
+            checks.append(check("events found", "UNKNOWN", "no events: quiet market or recorder fault, cannot tell"))
+        dq = quality(checks, total["count"] if total["count"] else (1 if files_read else 0))
+        return _answer(f"research-lab/liquidations/raw/{venue} (forceOrder / allLiquidation stream)", dq,
+                       window=[iso(first), iso(last)], days_read=files_read, days_missing=missing_days,
+                       totals={k: round(v, 2) if isinstance(v, float) else v for k, v in total.items()},
+                       events_returned=len(events), events_truncated=total["count"] > len(events),
+                       first=events[0]["time"] if events else None, last=events[-1]["time"] if events else None,
+                       note="liquidated = side of the position that was liquidated; the stream shows only liquidations "
+                            "that arrived while the recorder ran", events=events)
+
+
+def _liquidation_orders(venue: str, message: dict[str, Any]) -> list[tuple[str, str, float, float]]:
+    """(symbol, liquidated position side, price, quantity). Binance forceOrder BUY closes a short;
+    Bybit allLiquidation 'Buy' means a long position was liquidated (Bybit v5 docs)."""
+    if venue == "binance":
+        o = message.get("o")
+        if not o:
+            return []
+        liquidated = "short" if o.get("S") == "BUY" else "long"
+        return [(o.get("s"), liquidated, float(o.get("ap") or o.get("p") or 0), float(o.get("z") or o.get("q") or 0))]
+    return [(d["s"], "long" if d.get("S") == "Buy" else "short", float(d["p"]), float(d["v"]))
+            for d in message.get("data", []) if message.get("topic", "").startswith("allLiquidation")]

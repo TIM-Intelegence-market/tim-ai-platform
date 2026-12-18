@@ -1,6 +1,7 @@
 import asyncio
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ from src.ops_mcp.readers import SourceError
 
 UTC = timezone.utc
 DSN = "postgresql://tim_ops_ro@127.0.0.1:5433/tim_test"
+T0 = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
 
 
 @pytest.fixture(autouse=True)
@@ -26,8 +28,9 @@ class FakeTx:
 
 
 class FakeConn:
-    def __init__(self, readonly="on"):
-        self.readonly, self.sql, self.tx_args = readonly, [], None
+    def __init__(self, readonly="on", role="tim_ops_ro", writable=(), privileged=False, candles=(), trades=()):
+        self.readonly, self.role, self.writable, self.privileged = readonly, role, list(writable), privileged
+        self.candles, self.trades, self.sql, self.tx_args = list(candles), list(trades), [], None
 
     def transaction(self, **kw):
         self.tx_args = kw
@@ -35,18 +38,30 @@ class FakeConn:
 
     async def fetchval(self, sql, *a):
         self.sql.append(sql)
-        return self.readonly if sql == md.READ_ONLY_CHECK else datetime(2026, 12, 18, tzinfo=UTC)
+        return self.readonly if sql == md.READ_ONLY_CHECK else T0 + timedelta(days=1)
 
     async def fetch(self, sql, *a):
         self.sql.append(sql)
-        t = lambda m: datetime(2026, 12, 17, 0, m, tzinfo=UTC)
+        if sql == md.SQL_ROLE:
+            return [dict(role=self.role, privileged=self.privileged, can_create=False)]
+        if sql == md.SQL_WRITABLE:
+            return [dict(relname=n) for n in self.writable]
         if sql == md.SQL_CANDLES:
-            return [dict(open_time=t(0), close_time=t(1), open=1, high=2, low=1, close=2, volume=3, trade_count=4, closed=True),
-                    dict(open_time=t(3), close_time=t(4), open=1, high=2, low=1, close=2, volume=3, trade_count=4, closed=True)]
-        if sql == md.SQL_PROFILE:
-            return [dict(level=100.0, volume=1.0, buy_volume=1.0, sell_volume=None, trades=1),
-                    dict(level=101.0, volume=5.0, buy_volume=2.0, sell_volume=3.0, trades=2)]
+            return self.candles
+        if sql == md.SQL_TRADES:
+            return self.trades
         return []
+
+
+def candle(minute, high=2.0, low=1.0, closed=True, o=1.5, c=1.6):
+    t = T0 + timedelta(minutes=minute)
+    return dict(open_time=t, close_time=t + timedelta(minutes=1), open=o, high=high, low=low, close=c,
+                volume=3.0, trade_count=4, closed=closed)
+
+
+def trade(i, seconds, price, qty, maker):
+    return dict(aggregate_trade_id=i, trade_time=T0 + timedelta(seconds=seconds), price=price, quantity=qty,
+                buyer_is_maker=maker)
 
 
 def reader(conn=None, **kw):
@@ -55,9 +70,8 @@ def reader(conn=None, **kw):
     async def connect(dsn, **k):
         assert k["server_settings"] == {"default_transaction_read_only": "on"}
         return type("C", (), {"transaction": conn.transaction, "fetchval": conn.fetchval, "fetch": conn.fetch,
-                              "fetchrow": None, "close": staticmethod(lambda: asyncio.sleep(0))})()
-    r = md.MarketDataReader(DSN, connect=connect, **kw)
-    return r, conn
+                              "close": staticmethod(lambda: asyncio.sleep(0))})()
+    return md.MarketDataReader(DSN, connect=connect, **kw), conn
 
 
 def test_all_sql_is_read_only():
@@ -67,34 +81,94 @@ def test_all_sql_is_read_only():
         assert not any(w in s.upper().split() for w in ("INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "CREATE", "TRUNCATE"))
 
 
-def test_candles_reports_gaps_and_uses_readonly_tx():
-    r, conn = reader()
-    out = r.candles("BTCUSDT", "1m", "2026-12-17T00:00:00Z", "2026-12-18T00:00:00Z", 10)
-    assert out["gaps_inside_result"] == [{"after": "2026-12-17T00:00:00Z", "before": "2026-12-17T00:03:00Z", "candles": 2}]
-    assert out["first"] == "2026-12-17T00:00:00Z" and out["source"].startswith("postgres")
+@pytest.mark.parametrize("conn, message", [
+    (FakeConn(readonly="off"), "not read-only"),
+    (FakeConn(role="tim"), "role must be tim_ops_ro"),
+    (FakeConn(writable=["candles"]), "write rights on a table: candles"),
+    (FakeConn(privileged=True), "privileged"),
+])
+def test_role_that_could_write_is_refused(conn, message):
+    r, _ = reader(conn)
+    with pytest.raises(SourceError, match=message):
+        r.candles("BTCUSDT", "1m", "2026-12-17T12:00:00Z", "2026-12-17T13:00:00Z", 10)
+
+
+def test_candles_gap_edges_and_quality():
+    r, conn = reader(FakeConn(candles=[candle(0), candle(1), candle(4)]))
+    out = r.candles("BTCUSDT", "1m", "2026-12-17T12:00:00Z", "2026-12-17T12:10:00Z", 10)
+    assert out["status"] == "PARTIAL" and out["read_only_verified"] is True
+    assert out["gaps_inside_result"] == [{"after": "2026-12-17T12:01:00Z", "before": "2026-12-17T12:04:00Z", "candles": 2}]
+    edge = next(c for c in out["data_quality"]["checks"] if c["name"] == "complete at window edges")
+    assert edge["result"] == "PARTIAL" and "end" in edge["detail"]
     assert conn.tx_args["readonly"] is True
 
 
-def test_session_not_readonly_is_refused():
-    r, _ = reader(FakeConn(readonly="off"))
-    with pytest.raises(SourceError, match="not read-only"):
-        r.candles("BTCUSDT", "1m", "2026-12-17T00:00:00Z", "2026-12-18T00:00:00Z", 10)
+def test_candles_pass_fail_and_no_data():
+    full = [candle(m) for m in range(10)]
+    r, _ = reader(FakeConn(candles=full))
+    assert r.candles("BTCUSDT", "1m", "2026-12-17T12:00:00Z", "2026-12-17T12:10:00Z", 20)["status"] == "PASS"
+    r, _ = reader(FakeConn(candles=[candle(0, high=1.0, low=2.0)]))
+    assert r.candles("BTCUSDT", "1m", "2026-12-17T12:00:00Z", "2026-12-17T12:01:00Z", 20)["status"] == "FAIL"
+    r, _ = reader(FakeConn(candles=[]))
+    assert r.candles("BTCUSDT", "1m", "2026-12-17T12:00:00Z", "2026-12-17T12:01:00Z", 20)["status"] == "NO_DATA"
 
 
 def test_holdout_and_window_limits():
     r, _ = reader()
     with pytest.raises(SourceError, match="holdout"):
         r.candles("BTCUSDT", "1h", "2025-03-01T00:00:00Z", "2025-03-02T00:00:00Z", 10)
+    with pytest.raises(SourceError, match="holdout"):
+        r.orderflow("BTCUSDT", "1m", "2024-12-31T22:00:00Z", "2025-01-01T01:00:00Z")
+    r.candles("BTCUSDT", "1h", "2024-12-31T00:00:00Z", "2025-01-01T00:00:00Z", 10)  # ends exactly at the boundary
     with pytest.raises(SourceError, match="too long"):
         r.trades("BTCUSDT", "2026-12-17T00:00:00Z", "2026-12-17T05:00:00Z", 10)
     with pytest.raises(SourceError):
         r.trades("BTC;DROP", "2026-12-17T00:00:00Z", "2026-12-17T00:10:00Z", 10)
 
 
-def test_volume_profile_poc_and_value_area():
-    r, _ = reader()
-    out = r.volume_profile("BTCUSDT", "2026-12-17T00:00:00Z", "2026-12-17T01:00:00Z", 1.0)
-    assert out["poc"] == 101.0 and out["total_volume"] == 6.0 and out["value_area_70"]["low"] == 101.0
+def test_volume_profile_exact_decimal_price_levels():
+    # float: 100.1 // 0.1 == 1000.0 -> wrong level 100.0; Decimal must give 100.1
+    rows = [trade(1, 1, 100.1, 2.0, False), trade(2, 2, 100.19, 1.0, True), trade(3, 3, 100.0, 0.5, False)]
+    r, _ = reader(FakeConn(trades=rows))
+    out = r.volume_profile("BTCUSDT", "2026-12-17T12:00:00Z", "2026-12-17T12:10:00Z", 0.1)
+    levels = {l[0]: l for l in out["levels"]}
+    assert set(levels) == {"100", "100.1"} and levels["100.1"][1] == "3" and levels["100.1"][2] == "2"
+    assert out["poc"] == "100.1" and out["total_volume"] == "3.5" and out["bin_size"] == "0.1"
+    assert out["trade_id_gaps"] == 0
+
+
+def test_orderflow_uses_reference_engine_and_marks_gaps():
+    ids = [1, 2, 3, 4]
+    rows = [trade(i, s, 100.0 + i, 1.0, m) for i, s, m in zip(ids, (10, 20, 70, 80), (False, False, True, False))]
+    r, _ = reader(FakeConn(trades=rows))
+    out = r.orderflow("BTCUSDT", "1m", "2026-12-17T12:00:00Z", "2026-12-17T12:02:00Z")
+    assert out["status"] == "PASS" and out["trade_id_gaps"] == []
+    cvd = [row[6] for row in out["rows"]]
+    assert cvd == ["2", "2"]                      # engine cumulative delta: +2, then 0 net
+    assert out["rows"][0][10] and out["method"]["arithmetic"] == "Decimal"
+
+    gap = [trade(1, 10, 100.0, 1.0, False), trade(2, 20, 100.0, 1.0, False),
+           trade(9, 70, 100.0, 1.0, False), trade(10, 80, 100.0, 1.0, False)]   # ids 3..8 missing
+    r, _ = reader(FakeConn(trades=gap))
+    out = r.orderflow("BTCUSDT", "1m", "2026-12-17T12:00:00Z", "2026-12-17T12:02:00Z")
+    assert out["status"] == "PARTIAL"
+    assert out["trade_id_gaps"][0]["missing_ids"] == 6
+    assert [row[6] for row in out["rows"]] == [None, None]    # no unbroken CVD across the gap
+    assert [row[8] for row in out["rows"]] == [0, 1]          # new segment after the gap
+    assert [row[7] for row in out["rows"]] == ["2", "2"]      # segment CVD restarts at 0
+
+
+def test_empty_orderflow_is_no_data_not_ok():
+    r, _ = reader(FakeConn(trades=[]))
+    out = r.orderflow("BTCUSDT", "1m", "2026-12-17T12:00:00Z", "2026-12-17T12:02:00Z")
+    assert out["status"] == "NO_DATA"
+
+
+def test_footprint_bars_from_reference_module():
+    rows = [trade(1, 5, 100.04, 1.0, False), trade(2, 6, 100.01, 2.0, True)]
+    r, _ = reader(FakeConn(candles=[candle(0)], trades=rows))
+    out = r.footprint("BTCUSDT", "1m", "2026-12-17T12:00:00Z", "2026-12-17T12:01:00Z", 0.1)
+    assert out["status"] == "PASS" and out["bars"][0]["levels"] == [["100", "2", "1"]]
 
 
 def test_liquidations_from_files(tmp_path: Path):
@@ -107,11 +181,12 @@ def test_liquidations_from_files(tmp_path: Path):
     (folder / "2026-12-17.jsonl").write_text("\n".join(lines))
     r, _ = reader(lab_dir=tmp_path)
     out = r.liquidations("2026-12-17T00:00:00Z", "2026-12-18T00:00:00Z")
-    assert out["totals"] == {"count": 1, "long_usd": 0.0, "short_usd": 200.0} and out["days_missing"] == []
-    assert out["events"][0]["time"] == "2026-12-17T12:00:00Z"
+    assert out["status"] == "PASS" and out["totals"] == {"count": 1, "long_usd": 0.0, "short_usd": 200.0}
+    out = r.liquidations("2026-12-17T00:00:00Z", "2026-12-18T12:00:00Z")
+    assert out["status"] == "PARTIAL" and out["days_missing"] == ["2026-12-18"]
 
 
-def test_bybit_liquidations(tmp_path: Path):
+def test_bybit_liquidations_and_quiet_day_is_unknown(tmp_path: Path):
     folder = tmp_path / "liquidations" / "raw" / "bybit"
     folder.mkdir(parents=True)
     ns = int(datetime(2026, 12, 17, 12, tzinfo=UTC).timestamp() * 1e9)
@@ -122,3 +197,6 @@ def test_bybit_liquidations(tmp_path: Path):
     r, _ = reader(lab_dir=tmp_path)
     out = r.liquidations("2026-12-17T00:00:00Z", "2026-12-18T00:00:00Z", "bybit")
     assert out["totals"] == {"count": 1, "long_usd": 0.0, "short_usd": 50.0}
+    out = r.liquidations("2026-12-17T13:00:00Z", "2026-12-17T14:00:00Z", "bybit")
+    assert out["totals"]["count"] == 0 and out["status"] == "PARTIAL"
+    assert any(c["result"] == "UNKNOWN" for c in out["data_quality"]["checks"])
