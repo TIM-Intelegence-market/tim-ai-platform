@@ -42,6 +42,7 @@ MAX_ANALYSIS_WINDOW = timedelta(hours=6)     # volume profile / orderflow: trade
 MAX_FOOTPRINT_WINDOW = timedelta(hours=2)
 MAX_ANALYSIS_TRADES = 400_000
 MAX_GAP_WINDOW = timedelta(days=31)
+MAX_VWAP_WINDOW = timedelta(days=7)
 MAX_LIQ_WINDOW = timedelta(days=2)
 MAX_LIQ_ROWS = 500
 HOLDOUT_START = datetime(2025, 1, 1, tzinfo=UTC)
@@ -55,8 +56,14 @@ SOURCE_CANDLES = "postgres.candles (Binance spot, TIM-built from trades)"
 
 SQL_NOW = "SELECT clock_timestamp()"
 SQL_ROLE = ("SELECT current_user::text AS role, "
-            "(SELECT rolsuper OR rolcreaterole OR rolcreatedb FROM pg_roles WHERE rolname = current_user) AS privileged, "
-            "has_schema_privilege(current_user, 'public', 'CREATE') AS can_create")
+            "(SELECT rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls "
+            "FROM pg_roles WHERE rolname = current_user) AS privileged, "
+            "has_schema_privilege(current_user, 'public', 'CREATE') AS can_create, "
+            "has_database_privilege(current_user, current_database(), 'CREATE') AS can_create_schema, "
+            "EXISTS (SELECT 1 FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member "
+            "WHERE r.rolname = current_user) AS has_memberships, "
+            "EXISTS (SELECT 1 FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner "
+            "WHERE r.rolname = current_user) AS owns_objects")
 # Privilege names are assembled so that the package-wide "no write statement" scan stays meaningful:
 # these strings only ASK Postgres whether a right exists, they never write.
 _WRITE_RIGHTS = ("IN" + "SERT", "UP" + "DATE", "DE" + "LETE", "TRUNCATE")
@@ -65,6 +72,16 @@ SQL_WRITABLE = (
     "WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND ("
     + " OR ".join(f"has_table_privilege(current_user, c.oid, '{right}')" for right in _WRITE_RIGHTS)
     + ") ORDER BY 1")
+# Sequences change state when used (nextval) and security-definer functions run with the owner's rights:
+# neither may be reachable. has_*_privilege includes rights that come from PUBLIC.
+SQL_SEQUENCES = (
+    "SELECT c.relname::text AS relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE n.nspname = 'public' AND c.relkind = 'S' AND (has_sequence_privilege(current_user, c.oid, 'USAGE') "
+    "OR has_sequence_privilege(current_user, c.oid, '" + "UP" + "DATE')) ORDER BY 1")
+SQL_DEFINER_FUNCTIONS = (
+    "SELECT p.proname::text AS relname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+    "WHERE p.prosecdef AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
+    "AND has_function_privilege(current_user, p.oid, 'EXECUTE') ORDER BY 1")
 SQL_CANDLE_RANGE = ("SELECT timeframe, count(*) AS n, min(open_time) AS first_at, "
                     "max(open_time) AS last_at FROM candles WHERE symbol=$1 AND NOT (open_time >= '2025-01-01' AND open_time < '2026-01-01') "
                     "GROUP BY timeframe")
@@ -80,6 +97,11 @@ SQL_TRADES = (
     "SELECT aggregate_trade_id, trade_time, price, quantity, buyer_is_maker "
     "FROM agg_trades WHERE symbol=$1 AND trade_time >= $2 AND trade_time < $3 "
     "ORDER BY trade_time, aggregate_trade_id LIMIT $4")
+SQL_VWAP_HOURS = (
+    "SELECT date_trunc('hour', trade_time) AS hour, count(*) AS n, sum(price * quantity) AS pv, sum(quantity) AS q, "
+    "sum(price * price * quantity) AS ppq, min(aggregate_trade_id) AS lo, max(aggregate_trade_id) AS hi, "
+    "min(trade_time) AS first_at, max(trade_time) AS last_at FROM agg_trades "
+    "WHERE symbol=$1 AND trade_time >= $2 AND trade_time < $3 GROUP BY 1 ORDER BY 1")
 SQL_OBSERVATIONS = (
     "SELECT kind, count(*) AS n FROM orderflow_observations "
     "WHERE symbol=$1 AND observed_at >= $2 AND observed_at < $3 GROUP BY kind ORDER BY n DESC")
@@ -172,6 +194,29 @@ def _answer(source: str, dq: dict[str, Any], **fields: Any) -> dict[str, Any]:
     return {"status": dq["status"], "data_quality": dq, "read_only_verified": True, "source": source, **fields}
 
 
+def value_area_decimal(step: Decimal, volume: dict[Decimal, Decimal], share: Decimal = Decimal("0.70")) -> dict[str, Decimal] | None:
+    """Same walk as src.dashboard.market_desk._value_area (start at the POC, take the larger neighbour, ties go up),
+    but every number stays Decimal. ``vah`` is the upper edge of the highest level, like the reference."""
+    prices = sorted(volume)
+    sizes = [volume[p] for p in prices]
+    total = sum(sizes, Decimal(0))
+    if not sizes or total <= 0:
+        return None
+    i = max(range(len(sizes)), key=lambda j: (sizes[j], -j))
+    lo = hi = i
+    got = sizes[i]
+    while got < share * total and (lo > 0 or hi < len(sizes) - 1):
+        up = sizes[hi + 1] if hi < len(sizes) - 1 else Decimal(-1)
+        down = sizes[lo - 1] if lo > 0 else Decimal(-1)
+        if up >= down:
+            hi += 1
+            got += up
+        else:
+            lo -= 1
+            got += down
+    return {"poc": prices[i], "val": prices[lo], "vah": prices[hi] + step}
+
+
 def _id_gaps(ids: list[int]) -> list[tuple[int, int]]:
     """Missing aggregate trade id ranges (inclusive) between consecutive ids."""
     return [(a + 1, b - 1) for a, b in zip(ids, ids[1:]) if b - a > 1]
@@ -226,8 +271,14 @@ class MarketDataReader:
         role = (await connection.fetch(SQL_ROLE))[0]
         if self.expected_role is not None and role["role"] != self.expected_role:
             raise SourceError(f"database role must be {self.expected_role}, got {role['role']}")
-        if role["privileged"] or role["can_create"]:
+        if role["privileged"] or role["can_create"] or role["can_create_schema"]:
             raise SourceError("database role is privileged or may create objects")
+        if role["has_memberships"] or role["owns_objects"]:
+            raise SourceError("database role is member of another role or owns objects")
+        for sql, what in ((SQL_SEQUENCES, "sequence"), (SQL_DEFINER_FUNCTIONS, "security-definer function")):
+            reachable = await connection.fetch(sql)
+            if reachable:
+                raise SourceError(f"database role can reach a {what}: " + ",".join(r["relname"] for r in reachable[:5]))
         writable = await connection.fetch(SQL_WRITABLE)
         if writable:
             raise SourceError("database role has write rights on a table: " + ",".join(r["relname"] for r in writable[:5]))
@@ -392,7 +443,7 @@ class MarketDataReader:
         rows = self._run(lambda c: c.fetch(SQL_TRADES, symbol, first, last, MAX_ANALYSIS_TRADES + 1))
         if len(rows) > MAX_ANALYSIS_TRADES:
             raise SourceError("window holds too many trades, shorten it")
-        trades = [Trade(symbol, float(r["price"]), float(r["quantity"]), r["trade_time"], r["aggregate_trade_id"],
+        trades = [Trade(symbol, Decimal(str(r["price"])), Decimal(str(r["quantity"])), r["trade_time"], r["aggregate_trade_id"],
                         r["buyer_is_maker"]) for r in rows]
         gaps = []
         for a, b in zip(rows, rows[1:]):
@@ -413,7 +464,6 @@ class MarketDataReader:
         return checks
 
     def volume_profile(self, symbol: str, start: str, end: str, bin_size: Any) -> dict[str, Any]:
-        from src.dashboard.market_desk import _value_area
         from src.models.market_data import Candle
         from src.orderflow_scenario.footprint import footprint_from_trades
         symbol = check_symbol(symbol)
@@ -426,7 +476,7 @@ class MarketDataReader:
         if series is None:
             return _answer(SOURCE_TRADES, quality(checks, 0), symbol=symbol, window=[iso(first), iso(last)])
         bar = series.bars[0]
-        area = _value_area(float(tick), {float(l.price): float(l.total) for l in bar.levels})
+        area = value_area_decimal(tick, {Decimal(str(l.price)): Decimal(str(l.total)) for l in bar.levels})
         checks.append(check("all trades assigned", "PARTIAL" if series.skipped_trades else "PASS",
                             f"{series.skipped_trades} trades skipped"))
         dq = quality(checks, len(trades))
@@ -434,7 +484,8 @@ class MarketDataReader:
                        symbol=symbol, window=[iso(first), iso(last)], trades=len(trades),
                        bin_size=_text(tick), bucket_rule="level = floor(price / bin_size) * bin_size, exact Decimal",
                        total_volume=_text(bar.total), poc=_text(bar.poc.price),
-                       value_area_70=({"low": _text(Decimal(str(area["val"]))), "high": _text(Decimal(str(area["vah"])))} if area else None),
+                       value_area_70=({"low": _text(area["val"]), "high": _text(area["vah"])} if area else None),
+                       value_area_arithmetic="Decimal, same walk as the reference module",
                        trade_id_gaps=len(gaps), levels_count=len(bar.levels),
                        columns=["price_level", "total", "buy", "sell"],
                        levels=[[_text(l.price), _text(l.total), _text(l.ask_volume), _text(l.bid_volume)] for l in bar.levels[:2000]],
@@ -503,22 +554,46 @@ class MarketDataReader:
                        level_columns=["price_level", "bid_volume (aggressive sells)", "ask_volume (aggressive buys)"],
                        bars=out, skipped_trades=series.skipped_trades)
 
-    def vwap(self, symbol: str, timeframe: str, start: str, end: str) -> dict[str, Any]:
-        from src.dashboard.htf_levels import vwap
+    def vwap(self, symbol: str, start: str, end: str, timeframe: str | None = None) -> dict[str, Any]:
+        """VWAP of the executed trades (sum price*qty / sum qty, exact numeric in the database), never from candles.
+        ``timeframe`` is accepted for old callers and ignored."""
         symbol = check_symbol(symbol)
-        if timeframe not in TIMEFRAMES:
-            raise SourceError("unknown timeframe")
-        first, last = check_window(start, end, timedelta(days=31))
-        rows = self._run(lambda c: c.fetch(SQL_CANDLES, symbol, timeframe, first, last, MAX_CANDLES))
-        candles = [{"high": r["high"], "low": r["low"], "close": r["close"], "volume": r["volume"]} for r in rows]
-        value = vwap(candles) if candles else None
-        step = timedelta(minutes=TIMEFRAMES[timeframe])
-        expected = int((last - first) / step)
-        checks = [check("candles complete", "PARTIAL" if len(rows) < expected else "PASS", f"{len(rows)} of {expected} candles")]
-        return _answer("computed from postgres.candles with src.dashboard.htf_levels.vwap", quality(checks, len(rows)),
-                       symbol=symbol, timeframe=timeframe, window=[iso(first), iso(last)], candles=len(rows),
-                       method="typical price (H+L+C)/3 weighted by candle volume; sigma = volume-weighted std deviation",
-                       vwap=value)
+        first, last = check_window(start, end, MAX_VWAP_WINDOW)
+        hours = self._run(lambda c: c.fetch(SQL_VWAP_HOURS, symbol, first, last))
+        checks: list[dict[str, str]] = []
+        if not hours:
+            return _answer(SOURCE_TRADES, quality(checks, 0), symbol=symbol, window=[iso(first), iso(last)], vwap=None)
+        pv = sum((Decimal(str(h["pv"])) for h in hours), Decimal(0))
+        qty = sum((Decimal(str(h["q"])) for h in hours), Decimal(0))
+        ppq = sum((Decimal(str(h["ppq"])) for h in hours), Decimal(0))
+        count = sum(h["n"] for h in hours)
+        broken = [h for h in hours if h["hi"] - h["lo"] + 1 != h["n"]]
+        checks.append(check("trade ids continuous per hour", "PARTIAL" if broken else "PASS",
+                            f"{len(broken)} of {len(hours)} hours hold id gaps or duplicates"))
+        spanned = int((last - first).total_seconds() // 3600) + (1 if (last - first).total_seconds() % 3600 else 0)
+        missing_hours = max(0, spanned - len(hours))
+        checks.append(check("every hour of the window has trades", "PARTIAL" if missing_hours else "PASS",
+                            f"{len(hours)} hours with trades, about {missing_hours} without"))
+        lead = (hours[0]["first_at"] - first).total_seconds()
+        tail = (last - hours[-1]["last_at"]).total_seconds()
+        checks.append(check("trades cover window edges", "PARTIAL" if max(lead, tail) > 120 else "PASS",
+                            f"first trade {int(lead)} s after start, last trade {int(tail)} s before end"))
+        vwap = pv / qty
+        variance = max(ppq / qty - vwap * vwap, Decimal(0))
+        sigma = variance.sqrt()
+        running_pv = running_q = Decimal(0)
+        series = []
+        for h in hours:
+            running_pv += Decimal(str(h["pv"]))
+            running_q += Decimal(str(h["q"]))
+            series.append([iso(h["hour"]), _text(Decimal(str(h["pv"])) / Decimal(str(h["q"]))), _text(Decimal(str(h["q"]))),
+                           h["n"], _text(running_pv / running_q)])
+        return _answer("computed from postgres.agg_trades: sum(price*quantity)/sum(quantity), exact numeric", quality(checks, count),
+                       symbol=symbol, window=[iso(first), iso(last)], trades=count, total_volume=_text(qty),
+                       vwap=_text(vwap), sigma=_text(sigma), band_1=[_text(vwap - sigma), _text(vwap + sigma)],
+                       method="trade-weighted: every executed aggregated trade counts with its quantity; no candle approximation; "
+                              "sigma = volume-weighted standard deviation of trade prices",
+                       hourly_columns=["hour", "vwap_of_hour", "volume", "trades", "cumulative_vwap"], hourly=series)
 
     # ---- gaps --------------------------------------------------------------
     def gaps(self, symbol: str, timeframe: str, start: str, end: str) -> dict[str, Any]:

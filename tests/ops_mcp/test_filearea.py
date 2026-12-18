@@ -1,3 +1,4 @@
+import json
 import os
 from pathlib import Path
 
@@ -76,3 +77,64 @@ def test_parse_roots():
     assert parse_roots("code=/a;docs=/b") == {"code": Path("/a"), "docs": Path("/b")}
     with pytest.raises(SourceError):
         parse_roots("Bad Name=/a")
+
+
+def test_hard_linked_file_is_refused(tmp_path):
+    root = tmp_path / "root"
+    outside = tmp_path / "outside"
+    root.mkdir()
+    outside.mkdir()
+    (outside / "private.txt").write_text("outside data")
+    os.link(outside / "private.txt", root / "innocent.txt")
+    (root / "single.txt").write_text("fine")
+    area = FileArea({"r": root})
+    with pytest.raises(SourceError, match="hard-linked"):
+        area.read("r", "innocent.txt")
+    assert area.read("r", "single.txt")["text"] == "fine"
+    names = [e["name"] for e in area.list_dir("r")["entries"]]
+    assert names == ["single.txt"]
+    assert area.search("r", "outside")["hits"] == []
+
+
+def test_holdout_year_folders_and_dataless_names_are_refused(tmp_path):
+    (tmp_path / "2025").mkdir()
+    (tmp_path / "2025" / "notes.txt").write_text("x")
+    (tmp_path / "holdout").mkdir()
+    (tmp_path / "holdout" / "result.md").write_text("x")
+    (tmp_path / "year=2025").mkdir()
+    (tmp_path / "year=2025" / "part.csv").write_text("x")
+    (tmp_path / "holdout_labels.csv").write_text("x")
+    (tmp_path / "PLAN-2025-review.md").write_text("a plan document, not data")
+    area = FileArea({"r": tmp_path})
+    for rel in ("2025/notes.txt", "holdout/result.md", "year=2025/part.csv", "holdout_labels.csv"):
+        with pytest.raises(SourceError, match="refused"):
+            area.read("r", rel)
+    assert "document" in area.read("r", "PLAN-2025-review.md")["text"]
+
+
+def test_roots_inside_secret_or_holdout_folders_are_refused():
+    for spec in ("aa=relative/path", "aa=/home/u/.ssh", "aa=/data/holdout/x", "aa=/data/2025", "aa=/srv/secrets/code",
+                 "aa=/x/keychain"):
+        with pytest.raises(SourceError, match="invalid root"):
+            parse_roots(spec)
+    assert "aa" in parse_roots("aa=/home/u/code")
+
+
+def test_preflight_reports_hidden_links_and_secret_like_content(tmp_path, capsys):
+    from src.ops_mcp import preflight
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "ok.md").write_text("plain notes")
+    (root / "oops.txt").write_text("api_key=sk-abcdefghijklmnopqrstuvwxyz123456")
+    (root / ".env").write_text("x=1")
+    (root / "2025").mkdir()
+    (root / "2025" / "d.csv").write_text("1")
+    os.symlink(root / "ok.md", root / "link.md")
+    code = preflight.main(["--read-roots", f"code={root}"])
+    out = json.loads(capsys.readouterr().out)
+    report = out["roots"][0]
+    assert code == 1 and out["status"] == "FAIL"
+    assert report["served"] == 2 and report["hidden_by_rules"] == 2 and report["symlinks"] == 1
+    assert report["secret_like_content"] == ["oops.txt"]
+    (root / "oops.txt").unlink()
+    assert preflight.main(["--read-roots", f"code={root}"]) == 0

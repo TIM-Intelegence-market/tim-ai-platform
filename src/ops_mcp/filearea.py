@@ -5,7 +5,7 @@ name a root and a relative path. Isolation rules, all checked on every call:
 
 * the relative path has no absolute part, no ``..``, no backslash, no NUL;
 * no component of the path below the root is a symbolic link, the target is a regular text file
-  (hard links count as the same file; a directory or device is refused);
+  (hard-linked files with more than one name are refused: they could point outside the root; a directory or device is refused);
 * the resolved path stays inside the resolved root;
 * secrets are never served: ``.env*``, keys, certificates, anything named like a password, token,
   secret, credential or passphrase, ``.git`` (history can hold old secrets), ssh and key-store folders;
@@ -37,6 +37,21 @@ DENIED_NAMES = (".env*", "*.pem", "*.key", "*.p12", "*.pfx", "*.crt", "id_rsa*",
 DENIED_DIRS = {".git", ".ssh", ".gnupg", "secrets", "secret", "private", "wallets", "keys", "keystore", "node_modules"}
 HOLDOUT_DATE = re.compile(r"(?<!\d)2025[-_]?(0[1-9]|1[0-2])[-_]?(0[1-9]|[12]\d|3[01])(?!\d)")
 DATA_SUFFIXES = {".csv", ".parquet", ".jsonl", ".json", ".gz", ".zip", ".npy", ".feather"}
+# a path part that is the year 2025 (folder "2025", "year=2025", "2025-03") is holdout material when it names a folder or a data file
+HOLDOUT_YEAR = re.compile(r"(?<!\d)2025(?!\d)")
+
+
+def root_problem(path: Path) -> str | None:
+    """Why a configured root must not be served at all (secret stores, holdout folders, relative paths)."""
+    if not path.is_absolute():
+        return "root must be an absolute path"
+    for part in path.parts[1:]:
+        lowered = part.lower()
+        if lowered in DENIED_DIRS or "holdout" in lowered or HOLDOUT_YEAR.search(lowered) and "." not in lowered:
+            return f"root path part {part!r} is a protected folder"
+        if any(fnmatch.fnmatch(lowered, pattern) for pattern in DENIED_NAMES):
+            return f"root path part {part!r} looks like a secret store"
+    return None
 
 
 def parse_roots(spec: str | None) -> dict[str, Path]:
@@ -48,7 +63,11 @@ def parse_roots(spec: str | None) -> dict[str, Path]:
         name = name.strip()
         if not re.fullmatch(r"[a-z][a-z0-9_-]{1,30}", name) or not path.strip():
             raise SourceError("invalid TIM_OPS_READ_ROOTS entry")
-        roots[name] = Path(path.strip()).expanduser()
+        root = Path(path.strip()).expanduser()
+        problem = root_problem(root)
+        if problem:
+            raise SourceError(f"invalid root {name}: {problem}")
+        roots[name] = root
     return roots
 
 
@@ -63,8 +82,13 @@ def _denied(relative: Path) -> str | None:
     if HOLDOUT_DATE.search(relative.as_posix()):
         return "path carries a 2025 date (protected holdout)"
     name = parts[-1].lower() if parts else ""
-    if "holdout" in name and Path(name).suffix in DATA_SUFFIXES:
-        return "holdout data file"
+    for index, part in enumerate(parts):
+        last = index == len(parts) - 1
+        is_data = not last or Path(part).suffix.lower() in DATA_SUFFIXES
+        if is_data and HOLDOUT_YEAR.search(part):
+            return "path names the year 2025 (protected holdout)"
+        if is_data and "holdout" in part.lower() and (not last or Path(part).suffix.lower() in DATA_SUFFIXES):
+            return "holdout data"
     return None
 
 
@@ -106,6 +130,8 @@ class FileArea:
         info = resolved.lstat()
         if want == "file" and not stat.S_ISREG(info.st_mode):
             raise SourceError("not a regular file")
+        if want == "file" and info.st_nlink > 1:
+            raise SourceError("refused: hard-linked file (could point outside the root)")
         if want == "dir" and not stat.S_ISDIR(info.st_mode):
             raise SourceError("not a directory")
         return root, resolved
@@ -130,7 +156,7 @@ class FileArea:
             info = child.lstat()
             if stat.S_ISDIR(info.st_mode):
                 entries.append({"name": child.name, "type": "dir"})
-            elif stat.S_ISREG(info.st_mode):
+            elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
                 entries.append({"name": child.name, "type": "file", "bytes": info.st_size, "modified": int(info.st_mtime)})
         shown = entries[:cap]
         return {"status": "PASS" if shown else "NO_DATA", "read_only_verified": True, "root": root_name,
@@ -176,7 +202,7 @@ class FileArea:
                 if _denied(rel) or path.is_symlink():
                     continue
                 info = path.lstat()
-                if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_SEARCH_FILE_BYTES:
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1 or info.st_size > MAX_SEARCH_FILE_BYTES:
                     skipped += 1
                     continue
                 scanned += 1

@@ -28,8 +28,11 @@ class FakeTx:
 
 
 class FakeConn:
-    def __init__(self, readonly="on", role="tim_ops_ro", writable=(), privileged=False, candles=(), trades=()):
+    def __init__(self, readonly="on", role="tim_ops_ro", writable=(), privileged=False, candles=(), trades=(),
+                 sequences=(), definers=(), member=False, owns=False, db_create=False, hours=()):
         self.readonly, self.role, self.writable, self.privileged = readonly, role, list(writable), privileged
+        self.sequences, self.definers, self.member, self.owns, self.db_create = list(sequences), list(definers), member, owns, db_create
+        self.hours = list(hours)
         self.candles, self.trades, self.sql, self.tx_args = list(candles), list(trades), [], None
 
     def transaction(self, **kw):
@@ -43,7 +46,14 @@ class FakeConn:
     async def fetch(self, sql, *a):
         self.sql.append(sql)
         if sql == md.SQL_ROLE:
-            return [dict(role=self.role, privileged=self.privileged, can_create=False)]
+            return [dict(role=self.role, privileged=self.privileged, can_create=False, can_create_schema=self.db_create,
+                         has_memberships=self.member, owns_objects=self.owns)]
+        if sql == md.SQL_SEQUENCES:
+            return [dict(relname=n) for n in self.sequences]
+        if sql == md.SQL_DEFINER_FUNCTIONS:
+            return [dict(relname=n) for n in self.definers]
+        if sql == md.SQL_VWAP_HOURS:
+            return self.hours
         if sql == md.SQL_WRITABLE:
             return [dict(relname=n) for n in self.writable]
         if sql == md.SQL_CANDLES:
@@ -86,6 +96,11 @@ def test_all_sql_is_read_only():
     (FakeConn(role="tim"), "role must be tim_ops_ro"),
     (FakeConn(writable=["candles"]), "write rights on a table: candles"),
     (FakeConn(privileged=True), "privileged"),
+    (FakeConn(db_create=True), "privileged"),
+    (FakeConn(member=True), "member of another role"),
+    (FakeConn(owns=True), "owns objects"),
+    (FakeConn(sequences=["agg_trades_seq"]), "reach a sequence: agg_trades_seq"),
+    (FakeConn(definers=["rebuild"]), "reach a security-definer function: rebuild"),
 ])
 def test_role_that_could_write_is_refused(conn, message):
     r, _ = reader(conn)
@@ -206,3 +221,42 @@ def test_inventory_queries_exclude_holdout_year():
     from src.ops_mcp import marketdata as md
     for sql in (md.SQL_CANDLE_RANGE, md.SQL_TRADE_RANGE, md.SQL_OBS_RANGE):
         assert "2025-01-01" in sql and "2026-01-01" in sql
+
+
+def test_value_area_decimal_matches_reference_and_stays_exact():
+    from src.dashboard.market_desk import _value_area
+    levels = {Decimal("100.5"): Decimal("1.25"), Decimal("101.0"): Decimal("9.5"), Decimal("101.5"): Decimal("4.0"),
+              Decimal("102.0"): Decimal("2.0"), Decimal("102.5"): Decimal("0.25")}
+    ref = _value_area(0.5, {float(k): float(v) for k, v in levels.items()})
+    mine = md.value_area_decimal(Decimal("0.5"), levels)
+    assert (float(mine["poc"]), float(mine["val"]), float(mine["vah"])) == (ref["poc"], ref["val"], ref["vah"])
+    assert all(isinstance(v, Decimal) for v in mine.values())
+    # a level that a float cannot hold exactly stays exact
+    tiny = md.value_area_decimal(Decimal("0.00000001"), {Decimal("0.10000001"): Decimal("3"), Decimal("0.10000002"): Decimal("1")})
+    assert tiny["poc"] == Decimal("0.10000001") and tiny["vah"] == Decimal("0.10000002")
+    assert md.value_area_decimal(Decimal("1"), {}) is None
+
+
+def hour(h, n, pv, q, ppq, lo, hi, first, last):
+    return dict(hour=T0 + timedelta(hours=h), n=n, pv=Decimal(pv), q=Decimal(q), ppq=Decimal(ppq), lo=lo, hi=hi,
+                first_at=T0 + timedelta(seconds=first), last_at=T0 + timedelta(seconds=last))
+
+
+def test_vwap_is_trade_based_exact_and_flags_gaps():
+    # hour 0: 2 trades 100 x 1 and 102 x 3 -> pv 406, q 4, ppq 100*100*1 + 102*102*3 = 41212
+    good = hour(0, 2, "406", "4", "41212", 1, 2, 1, 3500)
+    r, conn = reader(FakeConn(hours=[good]))
+    out = r.vwap("BTCUSDT", "2026-12-17T12:00:00Z", "2026-12-17T13:00:00Z")
+    assert out["vwap"] == "101.5" and out["trades"] == 2 and out["total_volume"] == "4"
+    assert out["data_quality"]["status"] == "PASS"
+    assert md.SQL_VWAP_HOURS in conn.sql
+    assert not any("FROM candles" in q for q in conn.sql)
+    gappy = hour(0, 2, "406", "4", "41212", 1, 5, 1, 3500)
+    r, _ = reader(FakeConn(hours=[gappy]))
+    assert r.vwap("BTCUSDT", "2026-12-17T12:00:00Z", "2026-12-17T13:00:00Z")["status"] == "PARTIAL"
+    r, _ = reader(FakeConn(hours=[]))
+    assert r.vwap("BTCUSDT", "2026-12-17T12:00:00Z", "2026-12-17T13:00:00Z")["status"] == "NO_DATA"
+    with pytest.raises(SourceError, match="holdout"):
+        r.vwap("BTCUSDT", "2025-06-01T00:00:00Z", "2025-06-02T00:00:00Z")
+    with pytest.raises(SourceError, match="too long"):
+        r.vwap("BTCUSDT", "2026-12-01T00:00:00Z", "2026-12-17T00:00:00Z")

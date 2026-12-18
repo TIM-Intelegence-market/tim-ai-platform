@@ -13,6 +13,8 @@ ALTER ROLE tim_ops_ro SET idle_in_transaction_session_timeout = '30s';
 
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM tim_ops_ro;
 REVOKE CREATE ON SCHEMA public FROM tim_ops_ro;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM tim_ops_ro;
+REVOKE CREATE ON DATABASE tim FROM tim_ops_ro;
 GRANT CONNECT ON DATABASE tim TO tim_ops_ro;
 GRANT USAGE ON SCHEMA public TO tim_ops_ro;
 -- Only the tables the read tools use. ingestion_outbox (internal queue) is deliberately not granted.
@@ -26,3 +28,26 @@ SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
    AND (has_table_privilege('tim_ops_ro', c.oid, 'INSERT') OR has_table_privilege('tim_ops_ro', c.oid, 'UPDATE')
         OR has_table_privilege('tim_ops_ro', c.oid, 'DELETE') OR has_table_privilege('tim_ops_ro', c.oid, 'TRUNCATE'));
 SELECT has_schema_privilege('tim_ops_ro', 'public', 'CREATE') AS can_create;
+
+-- ---- PUBLIC-Rechte (gelten fuer JEDE Rolle, also auch fuer tim_ops_ro). Jede der folgenden Abfragen muss
+-- 0 Zeilen (bzw. false) liefern. Der MCP-Server prueft dasselbe bei jeder Verbindung und verweigert sonst.
+-- Nur ansehen: ein REVOKE FROM PUBLIC aendert die Rechte ALLER Rollen und braucht Uzis Wort.
+-- 1) Tabellen in public, auf die PUBLIC schreiben darf:
+SELECT c.relname, a.privilege_type FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace,
+       LATERAL aclexplode(c.relacl) a
+ WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') AND a.grantee = 0
+   AND a.privilege_type IN ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE');
+-- 2) Sequenzen in public, die PUBLIC nutzen darf (nextval veraendert den Stand):
+SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace,
+       LATERAL aclexplode(c.relacl) a
+ WHERE n.nspname = 'public' AND c.relkind = 'S' AND a.grantee = 0 AND a.privilege_type IN ('USAGE', 'UPDATE');
+-- 3) Funktionen mit Besitzerrechten (SECURITY DEFINER), die tim_ops_ro ausfuehren darf:
+SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+ WHERE p.prosecdef AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+   AND has_function_privilege('tim_ops_ro', p.oid, 'EXECUTE');
+-- 4) Darf die Rolle Schemata oder (ueber PUBLIC) Objekte anlegen, gehoert ihr etwas, ist sie in anderen Rollen Mitglied?
+SELECT has_database_privilege('tim_ops_ro', current_database(), 'CREATE') AS can_create_schema,
+       EXISTS (SELECT 1 FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member WHERE r.rolname = 'tim_ops_ro') AS has_memberships,
+       EXISTS (SELECT 1 FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner WHERE r.rolname = 'tim_ops_ro') AS owns_objects;
+-- Hinweis: PUBLIC darf standardmaessig TEMP-Tabellen anlegen (nur in der eigenen Sitzung, verschwinden beim Trennen);
+-- das ist kein dauerhafter Schreibzugriff. Wer es trotzdem sperren will: REVOKE TEMP ON DATABASE tim FROM PUBLIC (Wort von Uzi).

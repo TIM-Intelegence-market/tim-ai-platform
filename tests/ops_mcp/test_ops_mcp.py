@@ -60,7 +60,7 @@ def test_handshake_and_tool_list():
     assert init["result"]["serverInfo"]["name"] == SERVER_NAME
     listed = instance.handle({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
     names = [tool["name"] for tool in listed["result"]["tools"]]
-    assert names == [tool["name"] for tool in TOOLS] and len(names) == 27
+    assert names == [tool["name"] for tool in TOOLS] and len(names) == 29
 
 
 def test_tasks_not_configured():
@@ -180,3 +180,22 @@ def test_mcp_json_registers_tim_ops():
     entry = json.loads((ROOT / ".mcp.json").read_text())["mcpServers"]["tim-ops"]
     assert entry["args"] == ["-m", "src.ops_mcp.mcp_server"]
     assert "TIM_OPS_TASK_DB" in json.dumps(entry)
+
+
+def test_package_cannot_run_commands_or_reach_the_network():
+    forbidden = re.compile(r"(?m)^\s*(import|from)\s+(subprocess|socket|urllib|http|requests|ftplib|smtplib|ssl|shutil)\b"
+                           r"|os\.system|os\.popen|os\.exec|os\.spawn|__import__|eval\(|exec\(")
+    for path in (ROOT / "src/ops_mcp").glob("*.py"):
+        assert not forbidden.findall(path.read_text()), path.name
+
+
+def test_every_listed_tool_is_marked_read_only_and_no_tool_name_suggests_a_write():
+    instance = OpsMcpServer(TaskReader(None), ResearchReader(ROOT))
+    instance.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+    verbs = re.compile(r"(?i)(^|_)(write|create|delete|remove|update|set|submit|confirm|hold|cancel|start|stop|restart|"
+                       r"send|post|place|order|trade|deploy|merge|grant|revoke|register_write)(_|$)")
+    listed = instance.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+    assert listed and all(t["annotations"]["readOnlyHint"] is True and t["annotations"]["destructiveHint"] is False for t in listed)
+    for tool in listed:
+        name = tool["name"]
+        assert not (verbs.search(name) and name != "research_register"), name
