@@ -1,0 +1,19 @@
+# Eigener Tunnel NUR fuer ChatGPT-Lesezugriff (Vorlage, NICHT installiert). Alles unter ~/TIM-readonly.
+# Der bestehende Tunnel tim-ccb-bridge (CCB-Bruecke mit Auftraegen, ~/CCB-TIM-Bridge) bleibt unveraendert und wird NICHT mitbenutzt:
+# eigenes Programm, eigenes Profil, eigene Protokolle, eigener Schluessel.
+config_version: 1
+control_plane:
+  base_url: "https://api.openai.com"
+  api_key: "file:__HOME__/TIM-readonly/secret/runtime_key"
+  tunnel_id: "__NEW_TUNNEL_ID__"
+health:
+  listen_addr: "127.0.0.1:0"
+admin_ui:
+  open_browser: false
+log:
+  level: info
+  format: json
+mcp:
+  commands:
+    - channel: main
+      command: "__HOME__/TIM-readonly/run_tim_ops_readonly.sh"

@@ -1,0 +1,18 @@
+#!/bin/zsh
+# Kopiert NUR freigegebene CCB-Berichte (Markdown, klein, keine Links, keine venv-/Versteckt-/Geheimnis-Ordner) in einen
+# eigenen Exportordner. ChatGPT sieht ausschliesslich diesen Ordner, nie ~/CCB-TIM-Pilot/arbeit/ergebnisse selbst.
+# Wird vom Menschen/Claude auf Uzis Wort ausgefuehrt, nicht automatisch. Danach: preflight --manifest.
+set -eu
+umask 077
+SRC="__HOME__/CCB-TIM-Pilot/arbeit/ergebnisse"
+DST="__HOME__/TIM-readonly/export/ccb_reports"
+mkdir -p "$DST"
+cd "$SRC"
+find . -type f -name '*.md' -size -1024k \
+  -not -path '*venv*' -not -path '*/.*' -not -path '*node_modules*' \
+  -not -iname '*secret*' -not -iname '*password*' -not -iname '*token*' -not -iname '*credential*' -not -iname '*key*' \
+  -print0 | while IFS= read -r -d '' f; do
+    mkdir -p "$DST/$(dirname "$f")"
+    cp -X "$f" "$DST/$f"
+  done
+echo "exportiert nach $DST: $(find "$DST" -type f | wc -l | tr -d ' ') Dateien"
