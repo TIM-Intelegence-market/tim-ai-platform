@@ -84,3 +84,13 @@ Acceptance on the server (deferred until it is back, not done yet):
 runs one test against the isolated CI database
 (`TIM_DURABLE_TEST_DATABASE_URL`): real coverage numbers and a session that
 rejects writes. It does not prove the server role.
+
+## Market data read tools (ChatGPT read-only access)
+
+Seven read-only tools in `src/ops_mcp/marketdata.py`: `market_inventory`, `market_candles`,
+`market_trades`, `market_volume_profile`, `market_orderflow`, `market_liquidations`, `market_gaps`.
+Each answer names its source, first/last timestamp and known gaps. Postgres is read in a
+read-only session and read-only transaction; file sources come from `TIM_OPS_LAB_DIR`
+(`aggtrades/manifest.json`, `liquidations/raw/<venue>`), `TIM_OPS_ORDERBOOK_DIR`, `TIM_OPS_BITUNIX_DIR`
+(inventory only). Windows touching the 2025 holdout are refused. No account, key or trading tool exists.
+Recommended DSN: a dedicated SELECT-only role (not the `tim` runtime role).

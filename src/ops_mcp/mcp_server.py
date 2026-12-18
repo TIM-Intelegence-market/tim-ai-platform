@@ -12,6 +12,7 @@ from typing import Any, Callable
 from src.graph_mcp.mcp_server import PROTOCOL_VERSION, ToolError, _validate_arguments
 from src.ops_mcp import SCHEMA_VERSION, SERVER_NAME
 from src.ops_mcp.coverage import MAX_HOURS, SYMBOL, TIMEFRAMES, CoverageReader
+from src.ops_mcp.marketdata import TIMEFRAMES as MD_TIMEFRAMES, MarketDataReader
 from src.ops_mcp.readers import MAX_LIMIT, ResearchReader, SourceError, TaskReader
 from src.ops_mcp.trading import JOURNALS, TradingReader
 from src.task_engine.model import TaskState
@@ -65,6 +66,36 @@ TOOLS: list[dict[str, Any]] = [
                              "candles": {"type": "integer", "minimum": 1, "maximum": 96}}, [])},
 ]
 
+_SYM = {"symbol": {"type": "string", "minLength": 2}}
+_WIN = {"start": {"type": "string", "minLength": 10}, "end": {"type": "string", "minLength": 10}}
+_TF = {"timeframe": {"type": "string", "enum": list(MD_TIMEFRAMES)}}
+TOOLS += [
+    {"name": "market_inventory",
+     "description": "All market data sources with first/last timestamp, rows and known gaps (read-only)",
+     "inputSchema": _schema({**_SYM}, [])},
+    {"name": "market_candles",
+     "description": "Historical/current candles with source, timestamps and gaps inside the result",
+     "inputSchema": _schema({**_SYM, **_TF, **_WIN, "limit": {"type": "integer", "minimum": 1, "maximum": 2000}},
+                            ["timeframe", "start", "end"])},
+    {"name": "market_trades", "description": "Aggregated trades, window at most 1 hour, max 1000 rows",
+     "inputSchema": _schema({**_SYM, **_WIN, "limit": {"type": "integer", "minimum": 1, "maximum": 1000}},
+                            ["start", "end"])},
+    {"name": "market_volume_profile",
+     "description": "Volume profile (POC, 70% value area, buy/sell per level), window at most 48 hours",
+     "inputSchema": _schema({**_SYM, **_WIN, "bin_size": {"type": "number", "minimum": 0.01, "maximum": 10000}},
+                            ["start", "end", "bin_size"])},
+    {"name": "market_orderflow",
+     "description": "Buy/sell volume, delta and CVD per candle plus rule observation counts, window at most 7 days",
+     "inputSchema": _schema({**_SYM, **_TF, **_WIN}, ["timeframe", "start", "end"])},
+    {"name": "market_liquidations",
+     "description": "Liquidation events and totals from the recorded forceOrder stream, window at most 2 days",
+     "inputSchema": _schema({"venue": {"type": "string", "enum": ["binance", "bybit"]}, **_SYM, **_WIN,
+                             "limit": {"type": "integer", "minimum": 1, "maximum": 500}}, ["start", "end"])},
+    {"name": "market_gaps",
+     "description": "Missing candles and trade-stream pauses in a window of at most 31 days",
+     "inputSchema": _schema({**_SYM, **_TF, **_WIN}, ["timeframe", "start", "end"])},
+]
+
 
 def _default_health() -> dict:
     from src.agent_infra.health import ToolHealthRegistry
@@ -75,11 +106,13 @@ class OpsMcpServer:
     def __init__(self, tasks: TaskReader, research: ResearchReader,
                  health: Callable[[], dict] = _default_health,
                  coverage: CoverageReader | None = None,
-                 trading: TradingReader | None = None) -> None:
+                 trading: TradingReader | None = None,
+                 market: MarketDataReader | None = None) -> None:
         self.tasks = tasks
         self.trading = trading or TradingReader(None, None, None)
         self.research = research
         self.coverage = coverage or CoverageReader(None)
+        self.market = market or MarketDataReader(None)
         self.health = health
         self._initialized = False
 
@@ -159,11 +192,30 @@ class OpsMcpServer:
                 raise ToolError("argument symbol must match [A-Z0-9]{2,20}")
             payload = self.trading.market_snapshot(symbol, arguments.get("timeframe", "15m"),
                                                    arguments.get("candles", 24))
+        elif name.startswith("market_") and name != "market_snapshot":
+            payload = self._market(name, arguments)
         else:
             payload = self.research.report(arguments["name"], arguments.get("limit"))
         return {"content": [{"type": "text",
                              "text": json.dumps(payload, indent=2, sort_keys=True, default=str)}],
                 "isError": False}
+
+    def _market(self, name: str, a: dict[str, Any]) -> dict[str, Any]:
+        symbol = a.get("symbol", "BTCUSDT")
+        if name == "market_inventory":
+            return self.market.inventory(symbol)
+        if name == "market_candles":
+            return self.market.candles(symbol, a["timeframe"], a["start"], a["end"], a.get("limit"))
+        if name == "market_trades":
+            return self.market.trades(symbol, a["start"], a["end"], a.get("limit"))
+        if name == "market_volume_profile":
+            return self.market.volume_profile(symbol, a["start"], a["end"], a["bin_size"])
+        if name == "market_orderflow":
+            return self.market.orderflow(symbol, a["timeframe"], a["start"], a["end"])
+        if name == "market_liquidations":
+            return self.market.liquidations(a["start"], a["end"], a.get("venue", "binance"), a.get("symbol"),
+                                            a.get("limit"))
+        return self.market.gaps(symbol, a["timeframe"], a["start"], a["end"])
 
     @staticmethod
     def _error(request_id, code: int, message: str) -> dict[str, Any]:
@@ -201,7 +253,9 @@ def main() -> int:
     trading = TradingReader(_path("TIM_OPS_JOURNAL_DIR"), _path("TIM_OPS_LIVE_STATUS"), _path("TIM_OPS_KI_LOG"),
                             market=MarketReader(dsn), orderflow_live=_path("TIM_OPS_ORDERFLOW_LIVE"))
     OpsMcpServer(TaskReader(Path(task_db) if task_db else None), ResearchReader(root),
-                 coverage=CoverageReader(dsn), trading=trading).serve()
+                 coverage=CoverageReader(dsn), trading=trading,
+                 market=MarketDataReader(dsn, _path("TIM_OPS_LAB_DIR"), _path("TIM_OPS_ORDERBOOK_DIR"),
+                                         _path("TIM_OPS_BITUNIX_DIR"))).serve()
     return 0
 
 
