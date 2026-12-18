@@ -66,11 +66,12 @@ SQL_WRITABLE = (
     + " OR ".join(f"has_table_privilege(current_user, c.oid, '{right}')" for right in _WRITE_RIGHTS)
     + ") ORDER BY 1")
 SQL_CANDLE_RANGE = ("SELECT timeframe, count(*) AS n, min(open_time) AS first_at, "
-                    "max(open_time) AS last_at FROM candles WHERE symbol=$1 GROUP BY timeframe")
+                    "max(open_time) AS last_at FROM candles WHERE symbol=$1 AND NOT (open_time >= '2025-01-01' AND open_time < '2026-01-01') "
+                    "GROUP BY timeframe")
 SQL_TRADE_RANGE = ("SELECT count(*) AS n, min(trade_time) AS first_at, max(trade_time) AS last_at "
-                   "FROM agg_trades WHERE symbol=$1")
+                   "FROM agg_trades WHERE symbol=$1 AND NOT (trade_time >= '2025-01-01' AND trade_time < '2026-01-01')")
 SQL_OBS_RANGE = ("SELECT count(*) AS n, min(observed_at) AS first_at, max(observed_at) AS last_at "
-                 "FROM orderflow_observations WHERE symbol=$1")
+                 "FROM orderflow_observations WHERE symbol=$1 AND NOT (observed_at >= '2025-01-01' AND observed_at < '2026-01-01')")
 SQL_CANDLES = (
     "SELECT open_time, close_time, open, high, low, close, volume, trade_count, closed "
     "FROM candles WHERE symbol=$1 AND timeframe=$2 AND open_time >= $3 AND open_time < $4 "
@@ -285,14 +286,14 @@ class MarketDataReader:
         for venue in VENUES:
             folder = liq / venue if liq else None
             if folder and folder.is_dir() and not folder.is_symlink():
-                days = sorted(p.stem for p in folder.glob("*.jsonl") if not p.is_symlink())
+                days = sorted(p.stem for p in folder.glob("*.jsonl") if not p.is_symlink() and not p.stem.startswith("2025"))
                 out.append({"data": f"liquidations {venue}", "source": f"research-lab/liquidations/raw/{venue} (forceOrder stream)",
                             "rows": len(days), "unit": "days", "first": days[0] if days else None,
                             "last": days[-1] if days else None})
         for label, root in (("orderbook depth binance", self._safe(self.orderbook_dir, "BTCUSDT")),
                             ("bitunix recorder", self._safe(self.bitunix_dir, "BTCUSDT"))):
             if root and root.is_dir():
-                days = sorted({p.name.split(".")[0] for p in root.glob("*.jsonl.gz") if not p.is_symlink()})
+                days = sorted({p.name.split(".")[0] for p in root.glob("*.jsonl.gz") if not p.is_symlink() and not p.name.startswith("2025")})
                 out.append({"data": label, "source": "recorder files (gz JSONL)", "rows": len(days), "unit": "days",
                             "first": days[0] if days else None, "last": days[-1] if days else None,
                             "access": "inventory only, not served by a tool yet"})

@@ -200,3 +200,9 @@ def test_bybit_liquidations_and_quiet_day_is_unknown(tmp_path: Path):
     out = r.liquidations("2026-12-17T13:00:00Z", "2026-12-17T14:00:00Z", "bybit")
     assert out["totals"]["count"] == 0 and out["status"] == "PARTIAL"
     assert any(c["result"] == "UNKNOWN" for c in out["data_quality"]["checks"])
+
+
+def test_inventory_queries_exclude_holdout_year():
+    from src.ops_mcp import marketdata as md
+    for sql in (md.SQL_CANDLE_RANGE, md.SQL_TRADE_RANGE, md.SQL_OBS_RANGE):
+        assert "2025-01-01" in sql and "2026-01-01" in sql
