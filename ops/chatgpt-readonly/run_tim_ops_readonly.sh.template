@@ -9,13 +9,11 @@ BASE="__HOME__/TIM-readonly"
 CHECKOUT="$BASE/repo"              # Kopie des abgenommenen Commits, nur zum Lesen, nicht ~/TIM-live
 cd "$CHECKOUT"
 export PYTHONPATH="$CHECKOUT"
-export TIM_OPS_MCP_ROOT="$CHECKOUT"
 export TIM_OPS_PROFILE="chatgpt_readonly"          # ohne tool_health; Lesebereiche NUR aus der Freigabeliste
 export TIM_OPS_APPROVED_ROOTS="$BASE/config/approved_roots.json"
 export TIM_OPS_COVERAGE_DSN="$(security find-generic-password -s tim-ops-ro-dsn -w)"
 export TIM_OPS_DB_ROLE="tim_ops_ro"
-# Feste Dateiquellen der Marktdaten-Werkzeuge (Inventar/Liquidationen); Dateibereiche fuer files_*/data_* stehen NUR in approved_roots.json.
-export TIM_OPS_LAB_DIR="__LAB_DIR__"
-export TIM_OPS_ORDERBOOK_DIR="__HOME__/Documents/TIM/orderbook/binance"
-export TIM_OPS_BITUNIX_DIR="__HOME__/Documents/TIM/bitunix-check/rec"
+# Keine weiteren Pfad-Variablen: Journal, Live-Status, KI-Log, Orderflow-Zustand, Aufgaben-DB, Lab-/Orderbuch-/Bitunix-Ordner und
+# das Code-Verzeichnis stehen NUR unter "sources" in approved_roots.json (Platzhalter __LAB_DIR__ und die Pfade dort pruefen/ersetzen).
+# Im Profil chatgpt_readonly werden entsprechende Umgebungsvariablen ignoriert.
 exec "__PYTHON__" -m src.ops_mcp.mcp_server 2>>"$BASE/logs/tim-ops-readonly.err.log"

@@ -97,6 +97,6 @@ def test_gzip_bomb_is_bounded(tmp_path, monkeypatch):
 
 def test_secrets_inside_file_text_are_redacted(tmp_path):
     (tmp_path / "d").mkdir()
-    (tmp_path / "d" / "a-2026-12-01.jsonl").write_text('{"note":"api_key=sk-abcdefghijklmnopqrstuvwxyz123456"}\n')
+    (tmp_path / "d" / "a-2026-12-01.jsonl").write_text('{"ts":"2026-12-01T00:00:00Z","note":"api_key=sk-abcdefghijklmnopqrstuvwxyz123456"}\n')
     out = DataArea({"d": tmp_path / "d"}).read_data("d", "a-2026-12-01.jsonl")
     assert "sk-abcdef" not in json.dumps(out)

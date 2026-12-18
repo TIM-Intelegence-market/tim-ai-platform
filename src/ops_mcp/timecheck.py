@@ -1,8 +1,8 @@
 """Time evidence inside data files: the 2025 holdout must be recognised by CONTENT, not only by file names.
 
 Rules (default deny):
-* a data file is served only when its time status is known: the file name carries a day outside 2025, or the rows
-  carry timestamps that are all valid and outside 2025;
+* a data file is served only when EVERY returned row carries a recognisable, valid timestamp outside 2025 (a day in the file
+  name is no substitute for the rows' own time);
 * any row inside 2025-01-01 .. 2026-01-01 refuses the whole slice;
 * an unreadable or implausible timestamp (before 2000 or more than a day in the future) makes the slice FAIL, never PASS;
 * a file without a day in its name needs recognisable timestamps in its first rows AND in the returned slice, none inside the holdout.
@@ -34,6 +34,7 @@ MAX_WALK_NODES = 20_000
 class TimeEvidence:
     times: list[datetime] = field(default_factory=list)
     invalid: int = 0
+    untimed: int = 0          # non-empty rows that carry no recognisable time at all
 
     def add(self, moment: datetime | None) -> None:
         if moment is None:
@@ -111,6 +112,7 @@ def collect(lines: Iterable[str], evidence: TimeEvidence | None = None, time_col
         text = line.strip()
         if not text:
             continue
+        before = (len(evidence.times), evidence.invalid)
         parsed: Any = None
         if text[0] in "{[":
             try:
@@ -119,6 +121,8 @@ def collect(lines: Iterable[str], evidence: TimeEvidence | None = None, time_col
                 parsed = None
         if parsed is not None:
             _walk(parsed, evidence, [MAX_WALK_NODES])
+            if (len(evidence.times), evidence.invalid) == before:
+                evidence.untimed += 1
             continue
         for match in ISO.finditer(text):
             evidence.add(_iso(match.group(0)))
@@ -129,12 +133,16 @@ def collect(lines: Iterable[str], evidence: TimeEvidence | None = None, time_col
                     cell = cells[index].strip().strip('"')
                     if cell.replace(".", "", 1).isdigit():
                         evidence.add(_epoch(float(cell)))
+        if (len(evidence.times), evidence.invalid) == before:
+            evidence.untimed += 1
     return evidence
 
 
 def collect_document(doc: Any) -> TimeEvidence:
     evidence = TimeEvidence()
     _walk(doc, evidence, [MAX_WALK_NODES])
+    if not evidence.times and not evidence.invalid:
+        evidence.untimed = 1
     return evidence
 
 
@@ -153,16 +161,21 @@ def verdict(name: str, head: TimeEvidence, served: TimeEvidence, strict: bool = 
 
     ``strict=False`` (configuration-like JSON in a code root) only refuses rows inside the holdout; everything
     else about the time status is not required there."""
-    both = TimeEvidence(head.times + served.times, head.invalid + served.invalid)
+    both = TimeEvidence(head.times + served.times, head.invalid + served.invalid, head.untimed + served.untimed)
     if both.in_holdout:
         return "refuse", "rows inside the 2025 holdout"
     if not strict:
         return "ok", "no holdout rows in the served slice"
     if both.invalid:
         return "fail", f"{both.invalid} unreadable or implausible timestamps"
+    if not served.times and not served.untimed:
+        return "ok", "no rows are returned"
+    if served.untimed:
+        # default deny: a day in the file name does not vouch for rows that carry no time of their own
+        return "refuse", f"{served.untimed} returned rows carry no recognisable timestamp: refused by default"
     day = name_day(name)
-    if day is not None:
-        return "ok", f"file name day {day.isoformat()}"
+    if day is not None and served.times:
+        return "ok", f"every returned row is timed and none is inside the holdout (file name day {day.isoformat()})"
     if not head.times or not served.times:
         return "refuse", "time status unknown (no day in the name and no recognisable timestamps): refused by default"
     return "ok", "timestamps in the first rows and in the slice, none inside the 2025 holdout"

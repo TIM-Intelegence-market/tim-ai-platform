@@ -1,14 +1,14 @@
-# Evidenzmatrix zur erneuten unabhängigen Abnahme (PR #555, Korrektur zu 9cd8c27)
+# Evidenzmatrix zur erneuten unabhängigen Abnahme (PR #555, Korrektur zu 9cd8c27, Stand mit Lückenschluss)
 
 Basis: `CODEX-ABNAHME-9cd8c27.md` (im selben Ordner, FAIL). Dieser Commit behebt die bestätigten Befunde, ohne den Funktionsumfang zu erweitern
 (neu sind nur: Freigabeliste `approvals.py`, Zeitprüfung `timecheck.py`, Profil `chatgpt_readonly`; alle drei sind Maßnahmen gegen Befunde).
 TRADING_AUTHORIZED=NO. Nichts installiert, gemergt, deployt, keine DB-Rolle angelegt, kein Tunnel/Schlüssel.
 
 ## Prüfbefehle (alle offline reproduzierbar)
-- Alles: `python -m pytest tests/ops_mcp -q` → Soll: `134 passed, 1 skipped` (Skip = `test_coverage.py`, braucht isolierte Postgres-URL).
-- Negativtests je Befund: `python -m pytest tests/ops_mcp/test_codex_findings.py -q` → `37 passed`.
-- Gegenprobe gegen den abgelehnten Stand: Worktree `git worktree add /tmp/old 9cd8c27`, Datei `tests/ops_mcp/test_codex_findings.py` hineinkopieren, gleicher Befehl → `28 failed, 9 passed`
-  (Protokoll: `negativtests-gegen-9cd8c27.txt`). Die 9 bestandenen sind Kontrollen, die zeigen, dass die Korrektur nicht übermäßig sperrt (in der Spalte "Kontrolle").
+- Alles: `python -m pytest tests/ops_mcp -q` → Soll: `144 passed, 1 skipped` (Skip = `test_coverage.py`, braucht isolierte Postgres-URL).
+- Negativtests je Befund: `python -m pytest tests/ops_mcp/test_codex_findings.py -q` → `47 passed`.
+- Gegenprobe gegen den abgelehnten Stand: Worktree `git worktree add /tmp/old 9cd8c27`, Datei `tests/ops_mcp/test_codex_findings.py` hineinkopieren, gleicher Befehl → `37 failed, 10 passed`
+  (Protokoll: `negativtests-gegen-9cd8c27.txt`, Stand dieses Commits). Die 9 bestandenen sind Kontrollen, die zeigen, dass die Korrektur nicht übermäßig sperrt (in der Spalte "Kontrolle").
 
 ## Matrix
 | Auftrag / Codex | Befund | Korrektur | Negativtest (fällt auf 9cd8c27, besteht jetzt) | Kontrolle (besteht auch alt) | Weiterer Beleg |
@@ -25,6 +25,13 @@ TRADING_AUTHORIZED=NO. Nichts installiert, gemergt, deployt, keine DB-Rolle ange
 | 9 / N2 | Installations-, Protokoll- und Geheimnispfade geteilt mit `CCB-TIM-Bridge` | alles unter `~/TIM-readonly` (`bin/`, `tunnel/`, `logs/`, `run/`, `secret/` 700, `config/`, `export/`); eigene Programmkopie, eigenes Profil/Protokoll/pid/health/Schlüssel; Plist, Profil, Start- und Schlüsselskript angepasst | `test_n2_templates_do_not_share_paths_with_the_ccb_bridge` | – | README Abschnitt "Ordner" und Schritte 4–7 |
 | 10 | trade-basierter VWAP unverändert | `vwap()` und `SQL_VWAP_HOURS` unberührt | – | `test_item10_vwap_sql_is_unchanged…` (SHA-256 `12316cf2…05200d2` der bestandenen Abnahme) + bestehende VWAP-Tests | **Mac, echte Rolle, 17.12.2026 12:00–13:00:** VWAP `45737.97711714301683730296427` mit altem und neuem Code identisch (PASS) |
 | 555-01/-02/-10 | Basis / Tests / Recorder | unverändert; Recorder-Quellen jetzt über die Freigabeliste | – | Suite grün | 555-10 bleibt teils BLOCKED: Pfad der Tagesdateien 2019–24 am Mac nicht gefunden, PS5/Server nicht angebunden |
+
+## Nachtrag: Lückenschluss nach Selbstprüfung (zwei Befunde, beide mit Negativtest)
+Die Selbstprüfung von e2a9a6a (keine unabhängige Abnahme) fand zwei Lücken; beide sind geschlossen, an der Rechnung (CVD, VWAP, Volume Profile) wurde nichts geändert (`test_item10…` SHA-Hash und alle Rechentests unverändert grün).
+| Lücke | Korrektur | Negativtest (fällt auf 9cd8c27 UND e2a9a6a) | Hinweis |
+|---|---|---|---|
+| G1 Holdout: Tagesdatum im Dateinamen genügte, Zeilen ohne erkennbare Zeit (z. B. 2025-Epoche in unbenannter CSV-Spalte) wurden geliefert | `timecheck.verdict`: JEDE gelieferte Zeile braucht eine erkennbare, gültige Zeit außerhalb 2025, sonst `refuse`; Namenstag ersetzt das nicht mehr; gilt für Zeilenformate (csv/jsonl/ndjson/tsv) in `data_read` und `files_read`; Dokumente (`.json`) weiter nach Zeit-Schlüsseln des ganzen Dokuments | `test_gap1_rows_without_a_time_are_refused_even_in_a_dated_file`, `test_gap1_file_area_refuses_untimed_rows_in_row_formats` (Kontrolle: `test_gap1_every_returned_row_timed_is_served_and_unsorted…`) | Folge am Mac (echte Ordner): einzelne Orderbuch-Dateien verweigern die ersten 1–2 Zeilen (Kopfzeilen ohne Zeit), spätere Zeilen werden geliefert; alle anderen Recorder-Ordner PASS. Unsortierte Dateien: maßgeblich ist die gelieferte Zeile, übersprungene werden nie ausgegeben |
+| G2 Journal, Live-Status, KI-Log, Orderflow-Zustand, Aufgaben-DB, Lab-/Orderbuch-/Bitunix-Ordner und Code-Verzeichnis liefen über feste Umgebungsvariablen an der Freigabeliste vorbei | `approvals.py`: Abschnitt `sources` (Name aus fester Liste, absoluter Pfad, `approved_by`; Geheimnis-/Holdout-Namen abgelehnt); `mcp_server.main()` im Profil `chatgpt_readonly` liest KEINE dieser Umgebungsvariablen mehr, nicht gelistet = `not_configured`; Start-Skript exportiert sie nicht mehr | `test_gap2_chatgpt_profile_ignores_fixed_path_environment_variables`, `test_gap2_approved_sources_are_used_exactly_as_listed`, `test_gap2_invalid_source_entries_release_nothing[5×]` | Pfade für `live_status`, `ki_log`, `task_db`, `lab_dir` in der Vorlage sind UNGEPRÜFT (README-Hinweis); DB-Zugang weiter nur über Schlüsselbund-DSN + Rollenprüfung |
 
 ## Berichte für Codex
 Alle Prüfberichte liegen im Repository (`docs/ops_mcp/acceptance/`): dieser Matrix, der Codex-Bericht, das Protokoll der Negativtests; Kopie auch am Mac unter `~/CCB-TIM-Pilot/arbeit/review/p555/`. Der frühere Fehler (Pfad `/mnt/project-files/...` ist für Codex nicht lesbar) tritt damit nicht mehr auf.

@@ -26,5 +26,16 @@
      "allow": ["*.jsonl", "*.jsonl.gz", "*.json.gz"], "approved_by": "Uzi", "approved_on": "__DATE__"},
     {"kind": "data", "name": "bitunix", "path": "__HOME__/Documents/TIM/bitunix-check/rec",
      "allow": ["*.jsonl", "*.jsonl.gz", "*.json"], "approved_by": "Uzi", "approved_on": "__DATE__"}
+  ],
+  "sources": [
+    {"name": "repo_root", "path": "__HOME__/TIM-readonly/repo", "approved_by": "Uzi", "approved_on": "__DATE__"},
+    {"name": "journal_dir", "path": "__HOME__/TIM-live/data/journal", "approved_by": "Uzi", "approved_on": "__DATE__"},
+    {"name": "live_status", "path": "__HOME__/TIM-live/data/live/kraken_live_status.json", "approved_by": "Uzi", "approved_on": "__DATE__"},
+    {"name": "ki_log", "path": "__HOME__/TIM-live/data/ki_filter/decisions.jsonl", "approved_by": "Uzi", "approved_on": "__DATE__"},
+    {"name": "orderflow_live", "path": "__HOME__/TIM-live/data/orderflow/orderflow_lage.json", "approved_by": "Uzi", "approved_on": "__DATE__"},
+    {"name": "task_db", "path": "__HOME__/TIM-live/data/tasks/tasks.sqlite", "approved_by": "Uzi", "approved_on": "__DATE__"},
+    {"name": "lab_dir", "path": "__LAB_DIR__", "approved_by": "Uzi", "approved_on": "__DATE__"},
+    {"name": "orderbook_dir", "path": "__HOME__/Documents/TIM/orderbook/binance", "approved_by": "Uzi", "approved_on": "__DATE__"},
+    {"name": "bitunix_dir", "path": "__HOME__/Documents/TIM/bitunix-check/rec", "approved_by": "Uzi", "approved_on": "__DATE__"}
   ]
 }

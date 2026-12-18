@@ -6,7 +6,7 @@ Ziel: ChatGPT liest TIM selbstständig (Marktdaten, aufgezeichnete Dateien, Code
 | Zugang | Tunnel | Inhalt | Wer |
 |---|---|---|---|
 | CCB-Brücke (Aufträge, Berichte, Abbrechen) | `tim-ccb-bridge`, Profil `ccb-bridge.yaml` | `ccb_bridge_mcp.py` | autorisierte Agenten / Uzi, bleibt unverändert |
-| Nur-Lese-Zugang | NEUER Tunnel, Profil `~/TIM-readonly/tunnel/profile.yaml` | nur `src.ops_mcp.mcp_server` im Profil `chatgpt_readonly` (28 Werkzeuge, ohne `tool_health`, alle `readOnlyHint`) | ChatGPT |
+| Nur-Lese-Zugang | NEUER Tunnel, Profil `~/TIM-readonly/tunnel/profile.yaml` | nur `src.ops_mcp.mcp_server` im Profil `chatgpt_readonly` (28 Werkzeuge, ohne `tool_health`, alle `readOnlyHint`; alle Pfade nur aus der Freigabeliste inkl. `sources`) | ChatGPT |
 
 ChatGPT bekommt für den Lesezugang ein eigenes Plugin auf dem neuen Tunnel. Das alte Plugin "TIM CCB-Bruecke" wird nicht mehr für ChatGPT gebraucht und kann beim Umstellen gelöscht werden (Uzi). Nichts an der CCB-Brücke wird geändert.
 
@@ -30,3 +30,6 @@ Keine Befehle ausführen, kein Netzwerk, keine Dateien schreiben (`test_package_
 
 ## Nicht enthalten / UNKNOWN
 PS5 und tim-core-01 sind nicht angebunden (Zugriff nur über Warpgate). Parquet und zip werden nicht ausgeliefert. Der Pfad der historischen Tagesdateien (nicht in `approved_roots.json.template`; bei Fund als `data`-Eintrag ergänzen) und `__LAB_DIR__` ist vom Betreiber einzutragen.
+
+## Hinweis zu `sources` in der Freigabeliste
+Die Pfade für `live_status`, `ki_log`, `task_db` und `lab_dir` in `approved_roots.json.template` sind Platzhalter nach dem bekannten Aufbau von `~/TIM-live` und NICHT geprüft (UNKNOWN): vor der Freigabe am Mac nachsehen und korrigieren. Fehlt ein Eintrag, meldet das jeweilige Werkzeug `not_configured`; es greift nie auf eine Umgebungsvariable zurück.

@@ -202,7 +202,7 @@ def test_555_05_file_area_also_checks_data_rows(tmp_path):
 def test_555_05_unknown_time_status_is_refused_by_default(tmp_path):
     d, area = _data(tmp_path)
     (d / "mystery.jsonl").write_text(json.dumps({"price": 1}) + "\n" + json.dumps({"price": 2}) + "\n")
-    with pytest.raises(SourceError, match="unknown"):
+    with pytest.raises(SourceError, match="refused by default"):
         area.read_data("flow", "mystery.jsonl")
 
 
@@ -391,3 +391,83 @@ def test_555_05_json_prose_that_mentions_2025_is_not_holdout_data(tmp_path):
     (root / "data.json").write_text(json.dumps({"rows": [{"ts": 1735689600000}]}, indent=2))
     with pytest.raises(SourceError, match="holdout"):
         FileArea({"res": root}).read("res", "data.json")
+
+
+# ---- follow-up findings of the self review (18.12.): holdout gap and fixed paths -------------------------------------
+def test_gap1_rows_without_a_time_are_refused_even_in_a_dated_file(tmp_path):
+    d, area = _data(tmp_path)
+    (d / "c-2026-12-01.csv").write_text("a,b\n" + "\n".join(f"{i},1735689600000" for i in range(5)) + "\n")   # 2025 epoch, unnamed column
+    with pytest.raises(SourceError, match="no recognisable timestamp"):
+        area.read_data("flow", "c-2026-12-01.csv")
+    rows = [json.dumps({"ts": "2026-03-01T00:00:00Z", "i": 1}), json.dumps({"price": 1, "note": "no time here"})]
+    (d / "m-2026-12-01.jsonl").write_text("\n".join(rows) + "\n")
+    with pytest.raises(SourceError, match="no recognisable timestamp"):
+        area.read_data("flow", "m-2026-12-01.jsonl")
+
+
+def test_gap1_file_area_refuses_untimed_rows_in_row_formats(tmp_path):
+    root = tmp_path / "res"
+    root.mkdir()
+    (root / "r.jsonl").write_text(json.dumps({"ts": "2026-03-01T00:00:00Z"}) + "\n" + json.dumps({"x": 1}) + "\n")
+    with pytest.raises(SourceError, match="refused"):
+        FileArea({"res": root}).read("res", "r.jsonl")
+
+
+def test_gap1_every_returned_row_timed_is_served_and_unsorted_files_stay_judged_by_the_slice(tmp_path):
+    d, area = _data(tmp_path)
+    rows = [json.dumps({"ts": f"2026-0{m}-01T00:00:00Z", "i": i}) for i, m in enumerate((5, 3, 4, 1))]   # unsorted, all 2026
+    (d / "u-2026-12-01.jsonl").write_text("\n".join(rows) + "\n")
+    assert area.read_data("flow", "u-2026-12-01.jsonl")["returned_lines"] == 4
+
+
+def _manifest(tmp_path, sources=None, extra_root=True):
+    free = tmp_path / "free"
+    free.mkdir(exist_ok=True)
+    doc = {"version": 1, "roots": [{"kind": "read", "name": "docs", "path": str(free), "allow": ["*.md"], "approved_by": "Uzi"}],
+           "sources": sources or []}
+    path = tmp_path / "approved.json"
+    path.write_text(json.dumps(doc))
+    return path
+
+
+def test_gap2_chatgpt_profile_ignores_fixed_path_environment_variables(tmp_path, monkeypatch):
+    import src.ops_mcp.mcp_server as ms
+    seen = {}
+    monkeypatch.setattr(ms.OpsMcpServer, "serve", lambda self, *a, **k: seen.update(trading=self.trading, tasks=self.tasks,
+                                                                                      market=self.market))
+    for name in ("TIM_OPS_JOURNAL_DIR", "TIM_OPS_LIVE_STATUS", "TIM_OPS_KI_LOG", "TIM_OPS_ORDERFLOW_LIVE", "TIM_OPS_TASK_DB",
+                 "TIM_OPS_LAB_DIR", "TIM_OPS_ORDERBOOK_DIR", "TIM_OPS_BITUNIX_DIR"):
+        monkeypatch.setenv(name, str(tmp_path / "sneaky"))
+    monkeypatch.setenv("TIM_OPS_PROFILE", "chatgpt_readonly")
+    monkeypatch.setenv("TIM_OPS_APPROVED_ROOTS", str(_manifest(tmp_path)))
+    ms.main()
+    t = seen["trading"]
+    assert t.journal_dir is None and t.live_status_path is None and t.ki_log is None and t.orderflow_live_path is None
+    assert seen["tasks"].path is None
+    assert seen["market"].lab_dir is None and seen["market"].orderbook_dir is None and seen["market"].bitunix_dir is None
+
+
+def test_gap2_approved_sources_are_used_exactly_as_listed(tmp_path, monkeypatch):
+    import src.ops_mcp.mcp_server as ms
+    seen = {}
+    monkeypatch.setattr(ms.OpsMcpServer, "serve", lambda self, *a, **k: seen.update(trading=self.trading, tasks=self.tasks))
+    journal = tmp_path / "journal"
+    sources = [{"name": "journal_dir", "path": str(journal), "approved_by": "Uzi"},
+               {"name": "task_db", "path": str(tmp_path / "tasks.sqlite"), "approved_by": "Uzi"}]
+    monkeypatch.setenv("TIM_OPS_PROFILE", "chatgpt_readonly")
+    monkeypatch.setenv("TIM_OPS_APPROVED_ROOTS", str(_manifest(tmp_path, sources)))
+    monkeypatch.setenv("TIM_OPS_JOURNAL_DIR", str(tmp_path / "sneaky"))
+    ms.main()
+    assert seen["trading"].journal_dir == journal and seen["tasks"].path == tmp_path / "tasks.sqlite"
+
+
+@pytest.mark.parametrize("source", [
+    {"name": "journal_dir", "path": "relative/dir", "approved_by": "Uzi"},
+    {"name": "journal_dir", "path": "/home/x/.ssh/journal", "approved_by": "Uzi"},
+    {"name": "journal_dir", "path": "/home/x/holdout/journal", "approved_by": "Uzi"},
+    {"name": "journal_dir", "path": "/abs/journal"},
+    {"name": "not_a_source", "path": "/abs/x", "approved_by": "Uzi"}])
+def test_gap2_invalid_source_entries_release_nothing(tmp_path, source):
+    from src.ops_mcp.approvals import load_approved
+    with pytest.raises(SourceError):
+        load_approved(_manifest(tmp_path, [source]))

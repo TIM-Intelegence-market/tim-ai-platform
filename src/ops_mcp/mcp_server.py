@@ -311,27 +311,33 @@ class OpsMcpServer:
 
 
 def main() -> int:
-    root = Path(os.environ.get("TIM_OPS_MCP_ROOT", ".")).resolve()
-    task_db = os.environ.get("TIM_OPS_TASK_DB") or None
     from src.research_lab.ki_filter.market import MarketReader
 
+    profile = os.environ.get("TIM_OPS_PROFILE", PROFILE_FULL) or PROFILE_FULL
+    approved = load_approved(os.environ.get("TIM_OPS_APPROVED_ROOTS")) if profile == PROFILE_CHATGPT else None
+    names = {"TIM_OPS_JOURNAL_DIR": "journal_dir", "TIM_OPS_LIVE_STATUS": "live_status", "TIM_OPS_KI_LOG": "ki_log",
+             "TIM_OPS_ORDERFLOW_LIVE": "orderflow_live", "TIM_OPS_TASK_DB": "task_db", "TIM_OPS_LAB_DIR": "lab_dir",
+             "TIM_OPS_ORDERBOOK_DIR": "orderbook_dir", "TIM_OPS_BITUNIX_DIR": "bitunix_dir", "TIM_OPS_MCP_ROOT": "repo_root"}
+
     def _path(name: str) -> Path | None:
+        if approved is not None:           # ChatGPT profile: only what the approval manifest lists, never the environment
+            return approved["sources"].get(names[name])
         value = os.environ.get(name)
         return Path(value).expanduser() if value else None
 
+    root = (_path("TIM_OPS_MCP_ROOT") or Path(".")).resolve()
+    task_db = _path("TIM_OPS_TASK_DB")
     dsn = os.environ.get("TIM_OPS_COVERAGE_DSN")
     trading = TradingReader(_path("TIM_OPS_JOURNAL_DIR"), _path("TIM_OPS_LIVE_STATUS"), _path("TIM_OPS_KI_LOG"),
                             market=MarketReader(dsn), orderflow_live=_path("TIM_OPS_ORDERFLOW_LIVE"))
-    profile = os.environ.get("TIM_OPS_PROFILE", PROFILE_FULL) or PROFILE_FULL
-    if profile == PROFILE_CHATGPT:
+    if approved is not None:
         # ChatGPT profile: only the approved, curated areas of the manifest; the free-form root variables are not read
-        approved = load_approved(os.environ.get("TIM_OPS_APPROVED_ROOTS"))
         files = FileArea(approved["read"].roots, approved["read"].allow)
         data = DataArea(approved["data"].roots, approved["data"].allow)
     else:
         files = FileArea(parse_roots(os.environ.get("TIM_OPS_READ_ROOTS")))
         data = DataArea(parse_roots(os.environ.get("TIM_OPS_DATA_ROOTS")))
-    OpsMcpServer(TaskReader(Path(task_db) if task_db else None), ResearchReader(root),
+    OpsMcpServer(TaskReader(task_db), ResearchReader(root),
                  coverage=CoverageReader(dsn), trading=trading,
                  market=MarketDataReader(dsn, _path("TIM_OPS_LAB_DIR"), _path("TIM_OPS_ORDERBOOK_DIR"),
                                          _path("TIM_OPS_BITUNIX_DIR"),
