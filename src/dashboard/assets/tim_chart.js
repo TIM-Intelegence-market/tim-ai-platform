@@ -865,6 +865,13 @@
                 if (bar.unfinished_high) { ctx.beginPath(); ctx.moveTo(left, topY - 1.5); ctx.lineTo(left + width, topY - 1.5); ctx.stroke(); }
                 if (bar.unfinished_low) { ctx.beginPath(); ctx.moveTo(left, bottomY + 1.5); ctx.lineTo(left + width, bottomY + 1.5); ctx.stroke(); }
                 ctx.setLineDash([]);
+                if (numbers) {  // zoomed in: name the orange dotted edge, it is no entry signal (Uzi 19.12.2026)
+                  const word = EN ? 'unfinished' : 'unfertig';
+                  ctx.save(); ctx.fillStyle = '#ffa726'; ctx.font = '9px ui-monospace, Menlo, monospace'; ctx.textAlign = 'left';
+                  if (bar.unfinished_high) ctx.fillText(word, left + 2, topY - 4);
+                  if (bar.unfinished_low) ctx.fillText(word, left + 2, bottomY + 11);
+                  ctx.restore();
+                }
                 if (numbers && candle) {  // slim candle left of the cells
                   const yH = fp.series.priceToCoordinate(candle.high), yL = fp.series.priceToCoordinate(candle.low);
                   const yO = fp.series.priceToCoordinate(candle.open), yC = fp.series.priceToCoordinate(candle.close);
