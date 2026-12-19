@@ -865,7 +865,7 @@
                 if (bar.unfinished_high) { ctx.beginPath(); ctx.moveTo(left, topY - 1.5); ctx.lineTo(left + width, topY - 1.5); ctx.stroke(); }
                 if (bar.unfinished_low) { ctx.beginPath(); ctx.moveTo(left, bottomY + 1.5); ctx.lineTo(left + width, bottomY + 1.5); ctx.stroke(); }
                 ctx.setLineDash([]);
-                if (numbers) {  // zoomed in: name the orange dotted edge, it is no entry signal (Uzi 19.12.2026)
+                if (barWidth >= 24) {  // wide enough: name the orange dotted edge, it is no entry signal (Uzi 19.12.2026)
                   const word = EN ? 'unfinished' : 'unfertig';
                   ctx.save(); ctx.fillStyle = '#ffa726'; ctx.font = '9px ui-monospace, Menlo, monospace'; ctx.textAlign = 'left';
                   if (bar.unfinished_high) ctx.fillText(word, left + 2, topY - 4);
