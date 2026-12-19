@@ -68,7 +68,7 @@ HEALTH_SNAPSHOT_FRESH_SECONDS = 1.0
 class TIMApplication:
     def __init__(self) -> None:
         self.database = Database(settings.database_url)
-        self.repository = MarketRepository(self.database)
+        self.repository = MarketRepository(self.database, reconcile_parents=settings.reconcile_parents)
         self.durable_store = DurableIngestionStore(self.database)
         self.catchup = CatchUpCoordinator(self.durable_store, PublicBinanceAggTradeClient())
         self.durable_ingress = DurableIngress(
@@ -86,7 +86,7 @@ class TIMApplication:
                 CatchUpCoordinator(self.durable_store, PublicBinanceAggTradeClient(minimum_interval=0.2),
                                    max_pages=200, batch_below_cursor=True),
                 settings.symbol,
-                candle_rebuilder=deferred_candle_rebuilder(self.database, settings.symbol.upper()),
+                candle_rebuilder=deferred_candle_rebuilder(self.database, settings.symbol.upper(), reconcile_parents=settings.reconcile_parents),
                 on_status=self._gap_filler_status,
             )
         self.aggregator = CandleAggregator(settings.timeframes)
@@ -203,11 +203,19 @@ class TIMApplication:
         candidate_aggregator = copy.deepcopy(self.aggregator)
         completed_summary: list[dict] = []
         for candle in candidate_aggregator.add_trade(trade):
-            await self.repository.upsert_candle(candle)
+            saved = await self.repository.upsert_candle(candle)
+            if isinstance(saved, Candle):
+                candle = saved
             if candle.timeframe=="1m":
                 await self.process_orderflow_window(candle.open_time,candle.close_time)
                 await self.validate_pending_orderflow(candle.close_time)
             history = self.history[candle.timeframe]
+            if isinstance(saved, Candle) and getattr(self.repository, "reconcile_parents", False) is True:
+                fresh = await self.repository.closed_history_through(candle)
+                if not fresh or fresh[-1].open_time != candle.open_time:
+                    raise RuntimeError("closed candle missing from observation history")
+                history[:] = fresh
+                candle = fresh[-1]
             history[:] = [
                 existing for existing in history
                 if not (existing.symbol == candle.symbol and existing.open_time == candle.open_time)

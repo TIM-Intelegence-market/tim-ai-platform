@@ -3,7 +3,9 @@
 A live cutover (``scripts/apply_live_cutover.py``) and queue back-pressure set
 historical CANDLE_V1 outbox rows to ``DEFERRED``: the raw aggTrades are durable,
 but no worker ever turned those minutes into candles. This module closes that
-hole from the persisted raw trades alone. It is deliberately narrow:
+hole from the persisted raw trades alone. The following limits describe the
+default CLI path. The opt-in gap filler also reconciles existing closed parent
+candles in the same transaction before completing deferred work:
 
 - it reads ``agg_trades`` and writes ``candles`` plus the DEFERRED outbox rows
   of exactly the minutes it rebuilt; nothing else changes;
@@ -451,7 +453,7 @@ def _same_candle(existing: Any, candle: Candle) -> bool:
     )
 
 
-async def _rebuild_minute(connection: Any, plan: MinutePlan, scope: str = SCOPE_DEFERRED) -> MinuteResult:
+async def _rebuild_minute(connection: Any, plan: MinutePlan, scope: str = SCOPE_DEFERRED, *, reconcile_parents: bool = False) -> MinuteResult:
     """Rebuild one minute in its own transaction; a conflict rolls the minute back."""
     result = MinuteResult(
         open_time=plan.open_time.isoformat(), status="REBUILT",
@@ -461,6 +463,9 @@ async def _rebuild_minute(connection: Any, plan: MinutePlan, scope: str = SCOPE_
         # Serialize with the store's enqueue/acknowledge path, which takes the
         # same advisory lock before it changes outbox rows.
         await connection.execute("SELECT pg_advisory_xact_lock($1)", _QUEUE_LOCK_KEY)
+        if reconcile_parents:
+            from src.data_ingestion.parent_repair import lock_symbol, repair_existing
+            await lock_symbol(connection, plan.symbol)
         locked = await connection.fetch(
             """SELECT o.outbox_id FROM ingestion_outbox o
                JOIN agg_trades t ON t.symbol=o.symbol AND t.aggregate_trade_id=o.aggregate_trade_id
@@ -508,6 +513,8 @@ async def _rebuild_minute(connection: Any, plan: MinutePlan, scope: str = SCOPE_
                 candle.symbol, candle.open_time, candle.close_time, candle.open, candle.high,
                 candle.low, candle.close, candle.volume, candle.trade_count,
             )
+        if reconcile_parents:
+            await repair_existing(connection, candle, datetime.now(UTC))
         output_hash = candle_output_hash(candle)
         metadata = json.dumps({"rebuild": REBUILD_VERSION, "scope": scope, "symbol": plan.symbol, "last_open_time": plan.open_time.isoformat()})
         if scope == SCOPE_DEFERRED:
@@ -553,6 +560,7 @@ async def rebuild_deferred_candles(
     count_deferred: bool = True,
     max_rows: int | None = None,
     time_budget_seconds: float | None = None,
+    reconcile_parents: bool = False,
 ) -> RebuildReport:
     """Plan (and with ``apply`` execute) the rebuild for one symbol.
 
@@ -586,7 +594,7 @@ async def rebuild_deferred_candles(
     # The clock starts after the inventory: a slow inventory must not eat the budget
     # and leave a run that rebuilds nothing (the next run would start at the same place).
     deadline = None if time_budget_seconds is None else _monotonic() + time_budget_seconds
-    await _execute_plans(connection, plans, report, apply=apply, scope=SCOPE_DEFERRED, deadline=deadline)
+    await _execute_plans(connection, plans, report, apply=apply, scope=SCOPE_DEFERRED, deadline=deadline, reconcile_parents=reconcile_parents)
     if apply:
         closed_through = closed_before(checked_at, safety_seconds)
         report.next_min_trade_id = next_start(plans, report, closed_through)
@@ -666,7 +674,7 @@ async def rebuild_uncandled_candles(
 
 async def _execute_plans(
     connection: Any, plans: list[MinutePlan], report: RebuildReport, *, apply: bool, scope: str,
-    deadline: float | None = None,
+    deadline: float | None = None, reconcile_parents: bool = False,
 ) -> None:
     for plan in plans:
         attempted = report.rebuilt_minutes + report.conflict_minutes
@@ -686,7 +694,7 @@ async def _execute_plans(
             ))
             continue
         try:
-            result = await _rebuild_minute(connection, plan, scope)
+            result = await _rebuild_minute(connection, plan, scope, reconcile_parents=reconcile_parents)
         except TimeoutError as error:
             raise TimeoutError(f"minute {plan.open_time.isoformat()} after {report.rebuilt_minutes} rebuilt") from error
         except _MinuteConflict as conflict:
