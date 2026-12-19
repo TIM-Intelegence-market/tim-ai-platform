@@ -374,7 +374,7 @@ REBUILD_GROW_AFTER = 4  # successful runs in a row before the planned step doubl
 
 def deferred_candle_rebuilder(
     database: Any, symbol: str, *, max_minutes: int = 60, query_timeout_seconds: float = 300.0,
-    max_rows: int = 50_000, time_budget_seconds: float = 120.0,
+    max_rows: int = 50_000, time_budget_seconds: float = 120.0, reconcile_parents: bool = False,
 ) -> Callable[[int], Any]:
     """Callable for ``GapFiller``: rebuild closed DEFERRED minutes from a trade ID on.
 
@@ -424,7 +424,7 @@ def deferred_candle_rebuilder(
                 report = await rebuild_deferred_candles(
                     _LongQueries(connection, query_timeout_seconds), symbol, apply=True, max_minutes=minutes,
                     min_trade_id=min_trade_id, count_deferred=False, max_rows=rows,
-                    time_budget_seconds=time_budget_seconds,
+                    time_budget_seconds=time_budget_seconds, reconcile_parents=reconcile_parents,
                 )
             finally:
                 with contextlib.suppress(Exception):  # a broken connection is dropped by the pool anyway

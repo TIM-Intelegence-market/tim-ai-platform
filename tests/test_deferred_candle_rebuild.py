@@ -592,3 +592,48 @@ async def test_uncandled_scope_replaces_an_unclosed_candle_and_respects_open_gap
     assert resolved.rebuilt_minutes == 1
     first = (await candles(database))[0]
     assert (first["closed"], first["trade_count"], first["high"]) == (True, 2, 91.0)
+
+
+@database_only
+@pytest.mark.asyncio
+async def test_r6_postgres_repair_and_retry(database):
+    """Exercise the actual outbox, minutes, parent SQL, and rollback together."""
+    from src.data_ingestion.parent_repair import write, persist
+    from src.data_ingestion.aggregator import timeframe_seconds
+    start = datetime(2026,1,1,tzinfo=UTC)
+    step = timedelta(minutes=1)
+    frames=("5m","15m","1h","4h","1d")
+    def make(tf, i=0):
+        n = timeframe_seconds(tf)//60
+        return Candle(SYMBOL,tf,start+i*step,start+(i+n)*step,100.,100.,100.,100.,float(n),n)
+    async with database.acquire() as con:
+        await con.execute("""INSERT INTO candles
+            (symbol,timeframe,open_time,close_time,open,high,low,close,volume,trade_count,closed)
+            SELECT $1,'1m',t,t+interval '1 minute',100,100,100,100,1,1,true
+            FROM generate_series($2::timestamptz,$3::timestamptz,interval '1 minute') AS series(t)""",
+            SYMBOL,start,start+1439*step)
+        for tf in frames:
+            await write(con,make(tf))
+    store=DurableIngestionStore(database,queue_capacity=1000)
+    for i,qty in enumerate([1.,4.,4.31039]):
+        result=await store.ingest_trade(Trade(SYMBOL,100.,qty,start+step+timedelta(seconds=i),100+i,False))
+        assert result.raw_inserted
+    async with database.acquire() as con:
+        await con.execute("UPDATE ingestion_outbox SET status='DEFERRED' WHERE symbol=$1",SYMBOL)
+        async def do_fill():
+            return await rebuild_deferred_candles(con,SYMBOL,apply=True,now=NOW,reconcile_parents=True)
+        with pytest.raises(RuntimeError,match="simulate interruption"):
+            async with con.transaction():
+                assert (await do_fill()).rebuilt_minutes==1
+                assert await con.fetchval("SELECT trade_count FROM candles WHERE symbol=$1 AND timeframe='4h'",SYMBOL)==242
+                raise RuntimeError("simulate interruption")
+        assert await con.fetchval("SELECT count(*) FROM ingestion_outbox WHERE symbol=$1 AND status='DEFERRED'",SYMBOL)==3
+        assert await con.fetchval("SELECT trade_count FROM candles WHERE symbol=$1 AND timeframe='4h'",SYMBOL)==240
+        assert (await do_fill()).rebuilt_minutes==1
+        assert (await do_fill()).rebuilt_minutes==0
+        async with con.transaction():
+            for tf in frames:
+                old=make(tf)
+                current=await persist(con,old,NOW)
+                assert current.volume==pytest.approx(old.volume+8.31039)
+                assert current.trade_count==old.trade_count+2

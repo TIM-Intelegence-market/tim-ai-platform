@@ -92,7 +92,8 @@ def _json_value(value:object,expected:type):
 
 
 class MarketRepository:
-    def __init__(self, database: Database) -> None:
+    def __init__(self, database: Database, *, reconcile_parents: bool = False) -> None:
+        self.reconcile_parents = reconcile_parents
         self.database = database
 
     async def insert_agg_trade(self,trade:Trade)->bool:
@@ -246,8 +247,25 @@ class MarketRepository:
         rows=await self.recent_candles(symbol,timeframe,limit)
         return [{"symbol":c.symbol,"timeframe":c.timeframe,"open_time":c.open_time.isoformat(),"close_time":c.close_time.isoformat(),"open":c.open,"high":c.high,"low":c.low,"close":c.close,"volume":c.volume,"trade_count":c.trade_count,"closed":c.closed} for c in rows]
 
-    async def upsert_candle(self, candle: Candle) -> None:
+    async def closed_history_through(self, candle: Candle) -> list[Candle]:
+        async with self.database.acquire() as con:
+            rows = await con.fetch(
+                """SELECT * FROM candles WHERE symbol=$1 AND timeframe=$2 AND closed
+                   AND close_time <= $3 ORDER BY open_time DESC LIMIT 500""",
+                candle.symbol, candle.timeframe, candle.close_time)
+        return [Candle(**dict(row)) for row in reversed(rows)]
+
+    async def upsert_candle(self, candle: Candle) -> Candle | None:
         _validate_candle_for_persistence(candle)
+        if self.reconcile_parents:
+            import asyncio
+            from src.data_ingestion.parent_repair import persist
+            delay = (candle.close_time - datetime.now(timezone.utc)).total_seconds()
+            if delay > 0:
+                await asyncio.sleep(min(delay, 1.0))
+            async with self.database.acquire() as con:
+                async with con.transaction():
+                    return await persist(con, candle, datetime.now(timezone.utc))
         query = """INSERT INTO candles(symbol,timeframe,open_time,close_time,open,high,low,close,volume,trade_count,closed)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
         ON CONFLICT(symbol,timeframe,open_time) DO UPDATE SET close_time=EXCLUDED.close_time,open=EXCLUDED.open,high=EXCLUDED.high,

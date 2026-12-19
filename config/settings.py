@@ -50,6 +50,7 @@ class Settings:
     # Issue #82: a gap the inline catch-up cannot close within TIM_GAP_INLINE_SECONDS stays OPEN in the
     # gap ledger and live trades flow again; the background gap filler closes it. "false" restores the
     # old fail-closed behaviour (no live trade until the whole gap is caught up).
+    reconcile_parents: bool = field(default_factory=lambda: os.getenv("TIM_RECONCILE_PARENTS") == "1")
     gap_background_fill: bool = field(default_factory=lambda: os.getenv("TIM_GAP_BACKGROUND_FILL", "true").lower() == "true")
     gap_inline_seconds: int = field(default_factory=lambda: _bounded_int("TIM_GAP_INLINE_SECONDS", 60, 5, 110))
 
