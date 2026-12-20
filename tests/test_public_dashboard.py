@@ -677,10 +677,12 @@ def test_shared_member_login_asks_each_device_for_a_name_once(server, tmp_path):
     """Uzi 16.12.2026: one shared login, each person types a name, the device is recognised, the owner sees who."""
     public, base = server
     member = _login(public_auth.add_member("gruppe"), user="gruppe")
-    status, headers, body = _get(base + "/journal", headers=member)
+    status, _, body = _get(base + "/journal", headers=member)
+    assert status == 200 and "Wer bist du?" not in body  # the question is off for pages (Uzi 20.12.2026)
+    assert "Wer bist du?" not in _get(base + "/chart", headers=member)[2]
+    status, headers, body = _get(base + "/name", headers=member)
     assert status == 200 and "Wer bist du?" in body and "action='/name'" in body
     assert "form-action 'self'" in headers["Content-Security-Policy"] and headers["Cache-Control"] == "no-store"
-    assert "Wer bist du?" in _get(base + "/chart", headers=member)[2]
     assert "Bitte nur Buchstaben" in _get(base + "/name?n=%3Cb%3E", headers=member)[2]
     status, headers, _ = _raw_name(base + "/name?n=Max%20M.", member)
     assert status == 302 and headers["Location"] == "/chart"
@@ -689,7 +691,7 @@ def test_shared_member_login_asks_each_device_for_a_name_once(server, tmp_path):
     assert public_auth.read_device_cookie(cookie)["person"] == "Max M."
     assert "Paper" in _get(base + "/journal", headers={**member, "Cookie": cookie})[2]  # named device goes straight in
     forged = cookie[:-3] + ("AAA" if not cookie.endswith("AAA") else "BBB")
-    assert "Wer bist du?" in _get(base + "/journal", headers={**member, "Cookie": forged})[2]
+    assert "Wer bist du?" not in _get(base + "/journal", headers={**member, "Cookie": forged})[2]
     assert "Wer bist du?" not in _get(base + "/journal")[2]  # the owner is never asked
     page = _get(base + "/logins")[2]
     assert "Max M." in page and "#" + public_auth.read_device_cookie(cookie)["device"] in page
@@ -734,13 +736,3 @@ def test_login_log_cannot_be_flooded_by_one_visitor(tmp_path):
     path.write_bytes(path.read_bytes() + b"\xff\xfe broken\n")
     assert len(public_auth.read_login_log(path)) == public_auth.LoginLog.PER_CLIENT_HOUR + 1
 
-
-def test_named_browser_without_cookie_is_not_asked_again(server):
-    """20.12.2026: a browser that drops the device cookie must still get past the name page."""
-    public, base = server
-    member = {**_login(public_auth.add_member("gruppe"), user="gruppe"), "User-Agent": "Brave-iPhone"}
-    assert "Wer bist du?" in _get(base + "/chart", headers=member)[2]
-    assert _raw_name(base + "/name?n=Gast", member)[0] == 302
-    assert "Wer bist du?" not in _get(base + "/chart", headers=member)[2]  # no cookie sent
-    other = {**member, "User-Agent": "Other-Browser"}
-    assert "Wer bist du?" in _get(base + "/chart", headers=other)[2]
