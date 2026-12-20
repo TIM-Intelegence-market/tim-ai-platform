@@ -15,6 +15,7 @@ started by the owner outside TIM (see ``ops/macos/PUBLIC_DASHBOARD.md``).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import threading
@@ -142,6 +143,7 @@ class PublicDashboardServer:
         self.login_failures = public_auth.FailureLimiter()
         self.known_logins = public_auth.KnownLogins()
         self.login_log = public_auth.LoginLog()
+        self._named, self._named_lock = {}, threading.Lock()
         self.check_slot = threading.Lock()  # one slow password check at a time
         self.busy = threading.BoundedSemaphore(MAX_BUSY)
         from src.dashboard.reading_archive import ReadingArchive
@@ -250,7 +252,8 @@ class PublicDashboardServer:
                 logged_in = path in public_auth.PROTECTED or member
                 role = outer.role_of(self.headers.get("Authorization")) if logged_in else ""
                 if path == "/name" or (role == "member" and path in PAGES and
-                                       not public_auth.read_device_cookie(self.headers.get("Cookie"))):
+                                       not public_auth.read_device_cookie(self.headers.get("Cookie")) and
+                                       not outer.known_device(self.headers.get("User-Agent"), self.client())):
                     return self.name_step(path, query, role, head)
                 if not outer.busy.acquire(blocking=False):
                     return self.respond(503, b'{"error":"busy"}', "application/json", head=head)
@@ -283,6 +286,7 @@ class PublicDashboardServer:
                     value, device = public_auth.make_device_cookie(person, seen.get("device"))
                     user = (public_auth.match_login(self.headers.get("Authorization"), public_auth.load_credentials(),
                                                     public_auth.load_members()) or ({"user": "?"}, ""))[0]["user"]
+                    outer.remember_device(self.headers.get("User-Agent"), self.client())
                     outer.login_log.record(user, role or "owner", self.headers.get("User-Agent"), self.client(),
                                            person=person, device_id=device)
                     return self.respond(302, b"", "text/plain", location="/chart", head=head, private=True, cookie=value)
@@ -308,6 +312,26 @@ class PublicDashboardServer:
         self.httpd = ThreadingHTTPServer((host, port), Handler)
         self.httpd.daemon_threads = True
         self.thread = threading.Thread(target=self.httpd.serve_forever, name="tim-public-dashboard", daemon=True)
+
+    NAMED_TTL, NAMED_MAX = 30 * 86400, 2000
+
+    def _device_key(self, user_agent: str | None, client: str) -> str:
+        return hashlib.sha256(f"{client}|{user_agent or ''}".encode()).hexdigest()
+
+    def remember_device(self, user_agent: str | None, client: str) -> None:
+        """Browsers that drop the device cookie (Brave shields, in-app views; Broncx 20.12.2026) would be asked for
+        the name forever: keep a named browser (address + browser string) in memory for 30 days as a fallback."""
+        now = time.time()
+        with self._named_lock:
+            if len(self._named) >= self.NAMED_MAX:
+                self._named = {k: t for k, t in self._named.items() if now - t < self.NAMED_TTL}
+                if len(self._named) >= self.NAMED_MAX:
+                    self._named.pop(next(iter(self._named)))
+            self._named[self._device_key(user_agent, client)] = now
+
+    def known_device(self, user_agent: str | None, client: str) -> bool:
+        with self._named_lock:
+            return time.time() - self._named.get(self._device_key(user_agent, client), 0) < self.NAMED_TTL
 
     def role_of(self, authorization: str | None) -> str:
         """Owner or member for a header that already passed ``login_gate``; empty otherwise."""

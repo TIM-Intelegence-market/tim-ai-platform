@@ -733,3 +733,14 @@ def test_login_log_cannot_be_flooded_by_one_visitor(tmp_path):
     assert len(entries) == public_auth.LoginLog.PER_CLIENT_HOUR + 1 and entries[0]["person"] == "other"
     path.write_bytes(path.read_bytes() + b"\xff\xfe broken\n")
     assert len(public_auth.read_login_log(path)) == public_auth.LoginLog.PER_CLIENT_HOUR + 1
+
+
+def test_named_browser_without_cookie_is_not_asked_again(server):
+    """Broncx 20.12.2026: a browser that drops the device cookie must still get past the name page."""
+    public, base = server
+    member = {**_login(public_auth.add_member("gruppe"), user="gruppe"), "User-Agent": "Brave-iPhone"}
+    assert "Wer bist du?" in _get(base + "/chart", headers=member)[2]
+    assert _raw_name(base + "/name?n=Broncx", member)[0] == 302
+    assert "Wer bist du?" not in _get(base + "/chart", headers=member)[2]  # no cookie sent
+    other = {**member, "User-Agent": "Other-Browser"}
+    assert "Wer bist du?" in _get(base + "/chart", headers=other)[2]
