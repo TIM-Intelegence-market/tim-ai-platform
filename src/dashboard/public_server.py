@@ -319,7 +319,7 @@ class PublicDashboardServer:
         return hashlib.sha256(f"{client}|{user_agent or ''}".encode()).hexdigest()
 
     def remember_device(self, user_agent: str | None, client: str) -> None:
-        """Browsers that drop the device cookie (Brave shields, in-app views; Broncx 20.12.2026) would be asked for
+        """Browsers that drop the device cookie (Brave shields, in-app views; 20.12.2026) would be asked for
         the name forever: keep a named browser (address + browser string) in memory for 30 days as a fallback."""
         now = time.time()
         with self._named_lock:

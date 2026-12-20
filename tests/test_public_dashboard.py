@@ -736,11 +736,11 @@ def test_login_log_cannot_be_flooded_by_one_visitor(tmp_path):
 
 
 def test_named_browser_without_cookie_is_not_asked_again(server):
-    """Broncx 20.12.2026: a browser that drops the device cookie must still get past the name page."""
+    """20.12.2026: a browser that drops the device cookie must still get past the name page."""
     public, base = server
     member = {**_login(public_auth.add_member("gruppe"), user="gruppe"), "User-Agent": "Brave-iPhone"}
     assert "Wer bist du?" in _get(base + "/chart", headers=member)[2]
-    assert _raw_name(base + "/name?n=Broncx", member)[0] == 302
+    assert _raw_name(base + "/name?n=Gast", member)[0] == 302
     assert "Wer bist du?" not in _get(base + "/chart", headers=member)[2]  # no cookie sent
     other = {**member, "User-Agent": "Other-Browser"}
     assert "Wer bist du?" in _get(base + "/chart", headers=other)[2]
