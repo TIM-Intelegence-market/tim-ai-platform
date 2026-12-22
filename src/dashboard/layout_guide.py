@@ -116,6 +116,25 @@ LAYOUTS: tuple[tuple[str, str, str, str, str, str, str], ...] = (
      "geschätzt, weil es keine einzelnen Nasdaq-Trades gibt. Noch keine Options-Zonen: TIM hat keine Nasdaq-Optionsdaten.",
      "Following the Nasdaq next to Bitcoin: where are the day's levels, where did volume trade.",
      "Den Nasdaq neben Bitcoin verfolgen: wo liegen die Tageslevel, wo wurde gehandelt."),
+    ("tim:order", "My order", "Meine Reihenfolge",
+     "Bitcoin 30 min perp, the layers in a fixed order of reading: the day's levels with the fair-price area and untouched "
+     "POCs (auction), the letter profile of the day (TPO), trading per price (volume profile), VWAP with its bands, then "
+     "order flow: large market orders, buying minus selling per candle and summed up (CVD). Rhythm and Elliott wave have no "
+     "layer in TIM yet.",
+     "Bitcoin 30 Min Perp, die Ebenen in fester Lese-Reihenfolge: Tageslevel mit dem Bereich des fairen Preises und "
+     "unberührten POCs (Auktion), das Buchstaben-Profil des Tages (TPO), Handel je Preis (Volume Profile), VWAP mit Bändern, "
+     "dann Orderflow: große Market Orders, Kauf minus Verkauf je Kerze und aufsummiert (CVD). Für Rhythmus und Elliott Wave "
+     "hat TIM noch keine Ebene.",
+     "Reading the market top down, always in the same order.", "Den Markt von oben nach unten lesen, immer in derselben Reihenfolge."),
+    ("tim:gex", "GEX", "GEX",
+     "Bitcoin 1 h perp, options only: bars at the right edge show the gamma per price step (green calls, red puts, the thin "
+     "bright bar is the option volume of the last 24 hours), plus the option lines (flip, call wall, put wall, max pain, "
+     "expected move) and the zones with a wall in the order book. A model from Deribit data, no signal.",
+     "Bitcoin 1 Std Perp, nur Optionen: Balken am rechten Rand zeigen das Gamma je Preisstufe (grün Calls, rot Puts, der "
+     "dünne helle Balken ist das Options-Volumen der letzten 24 Stunden), dazu die Options-Linien (Flip, Call Wall, Put "
+     "Wall, Max Pain, erwartete Spanne) und die Zonen mit einer Wand im Orderbuch. Ein Modell aus Deribit-Daten, kein Signal.",
+     "Seeing where the options sit and whether swings get amplified or dampened.",
+     "Sehen, wo die Optionen liegen und ob Ausschläge verstärkt oder gedämpft werden."),
     ("tim:standard", "TIM standard", "TIM Standard",
      "Every standard layer at once.", "Alle Standard-Ebenen auf einmal.",
      "A large screen; too full on a phone.", "Großer Bildschirm; am Handy zu voll."),
