@@ -1,0 +1,117 @@
+"""Candle audit: candles are repaired only from minutes whose trade IDs prove them complete."""
+from __future__ import annotations
+
+import json
+import os
+from datetime import datetime, timedelta, timezone
+
+import pytest
+import pytest_asyncio
+
+from src.data_ingestion.candle_audit import DAY, MINUTE, audit_day, build_parents, proven_minutes
+from src.database.connection import Database
+
+SYMBOL = "CANDLEAUDIT"
+START = datetime(2026, 11, 3, tzinfo=timezone.utc)
+
+
+def row(index: int, first: int, last: int, count: int | None = None) -> dict:
+    return {"open_time": START + index * MINUTE, "open": 100.0, "high": 102.0, "low": 99.0, "close": 101.0,
+            "volume": 2.0, "trade_count": last - first + 1 if count is None else count, "first_id": first, "last_id": last}
+
+
+def chain(count: int) -> list[dict]:
+    return [row(i, 10 + 2 * i, 11 + 2 * i) for i in range(-1, count + 1)]
+
+
+def test_only_minutes_without_a_hole_in_the_trade_ids_count_as_proven() -> None:
+    assert len(proven_minutes(SYMBOL, chain(10), START, START + 10 * MINUTE)) == 10
+    inside = chain(10)
+    inside[4]["trade_count"] = 1
+    assert START + 3 * MINUTE not in proven_minutes(SYMBOL, inside, START, START + 10 * MINUTE)
+    # A hole between two minutes leaves both open: the missing trade may belong to either.
+    between = chain(10)
+    between[4].update(first_id=17, trade_count=1)
+    assert len(proven_minutes(SYMBOL, between, START, START + 10 * MINUTE)) == 8
+    # A minute without any trade row takes both neighbours with it.
+    assert len(proven_minutes(SYMBOL, [r for i, r in enumerate(chain(10)) if i != 4], START, START + 10 * MINUTE)) == 7
+
+
+def test_parents_need_every_minute() -> None:
+    minutes = proven_minutes(SYMBOL, chain(1440), START, START + DAY)
+    parents = build_parents(minutes, START)
+    assert len(parents) == 288 + 96 + 24 + 6 + 1
+    assert parents[-1].trade_count == 2880 and parents[-1].volume == 2880.0
+    del minutes[START + 7 * MINUTE]
+    kept = {(c.timeframe, c.open_time) for c in build_parents(minutes, START)}
+    assert len(kept) == 415 - 5 and ("5m", START + 5 * MINUTE) not in kept
+
+
+DATABASE_URL = os.getenv("TIM_DURABLE_TEST_DATABASE_URL")
+database_only = pytest.mark.skipif(not DATABASE_URL, reason="isolated durable-ingestion PostgreSQL URL not provided")
+
+
+@pytest_asyncio.fixture
+async def connection():
+    database = Database(DATABASE_URL, min_size=1, max_size=1)
+    await database.connect()
+    await database.initialize_schema()
+    async with database.acquire() as con:
+        await con.execute("DELETE FROM candles WHERE symbol=$1", SYMBOL)
+        await con.execute("DELETE FROM agg_trades WHERE symbol=$1", SYMBOL)
+        await con.execute(
+            """INSERT INTO agg_trades(symbol,aggregate_trade_id,trade_time,price,quantity,buyer_is_maker,source)
+               SELECT $1, 1000+i, $2::timestamptz + (i-3)*interval '30 seconds', 100+(i%7), 0.1, false, 'BINANCE_SPOT_AGGTRADE'
+               FROM generate_series(0, 2886) i""", SYMBOL, START)
+        yield con
+        await con.execute("DELETE FROM candles WHERE symbol=$1", SYMBOL)
+        await con.execute("DELETE FROM agg_trades WHERE symbol=$1", SYMBOL)
+    await database.close()
+
+
+@database_only
+@pytest.mark.asyncio
+async def test_dry_run_writes_nothing_then_apply_repairs_and_a_second_run_is_clean(connection, tmp_path) -> None:
+    dry = await audit_day(connection, SYMBOL, START, apply=False, receipts=tmp_path)
+    assert dry["missing"] == {"1m": 1440, "5m": 288, "15m": 96, "1h": 24, "4h": 6, "1d": 1}
+    assert dry["applied"] == 0 and not list(tmp_path.iterdir())
+    assert await connection.fetchval("SELECT count(*) FROM candles WHERE symbol=$1", SYMBOL) == 0
+
+    assert (await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path))["applied"] == 1855
+    again = await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path)
+    assert again["missing"] == again["wrong"] == {} and again["applied"] == 0 and again["conflicts"] == []
+
+
+@database_only
+@pytest.mark.asyncio
+async def test_a_late_trade_minute_is_corrected_and_the_old_row_kept_in_the_receipt(connection, tmp_path) -> None:
+    await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path / "first")
+    late = START + 61 * MINUTE
+    await connection.execute(
+        "UPDATE candles SET volume=0.1, trade_count=1 WHERE symbol=$1 AND timeframe='1m' AND open_time=$2", SYMBOL, late)
+    await connection.execute("DELETE FROM candles WHERE symbol=$1 AND timeframe='1d'", SYMBOL)
+    await connection.execute(
+        "UPDATE candles SET trade_count=9999 WHERE symbol=$1 AND timeframe='4h' AND open_time=$2", SYMBOL, START)
+    report = await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path / "second")
+    assert report["wrong"] == {"1m": 1} and report["missing"] == {"1d": 1}
+    assert report["conflicts"] == [["4h", START.isoformat()]]
+    receipt = json.loads(next((tmp_path / "second").iterdir()).read_text())
+    assert [old["trade_count"] for old in receipt["replaced"]] == [1] and receipt["inserted"][0][0] == "1d"
+
+
+@database_only
+@pytest.mark.asyncio
+async def test_a_missing_raw_trade_leaves_its_minutes_and_parents_alone(connection, tmp_path) -> None:
+    await connection.execute("DELETE FROM agg_trades WHERE symbol=$1 AND aggregate_trade_id=1500", SYMBOL)
+    report = await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path)
+    assert 1 <= report["unproven_minutes"] <= 2
+    assert "1d" not in report["missing"] and report["missing"]["1h"] == 23
+
+
+@pytest.mark.asyncio
+async def test_the_running_day_is_refused() -> None:
+    today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+    with pytest.raises(ValueError):
+        await audit_day(None, SYMBOL, today, apply=False)
+    with pytest.raises(ValueError):
+        await audit_day(None, SYMBOL, today + timedelta(days=1), apply=False)
