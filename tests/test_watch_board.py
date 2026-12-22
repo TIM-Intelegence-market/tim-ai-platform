@@ -62,3 +62,16 @@ def test_job_can_name_the_overview_picture(tmp_path):
     html = public_en.board_page(board, None, "en")
     assert "src='/analyses/img/btc-1.png'" in html and "src='/analyses/img/eth-2.png'" in html
     assert "btc-2.png" not in html
+
+
+def test_page_is_grouped_and_loses_no_market(tmp_path):
+    """Uzi 22.12.2026: major coins, US market, metals and altcoins, each under its own heading."""
+    keys = ["BTC", "GOLD", "NASDAQ", "BTW", "SILVER", "ETH", "NEWCOIN"]
+    board = watch_board.load(write_board(tmp_path, [_market(k) for k in keys]))
+    groups = {key: [m["market"] for m in members] for key, _, members in watch_board.grouped(board["markets"])}
+    assert groups == {"majors": ["BTC", "ETH"], "us": ["NASDAQ"], "metals": ["GOLD", "SILVER"], "alts": ["BTW", "NEWCOIN"]}
+    html = public_en.board_page(board, None, "de")
+    heads = [html.index(f"<h2>{name}</h2>") for name in ("Große Coins", "US-Markt", "Metalle", "Altcoins")]
+    assert heads == sorted(heads) and html.count("class='wb-card'") == len(keys)
+    only_btc = public_en.board_page({"markets": board["markets"][:1]}, None, "en")
+    assert "Major coins" in only_btc and "Metals" not in only_btc

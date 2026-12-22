@@ -26,6 +26,13 @@ MAX_IMAGE_BYTES = 1_900_000  # under the server answer limit (MAX_RESPONSE_BYTES
 MAX_MARKETS = 16
 IMAGE_NAME = re.compile(r"[a-z0-9]{1,24}-[1-9]\.png")
 MARKET_KEY = re.compile(r"[A-Z0-9]{1,24}")
+# Uzi 22.12.2026: the page in four groups; every market not named here is an altcoin.
+GROUPS = (
+    ("majors", {"en": "Major coins", "de": "Große Coins"}, ("BTC", "ETH", "SOL")),
+    ("us", {"en": "US market", "de": "US-Markt"}, ("NASDAQ",)),
+    ("metals", {"en": "Metals", "de": "Metalle"}, ("GOLD", "SILVER")),
+)
+ALTCOINS = ("alts", {"en": "Altcoins", "de": "Altcoins"})
 TEXT_KEYS = ("look", "struct", "lean", "a", "b", "warn", "bg")
 
 
@@ -76,6 +83,14 @@ def load(directory: Path | None = None) -> dict[str, Any]:
     built = data.get("built") if isinstance(data.get("built"), (int, float)) else None
     every = data.get("every_h") if isinstance(data.get("every_h"), (int, float)) else None
     return {"markets": markets, "built": built, "every_h": every}
+
+
+def grouped(markets: list[dict[str, Any]]) -> list[tuple[str, dict[str, str], list[dict[str, Any]]]]:
+    """The markets in page order as (key, title, markets); empty groups are left out, no market gets lost."""
+    named = {market for _, _, keys in GROUPS for market in keys}
+    groups = [(key, title, [m for m in markets if m["market"] in keys]) for key, title, keys in GROUPS]
+    groups.append((*ALTCOINS, [m for m in markets if m["market"] not in named]))
+    return [group for group in groups if group[2]]
 
 
 def image(name: str, directory: Path | None = None) -> bytes | None:
