@@ -754,6 +754,7 @@ class TIMApplication:
         # Gamma levels with a standing order book wall (Uzi 21.11.2026). Reads the recorder's archive and the gamma
         # snapshot, writes only its own shadow log; never on the ingestion path, no order.
         from src.dashboard.gamma_zones import WATCH_STATUSES, refresh as refresh_zones, update as update_zone_watch
+        from src.dashboard.paper_pause import paused as paper_paused
 
         while not self.worker_stop.is_set():
             pause = GAMMA_ZONES_INTERVAL_SECONDS
@@ -761,7 +762,7 @@ class TIMApplication:
                 view = await asyncio.to_thread(refresh_zones, self.dashboard_state, settings.symbol)
                 if view and view.get("status") == "CATCHING_UP":
                     pause = GAMMA_ZONES_CATCHUP_SECONDS
-                if view and view.get("status") in WATCH_STATUSES:   # fresh book; only OK opens a visit
+                if view and view.get("status") in WATCH_STATUSES and not paper_paused():   # fresh book; only OK opens a visit
                     await asyncio.to_thread(update_zone_watch, self.dashboard_state.gamma_zone_watch_path, view, view.get("mid"))
             except asyncio.CancelledError:
                 raise
@@ -893,6 +894,7 @@ class TIMApplication:
         from functools import partial
 
         from src.dashboard.move_context import DEFAULT_PATH as moves_path
+        from src.dashboard.paper_pause import paused as paper_paused
         from src.dashboard.plan_journal import HORIZONS, update as update_plan_journal
         from src.dashboard.trader_journal import update as update_trader_journal
         from src.dashboard.chart_history import JOURNAL_TIMEFRAMES, TIMEFRAMES, fetch_history
@@ -913,6 +915,12 @@ class TIMApplication:
                     raise
                 except Exception as error:
                     log.warning("chart history %s refresh failed: %s", tf, type(error).__name__)
+            if paper_paused():  # chart history above goes on, journals and shadows below rest
+                try:
+                    await asyncio.wait_for(self.worker_stop.wait(), timeout=PLAN_JOURNAL_INTERVAL_SECONDS)
+                except TimeoutError:
+                    pass
+                continue
             series = self.dashboard_state.chart_series()
             with self.dashboard_state.lock:
                 footprint = self.dashboard_state.footprint
