@@ -160,6 +160,12 @@ LAYERS: dict[str, list[Mark]] = {
         (("line", "#ffd24a", "solid"), "Gelbes Band: Gamma-Level, an dem im Orderbuch (Binance Perp, eigene Aufzeichnung) seit mindestens 30 Minuten eine große Auftragsmauer steht", "Yellow band: gamma level with a large order book wall (Binance perp, own recording) standing for at least 30 minutes"),
         (("line", "#ffd24a", "solid"), "Mauer = Preisstufe mit mindestens 5-fach so viel wartenden Aufträgen wie üblich; Aufträge können jederzeit zurückgezogen werden. Nur BTC, nur Anzeige; ob die Zonen halten, wird mitgezählt (Urteil ab 30 Berührungen)", "Wall = price step with at least 5 times the usual resting orders; orders can be pulled at any time. BTC only, display only; whether the zones hold is being counted (verdict from 30 visits)"),
     ],
+    "gex": [
+        (("line", "#3ddc97", "solid"), "Grüne Balken rechts: Call-Gamma je Preisstufe (Deribit-Bestand aller Verfälle, Modell). Länge = Stärke, gleiche Skala für Calls und Puts", "Green bars at the right: call gamma per price step (Deribit open interest, all expiries, a model). Length = strength, same scale for calls and puts"),
+        (("line", "#ff5c7a", "solid"), "Rote Balken: Put-Gamma je Preisstufe. Beschriftet: Gamma-Flip, Call Wall, Put Wall; oben rechts das Regime", "Red bars: put gamma per price step. Labelled: gamma flip, call wall, put wall; the regime at the top right"),
+        (("line", "#bef5e1", "solid"), "Dünner heller Balken darüber: dasselbe Gamma, aber aus dem in den letzten 24 h gehandelten Options-Volumen (wo heute Absicherung entsteht); eigene Skala", "Thin bright bar on top: the same gamma, but from the option volume traded in the last 24 h (where hedging is created today); its own scale"),
+        (("line", "#ff5c7a", "solid"), "Negatives Regime: Händler-Absicherung verstärkt Ausschläge; positives: dämpft. Nur Anzeige, kein Signal", "Negative regime: dealer hedging amplifies moves; positive: dampens them. Display only, no signal"),
+    ],
     "liq": [
         (("box", "rgba(253,231,37,0.8)", "rgba(68,1,84,0.8)"), "Heatmap-Bänder: dunkellila = wenig, türkis/grün = mittel, gelb = viel geschätzte Liquidation; bis 1h Kurzfrist-Karte (5 Min, 3 Tage), darüber 4h-Karte", "Heatmap bands: dark purple = little, teal/green = medium, yellow = much estimated liquidation; up to 1h the short-term map (5 min, 3 days), above it the 4h map"),
         (("line", LIQ["above"], "dashed"), "Schätzung: Liquidations-Cluster über dem Kurs (Shorts), orange", "Estimate: liquidation cluster above price (shorts), orange"),

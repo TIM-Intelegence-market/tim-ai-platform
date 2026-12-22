@@ -427,3 +427,29 @@ def test_level_log_long_last_line_with_the_same_as_of_is_not_duplicated(tmp_path
     assert len(path.read_bytes().splitlines()[-1]) > 4096
     assert gamma_data.append_level_log(snap, "BTCUSDT", path) is False
     assert len(path.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_snapshot_carries_gex_per_strike_for_the_chart_profile() -> None:
+    snapshot = _snapshot()
+    rows = snapshot["gex_profile"]["strikes"]
+    assert rows and rows == sorted(rows)
+    assert all(abs(strike / SPOT - 1) <= 0.20 + 1e-9 and call >= 0 and put <= 0 for strike, call, put, *_volume in rows)
+    assert snapshot["all_expiries"]["call_wall"] in {row[0] for row in rows}
+
+
+def test_chart_model_carries_the_gex_profile_only_with_a_snapshot() -> None:
+    snapshot = _snapshot()
+    view = chart_live._gex_view(snapshot)
+    assert view["strikes"] == snapshot["gex_profile"]["strikes"] and view["regime"] == snapshot["all_expiries"]["regime"]
+    assert view["net"] == snapshot["all_expiries"]["net_gex_usd_per_1pct"]
+    assert chart_live._gex_view({"all_expiries": {}}) is None
+    assert "gex" in chart_live.GROUP_NAMES and "gex" in english_chart_model({"groups": chart_live.GROUP_NAMES, "candles": [], "drawings": [], "notes": []}).get("groups", {})
+
+
+def test_gex_profile_adds_a_volume_weighted_side_when_the_rows_carry_volume() -> None:
+    assert _snapshot()["gex_profile"]["has_volume"] is False  # the fixture has no volume field
+    rows = [{**row, "volume": 10.0} if "-C" in row["instrument_name"] else row for row in DATA["result"]]
+    profile = build_gamma_snapshot(rows, SPOT, AS_OF)["gex_profile"]
+    assert profile["has_volume"] is True
+    assert all(len(r) == 5 and r[3] >= 0 and r[4] == 0 for r in profile["strikes"])  # volume only on calls: puts stay 0
+    assert any(r[3] > 0 for r in profile["strikes"])

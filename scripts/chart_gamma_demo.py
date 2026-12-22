@@ -20,6 +20,16 @@ from src.dashboard.app import DashboardState  # noqa: E402
 from src.dashboard.server import DashboardServer  # noqa: E402
 
 
+def _gex_rows(rng: random.Random, last: float) -> list[list[float]]:
+    """Invented GEX per strike: [strike, call, put, volume call, volume put]."""
+    rows = []
+    for k in range(int(round(last, -3)) - 6000, int(round(last, -3)) + 6001, 250):
+        call = abs(rng.gauss(0, 1)) * 4e6 * (k > last) + (9e6 if k == round(last + 620, -2) else 0)
+        put = -abs(rng.gauss(0, 1)) * 4e6 * (k < last) - (8e6 if k == round(last - 540, -2) else 0)
+        rows.append([k, round(call, 2), round(put, 2), round(call * rng.random() * 0.5, 2), round(put * rng.random() * 0.5, 2)])
+    return rows
+
+
 def main() -> None:
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8791
     bars, store = demo.make_store("BTCUSDT")
@@ -44,7 +54,9 @@ def main() -> None:
     since = (now - timedelta(hours=20)).isoformat()
     state.gamma = {"BTCUSDT": {
         "as_of": now.isoformat(), "source": "TESTDATEN", "convention": "TESTDATEN", "spot": last,
-        "all_expiries": {"regime": "negative", "gamma_flip": last + 180},
+        "all_expiries": {"regime": "NEGATIVE_GAMMA", "gamma_flip": last + 180, "net_gex_usd_per_1pct": -12.4e6,
+                         "call_wall": round(last + 620), "put_wall": round(last - 540)},
+        "gex_profile": {"strikes": _gex_rows(rng, last), "has_volume": True},
         "levels": [{"key": k, "name": n, "price": round(p), "note": f"{n} (Testdaten)"} for k, n, p in levels],
         "level_since": {k: {"since": since} for k, _, _ in levels}}}
     zone_levels = {"flip": levels[0][2], "put_wall": levels[2][2]}
