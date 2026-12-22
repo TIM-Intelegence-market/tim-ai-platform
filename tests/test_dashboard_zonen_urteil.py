@@ -261,7 +261,7 @@ def test_level_watch_13_schreibt_band():
     out = lo.track(state, view, trades=store, perp=perp)
     v = out["visits"][0]
     assert v["orderflow_perp"]["kaeufe_gross_btc"] == 600.0 and v["orderflow_perp_band"]["verkaeufe_gross_btc"] == 40.0
-    t = zu.eroeffnen(zu.mit_band({**v, "exit_price": 47900.0, "outcome": "abgelehnt"}))
+    t = zu.eroeffnen(zu.mit_band({**v, "exit_price": 47900.0, "outcome": "abgelehnt", "geprueft": True}))  # track ran without minutes
     assert t["perp_btc"]["zone"] == {"kaeufe": 600.0, "verkaeufe": 0.0}
     assert "orderflow_perp" not in lo.track(state, view, trades=store)["visits"][0]
     assert v["band"] == 120.0
