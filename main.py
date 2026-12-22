@@ -894,7 +894,7 @@ class TIMApplication:
         from functools import partial
 
         from src.dashboard.move_context import DEFAULT_PATH as moves_path
-        from src.dashboard.paper_pause import paused as paper_paused
+        from src.dashboard.paper_pause import keep_analysis, paused as paper_paused
         from src.dashboard.plan_journal import HORIZONS, update as update_plan_journal
         from src.dashboard.trader_journal import update as update_trader_journal
         from src.dashboard.chart_history import JOURNAL_TIMEFRAMES, TIMEFRAMES, fetch_history
@@ -915,7 +915,13 @@ class TIMApplication:
                     raise
                 except Exception as error:
                     log.warning("chart history %s refresh failed: %s", tf, type(error).__name__)
-            if paper_paused():  # chart history above goes on, journals and shadows below rest
+            if paper_paused():  # chart history and analysis go on, journals and shadows below rest
+                try:
+                    await asyncio.to_thread(keep_analysis, self.dashboard_state)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as error:  # noqa: BLE001 - an analysis must not stop the runtime
+                    log.warning("analysis during the paper pause failed: %s", type(error).__name__)
                 try:
                     await asyncio.wait_for(self.worker_stop.wait(), timeout=PLAN_JOURNAL_INTERVAL_SECONDS)
                 except TimeoutError:

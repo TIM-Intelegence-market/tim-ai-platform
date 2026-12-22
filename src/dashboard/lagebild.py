@@ -466,6 +466,19 @@ def update(path: Path | str, besuche: Sequence[Mapping[str, Any]], view: Mapping
     return stand
 
 
+def nur_bild(path: Path | str, view: Mapping[str, Any], trend: Mapping[str, Any] | None = None) -> bool:
+    """Papier-Pause: nur das Lagebild fortschreiben (Analyse), kein Trade wird eröffnet, verfolgt oder geschlossen."""
+    if not view.get("as_of"):
+        return False
+    stand = laden(path)
+    vorher = len(stand["bilder"]), stand["bilder"][-1:]
+    _bild(stand, lage(trend), view, zu._zeit(view["as_of"]))
+    if (len(stand["bilder"]), stand["bilder"][-1:]) == vorher:
+        return False
+    zu._speichern(stand, Path(path))
+    return True
+
+
 def bilanz(stand: Mapping[str, Any] | None) -> dict[str, Any]:
     zu_ende = [t for t in (stand or {}).get("trades") or [] if t.get("laeufer", {}).get("status") == "GESCHLOSSEN"]
 
