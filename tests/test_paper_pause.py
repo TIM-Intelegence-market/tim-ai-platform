@@ -1,12 +1,13 @@
 """Paper pause: no journal or shadow is written while the file exists, the chart history goes on."""
 import asyncio
+import json
 import threading
 from types import SimpleNamespace
 
 import pytest
 
 import main
-from src.dashboard import chart_history, gamma_zones, paper_pause
+from src.dashboard import chart_history, gamma_zones, lagebild, level_overview, move_context, paper_pause
 
 
 class _Reached(Exception):
@@ -55,9 +56,11 @@ def _run_journal_loop(monkeypatch):
 
 def test_pause_keeps_chart_history_but_skips_journals(pause_file, monkeypatch):
     pause_file.touch()
+    analysed = []
+    monkeypatch.setattr(paper_pause, "keep_analysis", analysed.append)
     fetched, candles, journals = _run_journal_loop(monkeypatch)
     assert fetched and candles == fetched
-    assert journals == []
+    assert journals == [] and analysed
 
 
 def test_without_file_the_journals_run(pause_file, monkeypatch):
@@ -83,3 +86,30 @@ def test_gamma_zone_log_rests_while_the_view_goes_on(pause_file, monkeypatch, pa
 
     asyncio.run(go())
     assert seen == [1] and len(written) == expected
+
+
+def test_market_picture_goes_on_without_touching_trades(tmp_path):
+    path = tmp_path / "tim_lagebild.json"
+    trades = [{"status": "OFFEN", "richtung": "SHORT", "einstieg": 100.0}]
+    path.write_text(json.dumps({**lagebild._leer(), "trades": trades}), encoding="utf-8")
+    view = {"as_of": "2026-12-22T11:00:00+00:00", "price": 100.0, "all": []}
+    assert lagebild.nur_bild(path, view) is True
+    assert lagebild.nur_bild(path, view) is False  # unchanged picture is not written again
+    stand = lagebild.laden(path)
+    assert stand["trades"] == trades and len(stand["bilder"]) == 1
+
+
+def test_analysis_updates_moves_and_picture_and_survives_a_failure(monkeypatch):
+    calls = []
+    state = SimpleNamespace(lock=threading.RLock(), chart_series=dict, orderflow_live=None, footprint=None)
+
+    def broken(*args):
+        raise RuntimeError
+
+    monkeypatch.setattr(move_context, "sources_from_state", lambda state: {})
+    monkeypatch.setattr(move_context, "update", broken)
+    monkeypatch.setattr(level_overview, "build", lambda *args: {"as_of": "x"})
+    monkeypatch.setattr(level_overview, "_trend", lambda *args: None)
+    monkeypatch.setattr(lagebild, "nur_bild", lambda *args: calls.append(args[1]))
+    paper_pause.keep_analysis(state)
+    assert calls == [{"as_of": "x"}]
