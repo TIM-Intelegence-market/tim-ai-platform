@@ -954,7 +954,8 @@ def place_drawings(drawings: Sequence[Mapping[str, Any]], times: Sequence[int]) 
 
     Start = the candle containing the start moment, clamped to the first shown
     candle; end = the newest candle unless the drawing has its own end. A level
-    that starts at the newest candle keeps one candle of length so it stays visible.
+    that starts at the newest candle keeps one candle of length so it stays visible (a line needs two candle
+    times): its drawn start is then the candle before, the exact time stays in the drawing's ``start`` and note.
     """
     if len(times) < 2:
         return []

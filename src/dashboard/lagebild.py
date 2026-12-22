@@ -373,6 +373,7 @@ def schritt(stand: dict[str, Any], besuche: Sequence[Mapping[str, Any]], kerzen:
     jetzt = lage(trend)
     kurs = zu.letzter_kurs(liste, at)
     sicher = bekannt(trend)
+    stand["lage_unbekannt"] = not sicher  # das letzte Bild ist dann alt, nicht der Stand von jetzt
     if sicher:
         _bild(stand, jetzt, view, at)
     for trade in stand["trades"]:
@@ -479,12 +480,15 @@ def update(path: Path | str, besuche: Sequence[Mapping[str, Any]], view: Mapping
 
 def nur_bild(path: Path | str, view: Mapping[str, Any], trend: Mapping[str, Any] | None = None) -> bool:
     """Papier-Pause: nur das Lagebild fortschreiben (Analyse), kein Trade wird eröffnet, verfolgt oder geschlossen."""
-    if not view.get("as_of") or not bekannt(trend):
+    if not view.get("as_of"):
         return False
     stand = laden(path)
-    vorher = len(stand["bilder"]), stand["bilder"][-1:]
-    _bild(stand, lage(trend), view, zu._zeit(view["as_of"]))
-    if (len(stand["bilder"]), stand["bilder"][-1:]) == vorher:
+    sicher = bekannt(trend)
+    vorher = len(stand["bilder"]), stand["bilder"][-1:], bool(stand.get("lage_unbekannt"))
+    stand["lage_unbekannt"] = not sicher  # das letzte Bild ist dann alt, nicht der Stand von jetzt
+    if sicher:
+        _bild(stand, lage(trend), view, zu._zeit(view["as_of"]))
+    if (len(stand["bilder"]), stand["bilder"][-1:], bool(stand["lage_unbekannt"])) == vorher:
         return False
     zu._speichern(stand, Path(path))
     return True
