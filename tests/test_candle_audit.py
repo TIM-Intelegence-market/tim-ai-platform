@@ -134,6 +134,8 @@ async def test_a_failed_repair_leaves_no_valid_receipt(connection, tmp_path, mon
 async def test_a_day_must_start_at_midnight() -> None:
     with pytest.raises(ValueError):
         await audit_day(None, SYMBOL, START + MINUTE, apply=False)
+    with pytest.raises(ValueError):
+        await audit_day(None, SYMBOL, START.replace(tzinfo=timezone(timedelta(hours=1))), apply=False)
 
 
 @pytest.mark.asyncio

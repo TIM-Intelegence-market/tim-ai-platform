@@ -9,7 +9,11 @@ forward. This tool looks back over finished UTC days.
 - 5m, 15m, 1h, 4h and 1d are built only from complete minutes, never approximated.
 - A candle that already counts more trades than its source is reported, not replaced.
 - Dry run by default. ``--apply`` writes one transaction per day and first stores every
-  replaced row in a receipt, so the change can be taken back.
+  replaced row in a receipt, so the change can be taken back. A ``.json.pending`` receipt
+  means the run broke off around the commit: compare it with the database, never delete it
+  unread.
+- A 5m..1d candle that contains an unproven or conflicting minute is not compared at all;
+  the report does not list it.
 
 The runtime keeps the last 500 candles per timeframe in memory and compares them with the
 database. Restart it after ``--apply`` on days inside that window.
@@ -89,7 +93,7 @@ def same(old: Candle, new: Candle) -> bool:
 async def audit_day(connection: Any, symbol: str, day: datetime, *, apply: bool, receipts: Path = RECEIPTS) -> dict[str, Any]:
     if day + DAY > datetime.now(timezone.utc) - timedelta(minutes=10):
         raise ValueError("only finished UTC days can be audited")
-    if day != day.replace(hour=0, minute=0, second=0, microsecond=0):
+    if day.utcoffset() != timedelta(0) or day != day.replace(hour=0, minute=0, second=0, microsecond=0):
         raise ValueError("a day starts at midnight UTC")
     rows: list[Any] = []
     edge, end = day - MINUTE, day + DAY + MINUTE
