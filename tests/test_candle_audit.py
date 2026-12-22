@@ -132,7 +132,7 @@ async def test_a_failed_repair_leaves_no_valid_receipt(connection, tmp_path, mon
     monkeypatch.setattr("src.data_ingestion.candle_audit.add", fail)
     with pytest.raises(RuntimeError):
         await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path)
-    assert [path.suffix for path in tmp_path.iterdir()] == [".pending"]
+    assert [path.suffix for path in tmp_path.iterdir()] == [".failed"]
 
 
 async def table(connection) -> list[tuple]:
@@ -244,12 +244,16 @@ async def test_an_old_receipt_cannot_take_back_a_newer_repair(connection, tmp_pa
         broken.setattr("src.data_ingestion.candle_audit.add", fail)
         with pytest.raises(RuntimeError):
             await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path)
-    pending = next(tmp_path.iterdir())
-    await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path)
+    failed = next(tmp_path.iterdir())
+    assert (await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path))["applied"] == 1855
     repaired = await table(connection)
+    with pytest.raises(ValueError, match="failed"):
+        await undo(connection, failed)
+    died = failed.rename(failed.with_suffix(".pending"))  # the same receipt after a crash of the whole process
     with pytest.raises(ValueError, match="newer receipt"):
-        await undo(connection, pending)
+        await undo(connection, died)
     assert await table(connection) == repaired
+    assert await undo(connection, next(tmp_path.glob("*.json"))) == 1855  # an older void receipt blocks nothing
 
 
 @pytest.mark.asyncio

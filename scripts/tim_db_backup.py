@@ -20,7 +20,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
-import io
 import json
 import os
 import re
@@ -670,7 +669,7 @@ def files_archives(directory: Path) -> list[Path]:
 def _add_tree(archive: Any, folder: Path, arcname: str) -> int:
     """Add the regular files below ``folder``; temporaries, locks and files that vanish meanwhile are skipped.
 
-    Each file is read whole first: some writers shorten a file in place, and ``tarfile`` breaks off the whole archive
+    Each file is copied first (large ones to a temporary file): some writers shorten a file in place, and ``tarfile`` breaks off the whole archive
     when a file ends before the size it saw at the start."""
     import tarfile
 
@@ -680,11 +679,14 @@ def _add_tree(archive: Any, folder: Path, arcname: str) -> int:
             continue
         try:
             entry = archive.gettarinfo(path, arcname=f"{arcname}/{path.relative_to(folder).as_posix()}")
-            content = path.read_bytes()
+            source = path.open("rb")
         except FileNotFoundError:
             continue  # replaced by its collector between listing and reading
-        entry.type, entry.linkname, entry.size = tarfile.REGTYPE, "", len(content)
-        archive.addfile(entry, io.BytesIO(content))
+        with source, tempfile.SpooledTemporaryFile(max_size=64 * 1024 * 1024) as content:
+            shutil.copyfileobj(source, content)
+            entry.type, entry.linkname, entry.size = tarfile.REGTYPE, "", content.tell()
+            content.seek(0)
+            archive.addfile(entry, content)
         added += 1
     return added
 

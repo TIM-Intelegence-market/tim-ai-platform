@@ -10,11 +10,12 @@ forward. This tool looks back over finished UTC days.
 - A candle that already counts more trades than its source is reported, not replaced.
 - Dry run by default. ``--apply`` writes one transaction per day and first forces a receipt
   with every old and new row onto the disk; without it the day is not changed. A
-  ``.json.pending`` receipt means the run broke off around the commit: compare it with the
-  database, never delete it unread.
+  ``.json.failed`` receipt belongs to a day that was not changed. ``.json.pending`` means the
+  process died around the commit: compare it with the database, never delete it unread, and
+  rename it to ``.failed`` if the day was not written.
 - ``--undo RECEIPT`` takes one day back: old rows return, rows that did not exist go away.
   It refuses if any of these candles changed since, and while a newer receipt of the day
-  stands; a receipt taken back is renamed to ``.undone``.
+  stands. A receipt taken back is renamed to ``.undone``.
 - A 5m..1d candle that contains an unproven or conflicting minute is not compared at all;
   the report does not list it.
 
@@ -50,6 +51,7 @@ from src.models.market_data import Candle
 MINUTE = timedelta(minutes=1)
 DAY = timedelta(days=1)
 RECEIPTS = Path("data/candle_audit")
+VOID = {".undone", ".failed"}
 _ADD = WRITE.split("DO UPDATE")[0] + "DO NOTHING"
 _MINUTES_SQL = """
 SELECT date_trunc('minute', trade_time) AS open_time,
@@ -138,16 +140,18 @@ def _candle(row: dict[str, Any]) -> Candle:
 
 async def undo(connection: Any, receipt: Path) -> int:
     """Take one receipt back, all or nothing."""
+    if receipt.suffix in VOID:
+        raise ValueError(f"nothing to take back, this receipt is {receipt.suffix[1:]}")
     key, stamp = receipt.name.split(".")[0].rsplit("_", 1)
-    newer = [path.name for path in receipt.parent.glob(f"{key}_*") if path.suffix != ".undone"
-             and path.name.split(".")[0].rsplit("_", 1)[1] > stamp]
-    if newer or receipt.suffix == ".undone":
-        raise ValueError(f"undo the newer receipt first: {max(newer)}" if newer else "this receipt was already taken back")
     content = json.loads(receipt.read_text(encoding="utf-8"))
     replaced = {(old.timeframe, old.open_time): old for old in map(_candle, content["replaced"])}
     written = [_candle(row) for row in content["written"]]
     async with connection.transaction():
         await lock_symbol(connection, content["symbol"])
+        newer = [path.name for path in receipt.parent.glob(f"{key}_*") if path.suffix not in VOID
+                 and path.name.split(".")[0].rsplit("_", 1)[1] > stamp]
+        if newer:
+            raise ValueError(f"undo the newer receipt first: {max(newer)}")
         for new in written:
             row = await connection.fetchrow(
                 "SELECT * FROM candles WHERE symbol=$1 AND timeframe=$2 AND open_time=$3 FOR UPDATE",
@@ -205,10 +209,15 @@ async def audit_day(connection: Any, symbol: str, day: datetime, *, apply: bool,
         if apply and changes:
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
             receipt = receipts / f"{symbol}_{report['day']}_{stamp}.json.pending"
-            store_receipt(receipt, {"symbol": symbol, "replaced": [asdict(candle) for candle in replaced],
-                                    "written": [asdict(candle) for candle in changes]})
-            for candle in changes:
-                await (write if (candle.timeframe, candle.open_time) in stored else add)(connection, candle)
+            try:
+                store_receipt(receipt, {"symbol": symbol, "replaced": [asdict(candle) for candle in replaced],
+                                        "written": [asdict(candle) for candle in changes]})
+                for candle in changes:
+                    await (write if (candle.timeframe, candle.open_time) in stored else add)(connection, candle)
+            except BaseException:  # before the commit: the day is certainly unchanged
+                if receipt.exists():
+                    receipt.rename(receipt.with_suffix(".failed"))
+                raise
     if receipt is not None:
         receipt.rename(receipt.with_suffix(""))  # only a committed day leaves a valid receipt
         _sync(receipts)
