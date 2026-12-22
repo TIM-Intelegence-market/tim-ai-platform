@@ -32,9 +32,9 @@ from src.dashboard.security import _require_loopback_host
 DEFAULT_PORT = 8780
 PLAN_PATHS = frozenset({"/chart", "/api/chart/live"})
 LOCAL_OPEN = frozenset({"/chart", "/guide", "/api/chart/live", "/api/chart/depth", "/api/chart/tick"})  # open, but TIM's plans on them need the login
-PAGES = ("/chart", "/desk", "/guide", "/journal", "/journal/trade", "/live", "/reading", "/analyses", "/group", "/logins", "/name")
+PAGES = ("/chart", "/bitcoin", "/desk", "/guide", "/journal", "/journal/trade", "/live", "/reading", "/analyses", "/group", "/logins", "/name")
 # Query keys a public page or API may pass on; everything else is dropped before rendering.
-QUERY_KEYS = {"/chart": ("symbol", "tf"), "/desk": ("lang",), "/guide": ("lang",), "/journal": ("rule",), "/journal/trade": ("rule", "id"), "/live": (), "/reading": ("tf", "lang"), "/analyses": ("m", "lang"), "/group": ("lang",), "/logins": (), "/name": ("n",), "/api/chart/live": ("symbol", "tf", "market"), "/api/chart/depth": ("symbol", "market", "tf"), "/api/chart/tick": ("symbol", "tf", "market"), "/api/plan-journal": ("rule",)}
+QUERY_KEYS = {"/chart": ("symbol", "tf"), "/bitcoin": ("lang",), "/desk": ("lang",), "/guide": ("lang",), "/journal": ("rule",), "/journal/trade": ("rule", "id"), "/live": (), "/reading": ("tf", "lang"), "/analyses": ("m", "lang"), "/group": ("lang",), "/logins": (), "/name": ("n",), "/api/chart/live": ("symbol", "tf", "market"), "/api/chart/depth": ("symbol", "market", "tf"), "/api/chart/tick": ("symbol", "tf", "market"), "/api/plan-journal": ("rule",)}
 PAGE_TTL = 10.0        # seconds a rendered public page is reused
 DESK_EVERY = 300.0     # the market read (/desk) is recomputed in the background this often, never per click
 DESK_TICK = 15.0       # between two full reads: a cheap price look this often; a crossed line redoes the read
@@ -260,9 +260,10 @@ class PublicDashboardServer:
                         page = outer.cache.get(key, PAGE_TTL, lambda: outer.render_page(path, query, member, owner))
                         if page is None:
                             return self.respond(404, b'{"error":"not found"}', "application/json", head=head)
+                        from src.dashboard.btc_views import csp as btc_csp
                         from src.dashboard.public_en import archive_csp, desk_csp, journal_csp, reading_csp
 
-                        csp = CHART_CSP if path == "/chart" else reading_csp() if path == "/reading" else desk_csp() if path == "/desk" else \
+                        csp = CHART_CSP if path == "/chart" else reading_csp() if path == "/reading" else desk_csp() if path == "/desk" else btc_csp() if path == "/bitcoin" else \
                             archive_csp() if path in ("/analyses", "/group", "/logins") else journal_csp()
                         return self.respond(200, page.encode(), "text/html; charset=utf-8", csp=csp, head=head, private=member)
                     payload = outer.cache.get(key, FAST_API_TTL.get(path, API_TTL), lambda: outer.render_api(path, query, member))
@@ -432,6 +433,10 @@ class PublicDashboardServer:
             return self.reading_page(query)
         if path == "/desk":  # Uzi 16.12.2026: price, auction and flow on one page with a live paper reading
             return public_en.desk_page(self.desk, "de" if query.get("lang") == "de" else "en")
+        if path == "/bitcoin":  # Uzi 22.12.2026: TIM's view and the second view of Bitcoin, side by side, never mixed
+            from src.dashboard import btc_views
+
+            return btc_views.page(self.desk, btc_views.load(self.group_view_dir), "de" if query.get("lang") == "de" else "en")
         if path == "/analyses":  # Uzi 15.12.2026: one place per market; the reading archive keeps writing, unshown
             from src.dashboard import watch_board
 

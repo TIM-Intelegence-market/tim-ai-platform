@@ -36,7 +36,7 @@ DISCLAIMER = ("Research, not financial advice. Observation and paper tracking on
 # Uzi 07.12.2026 ("die seite rausnehmen"): the chart reading page is switched off, not deleted. True brings back
 # its menu entry and the page; the AI overlay layout, its data and the analysis log (/analyses) stay as they are.
 READING_PAGE_ON = False
-NAV = (("/chart", "Chart"), ("/guide", "Layout guide"), ("/desk", "Market read"), ("/reading", "Chart reading"), ("/analyses", "Analysis log"), ("/group", "Group view"), ("/journal", "Paper journal"), ("/live", "Live account"))
+NAV = (("/chart", "Chart"), ("/guide", "Layout guide"), ("/bitcoin", "Bitcoin analysis"), ("/desk", "Market read"), ("/reading", "Chart reading"), ("/analyses", "Analysis log"), ("/group", "Group view"), ("/journal", "Paper journal"), ("/live", "Live account"))
 REPO = "https://github.com/TIM-Intelegence-market/tim-ai-platform"
 
 GROUPS_EN = {
@@ -1096,6 +1096,12 @@ def desk_now(desk: Mapping[str, Any], t: Any) -> str:
                     else t(f"ein Rücksetzer an {k(tr['level'])} hält", f"a dip into {k(tr['level'])} holds") if not short and tr["kind"] == "with_trend"
                     else t(f"1h über {k(tr['level'])} schließt und Open Interest steigt", f"1h closes above {k(tr['level'])} and open interest rises") if not short
                     else t(f"1h unter {k(tr['level'])} schließt und Open Interest steigt", f"1h closes below {k(tr['level'])} and open interest rises"))
+        elif tr["kind"] == "trap":
+            cond = (t(f"1h wieder unter {k(tr['level'])} schließt (Bruch war eine Falle)", f"1h closes back under {k(tr['level'])} (the break was a trap)") if short
+                    else t(f"1h wieder über {k(tr['level'])} schließt (Bruch war eine Falle)", f"1h closes back above {k(tr['level'])} (the break was a trap)"))
+        elif tr["kind"] == "broken":
+            cond = (t(f"1h unter {k(tr['level'])} bleibt", f"1h closes stay under {k(tr['level'])}") if short
+                    else t(f"1h über {k(tr['level'])} bleibt", f"1h closes stay above {k(tr['level'])}"))
         else:
             cond = (t(f"ein Ausbruch unter {k(tr['level'])} scheitert", f"a break below {k(tr['level'])} fails") if not short
                     else t(f"ein Ausbruch über {k(tr['level'])} scheitert", f"a break above {k(tr['level'])} fails"))
