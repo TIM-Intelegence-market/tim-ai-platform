@@ -27,6 +27,7 @@ OVERLAP = 0.5     # value areas of two days overlap from this share on (measured
 THIN = 0.30       # thin: under 30 % of the smaller of the two thick spots left and right
 THIN_MIN_USD = 150
 THIN_NEAR = 0.06  # thin areas within 6 % of the price
+SWING_SIDE = 12    # an old high or low needs 12 h on both sides without a higher high or lower low
 SWING = 0.010     # 1h turning point from a 1.0 % counter move
 BIG_MOVE = 0.025  # "big move": own swing run with 2.5 %
 OI_STEP = 1.0     # open interest change in % that decides new positions vs closing
@@ -446,6 +447,45 @@ def _marks(candles: Sequence[Mapping[str, Any]], pivots: Sequence[tuple], price:
     return out
 
 
+def _old_extremes(candles: Sequence[Mapping[str, Any]], price: float, now: datetime) -> dict[str, Any]:
+    """Last week's high and low (UTC weeks) and the older 1h turning points the price has not taken since, nearest first."""
+    monday0 = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    week = [c for c in candles if monday0 - 7 * DAY <= c["time"] < monday0]
+    out: dict[str, Any] = {"pwh": max(c["high"] for c in week), "pwl": min(c["low"] for c in week)} if len(week) >= 5 * 24 else {"pwh": None, "pwl": None}
+    highs, lows = [], []
+    top, floor = -math.inf, math.inf   # walking back: a high counts only when nothing after it was higher
+    for i in range(len(candles) - 1, -1, -1):
+        c = candles[i]
+        inside = SWING_SIDE <= i < len(candles) - SWING_SIDE
+        around = candles[i - SWING_SIDE:i + SWING_SIDE + 1] if inside else []
+        if c["high"] > top:
+            top = c["high"]
+            if inside and top > price and top >= max(x["high"] for x in around):
+                highs.append(top)
+        if c["low"] < floor:
+            floor = c["low"]
+            if inside and floor < price and floor <= min(x["low"] for x in around):
+                lows.append(floor)
+    return {**out, "open_highs": highs[:2], "open_lows": lows[:2]}
+
+
+def _break(closed: Sequence[Mapping[str, Any]], oi: Mapping[str, Any], level: float, side: str) -> dict[str, Any]:
+    """How the price holds beyond a broken level: finished 1h closes in a row, open interest since the first of them."""
+    beyond = (lambda c: c["close"] > level) if side == "up" else (lambda c: c["close"] < level)
+    n = 0
+    for c in reversed(closed):
+        if not beyond(c):
+            break
+        n += 1
+    points = [] if oi.get("stale") else [p for p in oi.get("points") or [] if p and p[1]]
+    change = None
+    if n and points:
+        start = _at(points, closed[-n]["time"])
+        change = (points[-1][1] / start - 1) * 100 if start else None
+    state = "confirmed" if n >= 2 and change is not None and change >= OI_STEP else "holding" if n else "open"
+    return {"level": level, "side": side, "closes": n, "oi_pct": change, "state": state}
+
+
 def build(model: Mapping[str, Any], htf_4h: str | None = None, gamma: Mapping[str, Any] | None = None,
           mood: str | None = None, now: datetime | None = None, usd: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """The whole read from one 1h perp chart model (English labels). Pure: same input, same answer."""
@@ -496,17 +536,23 @@ def build(model: Mapping[str, Any], htf_4h: str | None = None, gamma: Mapping[st
     low_edge = min(c["low"] for c in closed[-36:])
     high_edge = max(c["high"] for c in closed[-36:])
 
+    old = _old_extremes(candles_all, price, now)
+
     def above(frm: float) -> float | None:
         c = sorted(x for x in [today and today["poc"], yesterday["val"], yesterday["poc"], ref["poc"], ref["vah"]] + [z[0] for z in thin]
                    if x and x > frm * (1 + MIN_TARGET))
+        # beyond all recent value: the next old high is the target, not "nothing"
+        c = c or sorted(x for x in [old["pwh"], *old["open_highs"]] if x and x > frm * (1 + MIN_TARGET))
         return c[0] if c else None
 
     def below(frm: float) -> float | None:
         c = sorted((x for x in [today and today["poc"], yesterday["vah"], yesterday["poc"], ref["poc"], ref["val"]] + [z[1] for z in thin]
                     if x and x < frm * (1 - MIN_TARGET)), reverse=True)
+        c = c or sorted((x for x in [old["pwl"], *old["open_lows"]] if x and x < frm * (1 - MIN_TARGET)), reverse=True)
         return c[0] if c else None
 
     plans: list[dict[str, Any]] = []
+    broke = None
     if balance:
         plans = [{"side": "long", "kind": "fail_down", "level": ref["val"], "target": ref["poc"]},
                  {"side": "short", "kind": "fail_up", "level": ref["vah"], "target": ref["poc"]}]
@@ -523,6 +569,7 @@ def build(model: Mapping[str, Any], htf_4h: str | None = None, gamma: Mapping[st
             plans = [{"side": "short", "kind": "trap", "level": brk,
                       "target": low_edge if low_edge < brk * (1 - MIN_TARGET) else below(brk)},
                      {"side": "long", "kind": "broken", "level": brk, "target": above(price)}]
+            broke = _break(closed, model.get("oi") or {}, brk, "up")
     else:
         sup = last_low if last_low and last_low < price * 0.998 else \
             next((x for x in sorted([yesterday["vah"], yesterday["poc"]], reverse=True) if x < price * 0.998), None)
@@ -535,6 +582,9 @@ def build(model: Mapping[str, Any], htf_4h: str | None = None, gamma: Mapping[st
             plans = [{"side": "long", "kind": "trap", "level": brk,
                       "target": high_edge if high_edge > brk * (1 + MIN_TARGET) else above(brk)},
                      {"side": "short", "kind": "broken", "level": brk, "target": below(price)}]
+            broke = _break(closed, model.get("oi") or {}, brk, "down")
+    if broke and broke["state"] == "confirmed":
+        plans.reverse()  # the plan whose condition is met comes first
 
     ref_days_all = done + ([today] if today else [])
     n_step, n_vol = _rebin(ref_days_all)
@@ -561,9 +611,9 @@ def build(model: Mapping[str, Any], htf_4h: str | None = None, gamma: Mapping[st
         "imbalances": _imbalances(model, closed, price, now),
         "absorptions": _absorptions(model, closed),
         "sessions": _sessions(model, now),
-        "marks": _marks(candles_all, pivots, price, now),
+        "marks": {**_marks(candles_all, pivots, price, now), **old},
         "price_read": {"structure": struct, "tf": struct_tf, "last_high": last_high, "last_low": last_low,
-                       "low_edge": low_edge, "high_edge": high_edge},
+                       "low_edge": low_edge, "high_edge": high_edge, "break": broke},
         "plans": plans[:2],
         "positioning": {"gamma": _gamma(gamma, price), "liq": _liq_clusters(model),
                         "funding": (model.get("funding") or {}).get("current_8h"),
@@ -734,23 +784,29 @@ def week_text(desk: Mapping[str, Any] | None, lang: str = "en") -> str:
 # beyond LINE_NEAR) stay off the chart; the columns below still list them.
 LINE_MERGE = 0.0015
 LINE_NEAR = 0.08
+# Shown wherever the rules give a direction, a plan or a target (Uzi 22.12.2026: "dann musst du das auch kennzeichnen").
+UNTESTED = {"en": "Untested: these rules are first estimates, not checked on past data. Not a signal.",
+            "de": "Ungetestet: Die Regeln sind erste Schätzwerte, nicht an alten Daten geprüft. Kein Signal."}
+
 LINE_NAMES = {
-    "en": {"trigger": "If-then level", "t_short": "Target short", "t_long": "Target long", "poc_y": "POC yesterday",
+    "en": {"trigger": "If-then level (untested)", "t_short": "Target short (untested)", "t_long": "Target long (untested)", "poc_y": "POC yesterday",
            "vah_y": "Value high yesterday", "val_y": "Value low yesterday", "r_high": "Range high", "r_low": "Range low",
            "r_poc": "Range POC", "call_wall": "Call wall", "put_wall": "Put wall", "liq": "Liquidation cluster (model)",
            "mon_hi": "Monday high", "mon_lo": "Monday low", "wk_hi": "Weekend high", "wk_lo": "Weekend low",
            "imb_buy": "Buy imbalance", "imb_sell": "Sell imbalance", "abs_buying": "Absorption (buying absorbed)",
            "abs_selling": "Absorption (selling absorbed)", "sess": "POC {s}", "pdh": "Previous day high (PDH)",
            "pdl": "Previous day low (PDL)", "ema_1h": "EMA 200 (1h)", "ema_4h": "EMA 200 (4h)", "month_open": "Monthly open",
-           "ote": "OTE {side} {f}", "hvn": "High-volume node (HVN)", "lvn": "Low-volume node (LVN)"},
-    "de": {"trigger": "Wenn-Dann-Marke", "t_short": "Ziel Short", "t_long": "Ziel Long", "poc_y": "POC gestern",
+           "ote": "OTE {side} {f}", "pwh": "Last week high", "pwl": "Last week low",
+           "old_hi": "Old high", "old_lo": "Old low", "hvn": "High-volume node (HVN)", "lvn": "Low-volume node (LVN)"},
+    "de": {"trigger": "Wenn-Dann-Marke (ungetestet)", "t_short": "Ziel Short (ungetestet)", "t_long": "Ziel Long (ungetestet)", "poc_y": "POC gestern",
            "vah_y": "Wert oben gestern", "val_y": "Wert unten gestern", "r_high": "Spanne oben", "r_low": "Spanne unten",
            "r_poc": "Spanne POC", "call_wall": "Call-Wand", "put_wall": "Put-Wand", "liq": "Liquidations-Cluster (Modell)",
            "mon_hi": "Montag-Hoch", "mon_lo": "Montag-Tief", "wk_hi": "Wochenende oben", "wk_lo": "Wochenende unten",
            "imb_buy": "Kauf-Imbalance", "imb_sell": "Verkaufs-Imbalance", "abs_buying": "Absorption (Käufe geschluckt)",
            "abs_selling": "Absorption (Verkäufe geschluckt)", "sess": "POC {s}", "pdh": "Vortag-Hoch (PDH)",
            "pdl": "Vortag-Tief (PDL)", "ema_1h": "EMA 200 (1h)", "ema_4h": "EMA 200 (4h)", "month_open": "Monatsanfang",
-           "ote": "OTE {side} {f}", "hvn": "Volumen-Hoch (HVN)", "lvn": "Volumen-Loch (LVN)"},
+           "ote": "OTE {side} {f}", "pwh": "Vorwochen-Hoch", "pwl": "Vorwochen-Tief",
+           "old_hi": "Altes Hoch", "old_lo": "Altes Tief", "hvn": "Volumen-Hoch (HVN)", "lvn": "Volumen-Loch (LVN)"},
 }
 
 
@@ -782,7 +838,10 @@ def chart_lines(desk: Mapping[str, Any] | None, lang: str = "en") -> list[dict[s
     mk = desk.get("marks") or {}
     wanted += [(mk.get("pdh"), names["pdh"], "#56c8f5", False, 1), (mk.get("pdl"), names["pdl"], "#56c8f5", False, 1),
                (mk.get("ema_4h"), names["ema_4h"], "#c792ea", False, 2), (mk.get("ema_1h"), names["ema_1h"], "#c792ea", True, 1),
-               (mk.get("month_open"), names["month_open"], "#a3be8c", True, 1)]
+               (mk.get("month_open"), names["month_open"], "#a3be8c", True, 1),
+               (mk.get("pwh"), names["pwh"], "#4c8dff", False, 1), (mk.get("pwl"), names["pwl"], "#4c8dff", False, 1)]
+    wanted += [(x, names["old_hi"], "#9aa4b2", False, 1) for x in mk.get("open_highs") or []]
+    wanted += [(x, names["old_lo"], "#9aa4b2", False, 1) for x in mk.get("open_lows") or []]
     ote = mk.get("ote")
     if ote and ote["where"] != "broken":
         side = "Long" if ote["side"] == "long" else "Short"
@@ -828,12 +887,35 @@ CROSS_GAP = 60.0   # seconds: a level crossed again within a minute does not sta
 _FLOW_VOTE = {"shorts_opening": -1, "longs_closing": -1, "longs_opening": 1, "shorts_covering": 1}
 
 
+def break_text(desk: Mapping[str, Any], lang: str = "en") -> str:
+    """One sentence on a level the price has just broken; empty without one."""
+    b = desk["price_read"].get("break")
+    if not b:
+        return ""
+    t = (lambda d, e: d) if lang == "de" else (lambda d, e: e)
+    lv, up, n = _k(b["level"]), b["side"] == "up", b["closes"]
+    where = t("über", "above") if up else t("unter", "under")
+    if not n:
+        return t(f"Kurs ist {where} {lv}, aber noch keine Stunde hat dort geschlossen.", f"Price is {where} {lv}, but no hour has closed there yet.")
+    out = t(f"{n} Stundenschluss {where} {lv}" if n == 1 else f"{n} Stundenschlüsse in Folge {where} {lv}",
+            f"{n} hourly close {where} {lv}" if n == 1 else f"{n} hourly closes in a row {where} {lv}")
+    if b["oi_pct"] is not None:
+        out += t(f", Open Interest seitdem {b['oi_pct']:+.1f} %", f", open interest since then {b['oi_pct']:+.1f}%")
+    return out + (t(": Der Bruch ist bestätigt.", ": the break is confirmed.") if b["state"] == "confirmed" else t(": Der Bruch ist noch nicht bestätigt.", ": the break is not confirmed yet."))
+
+
 def verdict(desk: Mapping[str, Any] | None, lang: str = "en") -> dict[str, Any] | None:
     """Lean, the trade, where the price is now and the next named zone above and below."""
     if not desk or desk.get("status") != "OK":
         return None
     a, p, f = desk["auction"], desk["price_read"], desk.get("flow") or {}
-    votes = {"structure": {"down": -1, "up": 1}.get(p.get("structure"), 0),
+    structure = {"down": -1, "up": 1}.get(p.get("structure"), 0)
+    broke = p.get("break") or {}
+    if broke.get("state") == "holding":      # an hourly close beyond the level: the old pattern no longer counts
+        structure = 0
+    elif broke.get("state") == "confirmed":  # TIM's own condition (closes stay, open interest rises) is met
+        structure = 1 if broke["side"] == "up" else -1
+    votes = {"structure": structure,
              "value": {"down": -1, "up": 1}.get((a.get("migration") or {}).get("direction"), 0) if a.get("state") == "migrating" else 0,
              "flow": _FLOW_VOTE.get(f.get("kind"), 0),
              "usd": int((desk.get("usd") or {}).get("vote") or 0)}  # Uzi 17.12.2026: the dollar side as a fourth voice
