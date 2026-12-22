@@ -102,6 +102,9 @@ größere Kerzen entstehen nur aus vollständigen Minuten. Vor dem Schreiben lan
 `data/candle_audit/` (Rückweg). Die Runtime hält je Zeitrahmen 500 Kerzen im Speicher und vergleicht sie mit der
 Datenbank; nach `--apply` auf Tage in diesem Fenster die Runtime neu starten.
 
+Nachts läuft dieselbe Prüfung für die letzten drei fertigen Tage (`ops/launchd/com.tim.candle-audit.plist`, 05:30,
+`--days 3 --apply --restart com.tim.runtime`). Die Runtime startet dabei nur neu, wenn eine Kerze geschrieben wurde.
+
 ## Index
 
 Migration `src/database/migrations/007_outbox_deferred_index.sql` (auch in `schema.sql`): Teilindex
