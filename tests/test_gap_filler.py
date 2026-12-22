@@ -561,6 +561,26 @@ async def test_held_aside_minute_is_revisited_without_a_fill_and_moving_past_it_
 
 
 @pytest.mark.asyncio
+async def test_a_gap_closed_without_new_trades_still_starts_the_rebuild_at_once() -> None:
+    """22.12.2026: an overlapping gap found all its trades present; the freed minutes waited 30 more minutes."""
+    now, starts = [0.0], []
+
+    async def rebuild(start: int) -> RebuildProgress:
+        starts.append(start)
+        return RebuildProgress(0, None, None)
+
+    store = FillerStore([gap("g", 1, 10)])
+    coordinator = ScriptedCoordinator({"g": ("OPEN", 5)})
+    filler = GapFiller(store, coordinator, "BTCUSDT", candle_rebuilder=rebuild, status_path=None,
+                       clock=lambda: now[0], rebuild_idle_seconds=1800.0)
+    await filler.run_once()
+    coordinator.outcomes["g"] = ("COMPLETE", 0)
+    now[0] = 60.0
+    await filler.run_once()
+    assert starts == [1, 1]
+
+
+@pytest.mark.asyncio
 async def test_rebuilder_plans_less_after_an_inventory_timeout_and_grows_back(monkeypatch) -> None:
     """07.12.2026: the inventory timed out on every run; the next run must plan less, not the same again."""
     import contextlib

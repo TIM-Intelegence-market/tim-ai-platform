@@ -263,7 +263,7 @@ class GapFiller:
             self._held_due = self.clock() + self.held_revisit_seconds
             self._rebuild_due = 0.0
         floor = self.status.rebuild_from_trade_id
-        if not report.persisted and self.clock() < self._rebuild_due:
+        if not (report.persisted or report.resolved) and self.clock() < self._rebuild_due:
             return
         try:
             result = await self.candle_rebuilder(floor)
