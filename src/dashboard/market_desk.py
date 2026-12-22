@@ -212,7 +212,9 @@ def _flow(candles: list[dict[str, Any]], model: Mapping[str, Any]) -> dict[str, 
     oi = model.get("oi") or {}
     points = oi.get("points") or []
     cvd = (model.get("cvd") or {}).get("perp") or []
-    o0, o1, c0, c1 = _at(points, t0), _at(points, t1), _at(cvd, t0), _at(cvd, t1)
+    o0, o1 = _at(points, t0), _at(points, t1)
+    # a CVD point carries its candle's open time but already holds that candle's flow: one candle back is the value at t
+    c0, c1 = _at(cvd, t0 - 3600), _at(cvd, t1 - 3600)
     move = (b[2] - a[2]) / a[2] * 100
     d_oi = (o1 - o0) / o0 * 100 if o0 and o1 and not oi.get("stale") else None
     d_cvd = c1 - c0 if c0 is not None and c1 is not None else None

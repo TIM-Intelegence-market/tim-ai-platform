@@ -93,8 +93,11 @@ def test_market_picture_goes_on_without_touching_trades(tmp_path):
     trades = [{"status": "OFFEN", "richtung": "SHORT", "einstieg": 100.0}]
     path.write_text(json.dumps({**lagebild._leer(), "trades": trades}), encoding="utf-8")
     view = {"as_of": "2026-12-22T11:00:00+00:00", "price": 100.0, "all": []}
-    assert lagebild.nur_bild(path, view) is True
-    assert lagebild.nur_bild(path, view) is False  # unchanged picture is not written again
+    trend = {"tag": {"richtung": "AB"}, "h4": {"richtung": "AB"}}
+    for unknown in (None, {**trend, "h4": {"richtung": "UNBEKANNT"}}):  # missing candles are no "neutral" verdict
+        assert lagebild.nur_bild(path, view, unknown) is False
+    assert lagebild.nur_bild(path, view, trend) is True
+    assert lagebild.nur_bild(path, view, trend) is False  # unchanged picture is not written again
     stand = lagebild.laden(path)
     assert stand["trades"] == trades and len(stand["bilder"]) == 1
 

@@ -63,6 +63,18 @@ def test_overlapping_days_are_read_as_one_range_traded_at_its_edges():
     assert "ONE range" in market_desk.reading(desk, "en")["auction"]
 
 
+def test_flow_counts_only_the_candles_of_the_move():
+    """A CVD point holds its own candle's flow: the candle before and the candle after the move stay out."""
+    closes = [100.0, 100.0, 96.0, 92.0, 92.2]
+    candles = [{"time": T0 + i * 3600, "open": c, "high": c + 0.1, "low": c - 0.1, "close": c} for i, c in enumerate(closes)]
+    flow = [0.0, 5.0, -30.0, -40.0, 500.0]  # per candle; big buying only after the low
+    cvd = [[c["time"], 1000.0 + sum(flow[:i + 1])] for i, c in enumerate(candles)]
+    candles[1]["high"] = 100.5
+    read = market_desk._flow(candles, {"cvd": {"perp": cvd}, "oi": {}})
+    assert (read["t0"], read["t1"]) == (T0 + 3600, T0 + 4 * 3600)
+    assert read["cvd_btc"] == 5.0 - 30.0 - 40.0 and read["absorbed"] is None
+
+
 def test_empty_model_gives_an_empty_read_and_a_waiting_page():
     assert market_desk.build({"candles": []}, now=NOW)["status"] == "EMPTY"
     open_only = _model([50_000, 49_000, 48_000])

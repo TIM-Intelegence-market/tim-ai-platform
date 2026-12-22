@@ -92,6 +92,11 @@ def lage(trend: Mapping[str, Any] | None) -> str:
     return "NEUTRAL"
 
 
+def bekannt(trend: Mapping[str, Any] | None) -> bool:
+    """Beide Trends gerechnet? Fehlen Kerzen (Neustart, Aufnahmelücke), ist die Lage unbekannt, nicht gekippt."""
+    return all(((trend or {}).get(k) or {}).get("richtung") in ("AUF", "AB") for k in ("tag", "h4"))
+
+
 def richtung(besuch: Mapping[str, Any]) -> str | None:
     if besuch.get("outcome") != "abgelehnt":
         return None
@@ -338,6 +343,8 @@ def satz(jetzt: str, view: Mapping[str, Any] | None) -> str:
         teile.append(f"am Kurs Zone {hier.get('low')}–{hier.get('high')} ({hier.get('strength')})")
     zonen = view.get("all") or []
     kurs = view.get("price")
+    if hier:  # die Zone am Kurs ist nicht zugleich die nächste
+        zonen = [z for z in zonen if (z.get("low"), z.get("high")) != (hier.get("low"), hier.get("high"))]
     if kurs is not None:
         oben = [z for z in zonen if z.get("strength") in GROSS and float(z.get("low", 0)) > kurs]
         unten = [z for z in zonen if z.get("strength") in GROSS and float(z.get("high", 0)) < kurs]
@@ -365,7 +372,9 @@ def schritt(stand: dict[str, Any], besuche: Sequence[Mapping[str, Any]], kerzen:
     geschlossen = [k for k in liste if k[0] + zu.MINUTE <= at]  # nur fertige Minuten für Docht und Session-Spanne
     jetzt = lage(trend)
     kurs = zu.letzter_kurs(liste, at)
-    _bild(stand, jetzt, view, at)
+    sicher = bekannt(trend)
+    if sicher:
+        _bild(stand, jetzt, view, at)
     for trade in stand["trades"]:
         nach = trade.get("nachziehen")
         nach_offen = isinstance(nach, dict) and nach.get("status") == "OFFEN"
@@ -383,10 +392,12 @@ def schritt(stand: dict[str, Any], besuche: Sequence[Mapping[str, Any]], kerzen:
             trade["geprueft_bis"] = zu._iso(fenster[-1][0] + zu.MINUTE)
         frist(trade["fest"], start, FEST_STUNDEN, at, _fest_brutto)
         frist(trade["laeufer"], start, LAEUFER_STUNDEN, at, _laeufer_brutto)
-        lage_kippt(trade["laeufer"], jetzt, kurs, schritt_zeit)
+        if sicher:
+            lage_kippt(trade["laeufer"], jetzt, kurs, schritt_zeit)
         if nach_offen:
             frist(nach, start, LAEUFER_STUNDEN, at, _laeufer_brutto)
-            lage_kippt(nach, jetzt, kurs, schritt_zeit)
+            if sicher:
+                lage_kippt(nach, jetzt, kurs, schritt_zeit)
         if trade["fest"]["status"] != "OFFEN" and trade["laeufer"]["status"] != "OFFEN":
             trade["status"] = "GESCHLOSSEN"
     fertig = list(stand.get("verarbeitet") or [])
@@ -468,7 +479,7 @@ def update(path: Path | str, besuche: Sequence[Mapping[str, Any]], view: Mapping
 
 def nur_bild(path: Path | str, view: Mapping[str, Any], trend: Mapping[str, Any] | None = None) -> bool:
     """Papier-Pause: nur das Lagebild fortschreiben (Analyse), kein Trade wird eröffnet, verfolgt oder geschlossen."""
-    if not view.get("as_of"):
+    if not view.get("as_of") or not bekannt(trend):
         return False
     stand = laden(path)
     vorher = len(stand["bilder"]), stand["bilder"][-1:]

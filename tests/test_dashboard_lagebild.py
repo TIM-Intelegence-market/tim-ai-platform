@@ -91,6 +91,21 @@ def test_laeufer_schliesst_wenn_die_lage_kippt_und_stop_nach_ziel_1_auf_einstand
     assert t["fest"]["status"] == "OFFEN" and t["status"] == "OFFEN"  # fest läuft nach eigener Regel weiter
 
 
+def test_fehlende_kerzen_sind_keine_gekippte_lage():
+    for trend in (None, {**AUF, "h4": {"richtung": "UNBEKANNT", "kerzen": 3}}):
+        stand = neu()
+        bilder = list(stand["bilder"])
+        lb.schritt(stand, [], [kerze(1, 45760.0, 45730.0, 45750.0)], T0 + timedelta(minutes=2), trend, VIEW)
+        assert stand["trades"][0]["laeufer"]["status"] == "OFFEN" and stand["bilder"] == bilder
+
+
+def test_zone_am_kurs_ist_nicht_die_naechste():
+    hier = {"low": 45700.0, "high": 45730.0, "strength": "stark"}  # Kurs knapp daneben, zählt noch als "am Kurs"
+    weiter = {"low": 45100.0, "high": 45200.0, "strength": "stark"}
+    text = lb.satz("LONG", {"price": 45740.0, "here": hier, "all": [hier, weiter]})
+    assert "am Kurs Zone 45700.0" in text and "unten ab 45200" in text and "ab 45730" not in text
+
+
 def test_stop_vor_ziel_und_kein_blick_nach_vorn():
     stand = neu()
     t = stand["trades"][0]
