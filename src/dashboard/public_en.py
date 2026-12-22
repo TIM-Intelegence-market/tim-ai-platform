@@ -1044,6 +1044,7 @@ DESK_CSS = READING_CSS + (
     ".dk-sw--mon{border-top:2px solid #3ddc97}.dk-sw--wk{border-top:2px dashed #9aa4b2}.dk-sw--imb{border-top:2px dotted #ef5350}"
     ".dk-sw--abs{border-top:2px dashed #e8ecf3}.dk-sw--sess{border-top:2px dashed #f5c542}"
     ".dk-sw--pdh{border-top:2px solid #56c8f5}.dk-sw--ema{border-top:3px solid #c792ea}.dk-sw--ote{border-top:2px dotted #ffb86b}"
+    ".dk-sw--hvn{border-top:4px solid #7db4ff}"
     ".dk-sw--mopen{border-top:2px dashed #a3be8c}.dk-dim{color:var(--muted,#8b95a5);font-size:.9em}"
     ".dk-sw--cvd{border-top:2px solid #ffb020}.dk-sw--oi{border-top:2px solid #c3cad6}"
 )
@@ -1172,6 +1173,9 @@ def chart_key(t: Any) -> str:
         ("pdh", t("Hellblau", "Light blue"), t("Vortag-Hoch / Vortag-Tief (PDH / PDL)", "previous day high / low (PDH / PDL)")),
         ("ema", t("Lila", "Purple"), t("EMA 200: dick = 4h, gestrichelt = 1h (Durchschnitt der letzten 200 Kerzen)",
                                        "EMA 200: thick = 4h, dashed = 1h (average of the last 200 candles)")),
+        ("hvn", t("Hellblau dick / orange gepunktet", "Thick light blue / orange dotted"),
+         t("HVN: Preis bleibt gern hängen / LVN: dünne Stelle, Preis läuft schnell durch (Summe aller Tagesprofile)",
+           "HVN: price tends to stall / LVN: thin spot, price runs through fast (all day profiles added up)")),
         ("ote", t("Hellorange gepunktet", "Light orange dotted"), t("OTE-Zone: 61,8–78,6 % Rücklauf der letzten großen Bewegung",
                                                                    "OTE zone: 61.8–78.6 % pullback of the last big move")),
         ("mopen", t("Olivgrün gestrichelt", "Olive dashed"), t("Monatsanfang: Eröffnungskurs des Monats", "monthly open")),
@@ -1318,6 +1322,11 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
                        f"<td class='dk-num'>{md._k(ote['low'])}–{md._k(ote['high'])}</td></tr>"
                        f"<tr><td colspan='2' class='dk-dim'>{t('aus der Bewegung', 'from the move')} {md._k(ote['leg_from'])} → {md._k(ote['leg_to'])}, "
                        f"{_safe(ote_where[ote['where']])}</td></tr>")
+    nd = (desk.get("auction") or {}).get("nodes") or {}
+    node_rows = "".join(
+        f"<tr><td><span class='dk-tag'>{kind.upper()}</span> {md._k(z['low'])}–{md._k(z['high'])}</td>"
+        f"<td class='dk-num'>{md._k(z['mid'])}{_rel(z['mid'])}</td></tr>"
+        for kind in ("hvn", "lvn") for z in nd.get(kind) or [])
     position = (
         f"<div class='dk-col'><h2>{t('Preis und Positionierung', 'Price and positioning')}</h2>"
         f"<div class='dk-box'><h3>{t('Struktur', 'Structure')}</h3><table class='dk-table'>"
@@ -1327,6 +1336,8 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
         f"<tr><td>{t('Spanne 36 h', 'Range 36 h')}</td><td class='dk-num'>{md._k(pr['low_edge'])}–{md._k(pr['high_edge'])}</td></tr></table></div>"
         f"<div class='dk-box'><h3>{t('Marken: Vortag, 200er-Linie, OTE, Monat', 'Marks: previous day, 200 EMA, OTE, month')}</h3>"
         + (f"<table class='dk-table'>{marks_rows}</table>" if marks_rows else "<p class='dk-none'>–</p>") + "</div>"
+        f"<div class='dk-box'><h3>{t('Volumen-Zonen (HVN = hängt, LVN = läuft durch)', 'Volume zones (HVN = sticks, LVN = runs through)')}</h3>"
+        + (f"<table class='dk-table'>{node_rows}</table>" if node_rows else "<p class='dk-none'>–</p>") + "</div>"
         f"<div class='dk-box'><h3>{t('Gamma (Deribit-Optionen)', 'Gamma (Deribit options)')}"
         + (f" · {_safe(str(gamma.get('regime') or '').replace('_', ' ').lower())}" if gamma else "") + "</h3>"
         + (f"<table class='dk-table'>{grow}</table>" if grow else f"<p class='dk-none'>{t('kein frischer Stand', 'no fresh snapshot')}</p>") + "</div>"
