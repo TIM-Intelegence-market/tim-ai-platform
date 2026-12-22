@@ -78,6 +78,20 @@ def test_prune_drops_old_days_and_stale_detects_a_dead_socket(tmp_path) -> None:
     assert not flow.stale()
 
 
+def test_a_long_pause_never_makes_the_next_session_look_dead(tmp_path) -> None:
+    """17.12.2026: the subscribe answer comes before the first trade; the old trade time ended every session for 23 h."""
+    flow = _flow(tmp_path)
+    flow.connected()
+    flow.handle_message(_message([(NOW_MS, "Buy", "74000", "1.0")]))
+    flow.clock = lambda: NOW_MS / 1000 + 600
+    assert flow.stale()
+    flow.disconnected()
+    flow.connected()
+    assert not flow.stale()  # has its own three minutes to deliver a trade
+    flow.clock = lambda: NOW_MS / 1000 + 600 + 181
+    assert flow.stale()
+
+
 class FakeSocket:
     def __init__(self, messages: list[str]) -> None:
         self.messages = list(messages)
