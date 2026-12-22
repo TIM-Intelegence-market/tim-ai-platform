@@ -86,7 +86,7 @@ def tim_view(desk: Mapping[str, Any] | None, lang: str) -> dict[str, Any] | None
     levels = [x for x in lines if any(abs(x["price"] / u - 1) <= md.LINE_MERGE for u in used)][:4]
     levels += near[:MAX_LEVELS - len(levels)]
     return {"name": "TIM", "lean": {"short": "down", "long": "up"}.get(verdict["lean"], "mixed"), "weak": verdict["strength"] == "weak", "text": text, "paths": paths,
-            "levels": [{"price": x["price"], "label": re.sub(r" \((HVN|LVN|PDH|PDL)\)", "", x["title"].split(" · ")[0]), "note": x["title"]} for x in levels]}
+            "levels": [{"price": x["price"], "label": re.sub(r" \((HVN|LVN|PDH|PDL|untested|ungetestet)\)", "", x["title"].split(" · ")[0]), "note": x["title"]} for x in levels]}
 
 
 def _done(path: Mapping[str, Any], price: float) -> bool:
@@ -189,6 +189,7 @@ PAGE_CSS = (
     ".bv-head{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;margin:0 0 6px}.bv-head h2{margin:0;font-size:1.3rem}"
     ".bv-lean{padding:3px 11px;border-radius:999px;font-weight:700;font-size:.9rem;border:1px solid}"
     ".bv-lean--up{color:#3ddc97}.bv-lean--down{color:#ff6b6b}.bv-lean--mixed{color:#ffc53d}"
+    ".bv-untested{margin:10px 0;padding:8px 11px;border-left:4px solid #ffc53d;background:rgba(255,197,61,.08);border-radius:6px;font-size:.92rem;font-weight:600;color:#ffc53d}"
     ".bv-text{margin:8px 0 10px;line-height:1.5}.bv-warn{margin:0 0 10px;padding:8px 11px;border-left:4px solid #ffc53d;background:rgba(255,197,61,.08);border-radius:6px;font-size:.92rem}"
     ".bv-pic{display:block;width:100%;height:auto;border-radius:10px;background:#0b0f17}"
     ".bv-grid{stroke:#1d2430}.bv-ax{fill:#8b96a8;font-size:14px}.bv-up{stroke:#26a69a;fill:#26a69a}.bv-dn{stroke:#ef5350;fill:#ef5350}"
@@ -230,6 +231,7 @@ def _card(kind: str, view: Mapping[str, Any], when: str, warn: str, pic: str, pr
     levels = "".join(f"<tr><td>{md._k(x['price'])}</td><td>{_safe(x['note'])}</td></tr>" for x in sorted(view["levels"], key=lambda x: -x["price"]))
     return (f"<article class='bv-card bv-card--{kind}'><div class='bv-head'><h2>{_safe(view['name'])}</h2>"
             f"<span class='bv-lean bv-lean--{_safe(view['lean'] or 'mixed')}'>{_lean_word(view['lean'], t, bool(view.get('weak')))}</span></div>"
+            + (f"<p class='bv-untested'>{_safe(md.UNTESTED[t('de', 'en')])}</p>" if kind == "tim" else "") +
             f"<p class='bv-soft'>{_safe(when)}</p><p class='bv-text'>{_safe(view['text'])}</p>"
             + (f"<p class='bv-warn'>{_safe(warn)}</p>" if warn else "") + pic
             + (f"<h3>{t('Wenn-Dann', 'If-then')}</h3><ul class='bv-list'>{''.join(rows)}</ul>" if rows else "")

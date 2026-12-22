@@ -116,3 +116,14 @@ def test_a_weak_lean_is_called_weak_and_a_crossed_level_needs_no_way_back():
     candles = [[NOW.timestamp() - (10 - i) * 3600, 100, 101, 99, 100] for i in range(10)]
     draw = lambda level: btc_views.picture(candles, 100.0, {"levels": [], "paths": [{"side": "up", "level": level, "target": 103.0, "text": ""}]}, (95.0, 105.0), "x")
     assert "<circle" in draw(101.0) and "<circle" not in draw(98.0)
+
+
+def test_tims_rules_are_marked_as_untested_on_card_market_read_and_chart_lines():
+    from src.dashboard import market_desk as md
+
+    t = lambda d, e: e
+    view = {"name": "x", "lean": "up", "text": "", "paths": [], "levels": []}
+    assert md.UNTESTED["en"] in btc_views._card("tim", view, "", "", "", 1.0, t)
+    assert "Untested" not in btc_views._card("other", view, "", "", "", 1.0, t)
+    for lang, word in (("en", "untested"), ("de", "ungetestet")):
+        assert all(word in md.LINE_NAMES[lang][key] for key in ("trigger", "t_short", "t_long"))

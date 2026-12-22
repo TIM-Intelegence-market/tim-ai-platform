@@ -1032,6 +1032,7 @@ DESK_CSS = READING_CSS + (
     ".dk-now--short{border-left-color:#e5484d}.dk-now--long{border-left-color:#2fbf71}.dk-now--neutral{border-left-color:#9aa4b2}"
     ".dk-now h2{margin:0 0 8px;font-size:1.25rem}.dk-now--short h2{color:#ff6b6b}.dk-now--long h2{color:#3ddc97}"
     ".dk-now dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 14px;margin:0;font-size:.95rem;line-height:1.4}"
+    ".dk-untested{margin:0 0 10px;padding:8px 11px;border-left:4px solid #ffc53d;background:rgba(255,197,61,.08);border-radius:6px;font-size:.92rem;font-weight:600;color:#ffc53d}"
     ".dk-now dt{color:var(--text-soft);font-weight:600}.dk-now dd{margin:0}.dk-now .dk-why{color:var(--text-soft);margin:0 0 8px}"
     "@media (max-width:560px){.dk-now dl{grid-template-columns:1fr}.dk-now dd{margin-bottom:6px}}"
     ".dk-key{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:6px 16px;list-style:none;padding:10px 12px;"
@@ -1150,6 +1151,7 @@ def desk_now(desk: Mapping[str, Any], t: Any) -> str:
     head = t("TIM jetzt", "TIM now") + ": " + lean + strength
     why_line = (t("Warum: ", "Why: ") + ", ".join(reasons) + ".") if reasons else ""
     return (f"<section class='dk-now dk-now--{v['lean']}' aria-label='{_safe(t('TIM jetzt', 'TIM now'))}'><h2>{_safe(head)}</h2>"
+            f"<p class='dk-untested'>{_safe(md.UNTESTED[t('de', 'en')])}</p>"
             + (f"<p class='dk-why'>{_safe(why_line)}</p>" if why_line else "") + f"<dl>{dl}</dl></section>")
 
 

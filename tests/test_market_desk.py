@@ -112,7 +112,7 @@ def test_chart_lines_name_every_level_and_merge_close_ones() -> None:
                             "liq": [{"label": "x", "price": 48975.0}]}}
     lines = market_desk.chart_lines(desk, "de")
     titles = {line["title"] for line in lines}
-    assert "Ziel Long · POC gestern" in titles and "Wenn-Dann-Marke" in titles
+    assert "Ziel Long (ungetestet) · POC gestern" in titles and "Wenn-Dann-Marke" in titles
     assert sum(line["price"] == 44431.0 for line in lines) == 1
     assert not any(line["price"] == 60000.0 for line in lines)  # far away: only in the columns
     assert market_desk.chart_lines({"status": "EMPTY"}) == []

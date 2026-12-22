@@ -784,8 +784,12 @@ def week_text(desk: Mapping[str, Any] | None, lang: str = "en") -> str:
 # beyond LINE_NEAR) stay off the chart; the columns below still list them.
 LINE_MERGE = 0.0015
 LINE_NEAR = 0.08
+# Shown wherever the rules give a direction, a plan or a target (Uzi 22.12.2026: "dann musst du das auch kennzeichnen").
+UNTESTED = {"en": "Untested: these rules are first estimates, not checked on past data. Not a signal.",
+            "de": "Ungetestet: Die Regeln sind erste Schätzwerte, nicht an alten Daten geprüft. Kein Signal."}
+
 LINE_NAMES = {
-    "en": {"trigger": "If-then level", "t_short": "Target short", "t_long": "Target long", "poc_y": "POC yesterday",
+    "en": {"trigger": "If-then level (untested)", "t_short": "Target short (untested)", "t_long": "Target long (untested)", "poc_y": "POC yesterday",
            "vah_y": "Value high yesterday", "val_y": "Value low yesterday", "r_high": "Range high", "r_low": "Range low",
            "r_poc": "Range POC", "call_wall": "Call wall", "put_wall": "Put wall", "liq": "Liquidation cluster (model)",
            "mon_hi": "Monday high", "mon_lo": "Monday low", "wk_hi": "Weekend high", "wk_lo": "Weekend low",
@@ -794,7 +798,7 @@ LINE_NAMES = {
            "pdl": "Previous day low (PDL)", "ema_1h": "EMA 200 (1h)", "ema_4h": "EMA 200 (4h)", "month_open": "Monthly open",
            "ote": "OTE {side} {f}", "pwh": "Last week high", "pwl": "Last week low",
            "old_hi": "Old high", "old_lo": "Old low", "hvn": "High-volume node (HVN)", "lvn": "Low-volume node (LVN)"},
-    "de": {"trigger": "Wenn-Dann-Marke", "t_short": "Ziel Short", "t_long": "Ziel Long", "poc_y": "POC gestern",
+    "de": {"trigger": "Wenn-Dann-Marke (ungetestet)", "t_short": "Ziel Short (ungetestet)", "t_long": "Ziel Long (ungetestet)", "poc_y": "POC gestern",
            "vah_y": "Wert oben gestern", "val_y": "Wert unten gestern", "r_high": "Spanne oben", "r_low": "Spanne unten",
            "r_poc": "Spanne POC", "call_wall": "Call-Wand", "put_wall": "Put-Wand", "liq": "Liquidations-Cluster (Modell)",
            "mon_hi": "Montag-Hoch", "mon_lo": "Montag-Tief", "wk_hi": "Wochenende oben", "wk_lo": "Wochenende unten",
