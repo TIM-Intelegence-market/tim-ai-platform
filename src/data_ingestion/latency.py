@@ -8,10 +8,12 @@ independently computed percentiles. Wall clock for the comparison with the excha
 from __future__ import annotations
 
 import json
+import logging
 import time
 from pathlib import Path
 from typing import Any
 
+log = logging.getLogger(__name__)
 DEFAULT_PATH = Path("data/operational/ingest_latency.jsonl")
 STAGES = ("exchange_to_receive", "receive_to_start", "start_to_connection", "connection_to_lock", "lock_to_commit",
           "exchange_to_commit")
@@ -33,11 +35,15 @@ class LatencyLog:
 
     def _reset(self) -> None:
         self._values: dict[str, list[float]] = {name: [] for name in STAGES}
-        self._bundles = self._fallback = self._late = 0
+        self._bundles = self._fallback = self._late = self._failed = 0
 
-    def add(self, event_times: list[float], received: list[float], timing: dict[str, float], *, single_path: bool = False) -> None:
-        """One committed bundle. ``event_times``/``received`` are wall seconds per trade, ``timing`` monotonic stamps
-        (``start``, ``connection``, ``locked``, ``committed``) plus ``committed_wall``."""
+    def add(self, event_times: list[float], received: list[tuple[float, float]], timing: dict[str, float], *,
+            single_path: bool = False) -> None:
+        """One committed bundle. ``event_times`` are wall seconds per trade, ``received`` (wall, monotonic) per trade,
+        ``timing`` monotonic stamps (``start``, ``connection``, ``locked``, ``committed``) plus ``committed_wall``.
+
+        Every value is per trade, so a bundle of 200 weighs 200 times a bundle of one. Durations inside the Mac use
+        the monotonic clock; only the two comparisons with the exchange time need the wall clock."""
         minute = int(timing["committed_wall"] // 60)
         if self._minute is not None and minute != self._minute:
             self.flush()
@@ -45,25 +51,28 @@ class LatencyLog:
         self._bundles += 1
         self._fallback += int(single_path)
         done = timing["committed_wall"]
-        took = timing["committed"] - timing["start"]
-        for event, recv in zip(event_times, received):
-            self._values["exchange_to_receive"].append(recv - event)
-            self._values["receive_to_start"].append(max(0.0, done - took - recv))
+        for event, (wall, mono) in zip(event_times, received):
+            self._values["exchange_to_receive"].append(wall - event)
+            self._values["receive_to_start"].append(timing["start"] - mono)
             self._values["exchange_to_commit"].append(done - event)
             self._late += int(done - event > 2.0)
         for name, first, last in (("start_to_connection", "start", "connection"), ("connection_to_lock", "connection", "locked"),
                                   ("lock_to_commit", "locked", "committed")):
             if first in timing and last in timing:
-                self._values[name].append(timing[last] - timing[first])
+                self._values[name].extend([timing[last] - timing[first]] * len(event_times))
+
+    def failed(self, trades: int) -> None:
+        """Trades whose storage raised: they are missing from the percentiles and must not vanish from the count."""
+        self._failed += trades
 
     def snapshot(self) -> dict[str, Any]:
         trades = len(self._values["exchange_to_commit"])
         return {"minute": self._minute * 60 if self._minute is not None else None, "trades": trades, "bundles": self._bundles,
-                "single_path_bundles": self._fallback, "over_2s": self._late,
+                "single_path_bundles": self._fallback, "over_2s": self._late, "failed_trades": self._failed,
                 **{name: _quantiles(values) for name, values in self._values.items()}}
 
     def flush(self) -> dict[str, Any] | None:
-        if not self._bundles:
+        if not self._bundles and not self._failed:
             return None
         line = self.snapshot()
         self._reset()
@@ -72,8 +81,8 @@ class LatencyLog:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 with self.path.open("a", encoding="utf-8") as handle:
                     handle.write(json.dumps(line, sort_keys=True) + "\n")
-            except OSError:
-                pass  # the measurement must never stop the ingestion
+            except OSError as error:  # the measurement must never stop the ingestion, but a lost minute is said
+                log.warning("ingest latency line for minute %s not written: %s", line["minute"], error)
         return line
 
 

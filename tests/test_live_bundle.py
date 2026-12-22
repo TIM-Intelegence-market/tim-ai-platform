@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import time
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -64,8 +66,23 @@ async def test_anything_unusual_is_left_to_the_single_path(database) -> None:  #
         assert await store.ingest_live_bundle(unusual) is None
         assert await _picture(database, "BUNDLEB") == before        # and nothing was written
     ingress = DurableIngress(store)
-    result = await ingress.ingest_bundle([trade("BUNDLEB", 10), trade("BUNDLEB", 11, 1)])  # duplicate, then new: one by one
-    assert result.cursor.last_aggregate_trade_id == 11 and (await _picture(database, "BUNDLEB"))["gaps"] == 0
+    assert await ingress.ingest_bundle([trade("BUNDLEB", 10), trade("BUNDLEB", 11, 1)]) is None  # the caller goes one by one
+    assert await _picture(database, "BUNDLEB") == before
+
+
+@needs_database
+@pytest.mark.asyncio
+async def test_an_invalid_trade_does_not_cost_the_valid_ones_before_it(database) -> None:  # noqa: F811
+    """Codex 23.12.2026: validation before the cursor check dropped the whole bundle, the single path had stored 11."""
+    store = DurableIngestionStore(database)
+    await store.ingest_trade(trade("BUNDLEE", 10))
+    future = dataclasses.replace(trade("BUNDLEE", 12), event_time=datetime.now(timezone.utc) + timedelta(minutes=5))
+    assert await store.ingest_live_bundle([trade("BUNDLEE", 11), future]) is None
+    ingress = DurableIngress(store)
+    await ingress(trade("BUNDLEE", 11))
+    with pytest.raises(ValueError):
+        await ingress(future)
+    assert (await store.get_cursor("BUNDLEE")).last_aggregate_trade_id == 11
 
 
 @needs_database
@@ -115,12 +132,13 @@ def _raw(trade_id: int) -> str:
 
 @pytest.mark.asyncio
 async def test_the_stream_hands_over_what_is_waiting_in_order_and_keeps_trades_before_the_end() -> None:
-    seen: list[list[int]] = []
+    seen: list[tuple[list[int], bool]] = []
     recovered: list[int] = []
 
-    async def handler(trades, received):
-        assert len(received) == len(trades) and all(abs(at - time.time()) < 5 for at in received)
-        seen.append([t.trade_id for t in trades])
+    async def handler(trades, received, single):
+        assert len(received) == len(trades) and all(abs(wall - time.time()) < 5 and mono <= time.monotonic() for wall, mono in received)
+        seen.append(([t.trade_id for t in trades], single))
+        return single or trades[0].trade_id != 4  # the bundle 4,5 is "not a plain bundle"
 
     async def single(_trade):
         raise AssertionError("the single handler is not used with a bundle handler")
@@ -131,22 +149,48 @@ async def test_the_stream_hands_over_what_is_waiting_in_order_and_keeps_trades_b
     stream = BinanceTradeStream("wss://example.invalid", "BTCUSDT", single, bundle_handler=handler, bundle_size=3,
                                 recovery_handler=recover, recovery_on_connect=True)
     queue: asyncio.Queue = asyncio.Queue()
-    for item in [(_raw(i), time.time()) for i in range(1, 6)] + [("{broken", time.time()), (_raw(6), time.time())]:
+    at = (time.time(), time.monotonic())
+    for item in [(_raw(i), at) for i in range(1, 6)] + [("{broken", at), (_raw(6), at)]:
         queue.put_nowait(item)
     queue.put_nowait(_End(StreamClosed("server closed")))
     with pytest.raises(StreamClosed):
         await stream._process(queue)
-    assert seen == [[1, 2, 3], [4, 5], [6]] and recovered == [1]
+    assert seen == [([1, 2, 3], False), ([4, 5], False), ([4], True), ([5], True), ([6], False)] and recovered == [1]
+
+
+@pytest.mark.asyncio
+async def test_one_by_one_keeps_the_timeout_per_trade() -> None:
+    """Codex 23.12.2026: two slow trades of one bundle must not share one timeout."""
+    async def handler(trades, _received, single):
+        if single:
+            await asyncio.sleep(0.06)
+        return single
+
+    async def unused(_trade):
+        raise AssertionError
+
+    stream = BinanceTradeStream("wss://example.invalid", "BTCUSDT", unused, bundle_handler=handler, bundle_size=3, handler_timeout=0.1)
+    queue: asyncio.Queue = asyncio.Queue()
+    for i in range(1, 4):
+        queue.put_nowait((_raw(i), (time.time(), time.monotonic())))
+    queue.put_nowait(_End(StreamClosed("server closed")))
+    with pytest.raises(StreamClosed):  # 3 x 0.06 s is more than one timeout, yet no HandlerTimeout
+        await stream._process(queue)
 
 
 def test_the_latency_log_measures_the_same_trades_end_to_end(tmp_path) -> None:
     log = LatencyLog(tmp_path / "latency.jsonl")
     base = 1_800_000_000.0
-    log.add([base, base + 0.1], [base + 0.2, base + 0.25], {"start": 10.0, "connection": 10.01, "locked": 10.03, "committed": 10.05,
-                                                              "committed_wall": base + 0.5})
-    log.add([base - 3.0], [base + 0.4], {"start": 11.0, "committed": 11.2, "committed_wall": base + 0.9}, single_path=True)
+    log.add([base, base + 0.1], [(base + 0.2, 9.7), (base + 0.25, 9.75)],
+            {"start": 10.0, "connection": 10.01, "locked": 10.03, "committed": 10.05, "committed_wall": base + 0.5})
+    log.add([base - 3.0], [(base + 0.4, 10.9)], {"start": 11.0, "committed": 11.2, "committed_wall": base + 0.9}, single_path=True)
+    log.failed(4)
     line = log.flush()
-    assert (line["trades"], line["bundles"], line["single_path_bundles"], line["over_2s"]) == (3, 2, 1, 1)
+    assert (line["trades"], line["bundles"], line["single_path_bundles"], line["over_2s"], line["failed_trades"]) == (3, 2, 1, 1, 4)
     assert line["exchange_to_commit"]["max"] == 3.9 and line["exchange_to_commit"]["p50"] == 0.5
+    assert line["receive_to_start"]["max"] == 0.3  # monotonic: start 10.0 - received 9.7
     assert line["connection_to_lock"] == {"p50": 0.02, "p95": 0.02, "p99": 0.02, "max": 0.02}
     assert json.loads((tmp_path / "latency.jsonl").read_text())["trades"] == 3 and log.flush() is None
+    log.add([base] * 3, [(base, 1.0)] * 3, {"start": 1.0, "connection": 1.1, "locked": 1.2, "committed": 1.3, "committed_wall": base + 61})
+    log.add([base], [(base, 2.0)], {"start": 2.0, "connection": 2.5, "locked": 2.6, "committed": 2.7, "committed_wall": base + 61})
+    assert log.snapshot()["start_to_connection"]["p50"] == 0.1  # weighted per trade: 3 of 4 trades waited 0.1 s

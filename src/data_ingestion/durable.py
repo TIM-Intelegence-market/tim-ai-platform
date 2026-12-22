@@ -627,7 +627,10 @@ class DurableIngestionStore:
             return None
         symbol = trades[0].symbol
         for trade in trades:
-            _validate_agg_trade_for_persistence(trade)
+            try:
+                _validate_agg_trade_for_persistence(trade)
+            except ValueError:
+                return None  # the single path stores the valid trades before it and counts the rejection
             if trade.symbol != symbol or trade.trade_id is None:
                 return None
         ids = [trade.trade_id for trade in trades]
@@ -674,7 +677,7 @@ class DurableIngestionStore:
                     )
                     if len(queued) != len(ids):
                         raise _NotABundle  # outbox work already exists: the single path decides
-                    persisted_at = max(row["ingest_timestamp"] for row in stored)
+                    persisted_at = next(row["ingest_timestamp"] for row in stored if row["aggregate_trade_id"] == ids[-1])
                     await self._write_cursor(
                         connection, symbol=symbol, trade_id=ids[-1], event_time=trades[-1].event_time,
                         persisted_at=persisted_at, recovery_state=cursor_row["recovery_state"],
@@ -687,14 +690,18 @@ class DurableIngestionStore:
                     queue_depth += live
                     await self._gauge(connection, "queue_depth", queue_depth)
                     await self._maximum(connection, "queue_high_water", queue_depth)
-                    latency = max(0.0, (datetime.now(timezone.utc) - trades[-1].event_time).total_seconds())
+                    oldest = min(trade.event_time for trade in trades)  # the slowest trade of the bundle, not the newest
+                    latency = max(0.0, (datetime.now(timezone.utc) - oldest).total_seconds())
                     await self._gauge(connection, "source_to_store_latency", latency)
+                if timing is not None:  # the commit itself, before anything else is read
+                    timing["committed"] = time.monotonic()
+                    timing["committed_wall"] = time.time()
                 current = await self._cursor_row(connection, symbol)
         except _NotABundle:
+            if timing is not None:
+                for name in ("connection", "locked"):
+                    timing.pop(name, None)  # stamps of the rolled-back attempt
             return None
-        if timing is not None:
-            timing["committed"] = time.monotonic()
-            timing["committed_wall"] = time.time()
         return IngestResult(raw_inserted=True, outbox_inserted=True, duplicate=False, out_of_order=False,
                             gap_detected=False, queue_depth=queue_depth, cursor=CursorState.from_row(current))
 

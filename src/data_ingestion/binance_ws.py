@@ -16,7 +16,8 @@ log = logging.getLogger(__name__)
 TradeHandler = Callable[[Trade], Awaitable[None]]
 StreamEventHandler = Callable[[str, Mapping[str, object]], Awaitable[None]]
 RecoveryHandler = Callable[[Trade], Awaitable[None]]
-BundleHandler = Callable[[list[Trade], list[float]], Awaitable[None]]
+# trades, their (wall, monotonic) receive times, single path forced -> stored? False: nothing stored, send one by one
+BundleHandler = Callable[[list[Trade], list[tuple[float, float]], bool], Awaitable[bool]]
 
 MAX_BACKOFF_SECONDS = 30.0
 EVENT_TIMEOUT_SECONDS = 10.0
@@ -154,7 +155,7 @@ class BinanceTradeStream:
                     raise StreamBackpressure(
                         f"{queue.qsize()} unprocessed messages buffered; dropping the connection"
                     )
-                queue.put_nowait((raw, time.time()) if self.bundle_handler is not None else raw)
+                queue.put_nowait((raw, (time.time(), time.monotonic())) if self.bundle_handler is not None else raw)
             end: BaseException = StreamClosed(
                 f"server closed the stream (code {getattr(socket, 'close_code', None)})"
             )
@@ -208,7 +209,7 @@ class BinanceTradeStream:
             if self._healthy_since is None:
                 self._healthy_since = loop.time()
 
-    async def _process_bundle(self, queue: asyncio.Queue, first: tuple[str, float]) -> None:
+    async def _process_bundle(self, queue: asyncio.Queue, first: tuple[str, tuple[float, float]]) -> None:
         """Parse what is waiting, run the catch-up before the first trade if needed, then hand the bundle over."""
         items, end = [first], None
         while len(items) < self.bundle_size:
@@ -247,11 +248,20 @@ class BinanceTradeStream:
                 await self._event("RECOVERY_COMPLETE", next_live_trade_id=trades[0].trade_id)
             try:
                 async with asyncio.timeout(self.handler_timeout):
-                    await self.bundle_handler(trades, received)
+                    stored = await self.bundle_handler(trades, received, False)
             except TimeoutError:
                 raise HandlerTimeout(
                     f"trade handler for {trades[0].trade_id}..{trades[-1].trade_id} exceeded {self.handler_timeout:.0f}s"
                 ) from None
+            if not stored:  # not a plain bundle: one by one, each with the full timeout as before bundling
+                for trade, at in zip(trades, received):
+                    try:
+                        async with asyncio.timeout(self.handler_timeout):
+                            await self.bundle_handler([trade], [at], True)
+                    except TimeoutError:
+                        raise HandlerTimeout(
+                            f"trade handler for {trade.trade_id} exceeded {self.handler_timeout:.0f}s"
+                        ) from None
         if end is not None:
             raise end.error
 

@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from collections.abc import Mapping
 from src.data_ingestion.catchup import CatchUpCoordinator
 from src.data_ingestion.durable import DurableIngestionError, DurableIngestionStore, IngestResult
@@ -89,20 +88,15 @@ class DurableIngress:
             )
             raise
 
-    async def ingest_bundle(self, trades: list[Trade], timing: dict[str, float] | None = None) -> IngestResult:
-        """Trades of one stream read, in order: one transaction when they simply follow the cursor, else one by one."""
+    async def ingest_bundle(self, trades: list[Trade], timing: dict[str, float] | None = None) -> IngestResult | None:
+        """Trades of one stream read, in order, in one transaction when they simply follow the cursor.
+
+        None: nothing was stored (first trade, gap, duplicate, invalid trade); the caller sends them one by one."""
         try:
-            result = await self.store.ingest_live_bundle(trades, timing=timing)
+            return await self.store.ingest_live_bundle(trades, timing=timing)
         except Exception as error:
             await self.store.record_metric("persistence_error_total", metadata={"error_type": type(error).__name__})
             raise
-        if result is not None:
-            return result
-        for trade in trades:
-            result = await self(trade)
-        if timing is not None:
-            timing.update(single_path=1.0, committed=time.monotonic(), committed_wall=time.time())
-        return result
 
     async def recover_before_resume(self, first_live_trade: Trade) -> None:
         if self.catchup is None or first_live_trade.trade_id is None:

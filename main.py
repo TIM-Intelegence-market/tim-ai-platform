@@ -59,6 +59,7 @@ LIVE_EVIDENCE_INTERVAL_SECONDS = 60.0
 PLAN_JOURNAL_INTERVAL_SECONDS = 60  # paper journal of the Setup-Pfad plans
 FOOTPRINT_INTERVAL_SECONDS = 120  # chart footprint / volume profile from aggregated aggTrades
 ORDERFLOW_LIVE_INTERVAL_SECONDS = 10  # live orderflow state (src/orderflow/live_state.py) from new spot aggTrades
+MAX_LIVE_BUNDLE = 500
 VALIDATION_PROOF_MARGIN = timedelta(minutes=2)  # trades loaded past the 30-min validation target to prove the sequence reached it
 HERMES_NOTES_INTERVAL_SECONDS = 60  # plan second opinion and daily report (comment only)
 GAMMA_ZONES_CATCHUP_SECONDS = 5  # pause between small reading steps while the archive of the day is read in
@@ -139,7 +140,9 @@ class TIMApplication:
             lease_seconds=300,
             strict_order=True,
         )
-        self.live_bundle_size = int(os.environ.get("TIM_LIVE_BUNDLE_SIZE") or 0)
+        # not set: the stream and the storage run exactly as before. 1: same storage, with the latency log.
+        # 2..500: bundles; the cap bounds how long one bundle holds the queue lock.
+        self.live_bundle_size = min(MAX_LIVE_BUNDLE, max(0, int(os.environ.get("TIM_LIVE_BUNDLE_SIZE") or 0)))
         self.ingest_latency = LatencyLog()
         self.stream = BinanceTradeStream(
             settings.binance_ws_url,
@@ -147,7 +150,7 @@ class TIMApplication:
             self.ingest_trade,
             # TIM_LIVE_BUNDLE_SIZE > 1: trades waiting in the buffer are stored together. Unset: one by one as before,
             # through the same handler, so the latency log measures both ways alike.
-            bundle_handler=self.ingest_trades,
+            bundle_handler=self.ingest_trades if self.live_bundle_size else None,
             bundle_size=max(1, self.live_bundle_size),
             stream_event_handler=self.durable_ingress.on_stream_event,
             recovery_handler=self.durable_ingress.recover_before_resume,
@@ -158,17 +161,25 @@ class TIMApplication:
         with self.dashboard_state.lock:
             self.dashboard_state.system_health["gap_filler"] = status
 
-    async def ingest_trades(self, trades: list[Trade], received: list[float]) -> None:
+    async def ingest_trades(self, trades: list[Trade], received: list[tuple[float, float]], single: bool = False) -> bool:
+        """Store one stream read. False: not a plain bundle and nothing stored; the stream then sends trade by trade."""
         timing = {"start": time.monotonic()}
-        if self.live_bundle_size > 1:
-            result = await self.durable_ingress.ingest_bundle(trades, timing)
-        else:
-            for trade in trades:
-                result = await self.durable_ingress(trade)
-            timing.update(single_path=1.0, committed=time.monotonic(), committed_wall=time.time())
-        self.ingest_latency.add([t.event_time.timestamp() for t in trades], received, timing,
-                                single_path="single_path" in timing)
+        single = single or self.live_bundle_size <= 1
+        try:
+            if single:
+                for trade in trades:
+                    result = await self.durable_ingress(trade)
+                timing.update(committed=time.monotonic(), committed_wall=time.time())
+            else:
+                result = await self.durable_ingress.ingest_bundle(trades, timing)
+                if result is None:
+                    return False
+        except BaseException:
+            self.ingest_latency.failed(len(trades))
+            raise
+        self.ingest_latency.add([t.event_time.timestamp() for t in trades], received, timing, single_path=single)
         self._publish_ingest(result)
+        return True
 
     async def ingest_trade(self, trade: Trade) -> None:
         self._publish_ingest(await self.durable_ingress(trade))
@@ -1162,6 +1173,7 @@ class TIMApplication:
                 self.dashboard_state.system_health["stream"] = "running"
             await self.stream.run()
         finally:
+            self.ingest_latency.flush()
             if sampler is not None:
                 sampler.stop()
             self.worker_stop.set()
