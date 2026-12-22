@@ -6,7 +6,7 @@ import re
 from datetime import datetime, timezone
 
 from src.dashboard import chart_reading
-from src.dashboard.chart_reading import build_reading, render, svg
+from src.dashboard.chart_reading import TEXT, build_reading, render, svg
 
 NOW = datetime(2026, 11, 23, 16, 30, tzinfo=timezone.utc)
 START = int(datetime(2026, 11, 23, 4, 30, tzinfo=timezone.utc).timestamp())
@@ -157,3 +157,15 @@ def test_one_reading_for_every_timeframe():
     assert all(b["time"] is None or b["time"] in times_1h for b in one["en"]["boxes"])
     assert set(built) == {"30m", "4h"}
     assert unified_overlay(shown_1h, lambda tf: (_ for _ in ()).throw(RuntimeError("down")), NOW) is None
+
+
+def test_a_running_candle_and_missing_footprints_are_not_judged():
+    prices, deltas = _pump_then_sell()
+    model = _model(prices, deltas)
+    before = build_reading(model, NOW, "en")
+    last = model["candles"][-1]
+    model["candles"].append({**last, "time": last["time"] + 1800, "close": last["close"] - 2000, "low": last["low"] - 2000, "closed": False})
+    assert build_reading(model, NOW, "en")["sentences"] == before["sentences"]
+    model["footprint"]["bars"] = model["footprint"]["bars"][:-1]  # one of the last three is unknown
+    control = {s["title"] for s in before["sentences"]} - {s["title"] for s in build_reading(model, NOW, "en")["sentences"]}
+    assert control == {TEXT["en"]["t_control"]}

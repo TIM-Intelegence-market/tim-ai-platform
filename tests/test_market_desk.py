@@ -276,3 +276,47 @@ def test_volume_nodes_find_thick_and_thin_spots_and_show_on_chart_and_page() -> 
     desk["auction"]["nodes"] = {"days": 7, "hvn": [{"mid": desk["price"] * 0.99, "low": 1.0, "high": 2.0}], "lvn": []}
     assert any("HVN" in line["title"] for line in market_desk.chart_lines(desk))
     assert "HVN" in desk_page(desk, "en")
+
+
+def test_equal_values_are_no_downtrend() -> None:
+    day = {"poc": 100.0, "val": 99.0, "vah": 101.0}
+    assert market_desk._migration([day, {"poc": 100.0, "val": 102.0, "vah": 103.0}]) == (0, 0)
+    assert market_desk._migration([day, {"poc": 97.0, "val": 96.0, "vah": 98.0}]) == (1, -1)
+
+
+def test_equal_highs_and_lows_have_no_structure(monkeypatch) -> None:
+    pivots = [("H", 1, 46_000.0), ("L", 2, 45_000.0), ("H", 3, 46_000.0), ("L", 4, 45_000.0)]
+    monkeypatch.setattr(market_desk, "_zigzag", lambda *_args: pivots)
+    monkeypatch.setattr(market_desk, "_flow", lambda *_args: None)
+    monkeypatch.setattr(market_desk, "_marks", lambda *_args: {})
+    desk = market_desk.build(_model([50_000, 49_000, 48_000, 47_000, 46_000, 45_000]), None, None, None, now=NOW)
+    assert desk["price_read"]["structure"] == "mixed"
+
+
+def test_no_trade_is_named_against_the_lean() -> None:
+    desk = market_desk.build(_model([50_000, 49_000, 48_000, 47_000, 46_000, 45_000]), "DOWN", None, "down", now=NOW)
+    desk["plans"] = [p for p in desk["plans"] if p["side"] == "long"]
+    v = market_desk.verdict(desk)
+    assert v["lean"] == "short" and v["trade"] is None and v["status"] is None
+    assert "Kein Einstieg in dieser Richtung" in desk_page(desk, "de")
+
+
+def test_a_range_target_is_never_the_entry_itself() -> None:
+    model = _model([45_000] * 6, wave=0.02, drift=0.0)
+    for day in model["volume_profile"][:-1]:  # the busiest row is also the lowest one of the value area
+        day.update(val=45_000, vah=46_000, rows=[{**row, "volume": 150.0 if row["price"] == 45_000 else
+                                                  100.0 if row["price"] > 45_000 else 0.01} for row in day["rows"]])
+    desk = market_desk.build(model, None, None, None, now=NOW)
+    assert desk["auction"]["state"] == "balance" and desk["auction"]["range"]["poc"] == desk["auction"]["range"]["val"]
+    for plan in desk["plans"]:
+        assert plan["target"] is None or abs(plan["target"] / plan["level"] - 1) > market_desk.MIN_TARGET
+
+
+def test_an_older_day_is_not_called_yesterday() -> None:
+    model = _model([50_000, 49_000, 48_000, 47_000, 46_000, 45_000])
+    assert market_desk.build(model, None, None, None, now=NOW)["auction"]["yesterday"]["older_day"] is None
+    model["volume_profile"][5]["complete"] = False
+    desk = market_desk.build(model, None, None, None, now=NOW)
+    assert desk["auction"]["yesterday"]["older_day"] == "05.12."
+    titles = " ".join(line["title"] for line in market_desk.chart_lines(desk, "de"))
+    assert "05.12." in titles and "gestern" not in titles.replace("Hoch gestern", "").replace("Tief gestern", "")

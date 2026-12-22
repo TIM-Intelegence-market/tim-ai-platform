@@ -1088,6 +1088,8 @@ def desk_now(desk: Mapping[str, Any], t: Any) -> str:
     reasons = [why[(key, vote)] for key, vote in v["votes"].items() if vote]
     tr = v["trade"]
     rows = []
+    if not tr:
+        rows.append((t("Der Trade", "The trade"), t("Kein Einstieg in dieser Richtung in Sicht.", "No entry in this direction in sight.")))
     if tr:
         short = tr["side"] == "short"
         side = "Short" if short else "Long"

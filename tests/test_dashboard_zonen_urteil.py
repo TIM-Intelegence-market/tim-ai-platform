@@ -184,7 +184,7 @@ def _update(tmp_path, monkeypatch, as_of, visits, fail=False):
     watch = tmp_path / "tim_level_watch.json"
     monkeypatch.setattr(lo, "build", lambda *a, **k: {"price": 47950.0, "as_of": as_of, "here": None, "pad": 10.0,
                                                       "bias": "gemischt"})
-    monkeypatch.setattr(lo, "track", lambda before, view, trades=None: {"visits": visits, "open": []})
+    monkeypatch.setattr(lo, "track", lambda before, view, trades=None, minutes=None: {"visits": visits, "open": []})
     if fail:
         monkeypatch.setattr(zu, "schritt", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("kaputt")))
     lo.update(watch, {"1m": [{"open_time": "2026-12-07T14:58:00Z", "high": 47960.0, "low": 47940.0, "close": 47950.0}]})

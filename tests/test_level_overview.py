@@ -93,7 +93,7 @@ def test_track_opens_a_visit_and_closes_it_as_rejected_or_accepted():
     assert rejected["visits"][-1]["outcome"] == "abgelehnt" and rejected["open"] == []
     accepted = lo.track(state, view(40.0))  # went through
     assert accepted["visits"][-1]["outcome"] == "akzeptiert"
-    assert lo.summary(accepted) == {"open": 0, "closed": 1, "rejected": 0, "accepted": 1}
+    assert lo.summary(accepted) == {"open": 0, "closed": 1, "rejected": 0, "accepted": 1, "unreached": 0}
 
 
 def test_track_needs_to_know_the_side_the_price_came_from():
@@ -196,3 +196,19 @@ def test_trend_vermerk_aus_geschlossenen_kerzen():
     t = lo._trend(series, v)
     assert set(t) == {"tag", "h4", "m5"} and all(x["richtung"] in ("AUF", "AB", "UNBEKANNT") for x in t.values())
     assert lo._trend({}, {"as_of": "kaputt"}) is None  # ein Fehler kostet nur den Vermerk
+
+
+def test_a_visit_that_never_touched_the_zone_is_not_a_rejection():
+    zone = {"low": 100.0, "high": 101.0, "labels": ["1D VAL"], "weight": 3, "strength": "mittel", "absorption": False}
+    state = lo.track(lo.track(None, view(160.0)), view(101.5, zone))  # near the zone, not in it
+    start = lo._time(state["open"][0]["opened_at"])
+
+    def minutes(low: float) -> list[dict]:
+        return [{"open_time": start.isoformat(), "close_time": (start + lo.timedelta(minutes=1)).isoformat(),
+                 "open": 101.6, "high": 102.0, "low": low, "close": 101.8, "closed": True}]
+
+    left = {**view(160.0), "as_of": (start + lo.timedelta(minutes=5)).isoformat()}
+    assert lo.track(state, left, minutes=minutes(101.2))["visits"][-1]["outcome"] == "nicht erreicht"
+    assert lo.summary(lo.track(state, left, minutes=minutes(101.2)))["unreached"] == 1
+    assert lo.track(state, left, minutes=minutes(100.9))["visits"][-1]["outcome"] == "abgelehnt"  # a wick is enough
+    assert lo.track(state, left)["visits"][-1]["outcome"] == "abgelehnt"  # no minutes: not provable

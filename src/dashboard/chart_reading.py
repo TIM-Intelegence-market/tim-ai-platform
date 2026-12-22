@@ -233,7 +233,7 @@ def build_reading(model: Mapping[str, Any], now: datetime | None = None, lang: s
     now = now or datetime.now(timezone.utc)
     lang = _lang(lang)
     T = TEXT[lang]
-    candles = list(model.get("candles") or [])[-WINDOW:]
+    candles = [c for c in model.get("candles") or [] if c.get("closed", True)][-WINDOW:]  # never judge a running candle
     reading: dict[str, Any] = {"schema": SCHEMA, "lang": lang, "symbol": model.get("symbol"), "timeframe": model.get("timeframe"),
                                "generated_at": now.isoformat(), "rules": list(RULES), "candles": candles, "points": [],
                                "levels": [], "thin": None, "support": None, "resistance": None, "price": None, "ok": False}
@@ -260,7 +260,7 @@ def build_reading(model: Mapping[str, Any], now: datetime | None = None, lang: s
     hours = (candles[-1]["time"] - candles[0]["time"]) / 3600 + (model.get("interval_seconds") or 0) / 3600
     span = T["hours"].format(n=f"{hours:.0f}") if hours < 48 else T["days"].format(n=f"{hours / 24:.0f}")
     text = T["move"].format(span=span, dir=T["up"] if up else T["down"], pct=_pct(change, lang), a=_k(first, lang), b=_k(price, lang))
-    if has_delta and abs(net) > 0:
+    if len(delta) == len(candles) and abs(net) > 0:  # a net over the window needs every candle
         text += T["net_buy" if net > 0 else "net_sell"].format(btc=_btc(net, lang))
     strongest = max(candles, key=lambda c: abs(delta.get(c["time"], 0.0)) if has_delta else abs(c["close"] - c["open"]))
     sentences.append({"n": 1, "title": T["t_move"], "text": text, "tone": "buy" if up else "sell",
@@ -277,7 +277,7 @@ def build_reading(model: Mapping[str, Any], now: datetime | None = None, lang: s
     reading["extreme_level"] = near[0] if near else None
     index = candles.index(extreme)
     if has_delta and index + 1 < len(candles):
-        after = delta.get(candles[index + 1]["time"], 0.0)
+        after = delta.get(candles[index + 1]["time"], 0.0)  # missing: neither side is named
         if up and after < 0:
             text += T["buyers_out"]
         elif not up and after > 0:
@@ -287,8 +287,8 @@ def build_reading(model: Mapping[str, Any], now: datetime | None = None, lang: s
 
     # 3. Who is in control now.
     last = candles[-CONTROL_BARS:]
-    if has_delta:
-        signs = [delta.get(c["time"], 0.0) for c in last]
+    if has_delta and all(c["time"] in delta for c in last):
+        signs = [delta[c["time"]] for c in last]
         recent = sum(signs)
         if all(v < 0 for v in signs):
             key, tone = "c_sell", "sell"
