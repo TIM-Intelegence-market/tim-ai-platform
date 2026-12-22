@@ -2146,13 +2146,13 @@
         fpDelta: 'Footprint: delta bars', fpCells: 'Footprint: bid × ask', fpProfile: 'Footprint: profile', other: 'Other', footprint: 'Footprint', tpo: 'TPO', vp: 'Volume profile',
         standard: 'TIM standard (all default layers)', read: 'Read (few layers, start)', pro: 'Orderflow Pro (BTC 15m perp)', orderflow: 'Orderflow', profile: 'Profiles (VP, TPO)', levels: 'Levels',
         vwap: 'VWAP', structure: 'Structure', positioning: 'Positioning', macro: 'Macro', trades: "TIM's trades",
-        exo: 'Exo workspace: VWAP, bubbles, OI, CVD', exoVp: 'Exo profile: VP range, VPOC', exoTpo: 'Exo TPO: sessions and profiles', usdtd: 'USDT.D (dominance)', gammaZones: 'Gamma zones (BTC 30m): zones, reaction, no signal', desk: 'Market read (BTC 1h): day profiles, naked POCs, CVD, OI', ai: 'TIM AI overlay (BTC 30m): reading in boxes, no signal', tape: 'Tape & order book (BTC 1m perp): big orders, live book', mine: 'My trading (BTC 15m): zones, big orders, order book', nasdaq: 'Nasdaq (5m): levels, volume, buying vs. selling estimated, no gamma yet' }
+        exo: 'Exo workspace: VWAP, bubbles, OI, CVD', exoVp: 'Exo profile: VP range, VPOC', exoTpo: 'Exo TPO: sessions and profiles', usdtd: 'USDT.D (dominance)', gammaZones: 'Gamma zones (BTC 30m): zones, reaction, no signal', desk: 'Market read (BTC 1h): day profiles, naked POCs, CVD, OI', ai: 'TIM AI overlay (BTC 30m): reading in boxes, no signal', tape: 'Tape & order book (BTC 1m perp): big orders, live book', mine: 'My trading (BTC 15m): zones, big orders, order book', nasdaq: 'Nasdaq (5m): levels, volume, buying vs. selling estimated, no gamma yet', order: 'My order (BTC 30m): auction, TPO, volume profile, VWAP, order flow', gex: 'GEX (BTC 1h): gamma per strike, flip, walls, no signal' }
     : { label: 'Layout', tim: 'TIM-Layouts (immer mit Level und Struktur)', own: 'Eigene Layouts', changed: 'geändert, nicht gespeichert', save: 'Speichern unter…', rename: 'Umbenennen', remove: 'Löschen',
         ask: 'Name des Layouts:', taken: 'Dieser Name gehört zu einem TIM-Layout.', confirm: name => `Layout "${name}" löschen?`,
         fpDelta: 'Footprint: Delta-Balken', fpCells: 'Footprint: Bid × Ask', fpProfile: 'Footprint: Profil', other: 'Sonstiges', footprint: 'Footprint', tpo: 'TPO', vp: 'Volume Profile',
         standard: 'TIM Standard (alle Standard-Ebenen)', read: 'Lesen (wenige Ebenen, Start)', pro: 'Orderflow Pro (BTC 15m Perp)', orderflow: 'Orderflow', profile: 'Profile (VP, TPO)', levels: 'Level',
         vwap: 'VWAP', structure: 'Struktur', positioning: 'Positionierung', macro: 'Makro', trades: 'TIMs Trades',
-        exo: 'Exo-Workspace: VWAP, Bubbles, OI, CVD', exoVp: 'Exo-Profil: VP-Range, VPOC', exoTpo: 'Exo-TPO: Sessions und Profile', usdtd: 'USDT.D (Dominanz)', gammaZones: 'Gamma-Zonen (BTC 30m): Zonen, Reaktion, kein Signal', desk: 'Markt-Read (BTC 1h): Tagesprofile, nackte POCs, CVD, OI', ai: 'TIM-KI-Deutung (BTC 30m): Erklärung in Kästen, kein Signal', tape: 'Tape & Orderbuch (BTC 1m Perp): Großorders, Orderbuch live', mine: 'Mein Trading (BTC 15m): Zonen, Großorders, Orderbuch', nasdaq: 'Nasdaq (5m): Level, Volumen, Kauf/Verkauf geschätzt, Gamma fehlt noch' };
+        exo: 'Exo-Workspace: VWAP, Bubbles, OI, CVD', exoVp: 'Exo-Profil: VP-Range, VPOC', exoTpo: 'Exo-TPO: Sessions und Profile', usdtd: 'USDT.D (Dominanz)', gammaZones: 'Gamma-Zonen (BTC 30m): Zonen, Reaktion, kein Signal', desk: 'Markt-Read (BTC 1h): Tagesprofile, nackte POCs, CVD, OI', ai: 'TIM-KI-Deutung (BTC 30m): Erklärung in Kästen, kein Signal', tape: 'Tape & Orderbuch (BTC 1m Perp): Großorders, Orderbuch live', mine: 'Mein Trading (BTC 15m): Zonen, Großorders, Orderbuch', nasdaq: 'Nasdaq (5m): Level, Volumen, Kauf/Verkauf geschätzt, Gamma fehlt noch', order: 'Meine Reihenfolge (BTC 30m): Auktion, TPO, Volume Profile, VWAP, Orderflow', gex: 'GEX (BTC 1h): Gamma je Preisstufe, Flip, Walls, kein Signal' };
   // Every layer belongs to exactly one category (Uzi 09.11.2026: each layout a category); a category is a
   // layout of its own, and the ticks under "edit layout" are sorted the same way.
   const CATEGORIES = [
@@ -2217,6 +2217,14 @@
     // VWAP, the day's volume profile and delta per candle. Profile and delta are an approximation from 1m candles (the chart
     // says so in its notes): no single Nasdaq trades. No options flow or gamma: TIM has no Nasdaq options source yet.
     { id: 'tim:nasdaq', name: L.nasdaq, symbol: 'NDX', tf: '5m', clean: true, groups: ['day', 'week', 'session', 'ib', 'vwap', 'vp', 'delta'] },
+    // Meine Reihenfolge (Uzi 22.12.2026: "ATM, TPO, Volume Profile, VWAP, Orderflow, Rhythm, Elliott Wave"): the layers in
+    // his order of reading. Auction = day levels with value area and untouched POCs, then the TPO day profile, the volume
+    // profile, VWAP with bands, and order flow (big market orders, delta per candle, CVD). TIM has no layer for rhythm
+    // and Elliott wave yet, so they are missing here. Display, no signal.
+    { id: 'tim:order', name: L.order, symbol: 'BTCUSDT', tf: '30m', market: 'perp', clean: true, groups: ['day', 'naked', 'tpo', 'vp', 'vwap', 'vwap_bands', 'bubbles', 'delta', 'cvd'] },
+    // GEX (Uzi 22.12.2026: "gex als eigenes layout"): only options. The GEX bars per strike at the right edge, the gamma
+    // lines (flip, walls, max pain, expected move) and the zones confirmed by an order book wall. Display, no signal.
+    { id: 'tim:gex', name: L.gex, symbol: 'BTCUSDT', tf: '1h', market: 'perp', clean: true, groups: ['gex', 'gamma', 'gamma_ob'] },
     { id: 'tim:standard', name: L.standard, groups: null },
   ];
   function ownLayouts() {

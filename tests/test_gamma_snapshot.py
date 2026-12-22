@@ -190,7 +190,7 @@ def test_chart_draws_gamma_group_with_own_colours_also_in_the_public_view() -> N
     assert public["groups"]["gamma"] == "Options gamma (Deribit)" and "gamma" in public["default_groups"]
     public_gamma = [d for d in public["drawings"] if d["group"] == "gamma"]
     labels = {d["label"] for d in public_gamma}
-    assert {"Opt Gamma Flip", "Opt Call Wall", "Opt Put Wall", "Opt Call OI wall", "Opt Put OI wall"} <= labels
+    assert {"Opt Gamma Flip", "Opt Call Wall", "Opt Put Wall", "Opt Most open calls", "Opt Most open puts"} <= labels
     assert any(label.startswith("Opt EM high ") for label in labels) and any(label.startswith("Opt EM low ") for label in labels)
     for d in public_gamma:
         assert not re.search(r"[äöüß]|hoch|tief|Händler|Verfall|Wand|Bestand|wandert", f"{d['name']} {d['label']} {d['note']}"), d
