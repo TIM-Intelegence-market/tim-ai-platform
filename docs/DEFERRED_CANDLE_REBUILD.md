@@ -86,6 +86,22 @@ Geschrieben wird ausschließlich `candles`; es entsteht kein Outbox-Eintrag. Met
 Reihenfolge auf dem Server: erst `tim_catchup.py --open-gaps`, dann `--scope deferred`, dann
 `--scope uncandled` über die bekannten Cutover-/Kandidaten-Zeiträume.
 
+## Dritter Umfang: gespeicherte Kerzen gegen Rohtrades prüfen (22.12.2026)
+
+`src/data_ingestion/candle_audit.py` prüft abgeschlossene UTC-Tage im Nachhinein. Es findet zwei Fehler, die die
+beiden Umfänge oben nicht sehen: geschlossene Minuten, deren letzte Trades erst nach dem Schließen ankamen, und
+5m- bis 1d-Kerzen, die einmal ausgelassen und nie nachgeholt wurden.
+
+```bash
+.venv/bin/python -m src.data_ingestion.candle_audit --from 2026-07-23 --to 2026-12-22           # Trockenlauf
+.venv/bin/python -m src.data_ingestion.candle_audit --from 2026-07-23 --to 2026-12-22 --apply   # schreibt nur candles
+```
+
+`--to` zählt nicht mit. Eine Minute gilt nur, wenn ihre Trade-IDs lückenlos an beide Nachbarminuten anschließen;
+größere Kerzen entstehen nur aus vollständigen Minuten. Vor dem Schreiben landen alle ersetzten Zeilen in
+`data/candle_audit/` (Rückweg). Die Runtime hält je Zeitrahmen 500 Kerzen im Speicher und vergleicht sie mit der
+Datenbank; nach `--apply` auf Tage in diesem Fenster die Runtime neu starten.
+
 ## Index
 
 Migration `src/database/migrations/007_outbox_deferred_index.sql` (auch in `schema.sql`): Teilindex
