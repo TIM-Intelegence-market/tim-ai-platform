@@ -248,3 +248,19 @@ def test_desk_now_file_for_the_bitunix_bot(tmp_path) -> None:
     blocker.write_text("x")
     assert public_server.write_desk_now(desk, blocker / "desk_now.json") is False  # an error never escapes
     assert public_server.desk_now_path().parent == tmp_path  # tests never touch the real home folder
+
+
+def test_volume_nodes_find_thick_and_thin_spots_and_show_on_chart_and_page() -> None:
+    step, price = 100.0, 47_000.0
+    vol = {44_000.0 + i * step: 100.0 for i in range(60)}
+    for i in range(60):                       # thick at 45,000, thin at 49,000, thick at 46,900
+        p = 44_000.0 + i * step
+        vol[p] = 400.0 if abs(p - 45_000) <= 200 else 400.0 if abs(p - 46_900) <= 200 else 10.0 if abs(p - 49_000) <= 200 else 100.0
+    nodes = market_desk._nodes(step, vol, price)
+    assert any(abs(z["mid"] - 45_050) < 300 for z in nodes["hvn"])
+    assert any(abs(z["mid"] - 49_050) < 300 for z in nodes["lvn"])
+    assert all(z["low"] < z["mid"] < z["high"] for z in nodes["hvn"] + nodes["lvn"])
+    desk = market_desk.build(_model([50_000, 49_000, 48_000, 47_000, 46_000, 45_000]), "DOWN", None, "down", now=NOW)
+    desk["auction"]["nodes"] = {"days": 7, "hvn": [{"mid": desk["price"] * 0.99, "low": 1.0, "high": 2.0}], "lvn": []}
+    assert any("HVN" in line["title"] for line in market_desk.chart_lines(desk))
+    assert "HVN" in desk_page(desk, "en")

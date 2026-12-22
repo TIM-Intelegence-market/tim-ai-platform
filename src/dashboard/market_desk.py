@@ -129,6 +129,44 @@ def _thin_areas(step: float, vol: Mapping[float, float]) -> list[tuple[float, fl
     return [(prices[a], prices[b] + step) for a, b in out if (b - a + 1) * step >= THIN_MIN_USD]
 
 
+# ---------------- volume nodes ----------------
+NODE_NEAR = 0.12   # nodes within 12 % of the price
+HVN_MIN = 1.25     # high-volume node: smoothed volume above 1.25 x the average and the highest within its neighbourhood
+LVN_MAX = 0.60     # low-volume node: smoothed volume under 0.6 x the average and the lowest within its neighbourhood
+NODE_MAX = 3       # per kind, nearest first
+
+
+def _nodes(step: float, vol: Mapping[float, float], price: float) -> dict[str, list[dict[str, float]]]:
+    """HVN / LVN from the added-up day profiles: where price stalls (thick) and where it runs through (thin)."""
+    prices = list(vol)
+    n = len(prices)
+    if n < 9:
+        return {"hvn": [], "lvn": []}
+    half = max(1, round(price * 0.0027 / step))
+    reach = max(2, round(price * 0.005 / step))
+    raw = [vol[p] for p in prices]
+    sm = [sum(raw[max(0, i - half):i + half + 1]) / len(raw[max(0, i - half):i + half + 1]) for i in range(n)]
+    mean = sum(sm) / n
+    found: dict[str, list[dict[str, float]]] = {"hvn": [], "lvn": []}
+    for i in range(reach, n - reach):
+        win = sm[i - reach:i + reach + 1]
+        for kind, ok, edge in (("hvn", sm[i] == max(win) and sm[i] > HVN_MIN * mean, lambda v, r: v >= 0.8 * r),
+                               ("lvn", sm[i] == min(win) and sm[i] < LVN_MAX * mean, lambda v, r: v <= 1.25 * r)):
+            if not ok:
+                continue
+            a = b = i
+            while a > 0 and edge(sm[a - 1], sm[i]) and i - a < reach:
+                a -= 1
+            while b < n - 1 and edge(sm[b + 1], sm[i]) and b - i < reach:
+                b += 1
+            mid = prices[i] + step / 2
+            if abs(mid / price - 1) <= NODE_NEAR and not any(abs(z["mid"] - mid) < reach * step for z in found[kind]):
+                found[kind].append({"mid": mid, "low": prices[a], "high": prices[b] + step})
+    for kind in found:
+        found[kind] = sorted(found[kind], key=lambda z: abs(z["mid"] - price))[:NODE_MAX]
+    return found
+
+
 # ---------------- swings ----------------
 def _zigzag(candles: Sequence[Mapping[str, Any]], threshold: float) -> list[tuple]:
     if not candles:
@@ -490,6 +528,8 @@ def build(model: Mapping[str, Any], htf_4h: str | None = None, gamma: Mapping[st
         else:
             plans = [{"side": "short", "kind": "fail_up", "level": high_edge, "target": below(high_edge)}]
 
+    ref_days_all = done + ([today] if today else [])
+    n_step, n_vol = _rebin(ref_days_all)
     since = now.timestamp() - SERIES_HOURS * 3600
     days = [{"label": d.get("label"), "poc": d["poc"], "val": d["val"], "vah": d["vah"], "delta": d.get("delta"),
              "running": bool(d.get("running")), "in_range": balance and d in group} for d in (done[-6:] + ([today] if today else []))]
@@ -506,6 +546,7 @@ def build(model: Mapping[str, Any], htf_4h: str | None = None, gamma: Mapping[st
                     "yesterday": {"poc": yesterday["poc"], "val": yesterday["val"], "vah": yesterday["vah"]},
                     "days": days, "thin": [list(z) for z in thin], "tpo": _tpo_sessions(model),
                     "naked": _naked(model, price),
+                    "nodes": {"days": len(ref_days_all), **_nodes(n_step, n_vol, price)},
                     "profile": {"step": r_step, "rows": [[p, v] for p, v in r_vol.items() if abs(p - price) / price < 0.08]}},
         "flow": flow,
         "week": _week(candles_all, price, now),
@@ -684,7 +725,7 @@ LINE_NAMES = {
            "imb_buy": "Buy imbalance", "imb_sell": "Sell imbalance", "abs_buying": "Absorption (buying absorbed)",
            "abs_selling": "Absorption (selling absorbed)", "sess": "POC {s}", "pdh": "Previous day high (PDH)",
            "pdl": "Previous day low (PDL)", "ema_1h": "EMA 200 (1h)", "ema_4h": "EMA 200 (4h)", "month_open": "Monthly open",
-           "ote": "OTE {side} {f}"},
+           "ote": "OTE {side} {f}", "hvn": "High-volume node (HVN)", "lvn": "Low-volume node (LVN)"},
     "de": {"trigger": "Wenn-Dann-Marke", "t_short": "Ziel Short", "t_long": "Ziel Long", "poc_y": "POC gestern",
            "vah_y": "Wert oben gestern", "val_y": "Wert unten gestern", "r_high": "Spanne oben", "r_low": "Spanne unten",
            "r_poc": "Spanne POC", "call_wall": "Call-Wand", "put_wall": "Put-Wand", "liq": "Liquidations-Cluster (Modell)",
@@ -692,7 +733,7 @@ LINE_NAMES = {
            "imb_buy": "Kauf-Imbalance", "imb_sell": "Verkaufs-Imbalance", "abs_buying": "Absorption (Käufe geschluckt)",
            "abs_selling": "Absorption (Verkäufe geschluckt)", "sess": "POC {s}", "pdh": "Vortag-Hoch (PDH)",
            "pdl": "Vortag-Tief (PDL)", "ema_1h": "EMA 200 (1h)", "ema_4h": "EMA 200 (4h)", "month_open": "Monatsanfang",
-           "ote": "OTE {side} {f}"},
+           "ote": "OTE {side} {f}", "hvn": "Volumen-Hoch (HVN)", "lvn": "Volumen-Loch (LVN)"},
 }
 
 
@@ -733,6 +774,9 @@ def chart_lines(desk: Mapping[str, Any] | None, lang: str = "en") -> list[dict[s
                    (far, names["ote"].format(side=side, f="0.786"), "#ffb86b", "dotted", 1)]
     for z in (desk.get("imbalances") or [])[:2]:
         wanted.append(((z["low"] + z["high"]) / 2, names["imb_" + z["side"]], "#26a69a" if z["side"] == "buy" else "#ef5350", "dotted", 1))
+    nodes = a.get("nodes") or {}
+    wanted += [(z["mid"], names["hvn"], "#7db4ff", False, 2) for z in nodes.get("hvn") or []]
+    wanted += [(z["mid"], names["lvn"], "#f59e0b", "dotted", 1) for z in nodes.get("lvn") or []]
     for a_ in (desk.get("absorptions") or [])[-1:]:
         wanted.append((a_["price"], names["abs_" + a_["kind"]], "#e8ecf3", True, 1))
     done_s = [x for x in desk.get("sessions") or [] if not x["running"]]
