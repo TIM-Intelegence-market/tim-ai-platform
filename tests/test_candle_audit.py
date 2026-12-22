@@ -1,12 +1,15 @@
 """Candle audit: candles are repaired only from minutes whose trade IDs prove them complete."""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 from zoneinfo import ZoneInfo
 
+import asyncpg
 import pytest
 import pytest_asyncio
 
@@ -126,7 +129,7 @@ async def test_a_conflicting_minute_never_reaches_its_parents(connection, tmp_pa
 async def test_a_failed_repair_leaves_no_valid_receipt(connection, tmp_path, monkeypatch) -> None:
     async def fail(*_args) -> None:
         raise RuntimeError("database gone")
-    monkeypatch.setattr("src.data_ingestion.candle_audit.write", fail)
+    monkeypatch.setattr("src.data_ingestion.candle_audit.add", fail)
     with pytest.raises(RuntimeError):
         await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path)
     assert [path.suffix for path in tmp_path.iterdir()] == [".pending"]
@@ -151,7 +154,7 @@ async def test_undo_restores_exactly_the_old_candles(connection, tmp_path) -> No
     assert before != repaired and await undo(connection, receipt) == 2
     assert await table(connection) == before
     with pytest.raises(ValueError):  # already taken back
-        await undo(connection, receipt)
+        await undo(connection, next((tmp_path / "second").iterdir()))
     assert await table(connection) == before
 
 
@@ -185,26 +188,68 @@ async def test_the_receipt_is_on_disk_before_the_first_write_and_a_crash_after_c
     from src.data_ingestion import candle_audit
 
     steps = []
-    real_sync, real_write = candle_audit._sync, candle_audit.write
+    real_sync, real_write = candle_audit._sync, candle_audit.add
     monkeypatch.setattr(candle_audit, "_sync", lambda path: (steps.append(path.name), real_sync(path)))
 
     async def write(*args) -> None:
         steps.append("write")
         await real_write(*args)
-    monkeypatch.setattr(candle_audit, "write", write)
+    monkeypatch.setattr(candle_audit, "add", write)
 
     def crash(*_args) -> None:
         raise KeyboardInterrupt
-    monkeypatch.setattr("pathlib.Path.rename", crash)
-    folder = tmp_path / "a" / "b"
-    with pytest.raises(KeyboardInterrupt):
-        await audit_day(connection, SYMBOL, START, apply=True, receipts=folder)
+    with monkeypatch.context() as broken:
+        broken.setattr("pathlib.Path.rename", crash)
+        folder = tmp_path / "a" / "b"
+        with pytest.raises(KeyboardInterrupt):
+            await audit_day(connection, SYMBOL, START, apply=True, receipts=folder)
     first = steps.index("write")
-    assert steps[0].endswith(".json.pending") and steps[1:first] == ["b", "a", tmp_path.name]
+    # The receipt comes last: only its full sync empties the drive cache on macOS, folder entries included.
+    assert steps[:first - 1] == ["b", "a", tmp_path.name] and steps[first - 1].endswith(".json.pending")
     pending = next(folder.iterdir())
     assert pending.suffix == ".pending" and len(await table(connection)) == 1855
     assert (await audit_day(connection, SYMBOL, START, apply=True, receipts=folder))["applied"] == 0
     assert await undo(connection, pending) == 1855 and await table(connection) == []
+
+
+@database_only
+@pytest.mark.asyncio
+async def test_a_candle_that_appears_meanwhile_stops_the_day_and_survives(connection, tmp_path, monkeypatch) -> None:
+    from src.data_ingestion import candle_audit
+
+    async def other_writer() -> None:
+        con = await asyncpg.connect(DATABASE_URL)
+        await con.execute(
+            """INSERT INTO candles(symbol,timeframe,open_time,close_time,open,high,low,close,volume,trade_count,closed)
+               VALUES($1,'1d',$2,$2::timestamptz + interval '1 day',5,5,5,5,1,1,true)""", SYMBOL, START)
+        await con.close()
+
+    def store_then_race(path, content, real=candle_audit.store_receipt) -> None:
+        real(path, content)
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(asyncio.run, other_writer()).result()
+    monkeypatch.setattr(candle_audit, "store_receipt", store_then_race)
+    with pytest.raises(RuntimeError, match="appeared meanwhile"):
+        await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path)
+    rows = await table(connection)
+    assert len(rows) == 1 and rows[0][1] == "1d"
+
+
+@database_only
+@pytest.mark.asyncio
+async def test_an_old_receipt_cannot_take_back_a_newer_repair(connection, tmp_path, monkeypatch) -> None:
+    async def fail(*_args) -> None:
+        raise RuntimeError("database gone")
+    with monkeypatch.context() as broken:
+        broken.setattr("src.data_ingestion.candle_audit.add", fail)
+        with pytest.raises(RuntimeError):
+            await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path)
+    pending = next(tmp_path.iterdir())
+    await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path)
+    repaired = await table(connection)
+    with pytest.raises(ValueError, match="newer receipt"):
+        await undo(connection, pending)
+    assert await table(connection) == repaired
 
 
 @pytest.mark.asyncio

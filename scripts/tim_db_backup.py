@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import hashlib
+import io
 import json
 import os
 import re
@@ -611,7 +612,9 @@ def own_data_sources(root: Path = ROOT, home: Path | None = None) -> dict[str, P
         "perp_flow": root / "data/perp_flow",
         "options": root / "data/options",
         # small files no table holds (basis report 22.12.2026): journals, Bybit flow, macro, news, study results
-        **{name: root / "data" / name for name in ("journal", "bybit_flow", "macro", "news", "research")},
+        **{name: root / "data" / name for name in ("journal", "bybit_flow", "macro", "news", "research", "hermes")},
+        # receipts of repaired candles, the only way back; the folder appears with the first repair
+        **({"candle_audit": root / "data/candle_audit"} if (root / "data/candle_audit").is_dir() else {}),
         "liquidations": data_root(),
         "depth": home / "TIM-research/depth",
         "bitunix": home / "TIM-research/bitunix",
@@ -665,15 +668,23 @@ def files_archives(directory: Path) -> list[Path]:
 
 
 def _add_tree(archive: Any, folder: Path, arcname: str) -> int:
-    """Add the regular files below ``folder``; temporaries, locks and files that vanish meanwhile are skipped."""
+    """Add the regular files below ``folder``; temporaries, locks and files that vanish meanwhile are skipped.
+
+    Each file is read whole first: some writers shorten a file in place, and ``tarfile`` breaks off the whole archive
+    when a file ends before the size it saw at the start."""
+    import tarfile
+
     added = 0
     for path in sorted(folder.rglob("*")):
         if path.name.endswith((".tmp", ".lock")) or _secret_like(path) or path.is_symlink() or not path.is_file():
             continue
         try:
-            archive.add(path, arcname=f"{arcname}/{path.relative_to(folder).as_posix()}", recursive=False)
+            entry = archive.gettarinfo(path, arcname=f"{arcname}/{path.relative_to(folder).as_posix()}")
+            content = path.read_bytes()
         except FileNotFoundError:
             continue  # replaced by its collector between listing and reading
+        entry.type, entry.linkname, entry.size = tarfile.REGTYPE, "", len(content)
+        archive.addfile(entry, io.BytesIO(content))
         added += 1
     return added
 

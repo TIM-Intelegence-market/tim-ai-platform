@@ -479,7 +479,7 @@ def test_files_backup_brings_back_every_small_folder_byte_for_byte(tmp_path: Pat
     """22.12.2026: journal, Bybit flow, macro, news and research were in no backup."""
     import tarfile
 
-    names = ("journal", "bybit_flow", "macro", "news", "research")
+    names = ("journal", "bybit_flow", "macro", "news", "research", "hermes", "candle_audit")
     for name in names:
         (tmp_path / "data" / name / "sub").mkdir(parents=True)
         (tmp_path / "data" / name / "sub" / "a.jsonl").write_text(f"{name}\n")
@@ -494,6 +494,26 @@ def test_files_backup_brings_back_every_small_folder_byte_for_byte(tmp_path: Pat
     for name in names:
         assert (tmp_path / "back" / name / "sub/a.jsonl").read_text() == f"{name}\n"
     assert not list((tmp_path / "back").rglob("*.lock"))
+
+
+def test_a_file_shortened_during_the_backup_does_not_break_the_archive(tmp_path: Path, monkeypatch) -> None:
+    import tarfile
+
+    folder = tmp_path / "macro"
+    folder.mkdir()
+    (folder / "a.json").write_text("x" * 5000)
+    (folder / "b.json").write_text("b")
+
+    def shorten(self, name=None, arcname=None, fileobj=None, real=tarfile.TarFile.gettarinfo):
+        info = real(self, name, arcname, fileobj)
+        if Path(name).name == "a.json":
+            Path(name).write_text("neu")
+        return info
+    monkeypatch.setattr(tarfile.TarFile, "gettarinfo", shorten)
+    result = backup.files_backup(tmp_path / "backups", {"macro": folder})
+    monkeypatch.undo()
+    with tarfile.open(result["archive"]) as tar:
+        assert tar.extractfile("macro/a.json").read() == b"neu" and tar.extractfile("macro/b.json").read() == b"b"
 
 
 def test_files_backup_copies_to_a_mounted_mirror_volume(tmp_path: Path, monkeypatch) -> None:
