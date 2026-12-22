@@ -59,6 +59,18 @@ def test_an_outdated_outside_view_is_marked(tmp_path):
     assert "since the last post" in btc_views.page(desk, btc_views.load(tmp_path), "en", now=NOW.timestamp())
 
 
+def test_a_post_in_the_running_hour_and_a_crossed_level_are_marked(tmp_path):
+    desk = _desk()
+    price = desk["price"]
+    ts, _o, h, _low, _c = desk["candles"][-1]
+    desk["candles"][-1] = [ts, price * 0.96, h, price * 0.96, price]
+    _write(tmp_path, _raw(price, last=ts + 60, paths=[{"side": "up", "level": price * 0.98, "text": {"en": "Break for higher."}},
+                                                      {"side": "down", "level": price * 0.95, "text": {"en": "Break for lower."}}]))
+    html = btc_views.page(desk, btc_views.load(tmp_path), "en", now=ts + 120)
+    assert "Price has moved +4.2% since the last post" in html
+    assert "Price is above this level now: Break for higher." in html and "<li class='bv-pd'>Break for lower." in html
+
+
 def test_missing_views_never_break_the_page():
     assert "being computed" in btc_views.page(None, None, "en")
     html = btc_views.page(_desk(), None, "de", now=NOW.timestamp())

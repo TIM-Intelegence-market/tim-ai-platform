@@ -95,6 +95,11 @@ def _done(path: Mapping[str, Any], price: float) -> bool:
     return bool(path["target"]) and (price >= path["target"] if path["side"] == "up" else price <= path["target"])
 
 
+def _crossed(path: Mapping[str, Any], price: float) -> bool:
+    """The price is already beyond the level of this path."""
+    return bool(path["level"]) and (price > path["level"] if path["side"] == "up" else price < path["level"])
+
+
 def _spread(ys: Sequence[float], gap: float, lo: float, hi: float) -> list[float]:
     """Push labels apart until they are ``gap`` away from each other, inside lo..hi; answers in input order."""
     order = sorted(range(len(ys)), key=lambda i: ys[i])
@@ -163,14 +168,14 @@ def picture(candles: Sequence[Sequence[float]], price: float, view: Mapping[str,
         x0, x1, x2 = x_end + 4, x_end + 30, x_end + 62
         if p["target"]:
             y1, y2, dash = y(p["level"]), y(p["target"]), ""
-        else:  # no target named: a short dashed arrow only shows the side
-            y1 = y(price)
-            y2, dash = y1 + (-60 if p["side"] == "up" else 60), " stroke-dasharray='7 5'"
+        else:  # no target named: a short dashed arrow only shows the side, from the level or, once crossed, from the price
+            y1 = y(price if _crossed(p, price) else p["level"])
+            y2, dash = min(max(y1 + (-60 if p["side"] == "up" else 60), top), bottom + 8), " stroke-dasharray='7 5'"
         size = math.hypot(x2 - x1, y2 - y1) or 1
         ux, uy = (x2 - x1) / size, (y2 - y1) / size
         head = " ".join(f"{a:.1f},{b:.1f}" for a, b in ((x2, y2), (x2 - 13 * ux - 6 * uy, y2 - 13 * uy + 6 * ux), (x2 - 13 * ux + 6 * uy, y2 - 13 * uy - 6 * ux)))
         out.append(f"<polyline points='{x0},{y(price):.1f} {x1},{y1:.1f} {x2 - 9 * ux:.1f},{y2 - 9 * uy:.1f}' fill='none' stroke='{color}' stroke-width='3.2' stroke-linejoin='round'{dash}/>"
-                   + (f"<circle cx='{x1}' cy='{y1:.1f}' r='4.5' fill='{color}'/>" if p["target"] else "") + f"<polygon points='{head}' fill='{color}'/>")
+                   + (f"<circle cx='{x1}' cy='{y1:.1f}' r='4.5' fill='{color}'/>" if p["target"] or not _crossed(p, price) else "") + f"<polygon points='{head}' fill='{color}'/>")
     return "".join(out) + "</svg>"
 
 
@@ -218,6 +223,8 @@ def _card(kind: str, view: Mapping[str, Any], when: str, warn: str, pic: str, pr
     for p in sorted(view["paths"], key=lambda p: _done(p, price)):
         done = _done(p, price)
         tag = t("Ziel schon erreicht: ", "Target already reached: ") if done else ""
+        if kind == "other" and not p["target"] and _crossed(p, price):
+            tag = t("Kurs ist jetzt über dieser Marke: ", "Price is above this level now: ") if p["side"] == "up" else t("Kurs ist jetzt unter dieser Marke: ", "Price is below this level now: ")
         rows.append(f"<li class='{'bv-done' if done else 'bv-pu' if p['side'] == 'up' else 'bv-pd'}'>{tag}{_safe(p['text'])}</li>")
     levels = "".join(f"<tr><td>{md._k(x['price'])}</td><td>{_safe(x['note'])}</td></tr>" for x in sorted(view["levels"], key=lambda x: -x["price"]))
     return (f"<article class='bv-card bv-card--{kind}'><div class='bv-head'><h2>{_safe(view['name'])}</h2>"
@@ -257,7 +264,8 @@ def page(desk: Mapping[str, Any] | None, other: Mapping[str, Any] | None, lang: 
     compare = ""
     if voice:
         last, warn = voice["last"], ""
-        then = next((c[4] for c in reversed(candles) if last and c[0] <= last), None)
+        # a post inside the running hour is compared with that hour's open: its close is the price of right now
+        then = next((c[1] if i == 0 else c[4] for i, c in enumerate(reversed(candles)) if last and c[0] <= last), None)
         moved = (price / then - 1) * 100 if then else None
         if last and now - last > OLD_AFTER_H * 3600:
             warn = t("Letzter Beitrag ist älter als ein Tag. Diese Sicht kann überholt sein.", "The last post is more than a day old. This view may be out of date.")
