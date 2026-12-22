@@ -8,10 +8,12 @@ forward. This tool looks back over finished UTC days.
   inside it and none to either neighbour minute. Anything else counts as ``unproven``.
 - 5m, 15m, 1h, 4h and 1d are built only from complete minutes, never approximated.
 - A candle that already counts more trades than its source is reported, not replaced.
-- Dry run by default. ``--apply`` writes one transaction per day and first stores every
-  replaced row in a receipt, so the change can be taken back. A ``.json.pending`` receipt
-  means the run broke off around the commit: compare it with the database, never delete it
-  unread.
+- Dry run by default. ``--apply`` writes one transaction per day and first forces a receipt
+  with every old and new row onto the disk; without it the day is not changed. A
+  ``.json.pending`` receipt means the run broke off around the commit: compare it with the
+  database, never delete it unread.
+- ``--undo RECEIPT`` takes one day back: old rows return, rows that did not exist go away.
+  It refuses if any of these candles changed since. Undo the newest receipt first.
 - A 5m..1d candle that contains an unproven or conflicting minute is not compared at all;
   the report does not list it.
 
@@ -19,6 +21,7 @@ The runtime keeps the last 500 candles per timeframe in memory and compares them
 database. Restart it after ``--apply`` on days inside that window.
 
     python -m src.data_ingestion.candle_audit --from 2026-09-20 --to 2026-12-22 [--apply]
+    python -m src.data_ingestion.candle_audit --undo data/candle_audit/BTCUSDT_….json
 
 ``--to`` is exclusive.
 """
@@ -27,11 +30,17 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 from math import fsum, isclose
 from pathlib import Path
 from typing import Any
+
+try:
+    from fcntl import F_FULLFSYNC, fcntl  # macOS: plain fsync may leave data in the drive cache
+except ImportError:
+    F_FULLFSYNC = None
 
 from src.data_ingestion.aggregator import timeframe_seconds
 from src.data_ingestion.parent_repair import PARENTS, lock_symbol, validate, write
@@ -90,10 +99,60 @@ def same(old: Candle, new: Candle) -> bool:
             and isclose(old.volume, new.volume, rel_tol=1e-9, abs_tol=1e-9))
 
 
+def _sync(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        if F_FULLFSYNC is not None and path.is_file():
+            fcntl(descriptor, F_FULLFSYNC)
+        else:
+            os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def store_receipt(path: Path, content: dict[str, Any]) -> None:
+    """Return only when the receipt survives a power cut, so the caller may commit after it."""
+    new = [folder for folder in (path.parent, *path.parent.parents) if not folder.exists()]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf-8") as file:
+        json.dump(content, file, default=str)
+    _sync(path)
+    for folder in (path.parent, *(folder.parent for folder in new)):
+        _sync(folder)
+
+
+def _candle(row: dict[str, Any]) -> Candle:
+    return Candle(**{**row, "open_time": datetime.fromisoformat(row["open_time"]),
+                     "close_time": datetime.fromisoformat(row["close_time"])})
+
+
+async def undo(connection: Any, receipt: Path) -> int:
+    """Take one receipt back, all or nothing."""
+    content = json.loads(receipt.read_text(encoding="utf-8"))
+    replaced = {(old.timeframe, old.open_time): old for old in map(_candle, content["replaced"])}
+    written = [_candle(row) for row in content["written"]]
+    async with connection.transaction():
+        await lock_symbol(connection, content["symbol"])
+        for new in written:
+            row = await connection.fetchrow(
+                "SELECT * FROM candles WHERE symbol=$1 AND timeframe=$2 AND open_time=$3 FOR UPDATE",
+                new.symbol, new.timeframe, new.open_time)
+            if row is None or Candle(**dict(row)) != new:
+                raise ValueError(f"{new.timeframe} {new.open_time} changed since this receipt; nothing was undone")
+            if (old := replaced.get((new.timeframe, new.open_time))) is not None:
+                await write(connection, old)
+            else:
+                await connection.execute("DELETE FROM candles WHERE symbol=$1 AND timeframe=$2 AND open_time=$3",
+                                         new.symbol, new.timeframe, new.open_time)
+    return len(written)
+
+
 async def audit_day(connection: Any, symbol: str, day: datetime, *, apply: bool, receipts: Path = RECEIPTS) -> dict[str, Any]:
+    if day.tzinfo is not timezone.utc:  # Europe/London has offset 0 at midnight and still a 23 hour day in March
+        raise ValueError("a day must be given in UTC")
     if day + DAY > datetime.now(timezone.utc) - timedelta(minutes=10):
         raise ValueError("only finished UTC days can be audited")
-    if day.utcoffset() != timedelta(0) or day != day.replace(hour=0, minute=0, second=0, microsecond=0):
+    if day != day.replace(hour=0, minute=0, second=0, microsecond=0):
         raise ValueError("a day starts at midnight UTC")
     rows: list[Any] = []
     edge, end = day - MINUTE, day + DAY + MINUTE
@@ -128,23 +187,20 @@ async def audit_day(connection: Any, symbol: str, day: datetime, *, apply: bool,
             if old is not None:
                 replaced.append(old)
         if apply and changes:
-            receipts.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
             receipt = receipts / f"{symbol}_{report['day']}_{stamp}.json.pending"
-            receipt.write_text(json.dumps({
-                "symbol": symbol, "replaced": [asdict(candle) for candle in replaced],
-                "inserted": [[candle.timeframe, candle.open_time] for candle in changes
-                             if (candle.timeframe, candle.open_time) not in stored],
-            }, default=str))
+            store_receipt(receipt, {"symbol": symbol, "replaced": [asdict(candle) for candle in replaced],
+                                    "written": [asdict(candle) for candle in changes]})
             for candle in changes:
                 await write(connection, candle)
     if receipt is not None:
         receipt.rename(receipt.with_suffix(""))  # only a committed day leaves a valid receipt
+        _sync(receipts)
     report["applied"] = len(changes) if apply else 0
     return report
 
 
-async def run(symbol: str, first: date, end: date, *, apply: bool) -> int:
+async def run(symbol: str, first: date | None, end: date | None, *, apply: bool, receipt: Path | None = None) -> int:
     from config.settings import settings
     from src.database.connection import Database
 
@@ -152,6 +208,9 @@ async def run(symbol: str, first: date, end: date, *, apply: bool) -> int:
     await database.connect()
     try:
         async with database.acquire() as connection:
+            if receipt is not None:
+                print(json.dumps({"undone": await undo(connection, receipt)}))
+                return 0
             while first < end:
                 day = datetime(first.year, first.month, first.day, tzinfo=timezone.utc)
                 print(json.dumps(await audit_day(connection, symbol, day, apply=apply)), flush=True)
@@ -164,11 +223,17 @@ async def run(symbol: str, first: date, end: date, *, apply: bool) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--symbol", default="BTCUSDT")
-    parser.add_argument("--from", dest="first", type=date.fromisoformat, required=True)
-    parser.add_argument("--to", dest="end", type=date.fromisoformat, required=True)
+    parser.add_argument("--from", dest="first", type=date.fromisoformat)
+    parser.add_argument("--to", dest="end", type=date.fromisoformat)
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--undo", type=Path, metavar="RECEIPT")
     args = parser.parse_args()
-    return asyncio.run(run(args.symbol, args.first, args.end, apply=args.apply))
+    if args.undo is not None:
+        if args.first or args.end or args.apply:
+            parser.error("--undo stands alone")
+    elif args.first is None or args.end is None:
+        parser.error("--from and --to are required")
+    return asyncio.run(run(args.symbol, args.first, args.end, apply=args.apply, receipt=args.undo))
 
 
 if __name__ == "__main__":

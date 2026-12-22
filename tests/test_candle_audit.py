@@ -5,10 +5,12 @@ import json
 import os
 from datetime import datetime, timedelta, timezone
 
+from zoneinfo import ZoneInfo
+
 import pytest
 import pytest_asyncio
 
-from src.data_ingestion.candle_audit import DAY, MINUTE, audit_day, build_parents, proven_minutes
+from src.data_ingestion.candle_audit import DAY, MINUTE, audit_day, build_parents, proven_minutes, undo
 from src.database.connection import Database
 
 SYMBOL = "CANDLEAUDIT"
@@ -96,7 +98,7 @@ async def test_a_late_trade_minute_is_corrected_and_the_old_row_kept_in_the_rece
     assert report["wrong"] == {"1m": 1} and report["missing"] == {"1d": 1}
     assert report["conflicts"] == [["4h", START.isoformat()]]
     receipt = json.loads(next((tmp_path / "second").iterdir()).read_text())
-    assert [old["trade_count"] for old in receipt["replaced"]] == [1] and receipt["inserted"][0][0] == "1d"
+    assert [old["trade_count"] for old in receipt["replaced"]] == [1] and [new["timeframe"] for new in receipt["written"]] == ["1m", "1d"]
 
 
 @database_only
@@ -128,6 +130,87 @@ async def test_a_failed_repair_leaves_no_valid_receipt(connection, tmp_path, mon
     with pytest.raises(RuntimeError):
         await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path)
     assert [path.suffix for path in tmp_path.iterdir()] == [".pending"]
+
+
+async def table(connection) -> list[tuple]:
+    return [tuple(row) for row in await connection.fetch(
+        "SELECT * FROM candles WHERE symbol=$1 ORDER BY timeframe, open_time", SYMBOL)]
+
+
+@database_only
+@pytest.mark.asyncio
+async def test_undo_restores_exactly_the_old_candles(connection, tmp_path) -> None:
+    await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path / "first")
+    await connection.execute(
+        "UPDATE candles SET volume=0.1, trade_count=1 WHERE symbol=$1 AND timeframe='1m' AND open_time=$2", SYMBOL, START)
+    await connection.execute("DELETE FROM candles WHERE symbol=$1 AND timeframe='1d'", SYMBOL)
+    before = await table(connection)
+    assert (await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path / "second"))["applied"] == 2
+    repaired = await table(connection)
+    receipt = next((tmp_path / "second").iterdir())
+    assert before != repaired and await undo(connection, receipt) == 2
+    assert await table(connection) == before
+    with pytest.raises(ValueError):  # already taken back
+        await undo(connection, receipt)
+    assert await table(connection) == before
+
+
+@database_only
+@pytest.mark.asyncio
+async def test_undo_changes_nothing_when_one_candle_moved_on(connection, tmp_path) -> None:
+    await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path)
+    await connection.execute(
+        "UPDATE candles SET trade_count=trade_count+1 WHERE symbol=$1 AND timeframe='1d'", SYMBOL)
+    before = await table(connection)
+    with pytest.raises(ValueError):
+        await undo(connection, next(tmp_path.iterdir()))
+    assert await table(connection) == before
+
+
+@database_only
+@pytest.mark.asyncio
+async def test_without_a_safe_receipt_nothing_is_written(connection, tmp_path, monkeypatch) -> None:
+    def fail(_path) -> None:
+        raise OSError("disk full")
+    monkeypatch.setattr("src.data_ingestion.candle_audit._sync", fail)
+    with pytest.raises(OSError):
+        await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path)
+    assert await table(connection) == []
+
+
+@database_only
+@pytest.mark.asyncio
+async def test_the_receipt_is_on_disk_before_the_first_write_and_a_crash_after_commit_keeps_it(
+        connection, tmp_path, monkeypatch) -> None:
+    from src.data_ingestion import candle_audit
+
+    steps = []
+    real_sync, real_write = candle_audit._sync, candle_audit.write
+    monkeypatch.setattr(candle_audit, "_sync", lambda path: (steps.append(path.name), real_sync(path)))
+
+    async def write(*args) -> None:
+        steps.append("write")
+        await real_write(*args)
+    monkeypatch.setattr(candle_audit, "write", write)
+
+    def crash(*_args) -> None:
+        raise KeyboardInterrupt
+    monkeypatch.setattr("pathlib.Path.rename", crash)
+    folder = tmp_path / "a" / "b"
+    with pytest.raises(KeyboardInterrupt):
+        await audit_day(connection, SYMBOL, START, apply=True, receipts=folder)
+    first = steps.index("write")
+    assert steps[0].endswith(".json.pending") and steps[1:first] == ["b", "a", tmp_path.name]
+    pending = next(folder.iterdir())
+    assert pending.suffix == ".pending" and len(await table(connection)) == 1855
+    assert (await audit_day(connection, SYMBOL, START, apply=True, receipts=folder))["applied"] == 0
+    assert await undo(connection, pending) == 1855 and await table(connection) == []
+
+
+@pytest.mark.asyncio
+async def test_a_london_day_with_a_clock_change_is_refused() -> None:
+    with pytest.raises(ValueError, match="UTC"):
+        await audit_day(None, SYMBOL, datetime(2026, 3, 29, tzinfo=ZoneInfo("Europe/London")), apply=False)
 
 
 @pytest.mark.asyncio
