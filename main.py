@@ -60,6 +60,12 @@ PLAN_JOURNAL_INTERVAL_SECONDS = 60  # paper journal of the Setup-Pfad plans
 FOOTPRINT_INTERVAL_SECONDS = 120  # chart footprint / volume profile from aggregated aggTrades
 ORDERFLOW_LIVE_INTERVAL_SECONDS = 10  # live orderflow state (src/orderflow/live_state.py) from new spot aggTrades
 MAX_LIVE_BUNDLE = 500
+
+
+def live_bundle_size(value: str | None) -> int:
+    """0 (not set): storage as before bundling. 1: same storage with the latency log. Up to 500: bundles."""
+    return min(MAX_LIVE_BUNDLE, max(0, int(value or 0)))
+
 VALIDATION_PROOF_MARGIN = timedelta(minutes=2)  # trades loaded past the 30-min validation target to prove the sequence reached it
 HERMES_NOTES_INTERVAL_SECONDS = 60  # plan second opinion and daily report (comment only)
 GAMMA_ZONES_CATCHUP_SECONDS = 5  # pause between small reading steps while the archive of the day is read in
@@ -142,7 +148,7 @@ class TIMApplication:
         )
         # not set: the stream and the storage run exactly as before. 1: same storage, with the latency log.
         # 2..500: bundles; the cap bounds how long one bundle holds the queue lock.
-        self.live_bundle_size = min(MAX_LIVE_BUNDLE, max(0, int(os.environ.get("TIM_LIVE_BUNDLE_SIZE") or 0)))
+        self.live_bundle_size = live_bundle_size(os.environ.get("TIM_LIVE_BUNDLE_SIZE"))
         self.ingest_latency = LatencyLog()
         self.stream = BinanceTradeStream(
             settings.binance_ws_url,
@@ -163,21 +169,31 @@ class TIMApplication:
 
     async def ingest_trades(self, trades: list[Trade], received: list[tuple[float, float]], single: bool = False) -> bool:
         """Store one stream read. False: not a plain bundle and nothing stored; the stream then sends trade by trade."""
-        timing = {"start": time.monotonic()}
         single = single or self.live_bundle_size <= 1
+        if single:  # one trade, one measurement: the same stamps as a bundle
+            for trade, at in zip(trades, received):
+                await self._ingest_measured([trade], [at], True)
+            return True
+        return await self._ingest_measured(trades, received, False)
+
+    async def _ingest_measured(self, trades: list[Trade], received: list[tuple[float, float]], single: bool) -> bool:
+        timing = {"start": time.monotonic()}
+        result = None
         try:
             if single:
-                for trade in trades:
-                    result = await self.durable_ingress(trade)
-                timing.update(committed=time.monotonic(), committed_wall=time.time())
+                result = await self.durable_ingress(trades[0], timing)
             else:
                 result = await self.durable_ingress.ingest_bundle(trades, timing)
                 if result is None:
                     return False
-        except BaseException:
-            self.ingest_latency.failed(len(trades))
-            raise
-        self.ingest_latency.add([t.event_time.timestamp() for t in trades], received, timing, single_path=single)
+        finally:
+            if "committed" not in timing:
+                if result is None:
+                    self.ingest_latency.failed(len(trades))
+            elif result is not None and result.duplicate:
+                self.ingest_latency.duplicate(len(trades))  # was stored before: no new latency
+            else:  # committed, also when the read after the commit failed
+                self.ingest_latency.add([t.event_time.timestamp() for t in trades], received, timing, single_path=single)
         self._publish_ingest(result)
         return True
 

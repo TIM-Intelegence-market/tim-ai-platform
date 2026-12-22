@@ -37,7 +37,12 @@ class DurableIngress:
         self.inline_budget_seconds = inline_budget_seconds
         self._deferred_from_live_id: int | None = None
 
-    async def __call__(self, trade: Trade) -> IngestResult:
+    async def _store(self, trade: Trade, timing: dict[str, float] | None) -> IngestResult:
+        if timing is None:
+            return await self.store.ingest_trade(trade)
+        return await self.store.ingest_trade(trade, timing=timing)
+
+    async def __call__(self, trade: Trade, timing: dict[str, float] | None = None) -> IngestResult:
         try:
             if trade.trade_id is not None:
                 cursor = await self.store.get_cursor(trade.symbol)
@@ -47,7 +52,7 @@ class DurableIngress:
                         # The receipt is immutable and the old outbox is deferred;
                         # ingest_trade records the explicit discontinuity before it
                         # advances the live cursor.
-                        return await self.store.ingest_trade(trade)
+                        return await self._store(trade, timing)
                     if self.catchup is None:
                         raise DurableIngestionError(
                             "live trade gap is fail-closed until public catch-up is configured"
@@ -56,13 +61,13 @@ class DurableIngress:
                         # The resume path already tried and handed this gap to the
                         # background filler: ingest_trade records it as an OPEN
                         # TRADE_ID_GAP with exact IDs in the same transaction.
-                        return await self.store.ingest_trade(trade)
+                        return await self._store(trade, timing)
                     result = await self._inline_catch_up(trade, reason="SAME_CONNECTION_TRADE_ID_GAP")
                     if result is None or result.status not in OK_CATCHUP:
                         detail = result.reason if result is not None else f"no result within {self.inline_budget_seconds:.0f}s"
                         if self.defer_incomplete_gaps:
                             await self._defer(trade, detail)
-                            return await self.store.ingest_trade(trade)
+                            return await self._store(trade, timing)
                         raise DurableIngestionError(
                             f"live trade blocked by incomplete catch-up: {detail}"
                         )
@@ -74,7 +79,7 @@ class DurableIngress:
                         raise DurableIngestionError(
                             "live trade blocked because catch-up did not advance the durable cursor"
                         )
-            return await self.store.ingest_trade(trade)
+            return await self._store(trade, timing)
         except ValueError as error:
             await self.store.record_metric(
                 "rejected_total", metadata={"error_type": type(error).__name__}

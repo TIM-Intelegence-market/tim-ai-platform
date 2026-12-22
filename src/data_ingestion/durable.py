@@ -444,7 +444,8 @@ class DurableIngestionStore:
             quarantined = cached[1]
         return claimable + quarantined
 
-    async def ingest_trade(self, trade: Trade, *, first_worker: str = FIRST_WORKER) -> IngestResult:
+    async def ingest_trade(self, trade: Trade, *, first_worker: str = FIRST_WORKER,
+                           timing: dict[str, float] | None = None) -> IngestResult:
         if first_worker not in PIPELINE_WORKERS:
             raise ValueError("first_worker is not an approved OBSERVE pipeline stage")
         _validate_agg_trade_for_persistence(trade)
@@ -453,8 +454,12 @@ class DurableIngestionStore:
         outbox_id, idempotency_key = outbox_identity(trade.symbol, trade.trade_id, first_worker)
 
         async with self.database.acquire() as connection:
+            if timing is not None:
+                timing["connection"] = time.monotonic()
             async with connection.transaction():
                 await connection.execute("SELECT pg_advisory_xact_lock($1)", self._QUEUE_LOCK_KEY)
+                if timing is not None:
+                    timing["locked"] = time.monotonic()
                 await self._increment(connection, "received_total")
                 existing_work = await connection.fetchval(
                     "SELECT 1 FROM ingestion_outbox WHERE worker_name=$1 AND idempotency_key=$2",
@@ -598,6 +603,9 @@ class DurableIngestionStore:
                     latency = max(0.0, (datetime.now(timezone.utc) - trade.event_time).total_seconds())
                     await self._gauge(connection, "source_to_store_latency", latency)
 
+            if timing is not None:  # the commit itself, before anything else is read
+                timing["committed"] = time.monotonic()
+                timing["committed_wall"] = time.time()
             current = await self._cursor_row(connection, trade.symbol)
             assert current is not None
             return IngestResult(

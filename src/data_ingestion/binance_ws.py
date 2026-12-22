@@ -175,9 +175,8 @@ class BinanceTradeStream:
             if isinstance(item, _End):
                 raise item.error
             if self.bundle_handler is not None:
-                await self._process_bundle(queue, item)
-                if self._healthy_since is None:
-                    self._healthy_since = loop.time()
+                if await self._process_bundle(queue, item) and self._healthy_since is None:
+                    self._healthy_since = loop.time()  # only a stored trade proves the connection
                 continue
             try:
                 trade = self.parse_message(item)
@@ -209,7 +208,7 @@ class BinanceTradeStream:
             if self._healthy_since is None:
                 self._healthy_since = loop.time()
 
-    async def _process_bundle(self, queue: asyncio.Queue, first: tuple[str, tuple[float, float]]) -> None:
+    async def _process_bundle(self, queue: asyncio.Queue, first: tuple[str, tuple[float, float]]) -> bool:
         """Parse what is waiting, run the catch-up before the first trade if needed, then hand the bundle over."""
         items, end = [first], None
         while len(items) < self.bundle_size:
@@ -221,7 +220,7 @@ class BinanceTradeStream:
                 end = item  # trades received before the end are still stored
                 break
             items.append(item)
-        trades, received = [], []
+        trades, received, broken = [], [], None
         for raw, at in items:
             try:
                 trade = self.parse_message(raw)
@@ -229,6 +228,9 @@ class BinanceTradeStream:
                 log.warning("Malformed Binance message skipped: %s", exc)
                 await self._event("PARSE_ERROR", error_type=type(exc).__name__)
                 continue
+            except Exception as exc:  # noqa: BLE001 - ends the stream as before bundling, after the trades before it are stored
+                broken = exc
+                break
             if trade.symbol != self.symbol:
                 log.warning("Mismatched Binance symbol skipped: %s", trade.symbol)
                 await self._event("PARSE_ERROR", error_type="SYMBOL_MISMATCH")
@@ -262,8 +264,11 @@ class BinanceTradeStream:
                         raise HandlerTimeout(
                             f"trade handler for {trade.trade_id} exceeded {self.handler_timeout:.0f}s"
                         ) from None
+        if broken is not None:
+            raise broken
         if end is not None:
             raise end.error
+        return bool(trades)
 
     async def _watchdog(self) -> None:
         """End the session when the socket delivers no market data at all."""

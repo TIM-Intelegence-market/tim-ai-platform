@@ -87,6 +87,35 @@ async def test_an_invalid_trade_does_not_cost_the_valid_ones_before_it(database)
 
 @needs_database
 @pytest.mark.asyncio
+async def test_counters_and_the_cursor_time_match_the_single_path(database) -> None:  # noqa: F811
+    store = DurableIngestionStore(database)
+
+    async def counters() -> dict:
+        async with database.acquire() as con:
+            rows = await con.fetch("SELECT metric_name,numeric_value AS value FROM ingestion_metrics WHERE metric_name = ANY($1)",
+                                   ["received_total", "raw_persisted_total", "outbox_deferred_total", "rejected_total"])
+        return {row["metric_name"]: float(row["value"]) for row in rows}
+
+    await store.ingest_trade(trade("BUNDLEF", 10))
+    before = await counters()
+    timing: dict = {}
+    await store.ingest_live_bundle([trade("BUNDLEF", 11 + i, i) for i in range(4)], timing=timing)
+    after = await counters()
+    assert after["received_total"] - before["received_total"] == 4
+    assert after["raw_persisted_total"] - before["raw_persisted_total"] == 4
+    assert after.get("outbox_deferred_total", 0) == before.get("outbox_deferred_total", 0)
+    assert timing["connection"] <= timing["locked"] <= timing["committed"]
+    async with database.acquire() as con:
+        stored = await con.fetchval("SELECT ingest_timestamp FROM agg_trades WHERE symbol='BUNDLEF' AND aggregate_trade_id=14")
+    assert (await store.get_cursor("BUNDLEF")).last_persisted_at == stored
+    single: dict = {}
+    result = await DurableIngress(store)(trade("BUNDLEF", 15), single)  # the single path carries the same stamps
+    assert not result.duplicate and single["connection"] <= single["locked"] <= single["committed"]
+    assert (await DurableIngress(store)(trade("BUNDLEF", 15), {})).duplicate
+
+
+@needs_database
+@pytest.mark.asyncio
 async def test_a_stored_id_above_the_cursor_and_a_crash_roll_the_whole_bundle_back(database, monkeypatch) -> None:  # noqa: F811
     store = DurableIngestionStore(database)
     await store.ingest_trade(trade("BUNDLEC", 20))
@@ -159,6 +188,41 @@ async def test_the_stream_hands_over_what_is_waiting_in_order_and_keeps_trades_b
 
 
 @pytest.mark.asyncio
+async def test_a_message_that_ends_the_stream_does_not_cost_the_trades_before_it() -> None:
+    """Codex 23.12.2026: JSON ``null`` raises outside the skipped parse errors; trades 1 and 2 must be stored first."""
+    seen: list[int] = []
+
+    async def handler(trades, _received, _single):
+        seen.extend(t.trade_id for t in trades)
+        return True
+
+    async def unused(_trade):
+        raise AssertionError
+
+    stream = BinanceTradeStream("wss://example.invalid", "BTCUSDT", unused, bundle_handler=handler, bundle_size=5)
+    queue: asyncio.Queue = asyncio.Queue()
+    at = (time.time(), time.monotonic())
+    for raw in (_raw(1), _raw(2), "null", _raw(3)):
+        queue.put_nowait((raw, at))
+    with pytest.raises(AttributeError):
+        await stream._process(queue)
+    assert seen == [1, 2]
+    only_bad = BinanceTradeStream("wss://example.invalid", "BTCUSDT", unused, bundle_handler=handler, bundle_size=5)
+    queue = asyncio.Queue()
+    queue.put_nowait(("{broken", at))
+    queue.put_nowait(_End(StreamClosed("server closed")))
+    with pytest.raises(StreamClosed):
+        await only_bad._process(queue)
+    assert only_bad._healthy_since is None  # no stored trade, no healthy connection
+
+
+def test_the_switch_is_off_when_not_set_and_capped() -> None:
+    import main
+
+    assert [main.live_bundle_size(v) for v in (None, "", "0", "1", "2", "500", "501", "-3")] == [0, 0, 0, 1, 2, 500, 500, 0]
+
+
+@pytest.mark.asyncio
 async def test_one_by_one_keeps_the_timeout_per_trade() -> None:
     """Codex 23.12.2026: two slow trades of one bundle must not share one timeout."""
     async def handler(trades, _received, single):
@@ -194,3 +258,8 @@ def test_the_latency_log_measures_the_same_trades_end_to_end(tmp_path) -> None:
     log.add([base] * 3, [(base, 1.0)] * 3, {"start": 1.0, "connection": 1.1, "locked": 1.2, "committed": 1.3, "committed_wall": base + 61})
     log.add([base], [(base, 2.0)], {"start": 2.0, "connection": 2.5, "locked": 2.6, "committed": 2.7, "committed_wall": base + 61})
     assert log.snapshot()["start_to_connection"]["p50"] == 0.1  # weighted per trade: 3 of 4 trades waited 0.1 s
+    quiet = LatencyLog(None)
+    quiet.failed(2)
+    quiet.duplicate(1)
+    line = quiet.flush()
+    assert line["minute"] is not None and (line["trades"], line["failed_trades"], line["duplicate_trades"]) == (0, 2, 1)

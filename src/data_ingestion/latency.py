@@ -35,7 +35,7 @@ class LatencyLog:
 
     def _reset(self) -> None:
         self._values: dict[str, list[float]] = {name: [] for name in STAGES}
-        self._bundles = self._fallback = self._late = self._failed = 0
+        self._bundles = self._fallback = self._late = self._failed = self._duplicates = 0
 
     def add(self, event_times: list[float], received: list[tuple[float, float]], timing: dict[str, float], *,
             single_path: bool = False) -> None:
@@ -44,10 +44,7 @@ class LatencyLog:
 
         Every value is per trade, so a bundle of 200 weighs 200 times a bundle of one. Durations inside the Mac use
         the monotonic clock; only the two comparisons with the exchange time need the wall clock."""
-        minute = int(timing["committed_wall"] // 60)
-        if self._minute is not None and minute != self._minute:
-            self.flush()
-        self._minute = minute
+        self._at(timing["committed_wall"])
         self._bundles += 1
         self._fallback += int(single_path)
         done = timing["committed_wall"]
@@ -61,18 +58,35 @@ class LatencyLog:
             if first in timing and last in timing:
                 self._values[name].extend([timing[last] - timing[first]] * len(event_times))
 
+    def _at(self, wall: float) -> None:
+        minute = int(wall // 60)
+        if self._minute is not None and minute != self._minute:
+            self.flush()
+        self._minute = minute
+
+    def _open(self) -> None:
+        if self._minute is None:  # a minute with nothing stored still gets its time; the next stored bundle closes it
+            self._minute = int(time.time() // 60)
+
     def failed(self, trades: int) -> None:
         """Trades whose storage raised: they are missing from the percentiles and must not vanish from the count."""
+        self._open()
         self._failed += trades
+
+    def duplicate(self, trades: int) -> None:
+        """Trades that were stored before (redelivery): no new latency, but counted."""
+        self._open()
+        self._duplicates += trades
 
     def snapshot(self) -> dict[str, Any]:
         trades = len(self._values["exchange_to_commit"])
         return {"minute": self._minute * 60 if self._minute is not None else None, "trades": trades, "bundles": self._bundles,
                 "single_path_bundles": self._fallback, "over_2s": self._late, "failed_trades": self._failed,
+                "duplicate_trades": self._duplicates,
                 **{name: _quantiles(values) for name, values in self._values.items()}}
 
     def flush(self) -> dict[str, Any] | None:
-        if not self._bundles and not self._failed:
+        if not self._bundles and not self._failed and not self._duplicates:
             return None
         line = self.snapshot()
         self._reset()
