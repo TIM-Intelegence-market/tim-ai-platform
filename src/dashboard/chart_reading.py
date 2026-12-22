@@ -245,11 +245,12 @@ def build_reading(model: Mapping[str, Any], now: datetime | None = None, lang: s
     bars = [b for b in footprint.get("bars") or [] if b.get("time") in times]
     delta = {b["time"]: float(b.get("delta") or 0.0) for b in bars}
     has_delta = len(bars) >= len(candles) // 2
-    price = float(candles[-1]["close"])
+    closed = float(candles[-1]["close"])
+    price = float(model.get("last") or closed)  # "now" is the live price; moves are judged on closed candles only
     low = min(float(c["low"]) for c in candles)
     high = max(float(c["high"]) for c in candles)
     first = float(candles[0]["open"])
-    change = (price - first) / first * 100 if first else 0.0
+    change = (closed - first) / first * 100 if first else 0.0
     up = change >= 0
     reading.update({"price": price, "low": low, "high": high, "change_pct": round(change, 2), "has_delta": has_delta,
                     "delta": {str(t): round(v, 2) for t, v in delta.items()}, "ok": True})
@@ -259,7 +260,7 @@ def build_reading(model: Mapping[str, Any], now: datetime | None = None, lang: s
     net = sum(delta.values())
     hours = (candles[-1]["time"] - candles[0]["time"]) / 3600 + (model.get("interval_seconds") or 0) / 3600
     span = T["hours"].format(n=f"{hours:.0f}") if hours < 48 else T["days"].format(n=f"{hours / 24:.0f}")
-    text = T["move"].format(span=span, dir=T["up"] if up else T["down"], pct=_pct(change, lang), a=_k(first, lang), b=_k(price, lang))
+    text = T["move"].format(span=span, dir=T["up"] if up else T["down"], pct=_pct(change, lang), a=_k(first, lang), b=_k(closed, lang))
     if len(delta) == len(candles) and abs(net) > 0:  # a net over the window needs every candle
         text += T["net_buy" if net > 0 else "net_sell"].format(btc=_btc(net, lang))
     strongest = max(candles, key=lambda c: abs(delta.get(c["time"], 0.0)) if has_delta else abs(c["close"] - c["open"]))

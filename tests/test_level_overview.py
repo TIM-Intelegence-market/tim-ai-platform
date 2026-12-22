@@ -222,3 +222,19 @@ def test_a_visit_that_never_touched_the_zone_is_not_a_rejection():
         assert zonen_urteil.urteil(done["visits"][-1]) is None  # no paper verdict from it either
     blind = lo.track(state, left)["visits"][-1]  # a caller without minutes: old outcome, not counted, no verdict
     assert blind["geprueft"] is False and zonen_urteil.urteil({**blind, "orderflow": {"verkaeufe_gross_btc": 9}}) is None
+
+
+def test_a_wick_in_the_first_or_last_minute_proves_nothing():
+    opened = lo._time("2026-12-22T10:00:30+00:00")
+    visit = {"low": 100.0, "high": 101.0, "entry_price": 101.5, "opened_at": opened.isoformat(), "closed_at": (opened + timedelta(minutes=3)).isoformat()}
+    left = opened + timedelta(minutes=3)
+
+    def minutes(touch: int) -> list[dict]:
+        first = opened.replace(second=0)
+        return [{"open_time": (first + timedelta(minutes=i)).isoformat(), "close_time": (first + timedelta(minutes=i + 1)).isoformat(),
+                 "open": 101.6, "high": 102.0, "low": 100.9 if i == touch else 101.2, "close": 101.8, "closed": True} for i in range(4)]
+
+    assert lo._reached(visit, minutes(1), left) is True     # a minute wholly inside the visit
+    assert lo._reached(visit, minutes(0), left) is None     # may be from the 30 s before the visit
+    assert lo._reached(visit, minutes(3), left) is None     # may be from the 30 s after it
+    assert lo._reached(visit, minutes(9), left) is False

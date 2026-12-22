@@ -171,3 +171,13 @@ def test_a_running_candle_and_missing_footprints_are_not_judged():
     gone = {s["title"] for s in before["sentences"]} - {s["title"] for s in after["sentences"]}
     assert TEXT["en"]["t_control"] in gone
     assert after["thin"] is None and all(level["group"] != "window" for level in after["levels"])  # no thin zone from half the volume
+
+
+def test_now_is_the_live_price_not_the_last_closed_candle():
+    prices, deltas = _pump_then_sell()
+    model = _model(prices, deltas)
+    closed = build_reading(model, NOW, "en")
+    model["last"] = closed["price"] - 1500.0
+    live = build_reading(model, NOW, "en")
+    assert live["price"] == closed["price"] - 1500.0 and live["now_text"] != closed["now_text"]
+    assert live["change_pct"] == closed["change_pct"]  # the move is still judged on closed candles

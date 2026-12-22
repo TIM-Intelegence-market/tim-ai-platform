@@ -1215,7 +1215,7 @@
         const response = await fetch(`/api/chart/depth?symbol=${encodeURIComponent(symbol)}&market=${encodeURIComponent(shown)}&tf=${encodeURIComponent(timeframe)}`, { cache: 'no-store', signal: abort.signal });
         if (response.ok) {
           const book = await response.json();
-          if (ticket === depth.ticket && book && book.symbol === symbol) depth.book = book;
+          if (ticket === depth.ticket && book && book.symbol === symbol) { book.shown = shown; depth.book = book; }
         }
       } catch (error) { /* aborted or offline: keep the last book; the next poll tries again */ }
       if (ticket !== depth.ticket) return;  // a newer poll took over
@@ -1236,7 +1236,7 @@
         return {
           draw(target) {
             const book = depth.book;
-            if (!depth.visible || !depth.series || !book || !book.max_qty || !book.step || book.symbol !== symbol) return;
+            if (!depth.visible || !depth.series || !book || !book.max_qty || !book.step || book.symbol !== symbol || book.shown !== candleMarket()) return;  // never the other market's book
             target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
               const important = depth.filter === 'important';
               const shift = Number(book.shift) || 0, step = book.step;

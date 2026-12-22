@@ -436,23 +436,34 @@ def reaction(trades: Mapping[str, Any] | None, low: float, high: float, start: A
 
 
 def _reached(visit: Mapping[str, Any], minutes: Sequence[Mapping[str, Any]] | None, left_at: datetime) -> bool | None:
-    """Did the price or a 1-minute wick touch the zone itself? None: not seen, but minutes of the visit are missing.
+    """Did the price or a 1-minute wick touch the zone itself? None: not provable.
 
-    Needed is every minute from the opening one to ``left_at``, the close that showed the price outside."""
+    Proof of a touch is a price seen during the visit or a minute that lies wholly inside it. A wick in the first
+    or last minute may be from just before or after the visit: that is no proof either way. Proof of no touch
+    needs every minute from the opening one to ``left_at``, the close that showed the price outside."""
     from src.dashboard import zonen_urteil
     candles = zonen_urteil._kerzen(minutes)
-    seen = zonen_urteil.mit_dochten(visit, candles)
-    price = float(visit["entry_price"])
-    if float(seen.get("hoch", price)) >= visit["low"] and float(seen.get("tief", price)) <= visit["high"]:
+    low, high, price = float(visit["low"]), float(visit["high"]), float(visit["entry_price"])
+    if float(visit.get("hoch", price)) >= low and float(visit.get("tief", price)) <= high:
         return True
+    opened = _time(visit["opened_at"])
+    closed = _time(visit["closed_at"]) if visit.get("closed_at") else left_at
+    step = timedelta(minutes=1)
+    edge = False
+    for begin, top, bottom, _ in candles:
+        if begin + step <= opened or begin >= closed or not (top >= low and bottom <= high):
+            continue
+        if begin >= opened and begin + step <= closed:
+            return True
+        edge = True
     have = {begin for begin, *_ in candles}
-    minute = _time(visit["opened_at"]).replace(second=0, microsecond=0)
-    if minute >= left_at:
+    minute = opened.replace(second=0, microsecond=0)
+    if minute >= left_at or edge:
         return None
     while minute < left_at:
         if minute not in have:
             return None
-        minute += timedelta(minutes=1)
+        minute += step
     return False
 
 
