@@ -213,8 +213,10 @@ def _flow(candles: list[dict[str, Any]], model: Mapping[str, Any]) -> dict[str, 
     points = oi.get("points") or []
     cvd = (model.get("cvd") or {}).get("perp") or []
     o0, o1 = _at(points, t0), _at(points, t1)
-    # a CVD point carries its candle's open time but already holds that candle's flow: one candle back is the value at t
-    c0, c1 = _at(cvd, t0 - 3600), _at(cvd, t1 - 3600)
+    # a CVD point carries its candle's open time but already holds that candle's flow: one candle back is the value at t.
+    # A missing hour is missing flow: without every hour of the move there is no sum.
+    held = [p[1] for p in cvd if t0 - 3600 <= p[0] <= t1 - 3600]
+    c0, c1 = (held[0], held[-1]) if len(held) == (t1 - t0) // 3600 + 1 else (None, None)
     move = (b[2] - a[2]) / a[2] * 100
     d_oi = (o1 - o0) / o0 * 100 if o0 and o1 and not oi.get("stale") else None
     d_cvd = c1 - c0 if c0 is not None and c1 is not None else None
@@ -299,7 +301,7 @@ def _week(candles: Sequence[Mapping[str, Any]], price: float, now: datetime) -> 
     """The last finished weekend as one range, this week's Monday, and what Monday and the week did with it."""
     monday0 = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     wk = [c for c in candles if monday0 - 2 * DAY <= c["time"] < monday0]
-    if len(wk) < 24:
+    if len(wk) < 48:  # a missing hour could hold the high or the low
         return None
     hi, lo = max(c["high"] for c in wk), min(c["low"] for c in wk)
     weekdays = [c for c in candles if monday0 - 7 * DAY <= c["time"] < monday0 - 2 * DAY]

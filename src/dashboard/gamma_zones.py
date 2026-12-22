@@ -265,10 +265,28 @@ def history_drawings(path: Path | None, symbol: str, window_start: float, now: d
     Zones still shown at the newest line are left to ``chart_drawings`` while that line is recent."""
     if path is None:
         return []
+    finished = _runs(Path(path), symbol, now or datetime.now(timezone.utc))[0]
+    out = []
+    for run in finished:
+        if run["end"] <= window_start or run["end"] <= run["start"]:
+            continue
+        zone = run["zone"]
+        until = datetime.fromtimestamp(run["end"], timezone.utc)
+        out.append({"group": "gamma_ob", "tf": "Opt", "name": f"Zone {zone['name']}", "label": f"Gamma-Zone {zone['name']}",
+                    "price": float(zone["level"]), "band": [float(zone["low"]), float(zone["high"])], "past": True,
+                    "start": datetime.fromtimestamp(run["start"], timezone.utc).isoformat(), "end": until.isoformat(),
+                    "note": f"Früherer Stand bis {until.astimezone(LOCAL).strftime('%d.%m. %H:%M')} Uhr "
+                            f"({SIDE_DE.get(zone.get('side'), 'Mauer')} im Orderbuch, TIMs Aufzeichnung)",
+                    "color": COLOR, "style": "dashed"})
+    out.sort(key=lambda item: item["end"])
+    return out[-MAX_HISTORY:]
+
+
+def _runs(path: Path, symbol: str, now: datetime) -> tuple[list[dict[str, Any]], dict[tuple[Any, ...], dict[str, Any]]]:
+    """(finished runs, runs still shown) of the zone history."""
     records = sorted(_read_history(Path(path)).get(symbol) or [], key=lambda r: r["_t"])
     if not records:
-        return []
-    now = now or datetime.now(timezone.utc)
+        return [], {}
     gap = (HISTORY_HEARTBEAT + STALE_AFTER).total_seconds()
     finished: list[dict[str, Any]] = []
     active: dict[tuple[Any, ...], dict[str, Any]] = {}
@@ -286,20 +304,8 @@ def history_drawings(path: Path | None, symbol: str, window_start: float, now: d
         previous = moment
     if now.timestamp() - previous > gap:
         finished += [{**run, "end": previous} for run in active.values()]
-    out = []
-    for run in finished:
-        if run["end"] <= window_start or run["end"] <= run["start"]:
-            continue
-        zone = run["zone"]
-        until = datetime.fromtimestamp(run["end"], timezone.utc)
-        out.append({"group": "gamma_ob", "tf": "Opt", "name": f"Zone {zone['name']}", "label": f"Gamma-Zone {zone['name']}",
-                    "price": float(zone["level"]), "band": [float(zone["low"]), float(zone["high"])], "past": True,
-                    "start": datetime.fromtimestamp(run["start"], timezone.utc).isoformat(), "end": until.isoformat(),
-                    "note": f"Früherer Stand bis {until.astimezone(LOCAL).strftime('%d.%m. %H:%M')} Uhr "
-                            f"({SIDE_DE.get(zone.get('side'), 'Mauer')} im Orderbuch, TIMs Aufzeichnung)",
-                    "color": COLOR, "style": "dashed"})
-    out.sort(key=lambda item: item["end"])
-    return out[-MAX_HISTORY:]
+        active = {}
+    return finished, active
 
 
 def _de(value: float, digits: int = 0) -> str:
@@ -311,8 +317,10 @@ def _usd(value: float) -> str:
 
 
 def chart_drawings(view: Mapping[str, Any] | None, watch: Mapping[str, Any] | None = None,
-                   now: datetime | None = None) -> tuple[list[dict[str, Any]], list[str]]:
-    """Chart drawings (group "gamma_ob": a line at the level with ``band`` [low, high]) and notes."""
+                   now: datetime | None = None, history: Path | None = None, symbol: str = "BTCUSDT") -> tuple[list[dict[str, Any]], list[str]]:
+    """Chart drawings (group "gamma_ob": a line at the level with ``band`` [low, high]) and notes.
+
+    With ``history`` a zone starts when TIM first showed it: the wall can be older than the gamma level."""
     if not view:
         return [], []
     now = now or datetime.now(timezone.utc)
@@ -328,9 +336,13 @@ def chart_drawings(view: Mapping[str, Any] | None, watch: Mapping[str, Any] | No
         except (KeyError, TypeError, ValueError, OverflowError):
             return [], []
     drawings = []
+    shown = _runs(Path(history), symbol, now)[1] if history else {}
     for zone in view.get("zones") or []:
         since = datetime.fromtimestamp(zone["wall_since_ms"] / 1000, timezone.utc)
         known = since + timedelta(seconds=wall_rules.STAND_SECONDS)  # nobody could know the zone before the wall had stood this long
+        run = shown.get(_zone_id(zone))
+        if run:
+            known = max(known, datetime.fromtimestamp(run["start"], timezone.utc))
         note = (f"Gamma-Level {zone['name']} bei {_de(zone['level'])} mit {SIDE_DE[zone['side']]} im Orderbuch: "
                 f"{_de(zone['wall_qty'])} BTC ({_usd(zone['wall_usd'])}), {_de(zone['wall_ratio'], 1)}-fach über üblich, "
                 f"steht seit {since.astimezone(LOCAL).strftime('%d.%m. %H:%M')} Uhr. Aufträge können jederzeit zurückgezogen werden.")

@@ -725,3 +725,13 @@ def test_only_an_invalid_quantity_break_restarts_the_standing_time(tmp_path: Pat
     assert tail.book.synced                              # re-synced within a minute after the break
     assert bool(tail.view()["walls"]) is standing
     assert tail.view()["invalid_quantity"] == invalid
+
+
+def test_a_zone_starts_when_it_was_first_shown_not_when_the_wall_did(tmp_path: Path) -> None:
+    now = datetime(2027, 1, 15, 12, tzinfo=timezone.utc)
+    view, path = _view(now), tmp_path / "history.jsonl"
+    view["zones"][0]["wall_since_ms"] = int((now - timedelta(hours=9)).timestamp() * 1000)
+    assert gamma_zones.record_history(path, "BTCUSDT", {**view, "zones": []}, now - timedelta(minutes=10))
+    assert gamma_zones.record_history(path, "BTCUSDT", view, now - timedelta(minutes=5))
+    drawing = gamma_zones.chart_drawings(view, None, now, path)[0][0]
+    assert datetime.fromisoformat(drawing["start"]) == now - timedelta(minutes=5)

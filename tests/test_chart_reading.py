@@ -167,5 +167,7 @@ def test_a_running_candle_and_missing_footprints_are_not_judged():
     model["candles"].append({**last, "time": last["time"] + 1800, "close": last["close"] - 2000, "low": last["low"] - 2000, "closed": False})
     assert build_reading(model, NOW, "en")["sentences"] == before["sentences"]
     model["footprint"]["bars"] = model["footprint"]["bars"][:-1]  # one of the last three is unknown
-    control = {s["title"] for s in before["sentences"]} - {s["title"] for s in build_reading(model, NOW, "en")["sentences"]}
-    assert control == {TEXT["en"]["t_control"]}
+    after = build_reading(model, NOW, "en")
+    gone = {s["title"] for s in before["sentences"]} - {s["title"] for s in after["sentences"]}
+    assert TEXT["en"]["t_control"] in gone
+    assert after["thin"] is None and all(level["group"] != "window" for level in after["levels"])  # no thin zone from half the volume

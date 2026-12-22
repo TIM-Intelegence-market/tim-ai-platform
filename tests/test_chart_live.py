@@ -231,6 +231,17 @@ def test_tpo_profiles_count_periods_per_price_with_letters() -> None:
     assert profile["val"] <= profile["poc"] <= profile["vah"] <= 110.5  # VAH = top of the highest value row
 
 
+def test_tpo_keeps_a_price_on_a_row_edge_in_its_own_row() -> None:
+    from src.dashboard.chart_live import tpo_profiles
+
+    day = datetime(2026, 10, 25, tzinfo=timezone.utc)
+    rows = [{"symbol": "SOLUSDT", "timeframe": "30m", "open_time": (day + timedelta(minutes=30 * i)).isoformat(),
+             "close_time": (day + timedelta(minutes=30 * (i + 1))).isoformat(), "open": 59.4, "high": 62.0 if i else 59.4, "low": 59.4,
+             "close": 59.4, "volume": 1} for i in range(48)]
+    profile = tpo_profiles({"30m": rows}, datetime(2026, 10, 26, 3, tzinfo=timezone.utc))[0]
+    assert profile["step"] == 0.1 and profile["rows"][0]["price"] == 59.4 and profile["rows"][0]["count"] == 48
+
+
 def test_live_chart_carries_tpo_only_on_intraday_views() -> None:
     intraday = _model(tf="30m")
     assert intraday["tpo"] and intraday["tpo"][-1]["running"] and "tpo" in intraday["default_groups"]

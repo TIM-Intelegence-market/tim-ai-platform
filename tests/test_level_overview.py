@@ -203,12 +203,16 @@ def test_a_visit_that_never_touched_the_zone_is_not_a_rejection():
     state = lo.track(lo.track(None, view(160.0)), view(101.5, zone))  # near the zone, not in it
     start = lo._time(state["open"][0]["opened_at"])
 
-    def minutes(low: float) -> list[dict]:
-        return [{"open_time": start.isoformat(), "close_time": (start + lo.timedelta(minutes=1)).isoformat(),
-                 "open": 101.6, "high": 102.0, "low": low, "close": 101.8, "closed": True}]
+    def minutes(low: float, present=range(5)) -> list[dict]:
+        return [{"open_time": (start + lo.timedelta(minutes=i)).isoformat(), "close_time": (start + lo.timedelta(minutes=i + 1)).isoformat(),
+                 "open": 101.6, "high": 102.0, "low": low, "close": 101.8, "closed": True} for i in present]
 
     left = {**view(160.0), "as_of": (start + lo.timedelta(minutes=5)).isoformat()}
     assert lo.track(state, left, minutes=minutes(101.2))["visits"][-1]["outcome"] == "nicht erreicht"
     assert lo.summary(lo.track(state, left, minutes=minutes(101.2)))["unreached"] == 1
     assert lo.track(state, left, minutes=minutes(100.9))["visits"][-1]["outcome"] == "abgelehnt"  # a wick is enough
-    assert lo.track(state, left)["visits"][-1]["outcome"] == "abgelehnt"  # no minutes: not provable
+    assert lo.track(state, left, minutes=minutes(100.9))["visits"][-1]["geprueft"] is True
+    assert lo.track(state, left, minutes=minutes(101.2, range(3)))["visits"][-1]["outcome"] == "nicht erreicht"  # newest minutes late
+    for unproven in ([], minutes(101.2, [0, 2, 3, 4])):  # a hole: the touch may be in it, so the visit is not counted as checked
+        visit = lo.track(state, left, minutes=unproven)["visits"][-1]
+        assert visit["outcome"] == "abgelehnt" and visit["geprueft"] is False

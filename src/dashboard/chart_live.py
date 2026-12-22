@@ -1032,11 +1032,11 @@ def tpo_profiles(series: Mapping[str, Sequence[Mapping[str, Any]]], now: datetim
             continue
         high, low = max(p["high"] for p in periods.values()), min(p["low"] for p in periods.values())
         step = _nice_step(max(high - low, high * 0.0005), TPO_BINS)
-        first = math.floor(low / step) * step
+        first = math.floor(low / step + 1e-6) * step  # 59.4 / 0.1 is 593.99...: without the margin a price on a row edge slips one row down
         letters: dict[int, str] = {}
         for slot in sorted(periods):
             p = periods[slot]
-            for index in range(int((p["low"] - first) // step), int((p["high"] - first) // step) + 1):
+            for index in range(math.floor((p["low"] - first) / step + 1e-6), math.floor((p["high"] - first) / step + 1e-6) + 1):
                 letters[index] = letters.get(index, "") + TPO_LETTERS[slot]
         if not letters:
             continue
@@ -1509,7 +1509,7 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
     if gamma_zones and gamma_zones.get(symbol):
         from src.dashboard.gamma_zones import chart_drawings as zone_drawings
 
-        zone_items, zone_notes = zone_drawings(gamma_zones[symbol], gamma_zone_watch, now)
+        zone_items, zone_notes = zone_drawings(gamma_zones[symbol], gamma_zone_watch, now, gamma_zone_history, symbol)
         drawings += zone_items
         model["notes"].extend(zone_notes)
     if liquidation and liquidation.get(symbol):

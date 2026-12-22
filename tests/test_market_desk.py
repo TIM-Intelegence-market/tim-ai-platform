@@ -73,6 +73,8 @@ def test_flow_counts_only_the_candles_of_the_move():
     read = market_desk._flow(candles, {"cvd": {"perp": cvd}, "oi": {}})
     assert (read["t0"], read["t1"]) == (T0 + 3600, T0 + 4 * 3600)
     assert read["cvd_btc"] == 5.0 - 30.0 - 40.0 and read["absorbed"] is None
+    for hole in (0, 2, 3):  # start, middle or end missing: no sum instead of an old value
+        assert market_desk._flow(candles, {"cvd": {"perp": cvd[:hole] + cvd[hole + 1:]}, "oi": {}})["cvd_btc"] is None
 
 
 def test_empty_model_gives_an_empty_read_and_a_waiting_page():
@@ -298,7 +300,8 @@ def test_no_trade_is_named_against_the_lean() -> None:
     desk["plans"] = [p for p in desk["plans"] if p["side"] == "long"]
     v = market_desk.verdict(desk)
     assert v["lean"] == "short" and v["trade"] is None and v["status"] is None
-    assert "Kein Einstieg in dieser Richtung" in desk_page(desk, "de")
+    assert desk_page(desk, "de").count("keine passende Marke in dieser Richtung") == 1
+    assert "Kein Einstieg" not in desk_page(desk, "de")  # one explanation, not two
 
 
 def test_a_range_target_is_never_the_entry_itself() -> None:
@@ -320,3 +323,11 @@ def test_an_older_day_is_not_called_yesterday() -> None:
     assert desk["auction"]["yesterday"]["older_day"] == "05.12."
     titles = " ".join(line["title"] for line in market_desk.chart_lines(desk, "de"))
     assert "05.12." in titles and "gestern" not in titles.replace("Hoch gestern", "").replace("Tief gestern", "")
+
+
+def test_a_weekend_with_a_missing_hour_is_not_read() -> None:
+    monday = datetime(2026, 12, 14, 12, tzinfo=timezone.utc)
+    first = datetime(2026, 12, 12, tzinfo=timezone.utc).timestamp()
+    candles = [{"time": first + i * 3600, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1.0} for i in range(60)]
+    assert market_desk._week(candles, 100.0, monday) is not None
+    assert market_desk._week(candles[:20] + candles[21:], 100.0, monday) is None

@@ -573,6 +573,8 @@ def level_option_split(watch: Mapping[str, Any] | None) -> dict[str, dict[str, A
     one without either. "abgelehnt" = the price went back the way it came."""
     out: dict[str, dict[str, Any]] = {}
     for visit in (watch or {}).get("visits") or []:
+        if visit.get("outcome") == "nicht erreicht" or not visit.get("geprueft"):
+            continue  # the zone was never touched, or nobody checked it (before ruleset 1.4)
         labels = [str(x) for x in visit.get("labels") or []]
         kind = ("Gamma mit Orderbuch-Mauer" if any(x.startswith("Gamma-Zone") for x in labels)
                 else "nur Gamma-Schätzung" if any(x.startswith("Opt ") for x in labels) else "ohne Optionen")

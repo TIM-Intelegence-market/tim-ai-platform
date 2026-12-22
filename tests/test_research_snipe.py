@@ -314,6 +314,10 @@ def test_level_option_split_same_rule():
     watch = {"visits": [{"labels": ["Gamma-Zone Put Wall", "1D VAL"], "outcome": "abgelehnt"},
                         {"labels": ["Opt Call Wall"], "outcome": "akzeptiert"},
                         {"labels": ["1W POC"], "outcome": "abgelehnt"}, {"labels": ["VWAP"], "outcome": "akzeptiert"}]}
+    assert engine.level_option_split(watch) == {}  # nobody checked these
+    for visit in watch["visits"]:
+        visit["geprueft"] = True
+    watch["visits"].append({"labels": ["VWAP"], "outcome": "nicht erreicht", "geprueft": True})
     split = engine.level_option_split(watch)
     assert split["Gamma mit Orderbuch-Mauer"] == {"besuche": 1, "abgelehnt": 1, "quote": 1.0}
     assert split["ohne Optionen"]["quote"] == 0.5 and engine.level_option_split(None) == {}

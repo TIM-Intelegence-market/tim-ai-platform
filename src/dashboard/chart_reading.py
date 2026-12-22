@@ -300,7 +300,7 @@ def build_reading(model: Mapping[str, Any], now: datetime | None = None, lang: s
                           "time": last[0]["time"], "price": float(last[0]["close"])})
 
     # 4. Key levels (chart levels plus the window's busiest price).
-    rows = _window_rows(bars) if has_delta else {}
+    rows = _window_rows(bars) if len(bars) == len(candles) else {}  # a missing footprint would look like a thin zone
     step = float(footprint.get("step") or 0)
     if rows:
         busiest = max(rows, key=lambda p: (rows[p], -p))

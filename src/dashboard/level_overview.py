@@ -59,6 +59,7 @@ GROUP_WEIGHT = {"session": 1, "ib": 1, "running": 1}
 SKIPPED_GROUPS = ("fib",)
 DEFAULT_PATH = Path("data/journal/tim_level_watch.json")
 SCHEMA = "tim_level_watch/1"
+LATE_MINUTES = 3  # the newest 1-minute candles may arrive this late
 START_MINUTES = 15  # orderflow of the first minutes of a visit, before its outcome
 START_MARGIN_MINUTES = 5
 MAX_PRICE_AGE = timedelta(minutes=6)  # older than this the price is stale: the watch waits instead of guessing
@@ -434,14 +435,21 @@ def reaction(trades: Mapping[str, Any] | None, low: float, high: float, start: A
     return out
 
 
-def _reached(visit: Mapping[str, Any], minutes: Sequence[Mapping[str, Any]] | None) -> bool:
-    """Did the price or a 1-minute wick touch the zone itself? Without minutes it cannot be ruled out: True."""
-    if not minutes:
-        return True
+def _reached(visit: Mapping[str, Any], minutes: Sequence[Mapping[str, Any]] | None) -> bool | None:
+    """Did the price or a 1-minute wick touch the zone itself? None: not seen, but minutes of the visit are missing."""
     from src.dashboard import zonen_urteil
-    seen = zonen_urteil.mit_dochten(visit, zonen_urteil._kerzen(minutes))
+    candles = zonen_urteil._kerzen(minutes)
+    seen = zonen_urteil.mit_dochten(visit, candles)
     price = float(visit["entry_price"])
-    return float(seen.get("hoch", price)) >= visit["low"] and float(seen.get("tief", price)) <= visit["high"]
+    if float(seen.get("hoch", price)) >= visit["low"] and float(seen.get("tief", price)) <= visit["high"]:
+        return True
+    have = {begin for begin, *_ in candles}
+    minute = _time(visit["opened_at"]).replace(second=0, microsecond=0)
+    while minute + timedelta(minutes=LATE_MINUTES) <= _time(visit["closed_at"]):  # the newest minutes may still be on their way
+        if minute not in have:
+            return None
+        minute += timedelta(minutes=1)
+    return False
 
 
 def track(state: Mapping[str, Any] | None, view: Mapping[str, Any], previous_price: float | None = None,
@@ -467,8 +475,10 @@ def track(state: Mapping[str, Any] | None, view: Mapping[str, Any], previous_pri
             left = "unten" if price < visit["low"] else "oben"
             closed = {**visit, "closed_at": view["as_of"], "exit_price": price, "left": left,
                       "outcome": "abgelehnt" if left == visit["from"] else "akzeptiert"}
-            if closed["outcome"] == "abgelehnt" and not _reached(closed, minutes):
+            reached = _reached(closed, minutes) if closed["outcome"] == "abgelehnt" else True
+            if reached is False:
                 closed["outcome"] = "nicht erreicht"
+            closed["geprueft"] = reached is not None  # 1.4: only checked visits count in the statistics
             try:  # a broken footprint store must never stop the shadow log
                 flow = reaction(trades, visit["low"], visit["high"], visit["opened_at"], view["as_of"])
                 # the first minutes alone: known before the visit was decided, so they can be compared with the outcome

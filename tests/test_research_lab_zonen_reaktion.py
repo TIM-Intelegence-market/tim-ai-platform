@@ -2,7 +2,7 @@ from src.research_lab import zonen_reaktion as zr
 
 
 def besuch(tag, outcome, *, von="oben", kauf=0.0, verkauf=0.0, gemessen=True, absorption=False):
-    b = {"opened_at": f"2026-11-{tag:02d}T10:00:00+00:00", "outcome": outcome, "from": von, "absorption": absorption}
+    b = {"opened_at": f"2026-11-{tag:02d}T10:00:00+00:00", "outcome": outcome, "from": von, "absorption": absorption, "geprueft": True}
     if gemessen:
         b["orderflow_start"] = {"kaeufe_gross_btc": kauf, "verkaeufe_gross_btc": verkauf, "minuten": 15}
     return b
@@ -34,3 +34,8 @@ def test_ein_tag_ist_kein_muster_und_kleine_gruppen():
     assert all(z.get("zu_wenig") for z in r["zeilen"])
     assert zr.render(r)[0].startswith("Zonen und Orderflow: 1 Zonenbesuche")
     assert zr.render({"besuche": 0}) == []
+
+
+def test_ungepruefte_besuche_zaehlen_nicht():
+    alt = {k: v for k, v in besuch(1, "abgelehnt").items() if k != "geprueft"}  # vor Regelstand 1.4
+    assert zr.auswerten([alt, besuch(2, "nicht erreicht"), besuch(3, "akzeptiert")])["besuche"] == 1

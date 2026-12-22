@@ -73,7 +73,8 @@ def _band(tage: dict[str, list[int]], seed: int, stufe: float = 0.95) -> tuple[f
 
 def auswerten(besuche: Sequence[Mapping[str, Any]], *, seed: int = SEED) -> dict[str, Any]:
     """Haltequote je Druck-Gruppe gegen alle übrigen gemessenen Besuche, plus das alte Absorptions-Zeichen."""
-    fertig = [b for b in besuche if b.get("outcome") in {"abgelehnt", "akzeptiert"}]
+    # Vor Regelstand 1.4 (22.12.2026) hieß auch ein nie berührter Besuch "abgelehnt": nur geprüfte Besuche zählen.
+    fertig = [b for b in besuche if b.get("outcome") in {"abgelehnt", "akzeptiert"} and b.get("geprueft")]
     gemessen = [b for b in fertig if druck(b) is not None]
     gruppen: list[tuple[str, str, Any]] = [("druck", g, None) for g in sorted({druck(b) for b in gemessen})]
     gruppen.append(("absorption", "Absorption beim Betreten", True))
