@@ -220,4 +220,5 @@ def test_a_visit_that_never_touched_the_zone_is_not_a_rejection():
         assert done["visits"][-1]["outcome"] == "ungeprüft" and done["visits"][-1]["geprueft"] is False
         assert lo.summary(done)["rejected"] == 0 and lo.summary(done)["unchecked"] == 1
         assert zonen_urteil.urteil(done["visits"][-1]) is None  # no paper verdict from it either
-    assert lo.track(state, left)["visits"][-1]["geprueft"] is False  # a caller without minutes: old outcome, not counted
+    blind = lo.track(state, left)["visits"][-1]  # a caller without minutes: old outcome, not counted, no verdict
+    assert blind["geprueft"] is False and zonen_urteil.urteil({**blind, "orderflow": {"verkaeufe_gross_btc": 9}}) is None

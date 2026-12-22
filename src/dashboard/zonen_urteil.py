@@ -89,7 +89,7 @@ def urteil(besuch: Mapping[str, Any]) -> str | None:
     ausgang = besuch.get("outcome")
     if ausgang == "akzeptiert":
         return "durchbrochen"
-    if ausgang != "abgelehnt":
+    if ausgang != "abgelehnt" or besuch.get("geprueft") is False:  # nicht belegte Ablehnung: kein Urteil
         return None
     flow = besuch.get("orderflow")
     if not isinstance(flow, Mapping) or besuch.get("from") not in ("oben", "unten"):

@@ -386,7 +386,7 @@ def summary(state: Mapping[str, Any]) -> dict[str, int]:
             "rejected": sum(1 for visit in visits if visit["outcome"] == "abgelehnt" and visit.get("geprueft")),
             "accepted": sum(1 for visit in visits if visit["outcome"] == "akzeptiert" and visit.get("geprueft")),
             "unchecked": sum(1 for visit in visits if not visit.get("geprueft")),  # also every visit before ruleset 1.4
-            "unreached": sum(1 for visit in visits if visit["outcome"] == "nicht erreicht")}
+            "unreached": sum(1 for visit in visits if visit["outcome"] == "nicht erreicht" and visit.get("geprueft"))}
 
 
 def reaction(trades: Mapping[str, Any] | None, low: float, high: float, start: Any, end: Any) -> dict[str, Any] | None:
