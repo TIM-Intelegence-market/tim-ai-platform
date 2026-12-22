@@ -1400,11 +1400,11 @@ def board_page(board: Mapping[str, Any], market: str | None, lang: str) -> str:
     title = "TIM beobachtet gerade" if de else "What TIM is watching"
     every = board.get("every_h")
     when = _board_stamp(datetime.fromtimestamp(board["built"], ZoneInfo("Europe/Berlin")).isoformat()) if board.get("built") else "–"
-    intro = ((f"Je Markt ein Chart und TIMs aktuelle Beobachtung: worauf TIM schaut, wohin es tendiert und die zwei Wege. "
-              f"Ein Klick zeigt die tiefere Analyse. Neu alle {every:g} Stunden, zuletzt {when}." if every else
+    intro = ((f"Je Markt ein Chart und TIMs aktuelle Beobachtung: worauf TIM schaut und die zwei Wege. "
+              f"Ein Klick zeigt die tiefere Analyse. Neu {'jede Stunde' if every == 1 else f'alle {every:g} Stunden'}, zuletzt {when}." if every else
               "Je Markt ein Chart und TIMs aktuelle Beobachtung.") if de else
-             (f"One place per market: a chart and TIM's current observation, what TIM looks at, where it leans and the two paths. "
-              f"Click for the deeper analysis. Refreshed every {every:g} hours, last {when}." if every else
+             (f"One place per market: a chart and TIM's current observation, what TIM looks at and the two paths. "
+              f"Click for the deeper analysis. Refreshed every {'hour' if every == 1 else f'{every:g} hours'}, last {when}." if every else
               "One place per market: a chart and TIM's current observation."))
     current = next((m for m in markets if m["market"] == market), None)
 
