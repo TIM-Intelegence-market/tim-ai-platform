@@ -143,11 +143,11 @@ async def undo(connection: Any, receipt: Path) -> int:
     if receipt.suffix in VOID:
         raise ValueError(f"nothing to take back, this receipt is {receipt.suffix[1:]}")
     key, stamp = receipt.name.split(".")[0].rsplit("_", 1)
-    content = json.loads(receipt.read_text(encoding="utf-8"))
-    replaced = {(old.timeframe, old.open_time): old for old in map(_candle, content["replaced"])}
-    written = [_candle(row) for row in content["written"]]
     async with connection.transaction():
-        await lock_symbol(connection, content["symbol"])
+        await lock_symbol(connection, key.split("_")[0])
+        content = json.loads(receipt.read_text(encoding="utf-8"))  # under the lock: a running repair may still void it
+        replaced = {(old.timeframe, old.open_time): old for old in map(_candle, content["replaced"])}
+        written = [_candle(row) for row in content["written"]]
         newer = [path.name for path in receipt.parent.glob(f"{key}_*") if path.suffix not in VOID
                  and path.name.split(".")[0].rsplit("_", 1)[1] > stamp]
         if newer:
