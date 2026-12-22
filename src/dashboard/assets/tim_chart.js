@@ -289,10 +289,13 @@
     if (!part) return false;
     return key === 'cvd' ? part.spot.length || part.perp.length : part.points.length;
   };
+  // What is drawn, not what is chosen: without perp candles or trades the server shows spot.
+  const deltaMarket = () => (model && model.markets && model.markets.active) || market;
+  const candleMarket = () => (model && model.candle_market) || market;
   const deltaSource = () => {  // the chosen market's CVD line; the other one if it has no trades yet
     const cvd = model && model.cvd;
     if (!cvd) return [];
-    const first = market === 'perp' ? cvd.perp : cvd.spot, second = market === 'perp' ? cvd.spot : cvd.perp;
+    const perp = deltaMarket() === 'perp', first = perp ? cvd.perp : cvd.spot, second = perp ? cvd.spot : cvd.perp;
     return first.length > 1 ? first : second;
   };
   function layoutBands(groups) {
@@ -339,14 +342,21 @@
     }
     // Open interest is hourly: each candle takes the last hour that began at or before it.
     const oi = model && model.oi;
-    const at = (points, t) => { let found = null; for (const p of points) { if (p[0] <= t) found = p; else break; } return found; };
+    // A value holds for its own ``span`` (hour, settlement, day). After that it is a gap; only the newest one may be a span late.
+    const HOUR = 3600, at = (points, t, span) => {
+      let i = -1;
+      while (i + 1 < points.length && points[i + 1][0] <= t) i += 1;
+      if (i < 0) return null;
+      const age = t - points[i][0];
+      return age < span + 60 || (i === points.length - 1 && age < 2 * span + 60) ? points[i] : null;
+    };
     const oiPoints = [], zPoints = [], bybitPoints = [];
     const bybit = oi && oi.venues ? oi.venues.find(v => v.venue === 'bybit') : null;
     if (oi && model.candles.length) {
       for (const c of model.candles) {
-        const p = at(oi.points, c.time); if (p) oiPoints.push({ time: local(c.time), value: p[1] });
-        if (bybit) { const b = at(bybit.points, c.time); if (b) bybitPoints.push({ time: local(c.time), value: b[1] }); }
-        const z = at(oi.z, c.time);
+        const p = at(oi.points, c.time, HOUR); if (p) oiPoints.push({ time: local(c.time), value: p[1] });
+        if (bybit) { const b = at(bybit.points, c.time, HOUR); if (b) bybitPoints.push({ time: local(c.time), value: b[1] }); }
+        const z = at(oi.z, c.time, HOUR);
         if (z) zPoints.push({ time: local(c.time), value: z[1], color: z[1] >= 2 ? 'rgba(255,107,61,0.85)' : z[1] <= -2 ? 'rgba(63,182,255,0.85)' : 'rgba(132,145,163,0.45)' });
       }
     }
@@ -360,15 +370,16 @@
     // Funding per settlement and the hourly premium: each candle takes the last value that began at or before it.
     const fundingPoints = [], premiumPoints = [];
     const fund = model && model.funding, prem = model && model.premium;
+    const fundingSpan = ((fund && fund.interval_hours) || 8) * HOUR;
     if (model && model.candles.length) {
       for (const c of model.candles) {
-        const f = fund && at(fund.points, c.time);
+        const f = fund && at(fund.points, c.time, fundingSpan);
         if (f) {
           const v = f[2];
           const color = v >= fund.high_8h ? 'rgba(255,107,61,0.85)' : v < 0 ? 'rgba(63,182,255,0.85)' : 'rgba(132,145,163,0.45)';
           fundingPoints.push({ time: local(c.time), value: v, color });
         }
-        const p = prem && at(prem.points, c.time);
+        const p = prem && at(prem.points, c.time, HOUR);
         if (p) premiumPoints.push({ time: local(c.time), value: p[1] });
       }
     }
@@ -378,7 +389,7 @@
     const dom = model && model.dominance, btcD = [], usdtD = [];
     if (dom && model.candles.length) {
       for (const c of model.candles) {
-        const d = at(dom.points, c.time);
+        const d = at(dom.points, c.time, 24 * HOUR);
         if (d) { btcD.push({ time: local(c.time), value: d[1] }); usdtD.push({ time: local(c.time), value: d[2] }); }
       }
     }
@@ -438,7 +449,7 @@
                   if (yTop === null || yBottom === null) continue;
                   const height = Math.max(1, yBottom - yTop - 1);
                   const width = Math.max(2, row.count * unit);
-                  const inValue = row.price >= day.val && row.price <= day.vah;
+                  const inValue = row.price >= day.val && row.price < day.vah - day.step / 2;  // vah is the upper edge of the last row
                   ctx.fillStyle = row.price === day.poc ? 'rgba(245,197,66,0.70)' : row.single ? 'rgba(255,159,67,0.55)'
                     : inValue ? 'rgba(94,200,216,0.38)' : 'rgba(94,200,216,0.16)';
                   ctx.fillRect(x0 + 1, yTop + 0.5, width, height);
@@ -504,7 +515,7 @@
                   if (yTop === null || yBottom === null) continue;
                   const height = Math.max(1, yBottom - yTop - 1);
                   const width = Math.max(1, row.volume * unit);
-                  const inValue = row.price >= day.val && row.price <= day.vah;
+                  const inValue = row.price >= day.val && row.price < day.vah - day.step / 2;  // vah is the upper edge of the last row
                   ctx.fillStyle = row.price === day.poc ? 'rgba(245,197,66,0.75)' : inValue ? 'rgba(76,141,255,0.42)' : 'rgba(76,141,255,0.18)';
                   ctx.fillRect(x1 - width - 1, yTop + 0.5, width, height);
                   ctx.fillStyle = row.delta >= 0 ? 'rgba(38,166,154,0.9)' : 'rgba(239,83,80,0.9)';
@@ -1165,7 +1176,7 @@
     // Bars keep their length from poll to poll: the scale follows a bigger maximum at once and a smaller one slowly,
     // so a wall does not jump because another one far away came or went (Uzi 07.12.: "unruhig").
     steady(target) {
-      const id = `${symbol}|${market}|${timeframe}|${depth.filter}`;
+      const id = `${symbol}|${candleMarket()}|${timeframe}|${depth.filter}`;
       if (id !== depth.scaleFor || !depth.scale) { depth.scale = target; depth.scaleFor = id; }
       else depth.scale = target > depth.scale ? target : depth.scale * 0.9 + target * 0.1;
       return depth.scale;
@@ -1193,14 +1204,15 @@
       clearTimeout(depth.timer);
       depth.showButton();
       if (!depth.visible || !running || !DEPTH.symbols.includes(symbol)) { depth.stop(); if (depth.requestUpdate) depth.requestUpdate(); return; }
-      const key = symbol + '|' + market + '|' + timeframe;
+      const shown = candleMarket();
+      const key = symbol + '|' + shown + '|' + timeframe;
       if (depth.busy === key) return;  // the same book is already on its way; its answer schedules the next poll
       if (depth.abort) depth.abort.abort();
       const ticket = ++depth.ticket;
       const abort = new AbortController();
       depth.busy = key; depth.abort = abort;
       try {
-        const response = await fetch(`/api/chart/depth?symbol=${encodeURIComponent(symbol)}&market=${encodeURIComponent(market)}&tf=${encodeURIComponent(timeframe)}`, { cache: 'no-store', signal: abort.signal });
+        const response = await fetch(`/api/chart/depth?symbol=${encodeURIComponent(symbol)}&market=${encodeURIComponent(shown)}&tf=${encodeURIComponent(timeframe)}`, { cache: 'no-store', signal: abort.signal });
         if (response.ok) {
           const book = await response.json();
           if (ticket === depth.ticket && book && book.symbol === symbol) depth.book = book;

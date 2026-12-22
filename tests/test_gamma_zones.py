@@ -166,6 +166,8 @@ def test_chart_drawing_is_a_band_with_a_plain_note() -> None:
     (drawing,) = drawings
     assert drawing["group"] == "gamma_ob" and drawing["band"] == [99_000.0, 99_200.0] and drawing["price"] == 99_000.0
     assert "Kaufmauer" in drawing["note"] and "zurückgezogen" in drawing["note"]
+    stood_since = _view(now)["zones"][0]["wall_since_ms"] / 1000
+    assert datetime.fromisoformat(drawing["start"]).timestamp() == stood_since + 1800  # drawn from when it could be known
     assert notes == ["Gamma-Level mit Orderbuch-Mauer: 1, Berührungen 2 (1 gehalten, 1 gebrochen), Urteil ab 30."]
     assert gamma_zones.chart_drawings(_view(now), None, now + timedelta(minutes=11)) == ([], [])
 

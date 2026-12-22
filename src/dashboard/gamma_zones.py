@@ -330,12 +330,13 @@ def chart_drawings(view: Mapping[str, Any] | None, watch: Mapping[str, Any] | No
     drawings = []
     for zone in view.get("zones") or []:
         since = datetime.fromtimestamp(zone["wall_since_ms"] / 1000, timezone.utc)
+        known = since + timedelta(seconds=wall_rules.STAND_SECONDS)  # nobody could know the zone before the wall had stood this long
         note = (f"Gamma-Level {zone['name']} bei {_de(zone['level'])} mit {SIDE_DE[zone['side']]} im Orderbuch: "
                 f"{_de(zone['wall_qty'])} BTC ({_usd(zone['wall_usd'])}), {_de(zone['wall_ratio'], 1)}-fach über üblich, "
                 f"steht seit {since.astimezone(LOCAL).strftime('%d.%m. %H:%M')} Uhr. Aufträge können jederzeit zurückgezogen werden.")
         drawings.append({"group": "gamma_ob", "tf": "Opt", "name": f"Zone {zone['name']}", "label": f"Gamma-Zone {zone['name']}",
                          "price": float(zone["level"]), "band": [float(zone["low"]), float(zone["high"])],
-                         "start": since.isoformat(), "note": note, "color": COLOR, "style": "solid"})
+                         "start": known.isoformat(), "note": note, "color": COLOR, "style": "solid"})
     notes = []
     counts = summary(watch) if watch else None
     if view.get("status") == "OK":

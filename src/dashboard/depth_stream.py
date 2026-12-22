@@ -195,6 +195,17 @@ def tick(stream: DepthStream, cache: Any) -> None:
         cache.stream_view(SYMBOL, share, entry)
 
 
+def _opening(t_ms: int, anchor_ms: int, step: int) -> tuple[int, int]:
+    """Open and close of the candle holding ``t_ms``, on the exchange's own grid: ``anchor_ms`` is the open of one of
+    its candles (weeks start on Monday, epoch multiples on Thursday), months follow the calendar."""
+    if step <= 28 * 86_400_000:
+        opened = anchor_ms + (t_ms - anchor_ms) // step * step
+        return opened, opened + step
+    start = datetime.fromtimestamp(t_ms / 1000, timezone.utc).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    end = start.replace(year=start.year + start.month // 12, month=start.month % 12 + 1)
+    return int(start.timestamp() * 1000), int(end.timestamp() * 1000)
+
+
 def live_candles(rows: list[dict[str, Any]], interval_s: int, stream: DepthStream | None = None,
                  now: datetime | None = None) -> list[dict[str, Any]]:
     """Spot BTCUSDT klines with the newest candles from the stream's trades (Uzi 10.12.2026 "kurs live"); a new
@@ -218,8 +229,11 @@ def live_candles(rows: list[dict[str, Any]], interval_s: int, stream: DepthStrea
     out = [dict(r) for r in rows]
     by_open = {int(datetime.fromisoformat(str(r["open_time"])).timestamp() * 1000): r for r in out}
     buckets: dict[int, list[tuple[float, float]]] = {}
+    closes: dict[int, int] = {}
     for t_ms, price, qty in trades:
-        buckets.setdefault(t_ms - t_ms % step, []).append((price, qty))
+        opened, closes_at = _opening(t_ms, last_open, step)
+        closes[opened] = closes_at
+        buckets.setdefault(opened, []).append((price, qty))
     template = out[-1]
     for opened in sorted(buckets):
         ticks = buckets[opened]
@@ -229,7 +243,7 @@ def live_candles(rows: list[dict[str, Any]], interval_s: int, stream: DepthStrea
             if opened < last_open:
                 continue  # older than the klines shown: nothing to add
             row = dict(template, open_time=datetime.fromtimestamp(opened / 1000, timezone.utc).isoformat(),
-                       close_time=datetime.fromtimestamp((opened + step) / 1000, timezone.utc).isoformat(),
+                       close_time=datetime.fromtimestamp(closes[opened] / 1000, timezone.utc).isoformat(),
                        open=prices[0], volume=0.0, provenance=LIVE_PROVENANCE)
             row["high"], row["low"] = prices[0], prices[0]
             out.append(row)
@@ -239,7 +253,7 @@ def live_candles(rows: list[dict[str, Any]], interval_s: int, stream: DepthStrea
         else:
             row.update(high=max(row["high"], *prices), low=min(row["low"], *prices))
         row["close"] = prices[-1]
-        row["closed"] = opened + step <= now_ms
+        row["closed"] = closes[opened] <= now_ms
     out.sort(key=lambda r: str(r["open_time"]))
     return out
 

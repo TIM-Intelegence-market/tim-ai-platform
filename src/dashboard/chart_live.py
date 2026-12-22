@@ -517,8 +517,9 @@ def level_drawings(series: Mapping[str, Sequence[Mapping[str, Any]]], now: datet
 TRADE_NOTE = "echte Trades"
 
 
-def _week_rows(store: Mapping[str, Any], monday: date, last: date) -> list[list[float]] | None:
-    """Stored rows of the days ``monday`` .. ``last``, or None when a day is missing or was not read in full."""
+def _week_rows(store: Mapping[str, Any], monday: date, last: date, running: bool = False) -> list[list[float]] | None:
+    """Stored rows of the days ``monday`` .. ``last``, or None when a day is missing or was not read in full
+    (only the last day of a ``running`` week may still be open)."""
     days, complete = store.get("days") or {}, store.get("complete") or {}
     rows: list[list[float]] = []
     day = monday
@@ -526,7 +527,7 @@ def _week_rows(store: Mapping[str, Any], monday: date, last: date) -> list[list[
         key = day.isoformat()
         if key not in days:
             return None
-        if key not in complete and day != last:
+        if key not in complete and not (running and day == last):
             return None
         rows.extend(days[key])
         day += timedelta(days=1)
@@ -580,7 +581,7 @@ def trade_levels(drawings: Sequence[Mapping[str, Any]], store: Mapping[str, Any]
     if running:
         add("running", "1D", "POC lfd.", running["poc_mid"], _day_start(today), f"laufendes Tagesprofil, {TRADE_NOTE}")
         replaced.add(("running_day", ""))
-        this_week_rows = _week_rows(store, monday, today)
+        this_week_rows = _week_rows(store, monday, today, running=True)
         this_week = profile_from_rows(this_week_rows, tick) if this_week_rows else None
         if this_week:
             add("running", "1W", "POC lfd.", this_week["poc_mid"], _day_start(monday), f"laufendes Wochenprofil, {TRADE_NOTE}")
