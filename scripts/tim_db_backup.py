@@ -610,6 +610,8 @@ def own_data_sources(root: Path = ROOT, home: Path | None = None) -> dict[str, P
     return {
         "perp_flow": root / "data/perp_flow",
         "options": root / "data/options",
+        # small files no table holds (basis report 22.12.2026): journals, Bybit flow, macro, news, study results
+        **{name: root / "data" / name for name in ("journal", "bybit_flow", "macro", "news", "research")},
         "liquidations": data_root(),
         "depth": home / "TIM-research/depth",
         "bitunix": home / "TIM-research/bitunix",

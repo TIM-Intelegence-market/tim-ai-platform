@@ -475,6 +475,27 @@ def test_files_backup_archives_own_data_without_temporaries_and_keeps_seven(tmp_
     assert backup.dumps(target_dir) == []
 
 
+def test_files_backup_brings_back_every_small_folder_byte_for_byte(tmp_path: Path) -> None:
+    """22.12.2026: journal, Bybit flow, macro, news and research were in no backup."""
+    import tarfile
+
+    names = ("journal", "bybit_flow", "macro", "news", "research")
+    for name in names:
+        (tmp_path / "data" / name / "sub").mkdir(parents=True)
+        (tmp_path / "data" / name / "sub" / "a.jsonl").write_text(f"{name}\n")
+    (tmp_path / "data/journal/x.jsonl.lock").write_text("")
+    sources = {name: path for name, path in backup.own_data_sources(root=tmp_path, home=tmp_path / "home").items()
+               if name in names}
+    assert set(sources) == set(names)
+    result = backup.files_backup(tmp_path / "backups", sources)
+    assert result["status"] == "PASS"
+    with tarfile.open(result["archive"]) as tar:
+        tar.extractall(tmp_path / "back", filter="data")
+    for name in names:
+        assert (tmp_path / "back" / name / "sub/a.jsonl").read_text() == f"{name}\n"
+    assert not list((tmp_path / "back").rglob("*.lock"))
+
+
 def test_files_backup_copies_to_a_mounted_mirror_volume(tmp_path: Path, monkeypatch) -> None:
     sources = {name: path for name, path in _own_data(tmp_path).items() if path.is_dir()}  # mirror only, no missing source
     volume = tmp_path / "Volumes" / "TIM-Backup"
