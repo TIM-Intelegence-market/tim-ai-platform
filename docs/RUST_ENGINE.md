@@ -49,7 +49,38 @@ zeigen, dass spätere Lieferungen keine frühere Lage ändern. Jeder Fund der er
 
 **Ohne gebautes Programm werden die Tests übersprungen, auch in der CI.** Mit `TIM_ENGINE_REQUIRED=1` schlagen sie dann fehl.
 
+## Gesichert, Absturz und Wiederanlauf (`src/pipeline.rs`)
+
+Vertrag für einen späteren Dienst. Speicher und Börse sind Schnittstellen, bisher gibt es nur simulierte.
+
+- **Zwei Zustände statt zweier Marken.** `live` enthält jeden angenommenen Trade. `durable` ist ein zweiter Rechenkern, der einen
+  Trade erst bekommt, wenn dessen Speichern bestätigt ist. Eine Auswertung, die nur Gesichertes nutzen darf, liest nur `durable`.
+- **`durable_through`** ist die letzte Nummer, vor der seit dem ersten gespeicherten Trade nichts fehlt. Offene Lücken stehen einzeln in
+  `open_gaps`. Eine Lücke, die die Börse nie nachliefert, bleibt offen, bis ein Mensch sie abschließt.
+- **Speichern:** höchstens 200 Trades, Fortschritt und Lücken in einer Transaktion. Bleibt die Antwort aus, gehen dieselben Trades noch
+  einmal hin. Gleicher Inhalt ändert nichts, anderer Inhalt unter derselben Nummer hält den Dienst an.
+- **Lücke im Strom:** erst nachfragen, dann weiterrechnen. Gelingt das nicht, zeigen beide Zustände die Lücke. Wird sie später
+  gefüllt, werden beide Zustände aus dem Speicher neu aufgebaut, nichts wird in einen laufenden Zustand eingefügt.
+- **Volle Warteschlange:** Neue Trades werden nicht mehr angenommen, `overloaded` steht auf wahr, der Speicherbedarf bleibt begrenzt.
+  Sobald Platz ist, holt der Dienst sie lückenlos von der Börse nach.
+- **Absturz:** Was nur im Arbeitsspeicher lag, ist weg und wird von der Börse nachgeholt, beginnend hinter dem letzten gespeicherten
+  Trade. Dazu lädt der Dienst alle Trades seit Tagesbeginn, mindestens 30 Minuten, und den letzten davor.
+- **Ursprüngliche Verfügbarkeit** muss je Trade mitgespeichert werden, sonst lässt sich eine frühere Lage nicht nachrechnen. Die heutigen
+  Tabellen speichern nur die Ankunft in der Datenbank. Nachgeholte Trades tragen den Zeitpunkt des Nachholens.
+- **Voraussetzungen:** fortlaufende Nummern und eine Börse, die alte Trades nach Nummer liefert. Für Hyperliquid gilt dieser Teil nicht.
+- **Rückweg:** Der Dienst schreibt nur in seine eigene Datenbank. Abschalten genügt, Python läuft unverändert weiter.
+
+`tests/recovery.rs` (`cargo test --release --locked`) spielt 200 Zufallsmärkte mit zusammen über 1.000 Abstürzen durch: vor und nach dem
+Speichern, bei verlorener Bestätigung, bei nicht erreichbarem Speicher oder nicht erreichbarer Börse und bei voller Warteschlange. Unterwegs wird `durable` gegen eine
+einfache Nachzählung der bestätigten Trades geprüft, am Ende müssen beide Zustände dem ungestörten Lauf gleichen.
+
+## Orderbuch (`src/book.rs`)
+
+Gleiche Regeln wie `src/research_lab/depth/sync.py` (Binance USD-M). Nach Lücke, Abbruch oder überkreuztem Buch gibt es keine Preise, bis
+ein neues Startbild nachweislich an den Strom anschließt. 40 Zufallsläufe stimmen Schritt für Schritt mit Python und mit dem
+simulierten echten Buch überein. Der Spot-Strom hat andere Anschlussregeln und fehlt noch.
+
 ## Noch nicht enthalten
 
-Orderbuch, Absorption an Leveln, Welle und Text, Perp-Delta, Börsenempfang, Datenbank-Schreiber, laufender Austausch mit Python, Neustart
-aus gespeicherten Trades. Nicht mit echten Börsentagen geprüft.
+Absorption an Leveln, Welle und Text, Perp-Delta, Börsenempfang, echter Datenbank-Schreiber, laufender Austausch mit Python. Nicht mit
+echten Börsentagen geprüft.

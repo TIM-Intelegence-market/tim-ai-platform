@@ -18,7 +18,8 @@ import pytest
 from src.data_ingestion.aggregator import TIMEFRAME_SECONDS, CandleAggregator
 from src.models.market_data import Trade
 from src.orderflow.live_state import LiveOrderflowTracker
-from src.research_lab.depth.book import to_units
+from src.research_lab.depth.book import ASK, BID, to_units
+from src.research_lab.depth.sync import DepthSync
 
 BINARY = Path(__file__).resolve().parents[1] / "tools" / "rust" / "engine" / "target" / "release" / "tim-engine"
 # TIM_ENGINE_REQUIRED=1 turns a missing build into failures instead of skips.
@@ -360,3 +361,44 @@ def test_going_back_in_time_and_sum_overflow_stop_the_run() -> None:
     assert _run(["S 2000", "S 1000"]).returncode == 2
     big = [_line((i, 1000 + i, "1", "50000000000", False), 0) for i in (1, 2)]
     assert _run(big).returncode == 2
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_order_book_matches_depth_sync(seed: int) -> None:
+    rng, sync, lines, expected, valid_seen = random.Random(seed), DepthSync(), [], [], 0
+    real: dict[str, dict[int, int]] = {"b": {p: 5 for p in range(980, 1000)}, "a": {p: 5 for p in range(1001, 1021)}}  # the exchange
+    last, kept, at = 100, [], {}  # its last update id, older snapshots of it, the true book after each id
+    levels = lambda side: [[f"{p}.5", str(q)] for p, q in side.items()]  # noqa: E731
+    for _ in range(600):
+        kept = [*kept[-5:], {"lastUpdateId": last, "bids": levels(real["b"]), "asks": levels(real["a"])}]
+        change = {"b": [], "a": []}
+        for _ in range(rng.randint(1, 4)):
+            side = rng.choice("ba")
+            price, qty = rng.randint(980, 999) if side == "b" else rng.randint(1001, 1020), rng.choice((0, 1, 7))
+            real[side][price] = qty
+            if not qty:
+                del real[side][price]
+            change[side].append([f"{price}.5", str(qty)])
+        if rng.random() < 0.01:
+            change["b"].append(["2000", "1"])  # crosses the book
+        event = {"e": "depthUpdate", "U": last + 1, "u": last + rng.randint(1, 5), "pu": last, **change}
+        last = event["u"]
+        at[last] = [{p * 10**8 + 5 * 10**7: q * 10**8 for p, q in real[side].items()} for side in "ba"]
+        steps = [] if rng.random() < 0.02 else [("E", event)]  # sometimes the event is lost
+        if rng.random() < 0.01:
+            steps.append(("X", None))
+        if sync.needs_snapshot and rng.random() < 0.3:
+            fresh = {"lastUpdateId": last, "bids": levels(real["b"]), "asks": levels(real["a"])}
+            steps.append(("N", rng.choice([*kept, fresh, fresh])))
+        for kind, payload in steps:
+            lines.append(kind if payload is None else f"{kind} {json.dumps(payload)}")
+            result = {"E": sync.on_event, "N": sync.on_snapshot, "X": lambda _: sync.invalidate()}[kind](payload)
+            book = [[list(x) for x in sync.book.top(side, 100)] for side in (BID, ASK)] if sync.valid else None
+            expected.append([result or {"N": "snapshot", "X": "lost"}[kind], sync.needs_snapshot, book])
+            if book:
+                assert [dict(map(tuple, side)) for side in book] == at[sync.last_u]
+            valid_seen += book is not None
+    done = _run(lines, "book")
+    assert done.returncode == 0, done.stderr
+    assert [json.loads(line) for line in done.stdout.splitlines()] == expected
+    assert 50 < valid_seen < len(expected) - 50 and sync.counts.gaps and sync.counts.stale_snapshots
