@@ -5,6 +5,8 @@ import asyncio
 import copy
 import hashlib
 import logging
+import os
+import time
 import signal
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -26,6 +28,7 @@ from src.data_ingestion.durable import (
     recovery_replays,
 )
 from src.data_ingestion.ingress import DurableIngress
+from src.data_ingestion.latency import LatencyLog
 from src.data_ingestion.recovery import PersistedTradeReplayService
 from src.dashboard.app import DashboardServer, DashboardState
 from src.dashboard.constants import CHART_CANDLE_LIMIT
@@ -136,10 +139,16 @@ class TIMApplication:
             lease_seconds=300,
             strict_order=True,
         )
+        self.live_bundle_size = int(os.environ.get("TIM_LIVE_BUNDLE_SIZE") or 0)
+        self.ingest_latency = LatencyLog()
         self.stream = BinanceTradeStream(
             settings.binance_ws_url,
             settings.symbol,
             self.ingest_trade,
+            # TIM_LIVE_BUNDLE_SIZE > 1: trades waiting in the buffer are stored together. Unset: one by one as before,
+            # through the same handler, so the latency log measures both ways alike.
+            bundle_handler=self.ingest_trades,
+            bundle_size=max(1, self.live_bundle_size),
             stream_event_handler=self.durable_ingress.on_stream_event,
             recovery_handler=self.durable_ingress.recover_before_resume,
             recovery_on_connect=True,
@@ -149,8 +158,22 @@ class TIMApplication:
         with self.dashboard_state.lock:
             self.dashboard_state.system_health["gap_filler"] = status
 
+    async def ingest_trades(self, trades: list[Trade], received: list[float]) -> None:
+        timing = {"start": time.monotonic()}
+        if self.live_bundle_size > 1:
+            result = await self.durable_ingress.ingest_bundle(trades, timing)
+        else:
+            for trade in trades:
+                result = await self.durable_ingress(trade)
+            timing.update(single_path=1.0, committed=time.monotonic(), committed_wall=time.time())
+        self.ingest_latency.add([t.event_time.timestamp() for t in trades], received, timing,
+                                single_path="single_path" in timing)
+        self._publish_ingest(result)
+
     async def ingest_trade(self, trade: Trade) -> None:
-        result = await self.durable_ingress(trade)
+        self._publish_ingest(await self.durable_ingress(trade))
+
+    def _publish_ingest(self, result) -> None:
         with self.dashboard_state.lock:
             self.dashboard_state.system_health["queue_depth"] = result.queue_depth
             self.dashboard_state.system_health["queue_depth_measured_at"] = datetime.now(timezone.utc).isoformat()

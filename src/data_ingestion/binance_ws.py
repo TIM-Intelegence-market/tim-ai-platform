@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import random
+import time
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timezone
 
@@ -15,6 +16,7 @@ log = logging.getLogger(__name__)
 TradeHandler = Callable[[Trade], Awaitable[None]]
 StreamEventHandler = Callable[[str, Mapping[str, object]], Awaitable[None]]
 RecoveryHandler = Callable[[Trade], Awaitable[None]]
+BundleHandler = Callable[[list[Trade], list[float]], Awaitable[None]]
 
 MAX_BACKOFF_SECONDS = 30.0
 EVENT_TIMEOUT_SECONDS = 10.0
@@ -68,6 +70,8 @@ class BinanceTradeStream:
         symbol: str,
         handler: TradeHandler,
         *,
+        bundle_handler: BundleHandler | None = None,
+        bundle_size: int = 200,
         stream_event_handler: StreamEventHandler | None = None,
         recovery_handler: RecoveryHandler | None = None,
         recovery_on_connect: bool = False,
@@ -80,6 +84,10 @@ class BinanceTradeStream:
         self.url = f"{base_url.rstrip('/')}/{symbol.lower()}@aggTrade"
         self.symbol = symbol.upper()
         self.handler = handler
+        # With a bundle handler everything already waiting in the local buffer (at most ``bundle_size`` trades) is
+        # handed over in one call, in order; the handler gets the wall-clock receive time of each trade as well.
+        self.bundle_handler = bundle_handler
+        self.bundle_size = max(1, bundle_size)
         self.stream_event_handler = stream_event_handler
         self.recovery_handler = recovery_handler
         self.recovery_on_connect = recovery_on_connect
@@ -146,7 +154,7 @@ class BinanceTradeStream:
                     raise StreamBackpressure(
                         f"{queue.qsize()} unprocessed messages buffered; dropping the connection"
                     )
-                queue.put_nowait(raw)
+                queue.put_nowait((raw, time.time()) if self.bundle_handler is not None else raw)
             end: BaseException = StreamClosed(
                 f"server closed the stream (code {getattr(socket, 'close_code', None)})"
             )
@@ -165,6 +173,11 @@ class BinanceTradeStream:
                 return
             if isinstance(item, _End):
                 raise item.error
+            if self.bundle_handler is not None:
+                await self._process_bundle(queue, item)
+                if self._healthy_since is None:
+                    self._healthy_since = loop.time()
+                continue
             try:
                 trade = self.parse_message(item)
             except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
@@ -194,6 +207,53 @@ class BinanceTradeStream:
                 ) from None
             if self._healthy_since is None:
                 self._healthy_since = loop.time()
+
+    async def _process_bundle(self, queue: asyncio.Queue, first: tuple[str, float]) -> None:
+        """Parse what is waiting, run the catch-up before the first trade if needed, then hand the bundle over."""
+        items, end = [first], None
+        while len(items) < self.bundle_size:
+            try:
+                item = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if isinstance(item, _End):
+                end = item  # trades received before the end are still stored
+                break
+            items.append(item)
+        trades, received = [], []
+        for raw, at in items:
+            try:
+                trade = self.parse_message(raw)
+            except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+                log.warning("Malformed Binance message skipped: %s", exc)
+                await self._event("PARSE_ERROR", error_type=type(exc).__name__)
+                continue
+            if trade.symbol != self.symbol:
+                log.warning("Mismatched Binance symbol skipped: %s", trade.symbol)
+                await self._event("PARSE_ERROR", error_type="SYMBOL_MISMATCH")
+                continue
+            trades.append(trade)
+            received.append(at)
+        if trades:
+            if self._needs_recovery and self.recovery_handler is not None:
+                try:
+                    async with asyncio.timeout(self.recovery_timeout):
+                        await self.recovery_handler(trades[0])
+                except TimeoutError:
+                    raise RecoveryTimeout(
+                        f"catch-up before trade {trades[0].trade_id} exceeded {self.recovery_timeout:.0f}s"
+                    ) from None
+                self._needs_recovery = False
+                await self._event("RECOVERY_COMPLETE", next_live_trade_id=trades[0].trade_id)
+            try:
+                async with asyncio.timeout(self.handler_timeout):
+                    await self.bundle_handler(trades, received)
+            except TimeoutError:
+                raise HandlerTimeout(
+                    f"trade handler for {trades[0].trade_id}..{trades[-1].trade_id} exceeded {self.handler_timeout:.0f}s"
+                ) from None
+        if end is not None:
+            raise end.error
 
     async def _watchdog(self) -> None:
         """End the session when the socket delivers no market data at all."""
