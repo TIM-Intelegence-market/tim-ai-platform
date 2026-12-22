@@ -23,9 +23,11 @@ The runtime keeps the last 500 candles per timeframe in memory and compares them
 database. Restart it after ``--apply`` on days inside that window.
 
     python -m src.data_ingestion.candle_audit --from 2026-09-20 --to 2026-12-22 [--apply]
+    python -m src.data_ingestion.candle_audit --days 3 --apply --restart com.tim.runtime
     python -m src.data_ingestion.candle_audit --undo data/candle_audit/BTCUSDT_….json
 
-``--to`` is exclusive.
+``--to`` is exclusive. ``--days N`` means the last N finished UTC days (nightly job).
+``--restart LABEL`` restarts that launchd service, only if a candle was written.
 """
 from __future__ import annotations
 
@@ -33,6 +35,7 @@ import argparse
 import asyncio
 import json
 import os
+import subprocess
 from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 from math import fsum, isclose
@@ -225,12 +228,19 @@ async def audit_day(connection: Any, symbol: str, day: datetime, *, apply: bool,
     return report
 
 
-async def run(symbol: str, first: date | None, end: date | None, *, apply: bool, receipt: Path | None = None) -> int:
+def last_finished_days(count: int, now: datetime) -> tuple[date, date]:
+    end = (now.astimezone(timezone.utc) - 10 * MINUTE).date()  # audit_day waits ten minutes for late trades
+    return end - count * DAY, end
+
+
+async def run(symbol: str, first: date | None, end: date | None, *, apply: bool, receipt: Path | None = None,
+              restart: str | None = None) -> int:
     from config.settings import settings
     from src.database.connection import Database
 
     database = Database(settings.database_url, min_size=1, max_size=1)
     await database.connect()
+    written = 0
     try:
         async with database.acquire() as connection:
             if receipt is not None:
@@ -238,10 +248,17 @@ async def run(symbol: str, first: date | None, end: date | None, *, apply: bool,
                 return 0
             while first < end:
                 day = datetime(first.year, first.month, first.day, tzinfo=timezone.utc)
-                print(json.dumps(await audit_day(connection, symbol, day, apply=apply)), flush=True)
+                report = await audit_day(connection, symbol, day, apply=apply)
+                written += report["applied"]
+                print(json.dumps(report), flush=True)
                 first += DAY
     finally:
-        await database.close()
+        try:
+            await database.close()
+        finally:  # also when a later day failed: the earlier days are committed
+            if restart and written:
+                subprocess.run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{restart}"], check=True, timeout=120)
+                print(json.dumps({"restarted": restart}), flush=True)
     return 0
 
 
@@ -250,15 +267,22 @@ def main() -> int:
     parser.add_argument("--symbol", default="BTCUSDT")
     parser.add_argument("--from", dest="first", type=date.fromisoformat)
     parser.add_argument("--to", dest="end", type=date.fromisoformat)
+    parser.add_argument("--days", type=int, metavar="N", help="the last N finished UTC days instead of --from/--to")
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--restart", metavar="LABEL", help="launchd service to restart if a candle was written")
     parser.add_argument("--undo", type=Path, metavar="RECEIPT")
     args = parser.parse_args()
     if args.undo is not None:
-        if args.first or args.end or args.apply:
+        if args.first or args.end or args.apply or args.days is not None or args.restart:
             parser.error("--undo stands alone")
+    elif args.days is not None:
+        if args.first or args.end or args.days < 1:
+            parser.error("--days needs a positive number and no --from/--to")
+        args.first, args.end = last_finished_days(args.days, datetime.now(timezone.utc))
     elif args.first is None or args.end is None:
         parser.error("--from and --to are required")
-    return asyncio.run(run(args.symbol, args.first, args.end, apply=args.apply, receipt=args.undo))
+    return asyncio.run(run(args.symbol, args.first, args.end, apply=args.apply, receipt=args.undo,
+                           restart=args.restart))
 
 
 if __name__ == "__main__":

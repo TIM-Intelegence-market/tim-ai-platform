@@ -5,7 +5,8 @@ import asyncio
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from contextlib import asynccontextmanager
+from datetime import date, datetime, timedelta, timezone
 
 from zoneinfo import ZoneInfo
 
@@ -13,6 +14,7 @@ import asyncpg
 import pytest
 import pytest_asyncio
 
+from src.data_ingestion import candle_audit
 from src.data_ingestion.candle_audit import DAY, MINUTE, audit_day, build_parents, proven_minutes, undo
 from src.database.connection import Database
 
@@ -185,7 +187,6 @@ async def test_without_a_safe_receipt_nothing_is_written(connection, tmp_path, m
 @pytest.mark.asyncio
 async def test_the_receipt_is_on_disk_before_the_first_write_and_a_crash_after_commit_keeps_it(
         connection, tmp_path, monkeypatch) -> None:
-    from src.data_ingestion import candle_audit
 
     steps = []
     real_sync, real_write = candle_audit._sync, candle_audit.add
@@ -215,7 +216,6 @@ async def test_the_receipt_is_on_disk_before_the_first_write_and_a_crash_after_c
 @database_only
 @pytest.mark.asyncio
 async def test_a_candle_that_appears_meanwhile_stops_the_day_and_survives(connection, tmp_path, monkeypatch) -> None:
-    from src.data_ingestion import candle_audit
 
     async def other_writer() -> None:
         con = await asyncpg.connect(DATABASE_URL)
@@ -277,3 +277,51 @@ async def test_the_running_day_is_refused() -> None:
         await audit_day(None, SYMBOL, today, apply=False)
     with pytest.raises(ValueError):
         await audit_day(None, SYMBOL, today + timedelta(days=1), apply=False)
+
+
+def test_the_nightly_window_holds_only_finished_days() -> None:
+    late = datetime(2026, 12, 23, 0, 9, tzinfo=timezone.utc)
+    assert candle_audit.last_finished_days(3, late) == (date(2026, 12, 19), date(2026, 12, 22))
+    assert candle_audit.last_finished_days(3, late + MINUTE) == (date(2026, 12, 20), date(2026, 12, 23))
+    berlin = datetime(2026, 12, 23, 0, 30, tzinfo=ZoneInfo("Europe/Berlin"))
+    assert candle_audit.last_finished_days(1, berlin) == (date(2026, 12, 21), date(2026, 12, 22))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("written, fails, restarts", [([0, 0], False, 0), ([0, 2], False, 1), ([2], True, 1), ([], True, 0)])
+async def test_the_service_restarts_only_after_a_written_candle(monkeypatch, written, fails, restarts) -> None:
+    class FakeDatabase:
+        def __init__(self, *_args, **_kwargs) -> None: ...
+        async def connect(self) -> None: ...
+        async def close(self) -> None: ...
+
+        @asynccontextmanager
+        async def acquire(self):
+            yield None
+
+    results = iter(written)
+
+    async def audited(*_args, **_kwargs) -> dict:
+        try:
+            return {"applied": next(results)}
+        except StopIteration:
+            raise RuntimeError("day failed") from None
+
+    calls = []
+    monkeypatch.setattr("src.database.connection.Database", FakeDatabase)
+    monkeypatch.setattr(candle_audit, "audit_day", audited)
+    monkeypatch.setattr(candle_audit.subprocess, "run", lambda command, **_kwargs: calls.append(command))
+    job = candle_audit.run(SYMBOL, date(2026, 12, 20), date(2026, 12, 22), apply=True, restart="com.tim.runtime")
+    if fails:
+        with pytest.raises(RuntimeError, match="day failed"):
+            await job
+    else:
+        assert await job == 0
+    assert calls == [["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/com.tim.runtime"]] * restarts
+
+
+@pytest.mark.parametrize("arguments", [["--days", "0"], ["--days", "3", "--from", "2026-12-20"], ["--undo", "x", "--days", "3"]])
+def test_contradicting_day_choices_are_refused(monkeypatch, arguments) -> None:
+    monkeypatch.setattr("sys.argv", ["candle_audit", *arguments])
+    with pytest.raises(SystemExit):
+        candle_audit.main()
