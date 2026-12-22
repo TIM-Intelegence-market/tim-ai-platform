@@ -37,6 +37,24 @@ Unit selbst gehört nicht zu diesem Repo. Das Repo liefert nur das Drop-in
 `ops/debian/install_checkup.sh`. Es lädt nie ein Modell herunter (`ollama pull`
 gibt es hier nicht).
 
+## Ohne root: PS5 als Benutzer-Dienste
+
+Auf der PS5 läuft TIM unter dem eigenen Konto ohne root. `scripts/render_user_units.py` erzeugt aus den Units oben
+`systemd --user`-Units (Pfade ersetzt, `User=` und systemweite Schutzoptionen entfernt). Es schreibt nur Dateien und
+startet nichts:
+
+```bash
+python scripts/render_user_units.py --root ~/tim/app --python ~/tim/venv/bin/python --env-file ~/.config/tim/tim.env \
+    --backup-dir /srv/tim-daten/tim/backups --out ~/.config/systemd/user
+```
+
+- Die Env-Datei braucht `TIM_SYSTEMD_SCOPE=user`; dann fragen `scripts/timctl`, Watchdog und Health-Check den
+  Benutzer-Manager. `loginctl enable-linger` muss für das Konto an sein, sonst startet nach dem Booten nichts.
+- `tim-dashboard-refresh.{service,timer}` spielt CI-grüne Stände von `platform-main` auf (Regeln:
+  `ops/dashboard_refresh/policy-ps5.json`, ohne GitHub-Login). Auf tim-core-01 nicht einschalten.
+- Ältere Probe-Units auf der PS5 (`tim-runtime-probe`, `tim-db-backup`) vorher abschalten, sonst laufen Sammler und
+  Sicherung doppelt.
+
 ## Annahmen
 
 - Checkout unter `/opt/tim`, venv unter `/opt/tim/.venv` (Python 3.13).

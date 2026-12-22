@@ -191,13 +191,19 @@ def launchd_runtime_output() -> str | None:
     return "ActiveState=active\nSubState=running\n" if running else "ActiveState=inactive\nSubState=dead\n"
 
 
+def systemctl_show_runtime() -> list[str]:
+    import os
+
+    scope = ["--user"] if os.getenv("TIM_SYSTEMD_SCOPE") == "user" else []
+    return ["systemctl", *scope, "show", "tim-runtime.service", "--property=ActiveState,SubState"]
+
+
 def collect(backup_dir: Path, disk_path: Path) -> dict[str, Any]:
     now = datetime.now(UTC)
     start, end = gap_window(now)
     darwin = sys.platform == "darwin"
     checks: dict[str, dict[str, Any]] = {
-        "runtime": runtime_check(launchd_runtime_output() if darwin else command_output(
-            ["systemctl", "show", "tim-runtime.service", "--property=ActiveState,SubState"])),
+        "runtime": runtime_check(launchd_runtime_output() if darwin else command_output(systemctl_show_runtime())),
     }
     try:
         from config.settings import settings

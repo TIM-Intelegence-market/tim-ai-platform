@@ -1,0 +1,18 @@
+# TIM auto-update from platform-main. Counterpart of ops/launchd/com.tim.dashboard-refresh.plist.
+# Only for a host without root, rendered as a user unit by scripts/render_user_units.py; bootstrap.sh does not enable it.
+[Unit]
+Description=TIM follows the CI-green platform-main (OBSERVE only)
+
+[Service]
+Type=oneshot
+ExecStart=/opt/tim/.venv/bin/python /opt/tim/scripts/dashboard_refresh.py --policy /opt/tim/ops/dashboard_refresh/policy-ps5.json
+TimeoutStartSec=1800
+User=tim
+Group=tim
+WorkingDirectory=/opt/tim
+EnvironmentFile=/etc/tim/tim.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/tim/data /opt/tim/artifacts
+PrivateTmp=yes

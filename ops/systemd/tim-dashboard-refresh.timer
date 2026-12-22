@@ -1,0 +1,11 @@
+[Unit]
+Description=Run tim-dashboard-refresh.service every 60s
+
+[Timer]
+OnBootSec=180s
+OnUnitInactiveSec=60s
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
