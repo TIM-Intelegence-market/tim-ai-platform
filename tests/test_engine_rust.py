@@ -7,6 +7,7 @@ tools/rust/engine).
 from __future__ import annotations
 
 import json
+import os
 import random
 import subprocess
 from datetime import datetime, timedelta, timezone
@@ -20,7 +21,8 @@ from src.orderflow.live_state import LiveOrderflowTracker
 from src.research_lab.depth.book import to_units
 
 BINARY = Path(__file__).resolve().parents[1] / "tools" / "rust" / "engine" / "target" / "release" / "tim-engine"
-pytestmark = pytest.mark.skipif(not BINARY.exists(), reason="Rust engine not built")
+# TIM_ENGINE_REQUIRED=1 turns a missing build into failures instead of skips.
+pytestmark = pytest.mark.skipif(not BINARY.exists() and not os.environ.get("TIM_ENGINE_REQUIRED"), reason="Rust engine not built")
 
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 START = 1_714_607_100_000  # 01.05.2024 23:45 UTC: every stream crosses a UTC day
@@ -41,72 +43,136 @@ def _run(lines: list[str], level: str = str(LEVEL)) -> subprocess.CompletedProce
     return subprocess.run([str(BINARY), level], input="\n".join(lines) + "\n", capture_output=True, text=True, timeout=60)
 
 
-def _rows(lines: list[str]) -> tuple[list[dict], list[dict]]:
+def _rows(lines: list[str]) -> tuple[list[dict], list[dict], list[dict]]:
+    """Candles, holes, snapshots."""
     done = _run(lines)
     assert done.returncode == 0, done.stderr
     rows = [json.loads(line) for line in done.stdout.splitlines()]
-    return [r for r in rows if "timeframe" in r], [r for r in rows if "schema" in r]
+    return tuple([r for r in rows if key in r] for key in ("timeframe", "hole", "schema"))
 
 
-def _stream(seed: int, minutes: int = 75) -> list[tuple]:
-    """(kind, payload) in delivery order: trades with holes, repeats, late and side-less ones, and snapshots."""
-    rng = random.Random(seed)
-    ms, trade_id, price, available, out = START, 1000, 6_000_000, START, []
-    end, next_snapshot, trades = START + minutes * 60_000, START + 7_000, []
-    while ms < end:
-        ms += rng.choice((0, 0, 1, 50, 400, 1000, rng.randint(0, 9000)))
-        if rng.random() < 0.002:
-            ms += rng.randint(60_000, 400_000)  # quiet market: whole minutes without a trade
-        while next_snapshot <= ms:
-            out.append(("S", next_snapshot))
-            # On a trade time as well: window edges are inclusive at the start.
-            next_snapshot += rng.choice((1000, 10_000, 60_000, 0)) or max(1, ms - next_snapshot)
-        trade_id += 1 if rng.random() > 0.004 else rng.randint(2, 30)
-        price += rng.randint(-900, 900)
-        qty = rng.choice(("0.00001000", "0.00012", "0.1", "0.20000000", "1", f"{rng.randint(1, 900_000) / 1e5:.5f}"))
-        trade = (trade_id, ms, f"{price // 100}.{price % 100:02d}", qty, rng.choice((True, False, True, False, None)))
-        if rng.random() < 0.003:
-            trade = (trade_id, ms - rng.randint(1, 5000), *trade[2:])
-        available = max(available - 200, trade[1] + rng.choice((0, 20, 300, 4000)))
-        trades.append(trade)
-        out.append(("T", (trade, available)))
-        if rng.random() < 0.01:
-            out.append(("T", (rng.choice(trades[-20:]), available)))
-    out.append(("S", next_snapshot + 1000))
-    return out
+class Market:
+    """A random market of two hours and what of it was delivered: gaps, repeats, refills, late and side-less trades."""
+
+    def __init__(self, seed: int, minutes: int = 125) -> None:
+        rng = random.Random(seed)
+        pace = rng.choice((2_000, 6_000, 15_000))
+        ms, price, clock = START, 6_000_000, START
+        self.true: dict[int, tuple] = {}  # every trade that happened, by id
+        delivered: list[tuple[tuple, int, int]] = []  # trade, its availability, clock of the reader
+        missing: list[tuple] = []
+        pause = START + rng.randint(20, 80) * 60_000 if seed % 3 == 0 else None
+        trade_id = 1000
+        while ms < START + minutes * 60_000:
+            ms += rng.choice((0, 0, 1, 50, 400, 1000, rng.randint(0, pace), rng.randint(0, pace)))
+            if pause and ms > pause:
+                ms, pause = ms + rng.randint(29, 34) * 60_000, None
+            trade_id += 1
+            price += rng.randint(-900, 900)
+            qty = rng.choice(("0.00001000", "0.00012", "0.1", "0.20000000", "1", f"{rng.randint(1, 900_000) / 1e5:.5f}"))
+            # A trade that never arrives is dated between its neighbours, nothing else could be known about it.
+            fate = rng.random()
+            lost, late = fate < 0.006, rng.randint(1, 90_000) if 0.006 <= fate < 0.01 else 0
+            trade = (trade_id, ms - late, f"{price // 100}.{price % 100:02d}", qty, rng.choice((True, False, True, False, None)))
+            self.true[trade_id] = trade
+            if lost:
+                missing.append(trade)
+                continue
+            for again in ([trade], [trade, rng.choice(delivered[-20:])[0]] if delivered else [trade])[rng.random() < 0.01]:
+                available = max(clock - 200, again[1] + rng.choice((0, 20, 300, 4000)))
+                clock = max(clock, available)
+                delivered.append((again, available, clock))
+            if missing and rng.random() < 0.003 and clock - missing[-1][1] < 600_000:
+                delivered.append((missing.pop(), clock, clock))
+        # Snapshots one millisecond before, on and after the moment a trade leaves a window, and at random times.
+        moments = {rng.randint(START, clock + 60_000) for _ in range(15)} | {clock + 1000}
+        for _ in range(8):
+            edge = rng.choice(delivered)[0][1] + rng.choice((0, 60, 300, 900, 1380, 1800)) * 1000
+            moments |= {edge - 1, edge, edge + 1}
+        waiting, self.stream = sorted(moments), []
+        shown = 0
+        for trade, available, now in delivered:
+            while waiting and waiting[0] < now:
+                shown = waiting.pop(0)
+                self.stream.append(("S", shown))
+            # Read after that snapshot, so it was not available at it.
+            self.stream.append(("T", (trade, max(available, shown + 1))))
+        self.stream += [("S", moment) for moment in waiting]
 
 
 def _lines(stream: list[tuple]) -> list[str]:
     return [_line(*payload) if kind == "T" else f"S {payload}" for kind, payload in stream]
 
 
-def _in_order(stream: list[tuple]) -> tuple[list[tuple], int, int]:
-    """The trades the reference accepts (no repeats, none older than the newest), and how many it drops of each kind."""
-    kept, last_id, last_ms, repeats, late = [], -1, -1, 0, 0
-    for kind, payload in stream:
-        if kind == "T":
-            trade = payload[0]
-            if trade[0] <= last_id:
-                repeats += 1
-                continue
-            last_id = trade[0]
-            if trade[1] < last_ms:
-                late += 1
-                continue
-            last_ms = trade[1]
-            kept.append(trade)
-    return kept, repeats, late
-
-
 def _trade(trade: tuple) -> Trade:
     return Trade("BTCUSDT", float(trade[2]), float(trade[3]), _time(trade[1]), trade[0], trade[4])
 
 
-@pytest.mark.parametrize("seed", range(6))
-def test_candles_and_footprint_match(seed: int) -> None:
-    stream = _stream(seed)
-    candles, _ = _rows(_lines(stream))
-    kept, _, _ = _in_order(stream)
+def _reference(stream: list[tuple]) -> tuple[list[tuple], list[tuple]]:
+    """What the Python tracker itself accepts, and per snapshot (state, minutes, accepted trades it could see)."""
+    tracker, kept, states = LiveOrderflowTracker("BTCUSDT", float(LEVEL)), [], []
+    for kind, payload in stream:
+        if kind == "T":
+            if tracker.ingest([_trade(payload[0])], available_at=_time(payload[1])):
+                kept.append((payload[0], tracker._last_available * 1000))
+        else:
+            state = tracker.snapshot(_time(payload))
+            states.append((state, tracker._minutes(payload / 1000, 23), [t for t, seen in kept if seen <= payload + 1e-3]))
+    return [t for t, _ in kept], states
+
+
+SAME = ("trades", "volume", "delta", "buy_share", "unknown_volume", "unknown_trades", "high", "low")
+
+
+@pytest.mark.parametrize("seed", range(100))
+def test_random_markets_match_python(seed: int) -> None:
+    market = Market(seed)
+    candles, holes, snapshots = _rows(_lines(market.stream))
+    kept, states = _reference(market.stream)
+    _check_candles(candles, kept)
+    used = {t[0] for t in kept}
+    moments = [payload for kind, payload in market.stream if kind == "S"]
+    assert len(snapshots) == len(states) == len(moments) > 20
+    for now, got, (want, minutes, seen) in zip(moments, snapshots, states):
+        assert got["price"] == want["price"]
+        assert (None if got["last_trade_ms"] is None else _time(got["last_trade_ms"]).isoformat()) == want["last_trade_at"]
+        assert got["not_yet_visible"] == want["future_trades"]
+        assert got["computed_through"] == (seen[-1][0] if seen else None)
+        assert (got["status"] in ("VERZUG", "UNBEKANNT")) == want["stale"]
+        for name, window in want["windows"].items():
+            mine = got["windows"][name]
+            assert {k: mine[k] for k in SAME} == {k: window[k] for k in SAME}
+            assert (mine["known_text"], mine["unknown_text"]) == (window["side_evidence"]["known"], window["side_evidence"]["unknown"])
+        assert [(m["volume"], m["delta"]) for m in got["minutes"]] == [(m["volume"], m["delta"]) for m in minutes]
+        if want["day"]["high"] is None:
+            assert got["day"] is None
+        else:
+            day = got["day"]
+            assert (day["high"], day["low"]) == (want["day"]["high"], want["day"]["low"])
+            today = [t for t in seen if t[1] >= day["start_ms"]]
+            assert day["cvd_units"] == sum(to_units(t[3]) * {True: -1, False: 1, None: 0}[t[4]] for t in today)
+            assert day["unknown_units"] == sum(to_units(t[3]) for t in today if t[4] is None)
+        # Nothing that is known to be missing hides behind "complete": compare with the market as it really was.
+        newest = seen[-1][0] if seen else -1
+        lost = [t[1] for i, t in market.true.items() if i < newest and i not in used]
+        for index, minute in enumerate(got["minutes"]):
+            start = now - (23 - index) * 60_000
+            assert not (minute["complete"] and any(start <= ms < start + 60_000 for ms in lost))
+        for name, seconds in (("1m", 60), ("5m", 300), ("15m", 900)):
+            assert not (got["windows"][name]["complete"] and any(now - seconds * 1000 <= ms <= now for ms in lost))
+        assert got["status"] != "OK" or not any(now - 23 * 60_000 <= ms <= now for ms in lost)
+        assert got["status"] != "OK" or all(m["complete"] for m in got["minutes"])
+        if got["day"]:
+            assert not (got["day"]["complete"] and any(got["day"]["start_ms"] <= ms <= now for ms in lost))
+    # A complete candle no hole row reaches into has exactly the trades of the real market.
+    for candle in candles:
+        width = TIMEFRAME_SECONDS[candle["timeframe"]] * 1000
+        inside = [t for t in market.true.values() if candle["open_ms"] <= t[1] < candle["open_ms"] + width and t[0] <= kept[-1][0]]
+        if candle["complete"] and not any(h["from_ms"] < candle["open_ms"] + width and h["until_ms"] >= candle["open_ms"] for h in holes):
+            assert candle["trade_count"] == len(inside)
+
+
+def _check_candles(candles: list[dict], kept: list[tuple]) -> None:
     aggregator = CandleAggregator(TIMEFRAMES)
     expected = [c for t in kept for c in aggregator.add_trade(_trade(t))]
     assert len(expected) > 60
@@ -127,79 +193,145 @@ def test_candles_and_footprint_match(seed: int) -> None:
             assert "footprint" not in candle
 
 
-@pytest.mark.parametrize("seed", range(6))
-def test_windows_match_the_live_tracker(seed: int) -> None:
-    stream = _stream(10 + seed)
-    _, snapshots = _rows(_lines(stream))
-    tracker, expected, day_units = LiveOrderflowTracker("BTCUSDT", float(LEVEL)), [], []
-    for kind, payload in stream:
-        if kind == "T":
-            tracker.ingest([_trade(payload[0])], available_at=_time(payload[1]))
-        else:
-            expected.append(tracker.snapshot(_time(payload)))
-            day_units.append(tracker._minutes(payload / 1000, 23))
-    assert len(snapshots) == len(expected) > 100
-    for got, want, minutes in zip(snapshots, expected, day_units):
-        assert got["price"] == want["price"]
-        assert (None if got["last_trade_ms"] is None else _time(got["last_trade_ms"]).isoformat()) == want["last_trade_at"]
-        assert got["not_yet_visible"] == want["future_trades"]
-        for name, window in want["windows"].items():
-            mine = got["windows"][name]
-            assert {k: mine[k] for k in ("trades", "volume", "delta", "buy_share", "unknown_volume", "unknown_trades", "high", "low")} == {
-                k: window[k] for k in ("trades", "volume", "delta", "buy_share", "unknown_volume", "unknown_trades", "high", "low")}
-            assert (mine["known_text"], mine["unknown_text"]) == (window["side_evidence"]["known"], window["side_evidence"]["unknown"])
-        assert [tuple(m) for m in got["minutes"]] == [(m["volume"], m["delta"]) for m in minutes]
-        day = want["day"]
-        if day["high"] is None:
-            assert got["day"] is None
-        else:
-            assert (got["day"]["high"], got["day"]["low"]) == (day["high"], day["low"])
-            # The tracker sums floats and rounds to 4 places; the engine is exact, so only that rounding may differ.
-            assert got["day"]["cvd_units"] / 1e8 == pytest.approx(day["cvd"], abs=5.1e-5)
-            assert got["day"]["unknown_units"] / 1e8 == pytest.approx(day["unknown_volume"], abs=5.1e-5)
-    _, repeats, late = _in_order(stream)
-    assert (snapshots[-1]["duplicates"], snapshots[-1]["late"]) == (repeats, late)
-    assert repeats and snapshots[-1]["missing_ids"] > 0
+@pytest.mark.parametrize("seed", range(100, 120))
+def test_later_deliveries_never_change_an_earlier_snapshot(seed: int) -> None:
+    lines = _lines(Market(seed).stream)
+    live = _rows(lines)[2]
+    trades, moments = [x for x in lines if x[0] == "T"], [x for x in lines if x[0] == "S"]
+    afterwards = _rows(trades + moments)[2]  # the whole future is already read in when the first snapshot is taken
+    assert any(x["counts"]["missing_ids"] for x in live) and any(x["counts"]["late"] for x in live)
+    for state in live + afterwards:
+        state.pop("not_yet_visible")
+        # A long read-in keeps older ids, so it can still tell a repeat where the live run no longer can.
+        counts = state["counts"]
+        counts["again"] = counts.pop("duplicates") + counts.pop("unchecked")
+    assert live == afterwards
 
 
-def test_day_cvd_is_the_exact_sum_of_the_visible_trades() -> None:
-    stream = _stream(99)
-    _, snapshots = _rows(_lines(stream))
-    kept, _, _ = _in_order(stream)
-    for got in snapshots:
-        if got["day"]:
-            seen = [t for t in kept if got["day"]["start_ms"] <= t[1] and t[0] <= got["computed_through"]]
-            assert got["day"]["cvd_units"] == sum(to_units(t[3]) * {True: -1, False: 1, None: 0}[t[4]] for t in seen)
+def _t(trade_id: int, ms: int, available: int | None = None, qty: str = "1", maker: bool | None = True) -> str:
+    return _line((trade_id, ms, "60000", qty, maker), ms if available is None else available)
 
 
-def test_a_hole_is_never_silent() -> None:
-    def trade(trade_id: int, second: int) -> str:
-        return _line((trade_id, START + second * 1000, "60000", "1", True), START + second * 1000)
+def _counts(**counts: int) -> dict[str, int]:
+    return {"duplicates": 0, "unchecked": 0, "late": 0, "missing_ids": 0} | counts
 
-    steady = [trade(i, i * 30) for i in range(1, 41)]  # 20 minutes
-    now = START + 1200_000
-    candles, (state,) = _rows([*steady, f"S {now}"])
-    assert state["status"] == "OK" and state["missing_ids"] == 0
-    minute = [c for c in candles if c["timeframe"] == "1m"]
-    assert [c["complete"] for c in minute] == [False] + [True] * (len(minute) - 1)  # the start may cut the first minute
 
-    holed = steady[:20] + steady[22:]  # ids 21 and 22 missing: 00:10:30 and 00:11:00 after the start
-    candles, (state,) = _rows([*holed, f"S {now}"])
-    assert state["status"] == "LÜCKE" and state["missing_ids"] == 2
-    assert state["day"]["complete"]  # the hole lies before midnight
-    broken = [(c["open_ms"] - START) // 60_000 for c in candles if c["timeframe"] == "1m" and not c["complete"]]
-    assert broken == [0, 10, 11]
+def test_a_late_trade_does_not_move_the_id_limit() -> None:  # review round 1, F1
+    stream = [((10, 1000, "1", "1", False), 1000), ((12, 900, "1", "1", False), 1000), ((11, 1100, "1", "1", False), 1100)]
+    tracker = LiveOrderflowTracker("BTCUSDT", float(LEVEL))
+    assert [tracker.ingest([_trade(t)], available_at=_time(a)) for t, a in stream] == [1, 0, 1]
+    _, holes, (state,) = _rows([*(_line(*x) for x in stream), "S 1100"])
+    assert state["windows"]["1m"]["trades"] == tracker.snapshot(_time(1100))["windows"]["1m"]["trades"] == 2
+    assert state["computed_through"] == 11 and state["counts"] == _counts(late=1)
+    assert [(h["hole"], h["first_id"], h["from_ms"], h["until_ms"]) for h in holes] == [("late", 12, 900, 900)]
 
-    _, (state,) = _rows([*steady[:31], *steady[33:], f"S {now}"])  # ids 32 and 33 missing: after midnight
+
+def test_a_gap_counts_only_once_it_is_visible() -> None:  # F2
+    midnight = START + 15 * 60_000
+    steady = [_t(i, midnight - 30 * 60_000 + i * 30_000) for i in range(1, 63)]  # 23:30:30 to 00:01:00
+    now = midnight + 60_000
+    before, future = f"S {now}", _t(64, now + 5000)
+    state = _rows([*steady, before])[2][0]
+    assert state["status"] == "OK" and state["day"]["complete"] and all(m["complete"] for m in state["minutes"])
+    known = _rows([*steady, future, before, f"S {now + 5000}"])[2]
+    assert known[0].pop("not_yet_visible") == 1 and state.pop("not_yet_visible") == 0
+    assert known[0] == state
+    assert known[1]["status"] == "LÜCKE" and not known[1]["day"]["complete"] and known[1]["counts"] == _counts(missing_ids=1)
+
+
+@pytest.mark.parametrize("quiet", [1_799_999, 1_800_000, 1_800_001])
+def test_price_after_thirty_quiet_minutes(quiet: int) -> None:  # F3
+    tracker = LiveOrderflowTracker("BTCUSDT", float(LEVEL))
+    tracker.ingest([_trade((1, START, "60000", "1", True))], available_at=_time(START))
+    want = tracker.snapshot(_time(START + quiet))
+    _, _, (state,) = _rows([_t(1, START), f"S {START + quiet}"])
+    assert state["price"] == want["price"] == (None if quiet > 1_800_000 else 60000)
+    assert (state["last_trade_ms"] is None) == (want["last_trade_at"] is None) == (quiet > 1_800_000)
+    assert state["status"] == "VERZUG" and state["computed_through"] == 1
+
+
+def test_a_late_trade_still_on_its_way_is_a_gap() -> None:
+    # Id 42 is late and only available at +4 s, id 43 already at +1 s: from then on 42 is known to be missing.
+    now = START + 41 * 30_000
+    stream = [*(_t(i, START + i * 30_000) for i in range(1, 42)), _t(42, now - 5000, now + 4000), _t(43, now + 1000)]
+    _, holes, states = _rows([*stream, *(f"S {now + ms}" for ms in (999, 1000, 3999, 4000))])
+    assert [(s["counts"], s["windows"]["5m"]["complete"]) for s in states] == [
+        (_counts(), True), (_counts(missing_ids=1), False), (_counts(missing_ids=1), False), (_counts(late=1), False)]
+    assert [h["hole"] for h in holes] == ["late"]
+
+
+def test_ok_needs_all_23_minutes() -> None:  # F4
+    steady = {i: _t(i, START + i * 30_000) for i in range(1, 121)}  # one hour, first trade after 30 s
+
+    def at(minutes: int, without: int | None = None) -> dict:
+        now = START + minutes * 60_000
+        return _rows([x for i, x in steady.items() if i <= 2 * minutes and i != without] + [f"S {now}"])[2][0]
+
+    early = at(20)
+    assert early["status"] == "LÜCKE" and early["windows"]["15m"]["complete"]
+    assert [m["complete"] for m in early["minutes"]] == [False] * 4 + [True] * 19
+    assert at(23)["status"] == "LÜCKE" and at(24)["status"] == "OK"
+    holed = at(50, without=64)  # 18 minutes ago
+    assert holed["status"] == "LÜCKE" and holed["windows"]["15m"]["complete"]
+    assert [i for i, m in enumerate(holed["minutes"]) if not m["complete"]] == [4, 5]  # the gap spans 31:30 to 32:30
+    assert at(56, without=64)["status"] == "OK"
+
+
+def test_repeat_refill_and_contradiction_are_told_apart() -> None:  # F5
+    first = [_t(100, START), _t(102, START + 2000)]
+    now = f"S {START + 3000}"
+    assert _rows([*first, first[0], now])[2][0]["counts"] == _counts(duplicates=1, missing_ids=1)
+    _, holes, (state,) = _rows([*first, _t(101, START + 1000, START + 2500), now])
+    assert state["counts"] == _counts(late=1) and state["windows"]["1m"]["trades"] == 2 and state["status"] == "LÜCKE"
+    assert [(h["hole"], h["first_id"], h["last_id"], h["from_ms"], h["until_ms"]) for h in holes] == [
+        ("missing", 101, 101, START, START + 2000), ("late", 101, 101, START + 1000, START + 1000)]
+    for other in (_t(100, START, qty="2"), _t(100, START, maker=False), _t(100, START + 1), _line((100, START, "60001", "1", True), START)):
+        done = _run([*first, other])
+        assert done.returncode == 2 and "different content" in done.stderr
+    late = _t(103, START + 500, START + 2500)
+    assert _rows([*first, late, late, now])[2][0]["counts"] == _counts(late=1, missing_ids=1, duplicates=1)
+    assert _run([*first, late, _t(103, START + 500, qty="2")]).returncode == 2
+    # Forgotten ids cannot be judged any more, and that is said.
+    forgotten = [*first, f"S {START + 1_900_000}", _t(103, START + 1_900_000), _t(101, START + 1000, START + 1_900_000)]
+    assert _rows([*forgotten, f"S {START + 1_900_000}"])[2][-1]["counts"] == _counts(unchecked=1, missing_ids=1)
+
+
+def test_a_late_trade_marks_its_own_candle_and_day() -> None:  # F6
+    noon = START - 45 * 60_000 - 11 * 3_600_000
+    lines = [_t(i, noon + s * 1000) for i, s in enumerate((10, 70, 130, 190), 1)]
+    candles, holes, _ = _rows([*lines[:3], _t(5, noon + 90_000, noon + 130_000), lines[3]])
+    assert [(c["open_ms"] - noon, c["complete"]) for c in candles if c["timeframe"] == "1m"] == [(0, False), (60_000, True), (120_000, True)]
+    assert [(h["hole"], h["from_ms"] - noon, h["until_ms"] - noon) for h in holes] == [("late", 90_000, 90_000)]  # takes 12:01 back
+
+    midnight = START + 15 * 60_000
+    lines = [_t(i, midnight - 60_000 + i * 20_000) for i in range(1, 7)]
+    _, _, (state,) = _rows([*lines, _t(7, midnight - 1, midnight + 60_000), f"S {midnight + 60_000}"])
+    assert state["day"]["complete"] and state["counts"] == _counts(late=1)
+    _, _, (state,) = _rows([*lines, _t(7, midnight, midnight + 60_000), f"S {midnight + 60_000}"])
     assert not state["day"]["complete"]
 
-    late = [*steady, _line((41, START, "1", "1", True), now)]
-    _, (state,) = _rows([*late, f"S {now}"])
-    assert state["status"] == "LÜCKE" and state["late"] == 1 and state["price"] == 60000
-    _, (state,) = _rows([*steady, f"S {now + 121_000}"])
-    assert state["status"] == "VERZUG"
-    _, (state,) = _rows([f"S {now}"])
-    assert state["status"] == "UNBEKANNT" and state["price"] is None
+
+def test_a_gap_marks_the_candles_it_can_reach() -> None:
+    steady = [_t(i, START + i * 30_000) for i in range(1, 41) if i not in (21, 22)]
+    candles, holes, _ = _rows(steady)
+    assert [(c["open_ms"] - START) // 60_000 for c in candles if c["timeframe"] == "1m" and not c["complete"]] == [0, 10, 11]
+    assert [(h["first_id"], h["last_id"], h["from_ms"] - START, h["until_ms"] - START) for h in holes] == [(21, 22, 600_000, 690_000)]
+
+
+def test_expired_quantities_never_overflow() -> None:  # F7
+    big = "50000000"
+    lines = []
+    for day in range(2000):  # together 1e11, above what one 64 bit sum holds
+        now = START + day * 86_400_000
+        lines += [_t(day + 1, now, qty=big, maker=False), f"S {now}"]
+    states = _rows(lines)[2]
+    assert all(s["windows"]["15m"]["delta"] == 5e7 and s["day"]["cvd_units"] == 5 * 10**15 for s in states)
+
+
+def test_status_without_data() -> None:
+    assert _rows([f"S {START}"])[2][0]["status"] == "UNBEKANNT"
+    assert _rows([_t(1, START), f"S {START + 120_000}"])[2][0]["status"] == "LÜCKE"
+    assert _rows([_t(1, START), f"S {START + 120_001}"])[2][0]["status"] == "VERZUG"
 
 
 @pytest.mark.parametrize("line", [
@@ -212,6 +344,12 @@ def test_a_hole_is_never_silent() -> None:
     'T 1 {"a":1,"p":"1","q":"99999999999999","T":1,"m":true}',
     'T 1 {"a":1,"p":"1","q":"1","T":1,"m":"true"}',
     'T 1 {"a":true,"p":"1","q":"1","T":1,"m":true}',
+    # F8: times outside what Python can represent; F9: the float of this text is another decimal
+    'T 1 {"a":1,"p":"1","q":"1","T":9223372036854775807,"m":true}',
+    'T -1 {"a":1,"p":"1","q":"1","T":1,"m":true}',
+    'T 253402300800000 {"a":1,"p":"1","q":"1","T":1,"m":true}',
+    "S -1", "S -9223372036854775808", "S 253402300800000",
+    'T 1 {"a":1,"p":"1","q":"67108864.00000002","T":1,"m":true}',
 ])
 def test_what_is_not_exact_goes_back_to_python(line: str) -> None:
     done = _run([line])

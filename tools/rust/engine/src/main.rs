@@ -1,4 +1,4 @@
-//! Replays a recorded stream from stdin and prints closed candles and requested snapshots as JSON lines.
+//! Replays a recorded stream from stdin and prints closed candles, holes and requested snapshots as JSON lines.
 //!
 //!   T <available_ms> {"a":1,"p":"100.10","q":"0.5","T":1700000000000,"m":true}   one trade (extra keys are ignored)
 //!   S <now_ms>                                                                  one snapshot
@@ -7,7 +7,7 @@
 //! then the Python reference decides (same rule as tools/rust/aggreduce).
 mod core;
 
-use crate::core::{units, Engine, Side, Trade};
+use crate::core::{decimal, units, Engine, Side, Trade};
 use serde::Deserialize;
 use std::io::{BufRead, BufWriter, Write};
 
@@ -29,15 +29,15 @@ fn number(text: &str) -> Result<i64, String> {
 
 fn trade(available: &str, json: &str) -> Result<Trade, String> {
     let raw: Raw = serde_json::from_str(json).map_err(|e| e.to_string())?;
-    let float = |s: &str| s.parse::<f64>().map_err(|e| e.to_string());
+    let ((price, price_f), (qty, qty_f)) = (decimal(raw.p)?, decimal(raw.q)?);
     Ok(Trade {
         id: raw.a,
         time_ms: raw.time_ms,
         available_ms: number(available)?,
-        price: units(raw.p)?,
-        qty: units(raw.q)?,
-        price_f: float(raw.p)?,
-        qty_f: float(raw.q)?,
+        price,
+        qty,
+        price_f,
+        qty_f,
         side: match raw.m {
             Some(true) => Side::Sell,
             Some(false) => Side::Buy,
@@ -59,8 +59,8 @@ fn run(level: &str) -> Result<(), String> {
             match kind {
                 "T" => {
                     let (available, json) = rest.split_once(' ').ok_or("expected 'T <available_ms> <json>'")?;
-                    for candle in engine.trade(&trade(available, json)?)? {
-                        serde_json::to_writer(&mut out, &candle).map_err(|e| e.to_string())?;
+                    for row in engine.trade(&trade(available, json)?)? {
+                        serde_json::to_writer(&mut out, &row).map_err(|e| e.to_string())?;
                         out.write_all(b"\n").map_err(|e| e.to_string())?;
                     }
                 }
