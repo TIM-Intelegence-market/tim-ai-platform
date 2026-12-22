@@ -60,6 +60,7 @@ GROUPS_EN = {
     "plans_old": "TIM plans, test versions 30m",
     "gamma": "Options gamma (Deribit)",
     "gamma_ob": "Gamma levels with an order book wall nearby",
+    "gex": "GEX profile (gamma exposure per strike, green calls / red puts, Deribit)",
     "reading": "TIM reading, English (login only)", "reading_de": "TIM reading, German (login only)",
     "liq": "Liquidation heatmap (estimate)",
     "liqev": "Liquidations (real, Binance + Bybit)",

@@ -155,6 +155,31 @@ def _summary(quotes: Sequence[OptionQuote], spot: float, as_of: datetime) -> dic
     }
 
 
+GEX_VIEW_WINDOW = 0.20  # strikes within ±20 % of spot go into the chart profile (the chart never shows further out)
+
+
+def _gex_profile(quotes: Sequence[OptionQuote], spot: float, as_of: datetime, rows: Sequence[Mapping[str, Any]] = (),
+                 currency: str = "BTC") -> dict[str, Any]:
+    """GEX per strike (all expiries) for the chart's bar profile: [strike, call GEX, put GEX, call volume GEX, put volume GEX].
+
+    The first two come from open interest (the standard GEX: where positions stand). The last two use the traded
+    24 h option volume of the Deribit book summary instead (Uzi 22.12.2026: for Bitcoin volume matters): where
+    hedging is being created today. The put side is negative. Without a volume field in the rows both stay 0."""
+    def per_strike(chain: Sequence[OptionQuote]) -> dict[float, tuple[float, float]]:
+        if not chain:
+            return {}
+        return {x.strike: (x.call_gex, x.put_gex) for x in compute_gex_profile("X", spot, as_of, chain).strikes}
+
+    oi = per_strike(quotes)
+    volume_rows = [{**row, "open_interest": row.get("volume")} for row in rows]
+    volume_quotes, _skipped = quotes_from_book_summary(volume_rows, currency, as_of)
+    volume = per_strike([q for q in volume_quotes if abs(q.strike / spot - 1) <= STRIKE_WINDOW])
+    strikes = sorted(k for k in set(oi) | set(volume) if abs(k / spot - 1) <= GEX_VIEW_WINDOW)
+    out = [[k, round(oi.get(k, (0.0, 0.0))[0], 2), round(oi.get(k, (0.0, 0.0))[1], 2),
+            round(volume.get(k, (0.0, 0.0))[0], 2), round(volume.get(k, (0.0, 0.0))[1], 2)] for k in strikes]
+    return {"unit": "USD je 1 % Preisbewegung", "strikes": out, "has_volume": any(r[3] or r[4] for r in out)}
+
+
 def build_gamma_snapshot(rows: Sequence[Mapping[str, Any]], spot: float, as_of: datetime, currency: str = "BTC",
                          strike_window: float = STRIKE_WINDOW) -> dict[str, Any]:
     """Everything TIM's analyses read about options gamma, from one book summary."""
@@ -223,6 +248,7 @@ def build_gamma_snapshot(rows: Sequence[Mapping[str, Any]], spot: float, as_of: 
         "main_expiry": main,
         "expected_move": move,
         "levels": levels,
+        "gex_profile": _gex_profile(inside, spot, as_of, rows, currency),
         "analysis_input": analysis_input,
         "input_hash": chain_input_hash(currency, spot, as_of, inside, 0.0),
     }
