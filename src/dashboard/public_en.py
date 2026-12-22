@@ -60,6 +60,7 @@ GROUPS_EN = {
     "plans_old": "TIM plans, test versions 30m",
     "gamma": "Options gamma (Deribit)",
     "gamma_ob": "Gamma levels with an order book wall nearby",
+    "gex": "GEX profile (gamma exposure per strike, green calls / red puts, Deribit)",
     "reading": "TIM reading, English (login only)", "reading_de": "TIM reading, German (login only)",
     "liq": "Liquidation heatmap (estimate)",
     "liqev": "Liquidations (real, Binance + Bybit)",
@@ -1032,6 +1033,7 @@ DESK_CSS = READING_CSS + (
     ".dk-now--short{border-left-color:#e5484d}.dk-now--long{border-left-color:#2fbf71}.dk-now--neutral{border-left-color:#9aa4b2}"
     ".dk-now h2{margin:0 0 8px;font-size:1.25rem}.dk-now--short h2{color:#ff6b6b}.dk-now--long h2{color:#3ddc97}"
     ".dk-now dl{display:grid;grid-template-columns:max-content 1fr;gap:4px 14px;margin:0;font-size:.95rem;line-height:1.4}"
+    ".dk-untested{margin:0 0 10px;padding:8px 11px;border-left:4px solid #ffc53d;background:rgba(255,197,61,.08);border-radius:6px;font-size:.92rem;font-weight:600;color:#ffc53d}"
     ".dk-now dt{color:var(--text-soft);font-weight:600}.dk-now dd{margin:0}.dk-now .dk-why{color:var(--text-soft);margin:0 0 8px}"
     "@media (max-width:560px){.dk-now dl{grid-template-columns:1fr}.dk-now dd{margin-bottom:6px}}"
     ".dk-key{display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:6px 16px;list-style:none;padding:10px 12px;"
@@ -1120,6 +1122,9 @@ def desk_now(desk: Mapping[str, Any], t: Any) -> str:
         rows.append((t("Jetzt", "Now"), now))
     else:
         rows.append((t("Der Trade", "The trade"), t("Gerade keiner: keine passende Marke in dieser Richtung.", "None right now: no fitting level in this direction.")))
+    broke = md.break_text(desk, t("de", "en"))
+    if broke:
+        rows.append((t("Der Bruch", "The break"), broke))
     zone = " · ".join(x for x in (
         f"{t('oben', 'above')}: {_safe(v['above']['title'])} {k(v['above']['price'])}" if v["above"] else "",
         f"{t('unten', 'below')}: {_safe(v['below']['title'])} {k(v['below']['price'])}" if v["below"] else "") if x)
@@ -1147,6 +1152,7 @@ def desk_now(desk: Mapping[str, Any], t: Any) -> str:
     head = t("TIM jetzt", "TIM now") + ": " + lean + strength
     why_line = (t("Warum: ", "Why: ") + ", ".join(reasons) + ".") if reasons else ""
     return (f"<section class='dk-now dk-now--{v['lean']}' aria-label='{_safe(t('TIM jetzt', 'TIM now'))}'><h2>{_safe(head)}</h2>"
+            f"<p class='dk-untested'>{_safe(md.UNTESTED[t('de', 'en')])}</p>"
             + (f"<p class='dk-why'>{_safe(why_line)}</p>" if why_line else "") + f"<dl>{dl}</dl></section>")
 
 
@@ -1321,6 +1327,7 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
     marks_rows = "".join(
         f"<tr><td>{_safe(name)}</td><td class='dk-num'>{md._k(v)}{_rel(v)}</td></tr>" for name, v in (
             (t("Vortag-Hoch (PDH)", "Previous day high (PDH)"), mk.get("pdh")), (t("Vortag-Tief (PDL)", "Previous day low (PDL)"), mk.get("pdl")),
+            (t("Vorwochen-Hoch", "Last week high"), mk.get("pwh")), (t("Vorwochen-Tief", "Last week low"), mk.get("pwl")),
             ("EMA 200 (1h)", mk.get("ema_1h")), (t("EMA 200 (4h, ungefähr)", "EMA 200 (4h, approx.)"), mk.get("ema_4h")),
             (t("Monatsanfang", "Monthly open"), mk.get("month_open"))))
     if ote:
@@ -1370,6 +1377,8 @@ ARCHIVE_CSS = READING_CSS + (
     ".wb-a{border-left-color:#ff6b6b}.wb-b{border-left-color:#3ddc97}.wb-warn{border-left-color:#ffc53d}"
     ".wb-more{align-self:flex-start;margin-top:auto;padding:6px 12px;border:1px solid var(--line);border-radius:8px;text-decoration:none}"
     ".wb-deep .wb-img{margin:0 0 12px}"
+    ".wb-group h2{margin:0 0 10px;font-size:1.25rem}.wb-group{scroll-margin-top:80px}"
+    ".wb-group .wb-grid{grid-template-columns:repeat(auto-fill,minmax(min(340px,100%),1fr))}"
     ".gv-mood{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:0 0 10px}"
     ".gv-sum{margin:0 0 10px;line-height:1.55;font-size:1.02rem}"
     ".gv-themes{margin:0;padding-left:20px;display:grid;gap:4px}"
@@ -1408,16 +1417,18 @@ def _board_paths(text: Mapping[str, str]) -> str:
 def board_page(board: Mapping[str, Any], market: str | None, lang: str) -> str:
     """TIM's watch board (Uzi 15.12.2026): one place per market with the chart and TIM's current observation;
     a click opens the deeper version (all pictures, background, what happened since) that the local job prepared."""
+    from src.dashboard.watch_board import grouped
+
     de = lang == "de"
     markets = list(board.get("markets") or [])
     title = "TIM beobachtet gerade" if de else "What TIM is watching"
     every = board.get("every_h")
     when = _board_stamp(datetime.fromtimestamp(board["built"], ZoneInfo("Europe/Berlin")).isoformat()) if board.get("built") else "–"
-    intro = ((f"Je Markt ein Chart und TIMs aktuelle Beobachtung: worauf TIM schaut, wohin es tendiert und die zwei Wege. "
-              f"Ein Klick zeigt die tiefere Analyse. Neu alle {every:g} Stunden, zuletzt {when}." if every else
+    intro = ((f"Je Markt ein Chart und TIMs aktuelle Beobachtung: worauf TIM schaut und die zwei Wege. "
+              f"Ein Klick zeigt die tiefere Analyse. Neu {'jede Stunde' if every == 1 else f'alle {every:g} Stunden'}, zuletzt {when}." if every else
               "Je Markt ein Chart und TIMs aktuelle Beobachtung.") if de else
-             (f"One place per market: a chart and TIM's current observation, what TIM looks at, where it leans and the two paths. "
-              f"Click for the deeper analysis. Refreshed every {every:g} hours, last {when}." if every else
+             (f"One place per market: a chart and TIM's current observation, what TIM looks at and the two paths. "
+              f"Click for the deeper analysis. Refreshed every {'hour' if every == 1 else f'{every:g} hours'}, last {when}." if every else
               "One place per market: a chart and TIM's current observation."))
     current = next((m for m in markets if m["market"] == market), None)
 
@@ -1441,22 +1452,27 @@ def board_page(board: Mapping[str, Any], market: str | None, lang: str) -> str:
                 f"{follow}{bg}<p class='wb-soft'>{'Boden' if de else 'Floor'} {_safe(m['floor'])} · {'Decke' if de else 'Ceiling'} {_safe(m['ceil'])}</p>"
                 f"{pics}</section>")
         return shell(title, "/analyses", body, extra_css=ARCHIVE_CSS, disclaimer=READING_DISCLAIMER)
-    cards = []
-    for m in markets:
+
+    def card_html(m: Mapping[str, Any]) -> str:
         t = m["text"]["de" if de else "en"]
         name = m["name"]["de" if de else "en"]
         # the job may name the overview picture ("card", Uzi 16.12.: BTC map first in the deeper analysis); else the 2nd
         card = m.get("card") or (m["images"][1] if len(m["images"]) > 1 else m["images"][0] if m["images"] else None)
         pic = img(card, name) if card else ""
         follow = f"<p class='wb-soft'>{_safe(m['follow']['de' if de else 'en'])}</p>" if m.get("follow") else ""
-        cards.append(
+        return (
             f"<article class='wb-card'><div class='wb-head'><h3>{_safe(name)}</h3><span class='wb-price'>{_safe(m['price'])}</span></div>"
             f"{pic}<p class='wb-look'>{_safe(t['look'])}</p><p class='wb-p'>{_board_lean(m['lean'], de)} {_safe(t['lean'])}</p>"
             f"{_board_paths(t)}{follow}"
             f"<a class='wb-more' href='/analyses?m={_safe(m['market'])}&amp;lang={'de' if de else 'en'}'>{'Tiefere Analyse →' if de else 'Deeper analysis →'}</a></article>")
-    if not cards:
-        cards.append(f"<p class='pj-empty'>{'Gerade keine Beobachtung vorbereitet.' if de else 'No observation prepared right now.'}</p>")
-    body = _hero(title, intro) + f"<section class='cc-section'>{bar}<div class='wb-grid'>{''.join(cards)}</div></section>"
+    groups = grouped(markets)
+    jump = "".join(f"<a href='#{key}'>{_safe(name['de' if de else 'en'])} ({len(members)})</a>" for key, name, members in groups)
+    sections = "".join(
+        f"<section class='cc-section wb-group' id='{key}'><h2>{_safe(name['de' if de else 'en'])}</h2>"
+        f"<div class='wb-grid'>{''.join(card_html(m) for m in members)}</div></section>" for key, name, members in groups)
+    if not groups:
+        sections = f"<p class='pj-empty'>{'Gerade keine Beobachtung vorbereitet.' if de else 'No observation prepared right now.'}</p>"
+    body = _hero(title, intro) + f"<section class='cc-section'>{bar}<nav class='rd-bar'>{jump}</nav></section>{sections}"
     return shell(title, "/analyses", body, extra_css=ARCHIVE_CSS, disclaimer=READING_DISCLAIMER)
 
 

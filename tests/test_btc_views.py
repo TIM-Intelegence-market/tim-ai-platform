@@ -87,7 +87,7 @@ def test_price_above_the_last_lower_high_gives_a_trap_or_break_plan():
     assert [(p["side"], p["kind"], p["level"]) for p in desk["plans"]] == [("short", "trap", high), ("long", "broken", high)]
     assert market_desk.verdict(desk)["trade"]["side"] == "short"
     assert len(market_desk.reading(desk, "de")["plans"]) == len(market_desk.reading(desk, "en")["plans"]) == 2
-    assert "decides now" in btc_views.tim_view(desk, "en")["text"]
+    assert "no hour has closed there yet" in btc_views.tim_view(desk, "en")["text"]
 
 
 def test_labels_are_spread_and_stay_inside():
@@ -108,3 +108,22 @@ def test_route_needs_login_and_csp_fits(server, tmp_path):  # noqa: F811
     assert base64.b64encode(hashlib.sha256(style.encode()).digest()).decode() in headers["Content-Security-Policy"]
     member = {**_login(public_auth.add_member("gast3"), user="gast3"), "Cookie": public_auth.make_device_cookie("Max")[0]}
     assert _get(base + "/bitcoin", headers=member)[0] == 200
+
+
+def test_a_weak_lean_is_called_weak_and_a_crossed_level_needs_no_way_back():
+    t = lambda d, e: e
+    assert btc_views._lean_word("down", t, True) == "Slightly down (short), weak" and btc_views._lean_word("down", t) == "Leaning down (short)"
+    candles = [[NOW.timestamp() - (10 - i) * 3600, 100, 101, 99, 100] for i in range(10)]
+    draw = lambda level: btc_views.picture(candles, 100.0, {"levels": [], "paths": [{"side": "up", "level": level, "target": 103.0, "text": ""}]}, (95.0, 105.0), "x")
+    assert "<circle" in draw(101.0) and "<circle" not in draw(98.0)
+
+
+def test_tims_rules_are_marked_as_untested_on_card_market_read_and_chart_lines():
+    from src.dashboard import market_desk as md
+
+    t = lambda d, e: e
+    view = {"name": "x", "lean": "up", "text": "", "paths": [], "levels": []}
+    assert md.UNTESTED["en"] in btc_views._card("tim", view, "", "", "", 1.0, t)
+    assert "Untested" not in btc_views._card("other", view, "", "", "", 1.0, t)
+    for lang, word in (("en", "untested"), ("de", "ungetestet")):
+        assert all(word in md.LINE_NAMES[lang][key] for key in ("trigger", "t_short", "t_long"))

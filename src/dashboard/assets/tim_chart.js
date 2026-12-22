@@ -1466,6 +1466,58 @@
   };
   candles.attachPrimitive(zoneFill);
 
+  // GEX profile (layer "gex", Uzi 22.12.2026 "eine vernünftige GEX Ansicht"): the gamma exposure per strike as bars at
+  // the right edge, green = calls (dealers hold long gamma there), red = puts. The regime comes as text at the top left; flip and walls are the normal gamma lines.
+  // Display only: a model of Deribit open interest (gamma_data.py), no signal.
+  const gexBars = {
+    chart: null, series: null, requestUpdate: null, visible: false,
+    attached(param) { this.chart = param.chart; this.series = param.series; this.requestUpdate = param.requestUpdate; },
+    detached() { this.chart = null; this.series = null; },
+    updateAllViews() {},
+    autoscaleInfo() { return null; },
+    paneViews() { return [this.view]; },
+    view: {
+      zOrder() { return 'bottom'; },
+      renderer() {
+        return {
+          draw(target) {
+            const gex = model && model.gex;
+            if (!gexBars.visible || !gexBars.series || !gex || !gex.strikes || !gex.strikes.length) return;
+            target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
+              const rows = gex.strikes.map(([strike, call, put, vCall, vPut]) => ({ strike, call, put, vCall: vCall || 0, vPut: vPut || 0 })).sort((a, b) => a.strike - b.strike);
+              const max = Math.max(...rows.map(r => Math.max(r.call, -r.put)), 1e-12);
+              const vMax = Math.max(...rows.map(r => Math.max(r.vCall, -r.vPut)), 1e-12);  // volume bars have their own scale: traded today, not standing
+              const step = rows.length > 1 ? Math.min(...rows.slice(1).map((r, i) => r.strike - rows[i].strike).filter(d => d > 0)) : 1000;
+              const maxWidth = mediaSize.width * 0.16, right = mediaSize.width - 2;
+              for (const r of rows) {
+                const yTop = gexBars.series.priceToCoordinate(r.strike + step * 0.4), yBottom = gexBars.series.priceToCoordinate(r.strike - step * 0.4);
+                if (yTop === null || yBottom === null) continue;
+                const height = Math.max(2, yBottom - yTop), half = height / 2;
+                if (r.call > 0) { const w = Math.max(1, maxWidth * r.call / max); ctx.fillStyle = 'rgba(61,220,151,0.55)'; ctx.fillRect(right - w, yTop, w, Math.max(1, half - 0.5)); }
+                if (r.put < 0) { const w = Math.max(1, maxWidth * -r.put / max); ctx.fillStyle = 'rgba(255,92,122,0.55)'; ctx.fillRect(right - w, yTop + half, w, Math.max(1, half - 0.5)); }
+                // Thin bright bar on top: the same gamma, but of the option volume traded in the last 24 h.
+                const thin = Math.max(1, Math.min(3, half * 0.45));
+                if (r.vCall > 0) { ctx.fillStyle = 'rgba(190,255,225,0.95)'; ctx.fillRect(right - Math.max(1, maxWidth * r.vCall / vMax), yTop + (half - thin) / 2, Math.max(1, maxWidth * r.vCall / vMax), thin); }
+                if (r.vPut < 0) { ctx.fillStyle = 'rgba(255,200,210,0.95)'; ctx.fillRect(right - Math.max(1, maxWidth * -r.vPut / vMax), yTop + half + (half - thin) / 2, Math.max(1, maxWidth * -r.vPut / vMax), thin); }
+              }
+              // The biggest bar on each side and the flip get a text on the bars; the regime sits in the top right corner.
+              const net = gex.net, mio = net == null ? null : (net / 1e6);
+              const regimeText = gex.regime === 'NEGATIVE_GAMMA'
+                ? (EN ? 'GEX negative: moves get amplified' : 'GEX negativ: Ausschläge werden verstärkt')
+                : gex.regime === 'POSITIVE_GAMMA' ? (EN ? 'GEX positive: moves get dampened' : 'GEX positiv: Ausschläge werden gedämpft') : 'GEX neutral';
+              ctx.font = '12px system-ui, sans-serif'; ctx.fillStyle = gex.regime === 'NEGATIVE_GAMMA' ? '#ff5c7a' : '#3ddc97';
+              ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+              ctx.fillText(`${regimeText}${mio === null ? '' : ` (${mio.toFixed(1)} Mio $ / 1 %)`}`, 10, 16);
+              ctx.fillStyle = '#8a94a6'; ctx.font = '10px system-ui, sans-serif';
+              ctx.fillText(EN ? 'Dull bars: open interest. Thin bright bars: traded volume 24 h. Model, no signal' : 'Matt: Bestand. Dünn hell: gehandeltes Volumen 24 h. Modell, kein Signal', 10, 31);
+            });
+          },
+        };
+      },
+    },
+  };
+  candles.attachPrimitive(gexBars);
+
   // Volume profile of the last N candles (EXO.vp: lookback 240, rows 130, value area 70 %, width 40, offset 13, right)
   // with node detection: high-volume nodes (local peaks) brighter, low-volume nodes (troughs) as dotted lines.
   // Built from the footprint rows of the shown candles, so it needs TIM's trades (5m and above) like the footprint.
@@ -2121,7 +2173,7 @@
     { name: L.levels, groups: ['day', 'week', 'month', 'quarter', 'year', 'session', 'ib'] },
     { name: L.vwap, groups: ['vwap', 'vwap_bands'] },
     { name: L.structure, groups: ['structure', 'trend', 'fib'] },
-    { name: L.positioning, groups: ['oi', 'funding', 'premium', 'liq', 'liqev', 'gamma', 'gamma_ob'] },
+    { name: L.positioning, groups: ['oi', 'funding', 'premium', 'liq', 'liqev', 'gamma', 'gamma_ob', 'gex'] },
     { name: L.macro, groups: ['dominance', 'macro'] },
     { name: L.trades, groups: ['plans_lagebild', 'plans_gehirn', 'plans_short', 'plans_mid', 'plans_long', 'plans_old', 'reading', 'reading_de'] },
     { name: L.usdtd, groups: ['usdtd_swing', 'usdtd_sr', 'usdtd_ema'] },
@@ -2140,7 +2192,7 @@
     { id: 'tim:footprint', name: L.footprint, market: 'perp', fp: 'delta', groups: ['fp', 'bubbles', 'delta', 'oi'] },
     { id: 'tim:tpo', name: L.tpo, groups: ['tpo', 'tpo_month', 'running', 'session', 'ib'] },
     { id: 'tim:vp', name: L.vp, groups: ['vp', 'running', 'vwap', 'vwap_bands'] },
-    { id: 'tim:positioning', name: L.positioning, groups: ['oi', 'funding', 'premium', 'liq', 'liqev', 'gamma', 'gamma_ob'] },
+    { id: 'tim:positioning', name: L.positioning, groups: ['oi', 'funding', 'premium', 'liq', 'liqev', 'gamma', 'gamma_ob', 'gex'] },
     { id: 'tim:macro', name: L.macro, groups: ['dominance', 'macro', 'quarter', 'year'] },
     { id: 'tim:trades', name: L.trades, groups: ['plans_lagebild', 'plans_gehirn'] },
     { id: 'tim:pro', name: L.pro, symbol: 'BTCUSDT', tf: '15m', market: 'perp', fp: 'profile', groups: ['fp', 'bubbles', 'absorb', 'vp', 'cvd', 'oi'] },
@@ -2153,7 +2205,7 @@
     // Gamma zones (Uzi 21.11.2026): only what the trade at a gamma zone needs. The yellow bands (confirmed by a standing
     // order book wall) and the thin gamma lines, the day levels as the next targets and delta per candle for the reaction.
     // No bubbles, footprint, structure, week levels or plans: a phone screen stays readable. Display, no signal.
-    { id: 'tim:gammazones', name: L.gammaZones, symbol: 'BTCUSDT', tf: '30m', market: 'perp', clean: true, groups: ['gamma_ob', 'gamma', 'day', 'delta'] },
+    { id: 'tim:gammazones', name: L.gammaZones, symbol: 'BTCUSDT', tf: '30m', market: 'perp', clean: true, groups: ['gamma_ob', 'gamma', 'gex', 'day', 'delta'] },
     // Market read (Uzi 16.12.2026, after an experienced trader's annotated BTC screens): what a read of price, auction
     // and flow needs on one chart: each day's volume profile (value migrates or overlaps), naked POCs, CVD and OI
     // underneath. The page /desk opens on it; the reading itself sits above the chart. Display, no signal.
@@ -2430,6 +2482,7 @@
     const count = model.candles.length;
     let to = count + 8;
     if (shownGroups().has('vp_range')) to = count + EXO.vp.offset + EXO.vp.width + 3;  // room for the profile right of the last candle
+    if (shownGroups().has('gex')) to = Math.max(to, count + Math.round(width * 0.2));  // room for the GEX bars at the right edge
     if (shownGroups().has('depth')) to = Math.max(to, count + Math.round(width * 0.25));  // room for the order book at the right edge
     const ev = shownGroups().has('macro') && (model.macro_ahead || [])[0];
     const step = model.interval_seconds, last = count ? model.candles[count - 1] : null;
@@ -2450,6 +2503,7 @@
     bubbles.exo = groups.has('bubbles_exo') && !groups.has('bubbles');
     vwapFill.visible = groups.has('vwap_bands');
     zoneFill.visible = groups.has('gamma_ob');
+    gexBars.visible = groups.has('gex');
     const rangeOn = groups.has('vp_range');
     const openRange = rangeOn && !vpr.visible && model && model.candles.length;  // newly switched on: make room right of the candles
     vpr.visible = rangeOn;
@@ -2461,7 +2515,7 @@
     depth.visible = depthOn;
     if (openDepth) chart.timeScale().setVisibleLogicalRange(viewRange(168));
     if (depthOn) depth.poll(); else depth.stop();
-    for (const layer of [bubbles, vwapFill, zoneFill, vpr, vpoc, tape, depth]) if (layer.requestUpdate) layer.requestUpdate();
+    for (const layer of [bubbles, vwapFill, zoneFill, gexBars, vpr, vpoc, tape, depth]) if (layer.requestUpdate) layer.requestUpdate();
   }
   function applyVisibility(groups) {
     planMarkers(groups);

@@ -130,6 +130,7 @@ GROUP_NAMES = {
     "plans_old": "TIM-Pläne Testversionen 30m",
     "gamma": "Options-Gamma (Deribit)",
     "gamma_ob": "Gamma-Level mit Orderbuch-Mauer",
+    "gex": "GEX-Profil (Gamma-Exposure je Preisstufe, grün Calls / rot Puts, Deribit)",
     "reading": "TIM-Deutung Englisch (nur angemeldet)", "reading_de": "TIM-Deutung Deutsch (nur angemeldet)",
     "liq": "Liquidations-Heatmap (Modell, keine echten Liquidationen)",
     "liqev": "Liquidationen (echt, Binance + Bybit)",
@@ -1328,6 +1329,17 @@ def _usdt_dominance_model(model: dict[str, Any], timeframe: str, context: Mappin
     return model
 
 
+def _gex_view(snapshot: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The part of a gamma snapshot the GEX bar profile needs; None when the snapshot has no profile."""
+    rows = (snapshot.get("gex_profile") or {}).get("strikes")
+    if not rows:
+        return None
+    overall = snapshot.get("all_expiries") or {}
+    return {"as_of": snapshot.get("as_of"), "spot": snapshot.get("spot"), "regime": overall.get("regime"),
+            "net": overall.get("net_gex_usd_per_1pct"), "flip": overall.get("gamma_flip"),
+            "call_wall": overall.get("call_wall"), "put_wall": overall.get("put_wall"), "strikes": rows}
+
+
 def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
                      cache: KlineCache | None = None, now: datetime | None = None, footprint: Mapping[str, Any] | None = None,
                      plan_journals: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
@@ -1382,6 +1394,7 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
                              "timeframes": list(VIEW_TIMEFRAMES), "generated_at": now.isoformat(), "read_only": True,
                              "provenance": PROVENANCE, "candles": [], "drawings": [], "groups": GROUP_NAMES,
                              "default_groups": list(DEFAULT_GROUPS), "notes": [], "plans": [], "liquidation": None, "fib": None,
+                             "gex": None,  # GEX per strike for the bar profile (group "gex"), None = no snapshot
                              "gamma_as_of": None,  # time of the gamma snapshot behind the "gamma" lines; None = no snapshot
                              "markets": {"names": MARKETS, "active": DEFAULT_MARKET, "available": []}, "cvd": None, "oi": None,
                              "funding": None, "premium": None, "dominance": None, "macro": [], "macro_ahead": [], "liquidations": None,
@@ -1499,6 +1512,7 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
             since = open_since.get(item.get("key"))
             if since and _epoch(since) < _epoch(item["start"]):
                 item["start"] = since
+        model["gex"] = _gex_view(gamma[symbol])
         model["gamma_as_of"] = gamma[symbol].get("as_of")  # when TIM fetched the Deribit book summary (P14/P18)
         drawings += gamma_items
         model["notes"].extend(gamma_notes)
