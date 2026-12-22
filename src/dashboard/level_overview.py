@@ -59,7 +59,6 @@ GROUP_WEIGHT = {"session": 1, "ib": 1, "running": 1}
 SKIPPED_GROUPS = ("fib",)
 DEFAULT_PATH = Path("data/journal/tim_level_watch.json")
 SCHEMA = "tim_level_watch/1"
-LATE_MINUTES = 3  # the newest 1-minute candles may arrive this late
 START_MINUTES = 15  # orderflow of the first minutes of a visit, before its outcome
 START_MARGIN_MINUTES = 5
 MAX_PRICE_AGE = timedelta(minutes=6)  # older than this the price is stale: the watch waits instead of guessing
@@ -352,7 +351,7 @@ def render_de(view: Mapping[str, Any] | None, state: Mapping[str, Any] | None = 
     if state:
         counts = summary(state)
         out.append(f"<p class='cc-note'>Beobachtet seit {_safe(str(state.get('started_at', ''))[:10])}: {counts['closed']} Besuche an "
-                   f"beobachteten Zonen, {counts['rejected']} abgelehnt, {counts['accepted']} akzeptiert, {counts['unreached']} nicht erreicht, {counts['open']} offen.</p>")
+                   f"beobachteten Zonen, {counts['rejected']} abgelehnt, {counts['accepted']} akzeptiert, {counts['unreached']} nicht erreicht, {counts['unchecked']} ungeprüft, {counts['open']} offen.</p>")
     out.append("<p class='cc-note'>Nur Analyse und Anzeige (" + RULESET + "): keine Order, kein Plan wird geändert. Zonen = Linien näher als "
                f"{ZONE_ATR} × 1h-ATR, mindestens {ZONE_PCT * 100:.2f} % vom Kurs; Gewicht nach Zeitrahmen fest von Hand gesetzt, nicht "
                f"aus Daten gelernt. Stop nie enger als {MIN_STOP_PCT * 100:.0f} %, Kosten mit {COST_PCT * 100:.2f} % je Trade gerechnet (Studie E0). "
@@ -384,8 +383,9 @@ def _save(state: Mapping[str, Any], path: Path) -> None:
 def summary(state: Mapping[str, Any]) -> dict[str, int]:
     visits = state.get("visits") or []
     return {"open": len(state.get("open") or []), "closed": len(visits),
-            "rejected": sum(1 for visit in visits if visit["outcome"] == "abgelehnt"),
-            "accepted": sum(1 for visit in visits if visit["outcome"] == "akzeptiert"),
+            "rejected": sum(1 for visit in visits if visit["outcome"] == "abgelehnt" and visit.get("geprueft")),
+            "accepted": sum(1 for visit in visits if visit["outcome"] == "akzeptiert" and visit.get("geprueft")),
+            "unchecked": sum(1 for visit in visits if not visit.get("geprueft")),  # also every visit before ruleset 1.4
             "unreached": sum(1 for visit in visits if visit["outcome"] == "nicht erreicht")}
 
 
@@ -435,8 +435,10 @@ def reaction(trades: Mapping[str, Any] | None, low: float, high: float, start: A
     return out
 
 
-def _reached(visit: Mapping[str, Any], minutes: Sequence[Mapping[str, Any]] | None) -> bool | None:
-    """Did the price or a 1-minute wick touch the zone itself? None: not seen, but minutes of the visit are missing."""
+def _reached(visit: Mapping[str, Any], minutes: Sequence[Mapping[str, Any]] | None, left_at: datetime) -> bool | None:
+    """Did the price or a 1-minute wick touch the zone itself? None: not seen, but minutes of the visit are missing.
+
+    Needed is every minute from the opening one to ``left_at``, the close that showed the price outside."""
     from src.dashboard import zonen_urteil
     candles = zonen_urteil._kerzen(minutes)
     seen = zonen_urteil.mit_dochten(visit, candles)
@@ -445,7 +447,9 @@ def _reached(visit: Mapping[str, Any], minutes: Sequence[Mapping[str, Any]] | No
         return True
     have = {begin for begin, *_ in candles}
     minute = _time(visit["opened_at"]).replace(second=0, microsecond=0)
-    while minute + timedelta(minutes=LATE_MINUTES) <= _time(visit["closed_at"]):  # the newest minutes may still be on their way
+    if minute >= left_at:
+        return None
+    while minute < left_at:
         if minute not in have:
             return None
         minute += timedelta(minutes=1)
@@ -459,7 +463,7 @@ def track(state: Mapping[str, Any] | None, view: Mapping[str, Any], previous_pri
 
     A visit starts when the price stands in a zone and it is known from which side it came (the price of the step
     before). It ends when the price is more than ``pad`` outside the zone: on the side it came from = abgelehnt,
-    on the other side = akzeptiert. Back without touching the zone = nicht erreicht. Nothing here feeds a plan or an order.
+    on the other side = akzeptiert. Back without touching the zone = nicht erreicht, not provable = ungeprüft. Nothing here feeds a plan or an order.
     """
     out = {"schema": SCHEMA, "ruleset": RULESET, "started_at": (state or {}).get("started_at") or view["as_of"],
            "open": [], "visits": list((state or {}).get("visits") or []), "last_price": view["price"], "updated_at": view["as_of"]}
@@ -475,10 +479,10 @@ def track(state: Mapping[str, Any] | None, view: Mapping[str, Any], previous_pri
             left = "unten" if price < visit["low"] else "oben"
             closed = {**visit, "closed_at": view["as_of"], "exit_price": price, "left": left,
                       "outcome": "abgelehnt" if left == visit["from"] else "akzeptiert"}
-            reached = _reached(closed, minutes) if closed["outcome"] == "abgelehnt" else True
-            if reached is False:
-                closed["outcome"] = "nicht erreicht"
-            closed["geprueft"] = reached is not None  # 1.4: only checked visits count in the statistics
+            if closed["outcome"] == "abgelehnt" and minutes is not None:
+                reached = _reached(closed, minutes, _time(view.get("price_as_of") or view["as_of"]))
+                closed["outcome"] = "abgelehnt" if reached else "ungeprüft" if reached is None else "nicht erreicht"
+            closed["geprueft"] = closed["outcome"] == "akzeptiert" or minutes is not None and closed["outcome"] != "ungeprüft"  # 1.4: only checked visits count
             try:  # a broken footprint store must never stop the shadow log
                 flow = reaction(trades, visit["low"], visit["high"], visit["opened_at"], view["as_of"])
                 # the first minutes alone: known before the visit was decided, so they can be compared with the outcome
@@ -541,7 +545,7 @@ def update(path: Path, series: Mapping[str, Sequence[Mapping[str, Any]]], lage: 
         return None
     before = load(path)
     perp = (kontext or {}).get("perp_flow")
-    state = track(before, view, trades=trades, minutes=series.get("1m"), **({"perp": perp} if perp else {}))
+    state = track(before, view, trades=trades, minutes=series.get("1m") or [], **({"perp": perp} if perp else {}))
     _save(state, Path(path))
     trend = _trend(series, view)
     try:  # Zonen-Urteil (Uzi 07.12.2026): paper decisions from the visits closed in this step; never stops the log

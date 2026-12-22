@@ -340,9 +340,9 @@ def chart_drawings(view: Mapping[str, Any] | None, watch: Mapping[str, Any] | No
     for zone in view.get("zones") or []:
         since = datetime.fromtimestamp(zone["wall_since_ms"] / 1000, timezone.utc)
         known = since + timedelta(seconds=wall_rules.STAND_SECONDS)  # nobody could know the zone before the wall had stood this long
-        run = shown.get(_zone_id(zone))
-        if run:
-            known = max(known, datetime.fromtimestamp(run["start"], timezone.utc))
+        if history:
+            run = shown.get(_zone_id(zone))  # not in the history yet: first shown with this view
+            known = max(known, datetime.fromtimestamp(run["start"], timezone.utc) if run else datetime.fromisoformat(str(view["as_of"])))
         note = (f"Gamma-Level {zone['name']} bei {_de(zone['level'])} mit {SIDE_DE[zone['side']]} im Orderbuch: "
                 f"{_de(zone['wall_qty'])} BTC ({_usd(zone['wall_usd'])}), {_de(zone['wall_ratio'], 1)}-fach über üblich, "
                 f"steht seit {since.astimezone(LOCAL).strftime('%d.%m. %H:%M')} Uhr. Aufträge können jederzeit zurückgezogen werden.")

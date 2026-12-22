@@ -317,10 +317,10 @@ def test_a_range_target_is_never_the_entry_itself() -> None:
 
 def test_an_older_day_is_not_called_yesterday() -> None:
     model = _model([50_000, 49_000, 48_000, 47_000, 46_000, 45_000])
-    assert market_desk.build(model, None, None, None, now=NOW)["auction"]["yesterday"]["older_day"] is None
+    assert market_desk.build(model, None, None, None, now=NOW)["auction"]["older_day"] is None
     model["volume_profile"][5]["complete"] = False
     desk = market_desk.build(model, None, None, None, now=NOW)
-    assert desk["auction"]["yesterday"]["older_day"] == "05.12."
+    assert desk["auction"]["older_day"] == "05.12."
     titles = " ".join(line["title"] for line in market_desk.chart_lines(desk, "de"))
     assert "05.12." in titles and "gestern" not in titles.replace("Hoch gestern", "").replace("Tief gestern", "")
 

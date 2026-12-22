@@ -558,9 +558,9 @@ def build(model: Mapping[str, Any], htf_4h: str | None = None, gamma: Mapping[st
                     "migration": {"days": mig_n, "direction": "up" if mig_s > 0 else "down" if mig_s < 0 else None,
                                   "pocs": [d["poc"] for d in done[-(mig_n + 1):]] if mig_n else []},
                     "today": today_vs, "today_poc": today["poc"] if today else None,
-                    "yesterday": {"poc": yesterday["poc"], "val": yesterday["val"], "vah": yesterday["vah"],
-                                  # the last complete profile is an older day when yesterday's data has a hole
-                                  "older_day": yesterday.get("label") if now.timestamp() - yesterday["t1"] >= 86400 else None},
+                    "yesterday": {"poc": yesterday["poc"], "val": yesterday["val"], "vah": yesterday["vah"]},
+                    # the last complete profile is an older day when yesterday's data has a hole
+                    "older_day": yesterday.get("label") if now.timestamp() - yesterday["t1"] >= 86400 else None,
                     "days": days, "thin": [list(z) for z in thin], "tpo": _tpo_sessions(model),
                     "naked": _naked(model, price),
                     "nodes": {"days": len(ref_days_all), **_nodes(n_step, n_vol, price)},
@@ -655,9 +655,9 @@ TEXT = {
 }
 
 
-def _dated(text: str, day: Mapping[str, Any]) -> str:
+def _dated(text: str, auction: Mapping[str, Any]) -> str:
     """"yesterday" only when it is yesterday, otherwise the date of the profile used."""
-    older = day.get("older_day")
+    older = auction.get("older_day")
     return text.replace("yesterday", older).replace("gestern", older) if older else text
 
 
@@ -674,7 +674,7 @@ def reading(desk: Mapping[str, Any], lang: str = "en") -> dict[str, Any]:
                                         chain=" › ".join(_k(x) for x in m["pocs"]))
     else:
         y = a["yesterday"]
-        auction = _dated(w["unchanged"], y).format(val=_k(y["val"]), vah=_k(y["vah"]), poc=_k(y["poc"]))
+        auction = _dated(w["unchanged"], a).format(val=_k(y["val"]), vah=_k(y["vah"]), poc=_k(y["poc"]))
     if a.get("today") == "inside":
         auction += w["today_inside"]
     elif a.get("today"):
@@ -787,8 +787,8 @@ def chart_lines(desk: Mapping[str, Any] | None, lang: str = "en") -> list[dict[s
                    (r["val"], names["r_low"], "#ff9f43", False, 1)]
     elif a.get("yesterday"):
         y = a["yesterday"]
-        wanted += [(y.get("poc"), _dated(names["poc_y"], y), "#f5c542", False, 1), (y.get("vah"), _dated(names["vah_y"], y), "#4c8dff", True, 1),
-                   (y.get("val"), _dated(names["val_y"], y), "#4c8dff", True, 1)]
+        wanted += [(y.get("poc"), _dated(names["poc_y"], desk["auction"]), "#f5c542", False, 1), (y.get("vah"), _dated(names["vah_y"], desk["auction"]), "#4c8dff", True, 1),
+                   (y.get("val"), _dated(names["val_y"], desk["auction"]), "#4c8dff", True, 1)]
     week = desk.get("week") or {}
     if week.get("monday"):
         wanted += [(week["monday"]["high"], names["mon_hi"], "#3ddc97", False, 1), (week["monday"]["low"], names["mon_lo"], "#ff6b6b", False, 1)]

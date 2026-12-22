@@ -290,12 +290,11 @@
     return key === 'cvd' ? part.spot.length || part.perp.length : part.points.length;
   };
   // What is drawn, not what is chosen: without perp candles or trades the server shows spot.
-  const deltaMarket = () => (model && model.markets && model.markets.active) || market;
   const candleMarket = () => (model && model.candle_market) || market;
   const deltaSource = () => {  // the drawn market's CVD line, never the other market's
     const cvd = model && model.cvd;
     if (!cvd) return [];
-    return deltaMarket() === 'perp' ? cvd.perp : cvd.spot;
+    return candleMarket() === 'perp' ? cvd.perp : cvd.spot;
   };
   function layoutBands(groups) {
     const shown = ['delta', 'cvd', 'oi', 'funding', 'premium', 'dominance'].filter(key => groups.has(key) && bandHasData(key));
@@ -345,10 +344,11 @@
     const HOUR = 3600, at = (points, t, span) => {
       let i = -1;
       while (i + 1 < points.length && points[i + 1][0] <= t) i += 1;
+      const next = points[i + 1];
+      if (next && next[0] - t < 60) return next;  // stamped seconds after its hour, it still belongs to that hour
       if (i < 0) return null;
       const age = t - points[i][0];
-      const next = points[i + 1];  // a point stamped seconds after its hour still belongs to that hour
-      return age < span || (next ? next[0] - t < 60 : age < 2 * span + 60) ? points[i] : null;
+      return age < span || (!next && age < 2 * span + 60) ? points[i] : null;
     };
     const oiPoints = [], zPoints = [], bybitPoints = [];
     const bybit = oi && oi.venues ? oi.venues.find(v => v.venue === 'bybit') : null;

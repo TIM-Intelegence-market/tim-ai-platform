@@ -735,3 +735,5 @@ def test_a_zone_starts_when_it_was_first_shown_not_when_the_wall_did(tmp_path: P
     assert gamma_zones.record_history(path, "BTCUSDT", view, now - timedelta(minutes=5))
     drawing = gamma_zones.chart_drawings(view, None, now, path)[0][0]
     assert datetime.fromisoformat(drawing["start"]) == now - timedelta(minutes=5)
+    unknown = gamma_zones.chart_drawings(view, None, now, tmp_path / "missing.jsonl")[0][0]
+    assert datetime.fromisoformat(unknown["start"]) == datetime.fromisoformat(view["as_of"])  # not backdated to the wall
