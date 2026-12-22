@@ -36,7 +36,7 @@ DISCLAIMER = ("Research, not financial advice. Observation and paper tracking on
 # Uzi 07.12.2026 ("die seite rausnehmen"): the chart reading page is switched off, not deleted. True brings back
 # its menu entry and the page; the AI overlay layout, its data and the analysis log (/analyses) stay as they are.
 READING_PAGE_ON = False
-NAV = (("/chart", "Chart"), ("/bitcoin", "Bitcoin analysis"), ("/guide", "Layout guide"), ("/desk", "Market read"), ("/reading", "Chart reading"), ("/analyses", "Analysis log"), ("/group", "Group view"), ("/journal", "Paper journal"), ("/live", "Live account"))
+NAV = (("/chart", "Chart"), ("/guide", "Layout guide"), ("/bitcoin", "Bitcoin analysis"), ("/desk", "Market read"), ("/reading", "Chart reading"), ("/analyses", "Analysis log"), ("/group", "Group view"), ("/journal", "Paper journal"), ("/live", "Live account"))
 REPO = "https://github.com/TIM-Intelegence-market/tim-ai-platform"
 
 GROUPS_EN = {
