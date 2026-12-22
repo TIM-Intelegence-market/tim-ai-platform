@@ -1,14 +1,19 @@
 """Candle audit: candles are repaired only from minutes whose trade IDs prove them complete."""
 from __future__ import annotations
 
+import asyncio
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
+from zoneinfo import ZoneInfo
+
+import asyncpg
 import pytest
 import pytest_asyncio
 
-from src.data_ingestion.candle_audit import DAY, MINUTE, audit_day, build_parents, proven_minutes
+from src.data_ingestion.candle_audit import DAY, MINUTE, audit_day, build_parents, proven_minutes, undo
 from src.database.connection import Database
 
 SYMBOL = "CANDLEAUDIT"
@@ -96,7 +101,7 @@ async def test_a_late_trade_minute_is_corrected_and_the_old_row_kept_in_the_rece
     assert report["wrong"] == {"1m": 1} and report["missing"] == {"1d": 1}
     assert report["conflicts"] == [["4h", START.isoformat()]]
     receipt = json.loads(next((tmp_path / "second").iterdir()).read_text())
-    assert [old["trade_count"] for old in receipt["replaced"]] == [1] and receipt["inserted"][0][0] == "1d"
+    assert [old["trade_count"] for old in receipt["replaced"]] == [1] and [new["timeframe"] for new in receipt["written"]] == ["1m", "1d"]
 
 
 @database_only
@@ -106,6 +111,163 @@ async def test_a_missing_raw_trade_leaves_its_minutes_and_parents_alone(connecti
     report = await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path)
     assert 1 <= report["unproven_minutes"] <= 2
     assert "1d" not in report["missing"] and report["missing"]["1h"] == 23
+
+
+@database_only
+@pytest.mark.asyncio
+async def test_a_conflicting_minute_never_reaches_its_parents(connection, tmp_path) -> None:
+    await connection.execute(
+        """INSERT INTO candles (symbol, timeframe, open_time, close_time, open, high, low, close, volume, trade_count, closed)
+           VALUES ($1, '1m', $2, $2::timestamptz + interval '1 minute', 100, 106, 100, 101, 1, 9999, true)""", SYMBOL, START)
+    report = await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path)
+    assert report["conflicts"] == [["1m", START.isoformat()]]
+    assert report["missing"] == {"1m": 1439, "5m": 287, "15m": 95, "1h": 23, "4h": 5}
+
+
+@database_only
+@pytest.mark.asyncio
+async def test_a_failed_repair_leaves_no_valid_receipt(connection, tmp_path, monkeypatch) -> None:
+    async def fail(*_args) -> None:
+        raise RuntimeError("database gone")
+    monkeypatch.setattr("src.data_ingestion.candle_audit.add", fail)
+    with pytest.raises(RuntimeError):
+        await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path)
+    assert [path.suffix for path in tmp_path.iterdir()] == [".failed"]
+
+
+async def table(connection) -> list[tuple]:
+    return [tuple(row) for row in await connection.fetch(
+        "SELECT * FROM candles WHERE symbol=$1 ORDER BY timeframe, open_time", SYMBOL)]
+
+
+@database_only
+@pytest.mark.asyncio
+async def test_undo_restores_exactly_the_old_candles(connection, tmp_path) -> None:
+    await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path / "first")
+    await connection.execute(
+        "UPDATE candles SET volume=0.1, trade_count=1 WHERE symbol=$1 AND timeframe='1m' AND open_time=$2", SYMBOL, START)
+    await connection.execute("DELETE FROM candles WHERE symbol=$1 AND timeframe='1d'", SYMBOL)
+    before = await table(connection)
+    assert (await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path / "second"))["applied"] == 2
+    repaired = await table(connection)
+    receipt = next((tmp_path / "second").iterdir())
+    assert before != repaired and await undo(connection, receipt) == 2
+    assert await table(connection) == before
+    with pytest.raises(ValueError):  # already taken back
+        await undo(connection, next((tmp_path / "second").iterdir()))
+    assert await table(connection) == before
+
+
+@database_only
+@pytest.mark.asyncio
+async def test_undo_changes_nothing_when_one_candle_moved_on(connection, tmp_path) -> None:
+    await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path)
+    await connection.execute(
+        "UPDATE candles SET trade_count=trade_count+1 WHERE symbol=$1 AND timeframe='1d'", SYMBOL)
+    before = await table(connection)
+    with pytest.raises(ValueError):
+        await undo(connection, next(tmp_path.iterdir()))
+    assert await table(connection) == before
+
+
+@database_only
+@pytest.mark.asyncio
+async def test_without_a_safe_receipt_nothing_is_written(connection, tmp_path, monkeypatch) -> None:
+    def fail(_path) -> None:
+        raise OSError("disk full")
+    monkeypatch.setattr("src.data_ingestion.candle_audit._sync", fail)
+    with pytest.raises(OSError):
+        await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path)
+    assert await table(connection) == []
+
+
+@database_only
+@pytest.mark.asyncio
+async def test_the_receipt_is_on_disk_before_the_first_write_and_a_crash_after_commit_keeps_it(
+        connection, tmp_path, monkeypatch) -> None:
+    from src.data_ingestion import candle_audit
+
+    steps = []
+    real_sync, real_write = candle_audit._sync, candle_audit.add
+    monkeypatch.setattr(candle_audit, "_sync", lambda path: (steps.append(path.name), real_sync(path)))
+
+    async def write(*args) -> None:
+        steps.append("write")
+        await real_write(*args)
+    monkeypatch.setattr(candle_audit, "add", write)
+
+    def crash(*_args) -> None:
+        raise KeyboardInterrupt
+    with monkeypatch.context() as broken:
+        broken.setattr("pathlib.Path.rename", crash)
+        folder = tmp_path / "a" / "b"
+        with pytest.raises(KeyboardInterrupt):
+            await audit_day(connection, SYMBOL, START, apply=True, receipts=folder)
+    first = steps.index("write")
+    # The receipt comes last: only its full sync empties the drive cache on macOS, folder entries included.
+    assert steps[:first - 1] == ["b", "a", tmp_path.name] and steps[first - 1].endswith(".json.pending")
+    pending = next(folder.iterdir())
+    assert pending.suffix == ".pending" and len(await table(connection)) == 1855
+    assert (await audit_day(connection, SYMBOL, START, apply=True, receipts=folder))["applied"] == 0
+    assert await undo(connection, pending) == 1855 and await table(connection) == []
+
+
+@database_only
+@pytest.mark.asyncio
+async def test_a_candle_that_appears_meanwhile_stops_the_day_and_survives(connection, tmp_path, monkeypatch) -> None:
+    from src.data_ingestion import candle_audit
+
+    async def other_writer() -> None:
+        con = await asyncpg.connect(DATABASE_URL)
+        await con.execute(
+            """INSERT INTO candles(symbol,timeframe,open_time,close_time,open,high,low,close,volume,trade_count,closed)
+               VALUES($1,'1d',$2,$2::timestamptz + interval '1 day',5,5,5,5,1,1,true)""", SYMBOL, START)
+        await con.close()
+
+    def store_then_race(path, content, real=candle_audit.store_receipt) -> None:
+        real(path, content)
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(asyncio.run, other_writer()).result()
+    monkeypatch.setattr(candle_audit, "store_receipt", store_then_race)
+    with pytest.raises(RuntimeError, match="appeared meanwhile"):
+        await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path)
+    rows = await table(connection)
+    assert len(rows) == 1 and rows[0][1] == "1d"
+
+
+@database_only
+@pytest.mark.asyncio
+async def test_an_old_receipt_cannot_take_back_a_newer_repair(connection, tmp_path, monkeypatch) -> None:
+    async def fail(*_args) -> None:
+        raise RuntimeError("database gone")
+    with monkeypatch.context() as broken:
+        broken.setattr("src.data_ingestion.candle_audit.add", fail)
+        with pytest.raises(RuntimeError):
+            await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path)
+    failed = next(tmp_path.iterdir())
+    assert (await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path))["applied"] == 1855
+    repaired = await table(connection)
+    with pytest.raises(ValueError, match="failed"):
+        await undo(connection, failed)
+    died = failed.rename(failed.with_suffix(".pending"))  # the same receipt after a crash of the whole process
+    with pytest.raises(ValueError, match="newer receipt"):
+        await undo(connection, died)
+    assert await table(connection) == repaired
+    assert await undo(connection, next(tmp_path.glob("*.json"))) == 1855  # an older void receipt blocks nothing
+
+
+@pytest.mark.asyncio
+async def test_a_london_day_with_a_clock_change_is_refused() -> None:
+    with pytest.raises(ValueError, match="UTC"):
+        await audit_day(None, SYMBOL, datetime(2026, 3, 29, tzinfo=ZoneInfo("Europe/London")), apply=False)
+
+
+@pytest.mark.asyncio
+async def test_a_day_must_start_at_midnight() -> None:
+    with pytest.raises(ValueError):
+        await audit_day(None, SYMBOL, START + MINUTE, apply=False)
+    with pytest.raises(ValueError):
+        await audit_day(None, SYMBOL, START.replace(tzinfo=timezone(timedelta(hours=1))), apply=False)
 
 
 @pytest.mark.asyncio

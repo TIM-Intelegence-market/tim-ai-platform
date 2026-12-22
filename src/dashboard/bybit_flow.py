@@ -71,6 +71,7 @@ class BybitFlow:
         self._dirty: set[str] = set()
         self._order: list[float] | None = None  # running taker order [ms, side, quantity, notional]
         self._connected = False
+        self._connected_ms = 0.0
 
     # --- persistence -------------------------------------------------------------------------
 
@@ -124,6 +125,7 @@ class BybitFlow:
         """A new session: the next trade opens a new stretch."""
         self.sessions += 1
         self._connected = True
+        self._connected_ms = self.clock() * 1000
         self._flush_order()
 
     def disconnected(self) -> None:
@@ -201,8 +203,12 @@ class BybitFlow:
         self.segments = [s for s in self.segments if s[1] >= oldest_ms] or self.segments[-1:]
 
     def stale(self) -> bool:
-        """Connected but no trade for ``STALE_SECONDS``: the socket is dead."""
-        return self._connected and self.last_trade_ms is not None and self.clock() * 1000 - self.last_trade_ms > STALE_SECONDS * 1000
+        """Connected but no trade for ``STALE_SECONDS`` of this session: the socket is dead.
+
+        Counted from the connect, not from the last trade of an earlier session: on 17.12.2026 one pause above
+        three minutes made every new session look dead at its first message, and the recording stood still for 23 h.
+        """
+        return self._connected and self.clock() * 1000 - max(self._connected_ms, self.last_trade_ms or 0) > STALE_SECONDS * 1000
 
     # --- reading -----------------------------------------------------------------------------
 

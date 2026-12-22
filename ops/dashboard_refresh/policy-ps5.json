@@ -1,0 +1,14 @@
+{
+  "schema_version": "1.0.0",
+  "extends": "policy.json",
+  "purpose": "The same rules on the PS5 (systemd user units, TIM_SYSTEMD_SCOPE=user). Without a GitHub login the agent reads the public CI result directly and opens no issues; the worker dashboard and Qwen chat stay on the Mac.",
+  "gh": "",
+  "help": {"enabled": false},
+  "worker_dashboard": {},
+  "health_checks": [
+    {"name": "control_center", "url": "http://127.0.0.1:8765/api/health", "timeout_seconds": 10},
+    {"name": "control_center_chart", "url": "http://127.0.0.1:8765/chart", "timeout_seconds": 20},
+    {"name": "public_chart", "url": "http://127.0.0.1:8780/chart", "timeout_seconds": 20,
+     "when_file": "Library/Application Support/TIM/public-dashboard.enabled", "after_restart": true}
+  ]
+}

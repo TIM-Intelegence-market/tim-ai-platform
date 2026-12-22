@@ -118,6 +118,8 @@ def _file_list(blocked: Any, limit: int = 3) -> str:
 
 def load_policy(path: Path) -> dict[str, Any]:
     policy = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(policy, dict) and "extends" in policy:  # another host: only its differences are written down
+        policy = load_policy(path.parent / policy["extends"]) | policy
     if not isinstance(policy, dict) or policy.get("schema_version") != SCHEMA_VERSION:
         raise ValueError(f"unsupported dashboard refresh policy: {path}")
     return policy
@@ -438,6 +440,10 @@ class DashboardRefresh:
         return result.returncode, result.stdout
 
     def runtime_pid(self) -> int | None:
+        if os.getenv("TIM_SYSTEMD_SCOPE") == "user":  # PS5, see ops/dashboard_refresh/policy-ps5.json
+            shown = self.run(["systemctl", "--user", "show", "tim-runtime.service", "--property=MainPID", "--value"], timeout=15)
+            pid = shown.stdout.strip()
+            return int(pid) if shown.returncode == 0 and pid.isdigit() and pid != "0" else None
         result = self.run(["launchctl", "print", f"gui/{self.uid}/com.tim.runtime"], timeout=15)
         return launchd_pid(result.stdout) if result.returncode == 0 else None
 
@@ -461,6 +467,12 @@ class DashboardRefresh:
         return status not in {"COMPLETED", "ABORTED", "ENDED", "FINISHED"}
 
     def gh_json(self, endpoint: str, timeout: float = 60) -> Any:
+        if not self.policy.get("gh", "gh"):  # host without a GitHub login: the public repository is readable anyway
+            try:
+                with urlopen(f"https://api.github.com/{endpoint}", timeout=timeout) as response:
+                    return json.loads(response.read())
+            except (OSError, ValueError):
+                return None
         result = self.run([self.policy.get("gh", "gh"), "api", endpoint], timeout=timeout)
         if result.returncode != 0:
             return None
@@ -520,7 +532,7 @@ class DashboardRefresh:
 
     def ci_counts(self, check_run_id: Any) -> dict[str, int]:
         repository = self.policy.get("repository")
-        if not repository or not check_run_id:
+        if not repository or not check_run_id or not self.policy.get("gh", "gh"):  # job logs need a login
             return {}
         result = self.run([self.policy.get("gh", "gh"), "api", f"repos/{repository}/actions/jobs/{check_run_id}/logs"],
                           timeout=120)

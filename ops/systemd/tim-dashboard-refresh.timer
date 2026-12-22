@@ -1,0 +1,13 @@
+# Every 5 minutes, not every 60 s as on the Mac: without a login GitHub answers 60 requests per hour, and one run with a
+# new commit waiting needs up to 4.
+[Unit]
+Description=Run tim-dashboard-refresh.service every 5 minutes
+
+[Timer]
+OnBootSec=180s
+OnUnitInactiveSec=300s
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

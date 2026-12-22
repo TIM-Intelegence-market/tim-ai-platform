@@ -186,11 +186,15 @@ WITH deferred AS (
     SELECT date_trunc('minute', trade_time) AS open_time
     FROM deferred GROUP BY 1 ORDER BY 1 LIMIT $4
 ), raw AS (
-    SELECT m.open_time, count(*) AS raw_trades,
-           min(t.aggregate_trade_id) AS min_trade_id, max(t.aggregate_trade_id) AS max_trade_id
+    -- One index range per minute. As a plain join the planner expects a ninth of the whole raw table per
+    -- minute and reads all of it once per minute: 22.12.2026, 300 s timeout instead of 0.3 s (157M trades).
+    SELECT m.open_time, x.raw_trades, x.min_trade_id, x.max_trade_id
     FROM minutes m
-    JOIN agg_trades t ON t.symbol=$1 AND t.trade_time >= m.open_time AND t.trade_time < m.open_time + interval '1 minute'
-    GROUP BY m.open_time
+    CROSS JOIN LATERAL (
+        SELECT count(*) AS raw_trades, min(t.aggregate_trade_id) AS min_trade_id, max(t.aggregate_trade_id) AS max_trade_id
+        FROM agg_trades t
+        WHERE t.symbol=$1 AND t.trade_time >= m.open_time AND t.trade_time < m.open_time + interval '1 minute'
+    ) x
 ), work AS (
     -- Per minute through its trade-ID range: only the partial active index
     -- covers (worker, trade id), so COMPLETED rows are never read. A join on

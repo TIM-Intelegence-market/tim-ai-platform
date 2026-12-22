@@ -207,7 +207,10 @@ class RuntimeControl:
         self.ingestion_control = ROOT / "scripts/tim_ingestion_control.py"
         if self.service_manager == "systemd":
             configured_unit = os.getenv("TIMCTL_UNIT_PATH") if test_mode else None
-            self.unit_path = Path(configured_unit or f"/etc/systemd/system/{SYSTEMD_UNIT}")
+            # The PS5 runs TIM as systemd user units of its own account (no root), see scripts/render_user_units.py.
+            self.systemd_scope = ["--user"] if os.getenv("TIM_SYSTEMD_SCOPE") == "user" else []
+            folder = Path.home() / ".config/systemd/user" if self.systemd_scope else Path("/etc/systemd/system")
+            self.unit_path = Path(configured_unit or folder / SYSTEMD_UNIT)
             self.systemctl = os.getenv("TIMCTL_SYSTEMCTL", "/usr/bin/systemctl") if test_mode else "/usr/bin/systemctl"
             self.ss = os.getenv("TIMCTL_SS", "/usr/bin/ss") if test_mode else "/usr/bin/ss"
             exec_start = self._load_unit()
@@ -272,7 +275,7 @@ class RuntimeControl:
         return run([self.launchctl, *arguments], timeout=timeout)
 
     def _systemctl(self, *arguments: str, timeout: float = 20) -> subprocess.CompletedProcess[str]:
-        return run([self.systemctl, *arguments], timeout=timeout)
+        return run([self.systemctl, *self.systemd_scope, *arguments], timeout=timeout)
 
     def _systemd_status(self) -> dict[str, Any]:
         result = self._systemctl(
