@@ -1120,6 +1120,9 @@ def desk_now(desk: Mapping[str, Any], t: Any) -> str:
         rows.append((t("Jetzt", "Now"), now))
     else:
         rows.append((t("Der Trade", "The trade"), t("Gerade keiner: keine klare Marke in der Nähe.", "None right now: no clear level nearby.")))
+    broke = md.break_text(desk, t("de", "en"))
+    if broke:
+        rows.append((t("Der Bruch", "The break"), broke))
     zone = " · ".join(x for x in (
         f"{t('oben', 'above')}: {_safe(v['above']['title'])} {k(v['above']['price'])}" if v["above"] else "",
         f"{t('unten', 'below')}: {_safe(v['below']['title'])} {k(v['below']['price'])}" if v["below"] else "") if x)
@@ -1321,6 +1324,7 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
     marks_rows = "".join(
         f"<tr><td>{_safe(name)}</td><td class='dk-num'>{md._k(v)}{_rel(v)}</td></tr>" for name, v in (
             (t("Vortag-Hoch (PDH)", "Previous day high (PDH)"), mk.get("pdh")), (t("Vortag-Tief (PDL)", "Previous day low (PDL)"), mk.get("pdl")),
+            (t("Vorwochen-Hoch", "Last week high"), mk.get("pwh")), (t("Vorwochen-Tief", "Last week low"), mk.get("pwl")),
             ("EMA 200 (1h)", mk.get("ema_1h")), (t("EMA 200 (4h, ungefähr)", "EMA 200 (4h, approx.)"), mk.get("ema_4h")),
             (t("Monatsanfang", "Monthly open"), mk.get("month_open"))))
     if ote:

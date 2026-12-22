@@ -264,3 +264,37 @@ def test_volume_nodes_find_thick_and_thin_spots_and_show_on_chart_and_page() -> 
     desk["auction"]["nodes"] = {"days": 7, "hvn": [{"mid": desk["price"] * 0.99, "low": 1.0, "high": 2.0}], "lvn": []}
     assert any("HVN" in line["title"] for line in market_desk.chart_lines(desk))
     assert "HVN" in desk_page(desk, "en")
+
+
+def _broken_up(closes: int, oi: float) -> dict:
+    """A downtrend whose price jumps above the last lower high and closes there ``closes`` hours in a row."""
+    model = _model([50_000, 49_000, 48_000, 47_000, 46_000, 45_000])
+    high = market_desk.build(model, "DOWN", None, None, now=NOW)["price_read"]["last_high"]
+    for c in model["candles"][-closes:] if closes else []:
+        c.update(open=high * 1.003, close=high * 1.004, low=high * 1.002, high=high * 1.005)
+    model["last"] = high * 1.004
+    model["candles"][30]["high"] = 55_000.0   # an old high nobody took since
+    model["oi"]["points"] = [[t, 100_000.0] for t, _ in model["oi"]["points"][:-1]] + [[model["oi"]["points"][-1][0], 100_000.0 * (1 + oi / 100)]]
+    return market_desk.build(model, "DOWN", None, None, now=NOW)
+
+
+def test_a_break_counts_only_with_closes_and_new_positions() -> None:
+    """22.12.2026: price ran 5 % above the last lower high and TIM still said "short, structure falling"."""
+    for closes, oi, state, vote, first in ((0, 2, "open", -1, "trap"), (1, 2, "holding", 0, "trap"), (3, 0, "holding", 0, "trap"), (3, 2, "confirmed", 1, "broken")):
+        desk = _broken_up(closes, oi)
+        assert desk["price_read"]["structure"] == "down" and desk["price_read"]["break"]["state"] == state, (closes, oi)
+        assert market_desk.verdict(desk)["votes"]["structure"] == vote and desk["plans"][0]["kind"] == first
+        assert market_desk.break_text(desk, "de") in desk_page(desk, "de")
+
+
+def test_old_highs_above_the_value_are_named_and_become_the_target() -> None:
+    now = datetime(2026, 12, 22, 21, tzinfo=timezone.utc)
+    end = int(now.timestamp())
+    bars = [{"time": end - (400 - i) * 3600, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0} for i in range(400)]
+    bars[100]["high"], bars[150]["high"], bars[200]["high"], bars[300]["high"], bars[395]["high"] = 130.0, 110.0, 120.0, 108.0, 104.0
+    old = market_desk._old_extremes(bars, 103.0, now)
+    assert old["open_highs"] == [108.0, 120.0]   # 110 was taken later by 120; 104 is too fresh; 130 is third
+    assert old["pwh"] == 120.0 and old["pwl"] == 99.0  # bar 200 is Mon 14.12., inside last week
+    desk = _broken_up(3, 2)
+    broken = next(p for p in desk["plans"] if p["kind"] == "broken")
+    assert broken["target"] == 55_000.0 and desk["marks"]["open_highs"][-1] == 55_000.0

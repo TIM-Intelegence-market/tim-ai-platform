@@ -75,9 +75,8 @@ def tim_view(desk: Mapping[str, Any] | None, lang: str) -> dict[str, Any] | None
     reasons = [why[(key, vote)] for key, vote in verdict["votes"].items() if vote]
     text = (t("Warum: ", "Why: ") + ", ".join(reasons) + ".") if reasons else t("Die Regeln sehen gerade keine klare Seite.", "The rules see no clear side right now.")
     plans = desk.get("plans") or []
-    if any(p["kind"] in ("trap", "broken") for p in plans):
-        lv = md._k(plans[0]["level"])
-        text += " " + t(f"Achtung: Der Kurs hat gerade {lv} überquert, das entscheidet jetzt.", f"Note: price has just crossed {lv}, and that level decides now.")
+    broke = md.break_text(desk, lang)
+    text += f" {broke}" if broke else ""
     paths = [{"side": "up" if p["side"] == "long" else "down", "level": p["level"], "target": p.get("target"), "text": r["text"]}
              for p, r in zip(plans, md.reading(desk, lang)["plans"])]
     used = [x for p in paths for x in (p["level"], p["target"]) if x]
@@ -86,7 +85,7 @@ def tim_view(desk: Mapping[str, Any] | None, lang: str) -> dict[str, Any] | None
     near = [x for x in sorted(lines, key=lambda x: abs(x["price"] - price)) if all(abs(x["price"] / u - 1) > md.LINE_MERGE for u in used)]
     levels = [x for x in lines if any(abs(x["price"] / u - 1) <= md.LINE_MERGE for u in used)][:4]
     levels += near[:MAX_LEVELS - len(levels)]
-    return {"name": "TIM", "lean": {"short": "down", "long": "up"}.get(verdict["lean"], "mixed"), "text": text, "paths": paths,
+    return {"name": "TIM", "lean": {"short": "down", "long": "up"}.get(verdict["lean"], "mixed"), "weak": verdict["strength"] == "weak", "text": text, "paths": paths,
             "levels": [{"price": x["price"], "label": re.sub(r" \((HVN|LVN|PDH|PDL)\)", "", x["title"].split(" · ")[0]), "note": x["title"]} for x in levels]}
 
 
@@ -167,7 +166,7 @@ def picture(candles: Sequence[Sequence[float]], price: float, view: Mapping[str,
         color = UP if p["side"] == "up" else DOWN
         x0, x1, x2 = x_end + 4, x_end + 30, x_end + 62
         if p["target"]:
-            y1, y2, dash = y(p["level"]), y(p["target"]), ""
+            y1, y2, dash = y(price if _crossed(p, price) else p["level"]), y(p["target"]), ""  # a level already crossed needs no way back
         else:  # no target named: a short dashed arrow only shows the side, from the level or, once crossed, from the price
             y1 = y(price if _crossed(p, price) else p["level"])
             y2, dash = min(max(y1 + (-60 if p["side"] == "up" else 60), top), bottom + 8), " stroke-dasharray='7 5'"
@@ -175,7 +174,7 @@ def picture(candles: Sequence[Sequence[float]], price: float, view: Mapping[str,
         ux, uy = (x2 - x1) / size, (y2 - y1) / size
         head = " ".join(f"{a:.1f},{b:.1f}" for a, b in ((x2, y2), (x2 - 13 * ux - 6 * uy, y2 - 13 * uy + 6 * ux), (x2 - 13 * ux + 6 * uy, y2 - 13 * uy - 6 * ux)))
         out.append(f"<polyline points='{x0},{y(price):.1f} {x1},{y1:.1f} {x2 - 9 * ux:.1f},{y2 - 9 * uy:.1f}' fill='none' stroke='{color}' stroke-width='3.2' stroke-linejoin='round'{dash}/>"
-                   + (f"<circle cx='{x1}' cy='{y1:.1f}' r='4.5' fill='{color}'/>" if p["target"] or not _crossed(p, price) else "") + f"<polygon points='{head}' fill='{color}'/>")
+                   + (f"<circle cx='{x1}' cy='{y1:.1f}' r='4.5' fill='{color}'/>" if not _crossed(p, price) else "") + f"<polygon points='{head}' fill='{color}'/>")
     return "".join(out) + "</svg>"
 
 
@@ -214,7 +213,9 @@ def _stamp(ts: float | None) -> str:
     return datetime.fromtimestamp(ts, BERLIN).strftime("%d.%m. %H:%M") if ts else "–"
 
 
-def _lean_word(lean: str | None, t: Any) -> str:
+def _lean_word(lean: str | None, t: Any, weak: bool = False) -> str:
+    if weak and lean in ("up", "down"):
+        return t("Leicht hoch (Long), schwach", "Slightly up (long), weak") if lean == "up" else t("Leicht runter (Short), schwach", "Slightly down (short), weak")
     return {"up": t("Eher hoch (Long)", "Leaning up (long)"), "down": t("Eher runter (Short)", "Leaning down (short)")}.get(lean or "", t("Keine klare Richtung", "No clear direction"))
 
 
@@ -228,7 +229,7 @@ def _card(kind: str, view: Mapping[str, Any], when: str, warn: str, pic: str, pr
         rows.append(f"<li class='{'bv-done' if done else 'bv-pu' if p['side'] == 'up' else 'bv-pd'}'>{tag}{_safe(p['text'])}</li>")
     levels = "".join(f"<tr><td>{md._k(x['price'])}</td><td>{_safe(x['note'])}</td></tr>" for x in sorted(view["levels"], key=lambda x: -x["price"]))
     return (f"<article class='bv-card bv-card--{kind}'><div class='bv-head'><h2>{_safe(view['name'])}</h2>"
-            f"<span class='bv-lean bv-lean--{_safe(view['lean'] or 'mixed')}'>{_lean_word(view['lean'], t)}</span></div>"
+            f"<span class='bv-lean bv-lean--{_safe(view['lean'] or 'mixed')}'>{_lean_word(view['lean'], t, bool(view.get('weak')))}</span></div>"
             f"<p class='bv-soft'>{_safe(when)}</p><p class='bv-text'>{_safe(view['text'])}</p>"
             + (f"<p class='bv-warn'>{_safe(warn)}</p>" if warn else "") + pic
             + (f"<h3>{t('Wenn-Dann', 'If-then')}</h3><ul class='bv-list'>{''.join(rows)}</ul>" if rows else "")
