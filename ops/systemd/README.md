@@ -44,12 +44,22 @@ Auf der PS5 läuft TIM unter dem eigenen Konto ohne root. `scripts/render_user_u
 startet nichts:
 
 ```bash
-python scripts/render_user_units.py --root ~/tim/app --python ~/tim/venv/bin/python --env-file ~/.config/tim/tim.env \
+python scripts/render_user_units.py --root ~/tim/app --env-file ~/.config/tim/tim.env \
     --backup-dir /srv/tim-daten/tim/backups --out ~/.config/systemd/user
+systemctl --user daemon-reload
+systemctl --user enable --now tim-runtime.service tim-watchdog.service
+systemctl --user enable --now tim-history-recovery.timer tim-maintenance.timer tim-readiness-inputs.timer \
+    tim-candle-finalizer.timer tim-rolling-liveness.timer tim-coverage-worker.timer tim-server-health.timer \
+    tim-backup.timer tim-dashboard-refresh.timer
 ```
 
+- Das venv liegt im Checkout unter `.venv` (Python 3.13); Update-Agent und Wartung rufen es dort auf. Pfade ohne
+  Leerzeichen.
 - Die Env-Datei braucht `TIM_SYSTEMD_SCOPE=user`; dann fragen `scripts/timctl`, Watchdog und Health-Check den
   Benutzer-Manager. `loginctl enable-linger` muss für das Konto an sein, sonst startet nach dem Booten nichts.
+- `timctl` von Hand liest die Env-Datei nicht selbst: vorher `set -a; . ~/.config/tim/tim.env; set +a`.
+- Die öffentliche Seite nur über die Schalterdatei `~/Library/Application Support/TIM/public-dashboard.enabled`
+  einschalten, nicht über `TIM_PUBLIC_DASHBOARD`: nur dann prüft der Update-Agent sie nach einem Neustart mit.
 - `tim-dashboard-refresh.{service,timer}` spielt CI-grüne Stände von `platform-main` auf (Regeln:
   `ops/dashboard_refresh/policy-ps5.json`, ohne GitHub-Login). Auf tim-core-01 nicht einschalten.
 - Ältere Probe-Units auf der PS5 (`tim-runtime-probe`, `tim-db-backup`) vorher abschalten, sonst laufen Sammler und

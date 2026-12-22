@@ -14,8 +14,7 @@ from src.operational import dashboard_refresh as dr
 from tests.test_timctl_systemd import make_control, unit_text
 from tests.test_v2_completion_runtime_control import completed, load_timctl
 
-PATHS = dict(root=Path("/home/x/tim/app"), python=Path("/home/x/tim/venv/bin/python"),
-             env_file=Path("/home/x/.config/tim/tim.env"), backup_dir=Path("/srv/daten/backups"))
+PATHS = dict(root=Path("/home/x/tim/app"), env_file=Path("/home/x/.config/tim/tim.env"), backup_dir=Path("/srv/daten/backups"))
 
 
 @pytest.mark.parametrize("name", units.UNITS)
@@ -26,15 +25,24 @@ def test_user_units_need_no_root_and_name_no_server_path(name: str) -> None:
                 or "/var/" in line or "postgresql.service" in line or "multi-user" in line]
     if name.endswith(".service"):
         assert f"EnvironmentFile={PATHS['env_file']}" in settings
-        assert any(line.startswith(f"ExecStart={PATHS['python']} {PATHS['root']}/") for line in settings)
+        assert any(line.startswith(f"ExecStart={PATHS['root']}/.venv/bin/python {PATHS['root']}/") for line in settings)
 
 
 def test_render_writes_every_unit_and_starts_nothing(tmp_path) -> None:
     out = tmp_path / "units"
-    result = subprocess.run([sys.executable, str(units.ROOT / "scripts/render_user_units.py"), "--root", "/r", "--python", "/p",
+    result = subprocess.run([sys.executable, str(units.ROOT / "scripts/render_user_units.py"), "--root", "/r",
                              "--env-file", "/e", "--backup-dir", "/b", "--out", str(out)], capture_output=True, text=True, check=True)
     assert {path.name for path in out.iterdir()} == set(units.UNITS) and "start" not in result.stdout
     assert "--dir /b --keep-days" in (out / "tim-backup.service").read_text()
+
+
+def test_paths_with_spaces_are_refused_and_the_readme_enables_every_unit(tmp_path) -> None:
+    result = subprocess.run([sys.executable, str(units.ROOT / "scripts/render_user_units.py"), "--root", "/TIM Live",
+                             "--env-file", "/e", "--backup-dir", "/b", "--out", str(tmp_path / "units")], capture_output=True, text=True)
+    assert result.returncode == 2 and not (tmp_path / "units").exists()
+    enabled = (units.ROOT / "ops/systemd/README.md").read_text(encoding="utf-8").split("systemctl --user enable", 1)[1].split("```", 1)[0]
+    started = [name for name in units.UNITS if name.endswith(".timer")] + ["tim-runtime.service", "tim-watchdog.service"]
+    assert all(name in enabled for name in started)
 
 
 def test_timctl_asks_the_user_manager_only_with_the_scope(tmp_path, monkeypatch) -> None:

@@ -89,12 +89,15 @@ def same(old: Candle, new: Candle) -> bool:
 async def audit_day(connection: Any, symbol: str, day: datetime, *, apply: bool, receipts: Path = RECEIPTS) -> dict[str, Any]:
     if day + DAY > datetime.now(timezone.utc) - timedelta(minutes=10):
         raise ValueError("only finished UTC days can be audited")
+    if day != day.replace(hour=0, minute=0, second=0, microsecond=0):
+        raise ValueError("a day starts at midnight UTC")
     rows: list[Any] = []
     edge, end = day - MINUTE, day + DAY + MINUTE
     while edge < end:  # hourly chunks keep each statement short next to the live writer
         rows += await connection.fetch(_MINUTES_SQL, symbol, edge, min(edge + timedelta(hours=1), end))
         edge += timedelta(hours=1)
     proven = proven_minutes(symbol, rows, day, day + DAY)
+    receipt = None
     async with connection.transaction():
         if apply:
             await lock_symbol(connection, symbol)
@@ -104,8 +107,11 @@ async def audit_day(connection: Any, symbol: str, day: datetime, *, apply: bool,
         report: dict[str, Any] = {"day": day.date().isoformat(), "unproven_minutes": DAY // MINUTE - len(proven),
                                   "missing": {}, "wrong": {}, "conflicts": []}
         changes, replaced = [], []
-        # Parents may use only minutes that are proven, so a wrong minute never spreads upwards.
-        for candle in [*proven.values(), *build_parents(proven, day)]:
+        # Parents may use only minutes that are proven and will be stored like that, so a wrong minute never spreads
+        # upwards and a kept (conflicting) minute never disagrees with a parent built here.
+        usable = {at: candle for at, candle in proven.items()
+                  if (old := stored.get(("1m", at))) is None or old.trade_count <= candle.trade_count}
+        for candle in [*proven.values(), *build_parents(usable, day)]:
             old = stored.get((candle.timeframe, candle.open_time))
             if old is not None and same(old, candle):
                 continue
@@ -120,13 +126,16 @@ async def audit_day(connection: Any, symbol: str, day: datetime, *, apply: bool,
         if apply and changes:
             receipts.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-            (receipts / f"{symbol}_{report['day']}_{stamp}.json").write_text(json.dumps({
+            receipt = receipts / f"{symbol}_{report['day']}_{stamp}.json.pending"
+            receipt.write_text(json.dumps({
                 "symbol": symbol, "replaced": [asdict(candle) for candle in replaced],
                 "inserted": [[candle.timeframe, candle.open_time] for candle in changes
                              if (candle.timeframe, candle.open_time) not in stored],
             }, default=str))
             for candle in changes:
                 await write(connection, candle)
+    if receipt is not None:
+        receipt.rename(receipt.with_suffix(""))  # only a committed day leaves a valid receipt
     report["applied"] = len(changes) if apply else 0
     return report
 

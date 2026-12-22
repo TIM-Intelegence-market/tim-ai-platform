@@ -108,6 +108,34 @@ async def test_a_missing_raw_trade_leaves_its_minutes_and_parents_alone(connecti
     assert "1d" not in report["missing"] and report["missing"]["1h"] == 23
 
 
+@database_only
+@pytest.mark.asyncio
+async def test_a_conflicting_minute_never_reaches_its_parents(connection, tmp_path) -> None:
+    await connection.execute(
+        """INSERT INTO candles (symbol, timeframe, open_time, close_time, open, high, low, close, volume, trade_count, closed)
+           VALUES ($1, '1m', $2, $2::timestamptz + interval '1 minute', 100, 106, 100, 101, 1, 9999, true)""", SYMBOL, START)
+    report = await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path)
+    assert report["conflicts"] == [["1m", START.isoformat()]]
+    assert report["missing"] == {"1m": 1439, "5m": 287, "15m": 95, "1h": 23, "4h": 5}
+
+
+@database_only
+@pytest.mark.asyncio
+async def test_a_failed_repair_leaves_no_valid_receipt(connection, tmp_path, monkeypatch) -> None:
+    async def fail(*_args) -> None:
+        raise RuntimeError("database gone")
+    monkeypatch.setattr("src.data_ingestion.candle_audit.write", fail)
+    with pytest.raises(RuntimeError):
+        await audit_day(connection, SYMBOL, START, apply=True, receipts=tmp_path)
+    assert [path.suffix for path in tmp_path.iterdir()] == [".pending"]
+
+
+@pytest.mark.asyncio
+async def test_a_day_must_start_at_midnight() -> None:
+    with pytest.raises(ValueError):
+        await audit_day(None, SYMBOL, START + MINUTE, apply=False)
+
+
 @pytest.mark.asyncio
 async def test_the_running_day_is_refused() -> None:
     today = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
