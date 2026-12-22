@@ -143,7 +143,7 @@ LAYERS: dict[str, list[Mark]] = {
     "gamma": [
         (("line", *GAMMA["call_wall"]), "Call Wall (grün): größtes Call-Gamma über dem Preis; wandert mit dem Preis", "Call wall (green): largest call gamma above the price; moves with the price"),
         (("line", *GAMMA["put_wall"]), "Put Wall (rot): größtes Put-Gamma unter dem Preis; wandert mit dem Preis", "Put wall (red): largest put gamma below the price; moves with the price"),
-        (("line", *GAMMA["oi_call"]), "Call-/Put-OI-Wand (grün/rot gestrichelt): Strike mit dem größten offenen Bestand je Seite, ändert sich selten", "Call/put OI wall (green/red, dashed): strike with the largest open interest per side, changes rarely"),
+        (("line", *GAMMA["oi_call"]), "Call-/Put-OI-Wand (grün/rot gestrichelt): Strike mit dem größten offenen Bestand je Seite, ändert sich selten", "Most open calls/puts (green/red, dashed): strike with the most open option contracts per side, often far from the price, changes rarely"),
         (("line", *GAMMA["flip"]), "Gamma Flip (gelb): darüber dämpfen Händler eher, darunter verstärken sie; hängt stark an den Annahmen", "Gamma flip (yellow): above it dealers tend to dampen moves, below to amplify; depends strongly on the assumptions"),
         (("line", *GAMMA["max_pain"]), "Max Pain (grau gestrichelt)", "Max pain (grey, dashed)"),
         (("line", *GAMMA["em_high"]), "erwartete Spanne oben/unten aus den Optionspreisen (gepunktet)", "Expected move up/down from option prices (dotted)"),
