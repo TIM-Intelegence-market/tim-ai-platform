@@ -31,6 +31,7 @@ SWING = 0.010     # 1h turning point from a 1.0 % counter move
 BIG_MOVE = 0.025  # "big move": own swing run with 2.5 %
 OI_STEP = 1.0     # open interest change in % that decides new positions vs closing
 MIN_TARGET = 0.008
+CANDLES_KEPT = 84  # 1h candles (three and a half days) kept for the pictures on /bitcoin
 SERIES_HOURS = 72  # CVD, OI and funding panels: the last three days
 
 
@@ -517,7 +518,11 @@ def build(model: Mapping[str, Any], htf_4h: str | None = None, gamma: Mapping[st
                       "target": low_edge if low_edge < res * (1 - MIN_TARGET) else below(res)},
                      {"side": "long", "kind": "against_trend", "level": res, "target": above(res)}]
         else:
-            plans = [{"side": "long", "kind": "fail_down", "level": low_edge, "target": above(low_edge)}]
+            # price is already above the last lower high: that broken level decides (trap or real break), not a far low
+            brk = last_high or max(yesterday["val"], yesterday["poc"])
+            plans = [{"side": "short", "kind": "trap", "level": brk,
+                      "target": low_edge if low_edge < brk * (1 - MIN_TARGET) else below(brk)},
+                     {"side": "long", "kind": "broken", "level": brk, "target": above(price)}]
     else:
         sup = last_low if last_low and last_low < price * 0.998 else \
             next((x for x in sorted([yesterday["vah"], yesterday["poc"]], reverse=True) if x < price * 0.998), None)
@@ -526,7 +531,10 @@ def build(model: Mapping[str, Any], htf_4h: str | None = None, gamma: Mapping[st
                       "target": high_edge if high_edge > sup * (1 + MIN_TARGET) else above(sup)},
                      {"side": "short", "kind": "against_trend", "level": sup, "target": below(sup)}]
         else:
-            plans = [{"side": "short", "kind": "fail_up", "level": high_edge, "target": below(high_edge)}]
+            brk = last_low or min(yesterday["vah"], yesterday["poc"])
+            plans = [{"side": "long", "kind": "trap", "level": brk,
+                      "target": high_edge if high_edge > brk * (1 + MIN_TARGET) else above(brk)},
+                     {"side": "short", "kind": "broken", "level": brk, "target": below(price)}]
 
     ref_days_all = done + ([today] if today else [])
     n_step, n_vol = _rebin(ref_days_all)
@@ -567,6 +575,7 @@ def build(model: Mapping[str, Any], htf_4h: str | None = None, gamma: Mapping[st
                    "oi": _series(oi.get("points") or [], since),
                    "funding": _series((model.get("funding") or {}).get("points") or [], since, col=2),
                    "price": [[c["time"], c["close"]] for c in candles_all if c["time"] >= since]},
+        "candles": [[c["time"], c["open"], c["high"], c["low"], c["close"]] for c in candles_all[-CANDLES_KEPT:]],  # drawn on /bitcoin
     }
 
 
@@ -596,7 +605,11 @@ TEXT = {
                  "with_trend_long": "WITH THE TREND: IF a dip into {lv} is bought (1h closes back above it, no new shorts) THEN long{t}.",
                  "against_trend_short": "AGAINST THE TREND: IF 1h closes under {lv} AND open interest rises (new shorts) THEN the higher-low pattern is broken: short{t}.",
                  "fail_down_long": "IF a break under {lv} fails (back inside within 2 candles, sellers absorbed) THEN long{t}.",
-                 "fail_up_short": "IF a break above {lv} fails (back inside within 2 candles, buyers absorbed) THEN short{t}."},
+                 "fail_up_short": "IF a break above {lv} fails (back inside within 2 candles, buyers absorbed) THEN short{t}.",
+                 "trap_short": "PRICE IS ABOVE {lv}: IF 1h closes back under it THEN the break was a trap: short{t}.",
+                 "trap_long": "PRICE IS UNDER {lv}: IF 1h closes back above it THEN the break was a trap: long{t}.",
+                 "broken_long": "IF 1h closes stay above {lv} AND open interest rises (new longs) THEN the lower-high pattern is broken: long{t}.",
+                 "broken_short": "IF 1h closes stay under {lv} AND open interest rises (new shorts) THEN the higher-low pattern is broken: short{t}."},
         "to": " to {t}",
     },
     "de": {
@@ -623,7 +636,11 @@ TEXT = {
                  "with_trend_long": "MIT DEM TREND: WENN ein Rücksetzer an {lv} gekauft wird (1h schließt wieder darüber, keine neuen Shorts) DANN Long{t}.",
                  "against_trend_short": "GEGEN DEN TREND: WENN 1h unter {lv} schließt UND Open Interest steigt (neue Shorts) DANN ist das Muster höherer Tiefs gebrochen: Short{t}.",
                  "fail_down_long": "WENN ein Bruch unter {lv} scheitert (binnen 2 Kerzen zurück, Verkäufer aufgefangen) DANN Long{t}.",
-                 "fail_up_short": "WENN ein Bruch über {lv} scheitert (binnen 2 Kerzen zurück, Käufer aufgefangen) DANN Short{t}."},
+                 "fail_up_short": "WENN ein Bruch über {lv} scheitert (binnen 2 Kerzen zurück, Käufer aufgefangen) DANN Short{t}.",
+                 "trap_short": "KURS IST ÜBER {lv}: WENN 1h wieder darunter schließt, DANN war der Bruch eine Falle: Short{t}.",
+                 "trap_long": "KURS IST UNTER {lv}: WENN 1h wieder darüber schließt, DANN war der Bruch eine Falle: Long{t}.",
+                 "broken_long": "WENN 1h über {lv} bleibt UND Open Interest steigt (neue Longs), DANN ist das Muster tieferer Hochs gebrochen: Long{t}.",
+                 "broken_short": "WENN 1h unter {lv} bleibt UND Open Interest steigt (neue Shorts), DANN ist das Muster höherer Tiefs gebrochen: Short{t}."},
         "to": " bis {t}",
     },
 }
