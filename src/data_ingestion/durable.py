@@ -81,6 +81,10 @@ class IngestResult:
     cursor: CursorState
 
 
+class _NotABundle(Exception):
+    """Rolls a live bundle back: the trades take the single-trade path instead."""
+
+
 class HistoricalBatchError(DurableIngestionError):
     """A backfill page is not strictly below the cursor; use ingest_trade instead."""
 
@@ -440,7 +444,8 @@ class DurableIngestionStore:
             quarantined = cached[1]
         return claimable + quarantined
 
-    async def ingest_trade(self, trade: Trade, *, first_worker: str = FIRST_WORKER) -> IngestResult:
+    async def ingest_trade(self, trade: Trade, *, first_worker: str = FIRST_WORKER,
+                           timing: dict[str, float] | None = None) -> IngestResult:
         if first_worker not in PIPELINE_WORKERS:
             raise ValueError("first_worker is not an approved OBSERVE pipeline stage")
         _validate_agg_trade_for_persistence(trade)
@@ -449,8 +454,12 @@ class DurableIngestionStore:
         outbox_id, idempotency_key = outbox_identity(trade.symbol, trade.trade_id, first_worker)
 
         async with self.database.acquire() as connection:
+            if timing is not None:
+                timing["connection"] = time.monotonic()
             async with connection.transaction():
                 await connection.execute("SELECT pg_advisory_xact_lock($1)", self._QUEUE_LOCK_KEY)
+                if timing is not None:
+                    timing["locked"] = time.monotonic()
                 await self._increment(connection, "received_total")
                 existing_work = await connection.fetchval(
                     "SELECT 1 FROM ingestion_outbox WHERE worker_name=$1 AND idempotency_key=$2",
@@ -594,6 +603,10 @@ class DurableIngestionStore:
                     latency = max(0.0, (datetime.now(timezone.utc) - trade.event_time).total_seconds())
                     await self._gauge(connection, "source_to_store_latency", latency)
 
+            if timing is not None:  # the commit itself, before anything else is read
+                timing["committed"] = time.monotonic()
+                timing["committed_wall"] = time.time()
+                timing["duplicate"] = float(not raw_inserted)
             current = await self._cursor_row(connection, trade.symbol)
             assert current is not None
             return IngestResult(
@@ -605,6 +618,101 @@ class DurableIngestionStore:
                 queue_depth=queue_depth,
                 cursor=CursorState.from_row(current),
             )
+
+    async def ingest_live_bundle(self, trades: list[Trade], *, first_worker: str = FIRST_WORKER,
+                                 timing: dict[str, float] | None = None) -> IngestResult | None:
+        """Persist consecutive live trades ``cursor+1 .. cursor+n`` in one transaction.
+
+        One transaction per trade with about 16 statements stored at most ~300 trades per second while the exchange
+        delivered up to 1,393 (measured 22.12.2026). A bundle keeps the guarantees of :meth:`ingest_trade` for the
+        only case it accepts: every ID follows the durable cursor without a hole and none is stored yet. Raw rows,
+        outbox rows and the cursor commit together under the queue lock; the capacity rule defers the same trades as
+        the single path would. Anything else (first trade, gap, duplicate, out of order, existing outbox work) returns
+        None after a rollback and the caller uses :meth:`ingest_trade` per trade.
+        """
+        if first_worker not in PIPELINE_WORKERS:
+            raise ValueError("first_worker is not an approved OBSERVE pipeline stage")
+        if not trades:
+            return None
+        symbol = trades[0].symbol
+        for trade in trades:
+            try:
+                _validate_agg_trade_for_persistence(trade)
+            except ValueError:
+                return None  # the single path stores the valid trades before it and counts the rejection
+            if trade.symbol != symbol or trade.trade_id is None:
+                return None
+        ids = [trade.trade_id for trade in trades]
+        if any(right != left + 1 for left, right in zip(ids, ids[1:])):
+            return None
+        hashes = [agg_trade_hash(trade) for trade in trades]
+        identities = [outbox_identity(symbol, trade_id, first_worker) for trade_id in ids]
+        try:
+            async with self.database.acquire() as connection:
+                if timing is not None:
+                    timing["connection"] = time.monotonic()
+                async with connection.transaction():
+                    await connection.execute("SELECT pg_advisory_xact_lock($1)", self._QUEUE_LOCK_KEY)
+                    if timing is not None:
+                        timing["locked"] = time.monotonic()
+                    cursor_row = await self._cursor_row(connection, symbol, lock=True)
+                    if cursor_row is None or cursor_row["last_aggregate_trade_id"] != ids[0] - 1:
+                        raise _NotABundle
+                    stored = await connection.fetch(
+                        """INSERT INTO agg_trades(symbol,aggregate_trade_id,trade_time,price,quantity,buyer_is_maker,source)
+                           SELECT $1,t.id,t.at,t.price,t.quantity,t.maker,$7
+                           FROM unnest($2::bigint[],$3::timestamptz[],$4::float8[],$5::float8[],$6::bool[])
+                                AS t(id,at,price,quantity,maker)
+                           ON CONFLICT(symbol,aggregate_trade_id) DO NOTHING
+                           RETURNING aggregate_trade_id,ingest_timestamp""",
+                        symbol, ids, [trade.event_time for trade in trades], [trade.price for trade in trades],
+                        [trade.quantity for trade in trades], [trade.buyer_is_maker for trade in trades], AGG_TRADE_SOURCE,
+                    )
+                    if len(stored) != len(ids):
+                        raise _NotABundle  # a stored ID above the cursor: the single path compares the payloads
+                    queue_depth = await self._active_depth(connection)
+                    live = max(0, min(len(ids), self.queue_capacity - queue_depth))
+                    queued = await connection.fetch(
+                        """INSERT INTO ingestion_outbox(
+                               outbox_id,worker_name,idempotency_key,source,market,symbol,data_type,
+                               aggregate_trade_id,input_hash,worker_version,max_attempts,status)
+                           SELECT t.outbox_id,$2,t.idempotency_key,$3,$4,$5,$6,t.id,t.input_hash,$7,$8,t.status
+                           FROM unnest($1::text[],$9::text[],$10::bigint[],$11::text[],$12::text[])
+                                AS t(outbox_id,idempotency_key,id,input_hash,status)
+                           ON CONFLICT(worker_name,idempotency_key) DO NOTHING RETURNING outbox_id""",
+                        [outbox_id for outbox_id, _ in identities], first_worker, SOURCE, MARKET, symbol, DATA_TYPE,
+                        self.worker_version, self.max_attempts, [key for _, key in identities], ids, hashes,
+                        ["PENDING"] * live + ["DEFERRED"] * (len(ids) - live),
+                    )
+                    if len(queued) != len(ids):
+                        raise _NotABundle  # outbox work already exists: the single path decides
+                    persisted_at = next(row["ingest_timestamp"] for row in stored if row["aggregate_trade_id"] == ids[-1])
+                    await self._write_cursor(
+                        connection, symbol=symbol, trade_id=ids[-1], event_time=trades[-1].event_time,
+                        persisted_at=persisted_at, recovery_state=cursor_row["recovery_state"],
+                    )
+                    await self._increment(connection, "received_total", len(ids))
+                    await self._increment(connection, "raw_persisted_total", len(ids))
+                    if live < len(ids):
+                        await self._increment(connection, "outbox_deferred_total", len(ids) - live,
+                                              metadata={"worker": first_worker, "capacity": self.queue_capacity})
+                    queue_depth += live
+                    await self._gauge(connection, "queue_depth", queue_depth)
+                    await self._maximum(connection, "queue_high_water", queue_depth)
+                    oldest = min(trade.event_time for trade in trades)  # the slowest trade of the bundle, not the newest
+                    latency = max(0.0, (datetime.now(timezone.utc) - oldest).total_seconds())
+                    await self._gauge(connection, "source_to_store_latency", latency)
+                if timing is not None:  # the commit itself, before anything else is read
+                    timing["committed"] = time.monotonic()
+                    timing["committed_wall"] = time.time()
+                current = await self._cursor_row(connection, symbol)
+        except _NotABundle:
+            if timing is not None:
+                for name in ("connection", "locked"):
+                    timing.pop(name, None)  # stamps of the rolled-back attempt
+            return None
+        return IngestResult(raw_inserted=True, outbox_inserted=True, duplicate=False, out_of_order=False,
+                            gap_detected=False, queue_depth=queue_depth, cursor=CursorState.from_row(current))
 
     async def ingest_historical_batch(self, trades: list[Trade], *, first_worker: str = FIRST_WORKER) -> HistoricalBatchResult:
         """Persist one page of backfilled trades that all lie below the live cursor.

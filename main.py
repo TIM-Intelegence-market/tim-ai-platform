@@ -5,6 +5,9 @@ import asyncio
 import copy
 import hashlib
 import logging
+import math
+import os
+import time
 import signal
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -26,6 +29,7 @@ from src.data_ingestion.durable import (
     recovery_replays,
 )
 from src.data_ingestion.ingress import DurableIngress
+from src.data_ingestion.latency import LatencyLog
 from src.data_ingestion.recovery import PersistedTradeReplayService
 from src.dashboard.app import DashboardServer, DashboardState
 from src.dashboard.constants import CHART_CANDLE_LIMIT
@@ -56,6 +60,22 @@ LIVE_EVIDENCE_INTERVAL_SECONDS = 60.0
 PLAN_JOURNAL_INTERVAL_SECONDS = 60  # paper journal of the Setup-Pfad plans
 FOOTPRINT_INTERVAL_SECONDS = 120  # chart footprint / volume profile from aggregated aggTrades
 ORDERFLOW_LIVE_INTERVAL_SECONDS = 10  # live orderflow state (src/orderflow/live_state.py) from new spot aggTrades
+MAX_LIVE_BUNDLE = 500
+
+
+def live_bundle_size(value: str | None) -> int:
+    """0 (not set): storage as before bundling. 1: same storage with the latency log. Up to 500: bundles."""
+    return min(MAX_LIVE_BUNDLE, max(0, int(value or 0)))
+
+
+def orderflow_interval(value: str | None) -> float:
+    """Seconds between two live orderflow states: 10 as before when not set or not a number, never under 0.5 s."""
+    try:
+        seconds = float(value or ORDERFLOW_LIVE_INTERVAL_SECONDS)
+    except ValueError:
+        return float(ORDERFLOW_LIVE_INTERVAL_SECONDS)
+    return max(0.5, seconds) if math.isfinite(seconds) else float(ORDERFLOW_LIVE_INTERVAL_SECONDS)
+
 VALIDATION_PROOF_MARGIN = timedelta(minutes=2)  # trades loaded past the 30-min validation target to prove the sequence reached it
 HERMES_NOTES_INTERVAL_SECONDS = 60  # plan second opinion and daily report (comment only)
 GAMMA_ZONES_CATCHUP_SECONDS = 5  # pause between small reading steps while the archive of the day is read in
@@ -136,10 +156,18 @@ class TIMApplication:
             lease_seconds=300,
             strict_order=True,
         )
+        # not set: the stream and the storage run exactly as before. 1: same storage, with the latency log.
+        # 2..500: bundles; the cap bounds how long one bundle holds the queue lock.
+        self.live_bundle_size = live_bundle_size(os.environ.get("TIM_LIVE_BUNDLE_SIZE"))
+        self.ingest_latency = LatencyLog()
         self.stream = BinanceTradeStream(
             settings.binance_ws_url,
             settings.symbol,
             self.ingest_trade,
+            # TIM_LIVE_BUNDLE_SIZE > 1: trades waiting in the buffer are stored together. Unset: one by one as before,
+            # through the same handler, so the latency log measures both ways alike.
+            bundle_handler=self.ingest_trades if self.live_bundle_size else None,
+            bundle_size=max(1, self.live_bundle_size),
             stream_event_handler=self.durable_ingress.on_stream_event,
             recovery_handler=self.durable_ingress.recover_before_resume,
             recovery_on_connect=True,
@@ -149,8 +177,41 @@ class TIMApplication:
         with self.dashboard_state.lock:
             self.dashboard_state.system_health["gap_filler"] = status
 
+    async def ingest_trades(self, trades: list[Trade], received: list[tuple[float, float]], single: bool = False) -> bool:
+        """Store one stream read. False: not a plain bundle and nothing stored; the stream then sends trade by trade."""
+        single = single or self.live_bundle_size <= 1
+        if single:  # one trade, one measurement: the same stamps as a bundle
+            for trade, at in zip(trades, received):
+                await self._ingest_measured([trade], [at], True)
+            return True
+        return await self._ingest_measured(trades, received, False)
+
+    async def _ingest_measured(self, trades: list[Trade], received: list[tuple[float, float]], single: bool) -> bool:
+        timing = {"start": time.monotonic()}
+        result, raised = None, True
+        try:
+            if single:
+                result = await self.durable_ingress(trades[0], timing)
+            else:
+                result = await self.durable_ingress.ingest_bundle(trades, timing)
+            raised = False
+        finally:
+            if "committed" in timing:  # committed, also when the read after the commit failed
+                if timing.get("duplicate"):
+                    self.ingest_latency.duplicate(len(trades))  # was stored before: no new latency
+                else:
+                    self.ingest_latency.add([t.event_time.timestamp() for t in trades], received, timing, single_path=single)
+            elif raised:
+                self.ingest_latency.failed(len(trades))
+        if result is None:
+            return False  # not a plain bundle, nothing stored and nothing counted: the stream sends one by one
+        self._publish_ingest(result)
+        return True
+
     async def ingest_trade(self, trade: Trade) -> None:
-        result = await self.durable_ingress(trade)
+        self._publish_ingest(await self.durable_ingress(trade))
+
+    def _publish_ingest(self, result) -> None:
         with self.dashboard_state.lock:
             self.dashboard_state.system_health["queue_depth"] = result.queue_depth
             self.dashboard_state.system_health["queue_depth_measured_at"] = datetime.now(timezone.utc).isoformat()
@@ -817,6 +878,7 @@ class TIMApplication:
 
         tracker = live_state.LiveOrderflowTracker(settings.symbol, TICK_BY_SYMBOL.get(settings.symbol, 5.0))
         since = datetime.now(timezone.utc) - timedelta(seconds=live_state.KEEP_SECONDS)
+        interval = orderflow_interval(os.environ.get("TIM_ORDERFLOW_INTERVAL_SECONDS"))
         while not self.worker_stop.is_set():
             try:
                 trades = await self.repository.agg_trades_since(settings.symbol, since)
@@ -839,7 +901,7 @@ class TIMApplication:
             except Exception as error:  # noqa: BLE001 - a description must not stop the runtime
                 log.warning("orderflow live state failed: %s: %s", type(error).__name__, error)
             try:
-                await asyncio.wait_for(self.worker_stop.wait(), timeout=ORDERFLOW_LIVE_INTERVAL_SECONDS)
+                await asyncio.wait_for(self.worker_stop.wait(), timeout=interval)
             except TimeoutError:
                 pass
 
@@ -1139,6 +1201,7 @@ class TIMApplication:
                 self.dashboard_state.system_health["stream"] = "running"
             await self.stream.run()
         finally:
+            self.ingest_latency.flush()
             if sampler is not None:
                 sampler.stop()
             self.worker_stop.set()
