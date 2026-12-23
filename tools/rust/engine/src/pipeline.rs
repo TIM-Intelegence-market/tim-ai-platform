@@ -77,6 +77,8 @@ pub struct State {
     pub queued: usize,
     /// The queue was full: newer trades exist that not even the live state contains.
     pub overloaded: bool,
+    /// One of the two states lacks a trade that arrived late or went straight to the store; `heal` rebuilds both.
+    pub repair_pending: bool,
 }
 
 pub struct Pipeline<S, X> {
@@ -155,6 +157,11 @@ impl<S: Store, X: Source> Pipeline<S, X> {
         self.accept(t)
     }
 
+    /// Accepted trades whose storage is not confirmed yet, in order of arrival.
+    pub fn waiting(&self) -> impl Iterator<Item = &Trade> {
+        self.queue.iter()
+    }
+
     fn room(&self) -> usize {
         self.capacity - self.queue.len()
     }
@@ -216,6 +223,15 @@ impl<S: Store, X: Source> Pipeline<S, X> {
             let limit = ((last - first + 1) as usize).min(PAGE);
             let mut found = self.source.fetch(first, limit).unwrap_or_default();
             found.retain(|t| t.id <= last);
+            // What already waits here arrived first, and that arrival is the one to store.
+            for t in &mut found {
+                if let Some(first) = self.queue.iter().find(|x| x.id == t.id) {
+                    if !first.same(t) {
+                        return Err(format!("trade {} delivered twice with different content", t.id));
+                    }
+                    *t = *first;
+                }
+            }
             for part in found.chunks(BATCH) {
                 self.stale = true; // also without an answer: the store may have taken them
                 if self.commit(part)?.is_none() {
@@ -251,6 +267,7 @@ impl<S: Store, X: Source> Pipeline<S, X> {
             open_gaps: self.progress.gaps.clone(),
             queued: self.queue.len(),
             overloaded: self.overloaded,
+            repair_pending: self.stale,
         })
     }
 }

@@ -307,6 +307,21 @@ def test_a_candle_does_not_know_a_later_late_trade(available: int, complete: boo
     assert [(h["hole"], h["known_ms"] - noon) for h in holes] == [("missing", 70_000), ("late", max(150_000, 60_000 + available))]
 
 
+@pytest.mark.parametrize(("at", "marked"), [(59_999, 0), (60_000, 1), (119_999, 1), (120_000, 2), (179_999, 2), (180_000, 3), (240_000, None)])
+@pytest.mark.parametrize("quiet", [False, True])
+def test_a_refill_marks_only_the_candle_it_belongs_to(at: int, marked: int | None, quiet: bool) -> None:  # review round 3, R3
+    # Id 3 is missing since 12:00; it arrives while 12:01 is running and may belong to the minute before or to a later one.
+    noon = START - 45 * 60_000 - 11 * 3_600_000
+    steady = [_t(i, noon + ms) for i, ms in ((1, -60_000), (2, 0), (4, 10_000), (5, 60_000), (6, 90_000))]
+    after = [_t(i, noon + ms) for i, ms in ((7, 120_000), (8, 180_000), (9, 240_000), (10, 300_000))]
+    look = [f"S {noon + 110_000}"] if quiet else []
+    candles, holes, _ = _rows([*steady, _t(3, noon + at, noon + 100_000), *look, *after])
+    done = {(c["open_ms"] - noon) // 60_000: c for c in candles if c["timeframe"] == "1m"}
+    late = holes[1]["known_ms"]
+    want = {m: m != marked or done[m]["known_ms"] < late for m in (1, 2, 3)}
+    assert {m: done[m]["complete"] for m in want} == want and not done[0]["complete"]
+
+
 def test_the_last_trade_again_after_it_was_forgotten() -> None:  # P4
     late = START + 1_900_000
     first = [_t(7, START - 1000), _t(8, START, qty="2"), f"S {late}"]

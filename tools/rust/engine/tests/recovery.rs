@@ -208,6 +208,12 @@ fn check(p: &mut Pipeline<Db, Exchange>, world: &Rc<RefCell<World>>) {
         assert!((first..=through).all(|id| w.rows.contains_key(&id)));
         assert!((first..last).filter(|id| !w.rows.contains_key(id)).all(|id| open(&id)));
     }
+    // Without an announced repair the live state is exactly the confirmed and the waiting trades.
+    if !state.repair_pending {
+        let mut all: BTreeMap<i64, &Trade> = p.waiting().map(|t| (t.id, t)).collect();
+        all.extend(w.confirmed.iter().map(|id| (*id, &w.rows[id])));
+        assert_counted(&state.live, &all.into_values().collect::<Vec<_>>(), now);
+    }
     // Neither state is OK while trades of its last 23 minutes are missing or counted twice.
     for snapshot in [&state.live, &state.durable] {
         if snapshot.status == "OK" {
@@ -247,6 +253,7 @@ fn run(seed: u64) -> BTreeMap<&'static str, u32> {
     if seed.is_multiple_of(2) {
         world.borrow_mut().rows.insert(history[0].id, history[0]); // the others start with an empty store
     }
+    let mut promised: BTreeSet<i64> = BTreeSet::new(); // accepted by the running process
     let mut delayed: Vec<(usize, Trade)> = vec![]; // still under way, and when they arrive
     let mut process = start(&world).ok();
     let (mut back, mut store_until) = (0, 0); // when the crashed process and the store return
@@ -270,6 +277,7 @@ fn run(seed: u64) -> BTreeMap<&'static str, u32> {
         delayed = waiting;
         for (_, late) in arrived {
             p.receive(&Trade { available_ms: t.time_ms, ..late }).unwrap();
+            promised.extend(p.waiting().last().map(|x| x.id));
         }
         if rng.chance(20) {
             world.borrow_mut().note("trade delayed");
@@ -277,6 +285,7 @@ fn run(seed: u64) -> BTreeMap<&'static str, u32> {
             delayed.push((i + 1 + rng.next(longest) as usize, *t));
         } else if rng.chance(990) {
             p.receive(t).unwrap();
+            promised.extend(p.waiting().last().map(|x| x.id));
         } else {
             world.borrow_mut().note("trade not delivered");
         }
@@ -289,6 +298,7 @@ fn run(seed: u64) -> BTreeMap<&'static str, u32> {
         if std::mem::take(&mut world.borrow_mut().crash) || rng.chance(1) {
             world.borrow_mut().note("crash");
             process = None;
+            promised.clear(); // what was not stored yet is gone; before the first stored trade nobody fetches it again
             back = i + rng.next(400) as usize;
         } else if rng.chance(100) {
             check(p, &world);
@@ -311,6 +321,7 @@ fn run(seed: u64) -> BTreeMap<&'static str, u32> {
     let state = p.state(now).unwrap();
     // The first stored trade is the anchor: what happened before it is not claimed.
     let anchor = *world.borrow().rows.keys().next().unwrap();
+    assert!(promised.iter().all(|id| world.borrow().rows.contains_key(id)));
     let claimed: Vec<&Trade> = history.iter().filter(|t| t.id >= anchor).collect();
     assert_counted(&state.live, &claimed, now);
     assert_counted(&state.durable, &claimed, now);
@@ -378,10 +389,10 @@ fn a_contradiction_in_the_store_stops_the_process() {
 /// lost confirmation and across a restart. The store has it, so both states must get it too. (Review round 2, P1)
 #[test]
 fn a_refill_from_the_stream_reaches_both_states() {
-    for (order, flush_after, lost, restart) in [
-        ([0, 2, 1], 3, false, false), ([0, 2, 1], 2, false, false), ([2, 0, 1], 1, false, false), ([2, 1, 0], 1, false, false),
-        ([0, 2, 1], 2, true, false), ([0, 2, 1], 2, false, true), ([0, 2, 1], 3, true, true),
-    ] {
+    let orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    let bits = |n: usize| [n & 1 > 0, n & 2 > 0, n & 4 > 0];
+    for (order, flush_after, [lost, restart, heal_first]) in
+        (0..144).map(|n| (orders[n / 24], n / 8 % 3 + 1, bits(n))) {
         let world = world(3, 3);
         (world.borrow_mut().faults, world.borrow_mut().source_down) = (false, true);
         let trades = world.borrow().history.clone();
@@ -390,13 +401,17 @@ fn a_refill_from_the_stream_reaches_both_states() {
         let mut p = start(&world).unwrap();
         for (i, at) in order.into_iter().enumerate() {
             p.receive(&trades[at]).unwrap();
+            check(&mut p, &world);
             if i + 1 == flush_after {
                 world.borrow_mut().lose_answer = lost;
                 flush(&mut p, &world);
+                check(&mut p, &world);
             }
         }
-        p.heal(now).unwrap(); // the source is silent, but the live state can already take what is waiting
-        check(&mut p, &world);
+        if heal_first {
+            p.heal(now).unwrap(); // the source is silent, but the live state can already take what is waiting
+            check(&mut p, &world);
+        }
         flush(&mut p, &world);
         // Until the states are rebuilt, what they lack is an open gap.
         check(&mut p, &world);
@@ -413,4 +428,28 @@ fn a_refill_from_the_stream_reaches_both_states() {
             assert_eq!((snapshot.counts.missing_ids, snapshot.counts.late), (0, 0));
         }
     }
+}
+
+/// The refill waits in the queue while `heal` asks the exchange for the same id: the first arrival counts, also after a
+/// restart. (Review round 3, R2)
+#[test]
+fn a_refetched_trade_keeps_its_first_arrival() {
+    let world = world(4, 3);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    let arrived = trades[2].time_ms + 1000;
+    (world.borrow_mut().happened, world.borrow_mut().now, world.borrow_mut().source_down) = (3, arrived, true);
+    let mut p = start(&world).unwrap();
+    p.receive(&trades[0]).unwrap();
+    p.receive(&trades[2]).unwrap();
+    flush(&mut p, &world);
+    p.receive(&Trade { available_ms: arrived, ..trades[1] }).unwrap();
+    (world.borrow_mut().now, world.borrow_mut().source_down) = (arrived + 60_000, false);
+    p.heal(arrived + 60_000).unwrap();
+    flush(&mut p, &world);
+    check(&mut p, &world);
+    assert_eq!(world.borrow().rows[&1001].available_ms, arrived);
+    world.borrow_mut().now = arrived;
+    let early = start(&world).unwrap().state(arrived).unwrap().durable; // the past, calculated again from the store
+    assert_eq!((early.computed_through, early.counts.missing_ids), (Some(1002), 0));
 }
