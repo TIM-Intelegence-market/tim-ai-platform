@@ -163,28 +163,15 @@ def test_the_strike_window_changes_the_walls_only() -> None:
 
 # --- P1-8: open interest without IV ---------------------------------------------------------------------------------
 
-def test_a_net_gex_that_missing_iv_could_turn_around_is_unknown() -> None:
+def test_open_interest_without_iv_makes_the_sign_unknown() -> None:
     rows = [{"instrument_name": "BTC-30DEC26-101000-C", "open_interest": 10, "mark_iv": 50.0},
             {"instrument_name": "BTC-30DEC26-99000-P", "open_interest": 200, "mark_iv": 0}]
-    overall = build_gamma_snapshot(rows, 100_000, NOW)["all_expiries"]
+    snap = build_gamma_snapshot(rows, 100_000, NOW)
+    overall = snap["all_expiries"]
     assert overall["net_gex_usd_per_1pct"] > 0  # the partial sum, shown as what it is
     assert overall["regime"] == "UNKNOWN_GAMMA" and overall["flip_search"] is None and overall["flips"] == []
-    assert overall["missing_iv"]["open_interest"] == 200.0 and overall["missing_iv"]["sign_of_net_gex_certain"] is False
-    assert overall["missing_iv"]["max_gex_usd_per_1pct"] > overall["net_gex_usd_per_1pct"]
-    at_the_money = [rows[0], {"instrument_name": "BTC-30DEC26-100000-P", "open_interest": 0.1, "mark_iv": 0}]
-    assert build_gamma_snapshot(at_the_money, 100_000, NOW)["all_expiries"]["missing_iv"]["max_gex_usd_per_1pct"] is None
-    small_far = [{**rows[0], "open_interest": 1000}, {"instrument_name": "BTC-30DEC26-70000-P", "open_interest": 0.01, "mark_iv": 0}]
-    certain = build_gamma_snapshot(small_far, 100_000, NOW)["all_expiries"]
-    assert certain["regime"] == "POSITIVE_GAMMA" and certain["missing_iv"]["sign_of_net_gex_certain"] is True
-
-
-def test_the_bound_for_missing_iv_is_never_below_the_gamma_of_any_volatility() -> None:
-    from src.options_gamma.snapshot import Position, _missing_iv_bound
-    expiry = NOW + timedelta(days=7)
-    for strike in (70_000, 95_000, 99_900, 100_100, 130_000):
-        _, bound = _missing_iv_bound([Position(strike, expiry, False, 1.0)], set(), 100_000, NOW)
-        worst = max(abs(gex_at([OptionQuote(strike, expiry, False, 1.0, iv / 1000)], 100_000, NOW)) for iv in range(1, 5000))
-        assert bound >= worst * (1 - 1e-9), strike
+    assert overall["missing_iv"] == {"open_interest": 200.0, "doubtful_rows": 0, "sign_of_net_gex_certain": False}
+    assert snap["analysis_input"]["net_gex"] is None and snap["analysis_input"]["net_gex_partial"] > 0
 
 
 # --- P1-9: an old source time behind a fresh receipt -----------------------------------------------------------------
@@ -212,7 +199,7 @@ def test_a_snapshot_without_wall_and_range_measures_nothing() -> None:
     bare = {"analysis_input": {"as_of": (at - timedelta(minutes=1)).isoformat()}}
     assert signal_kontext.gamma("LONG", 102_000.0, at, bare)["status"] != "GEMESSEN"
     assert signal_kontext.gamma("LONG", 102_000.0, at, {"analysis_input": {**bare["analysis_input"], "expected_move_high": 103_000.0}}) == {
-        "status": "GEMESSEN", "wand": None, "spanne_rand": 103_000.0, "lage": "frei"}
+        "status": "GEMESSEN", "wand": None, "spanne_rand": 103_000.0, "perp_abstand_bekannt": False, "lage": "frei"}
 
 
 def test_a_live_snapshot_carries_its_source_times_into_the_analysis_input() -> None:

@@ -192,6 +192,7 @@ def sign_at(price: float, flips: Sequence[Mapping[str, Any]], net_gex: float | N
 FLIP_RESOLUTION = 1e-7  # a crossing is pinned down to this fraction of spot (one cent at 100,000)
 FLIP_BUDGET = 10_000    # points one search may evaluate (a real chain minutes before an expiry needs about 2,500)
 ROUNDING = 1e-11        # a sum smaller than this share of its absolute terms is rounding noise, read as zero
+_LOG_ERROR = 1e-14      # absolute float error of a difference of two logarithms of prices (about 4.4e-16 * 12, rounded up)
 _SQRT_2PI = math.sqrt(2.0 * math.pi)
 
 
@@ -205,11 +206,15 @@ def _terms(live: Sequence[tuple[OptionQuote, float]], rate: float) -> list[tuple
     out = []
     for q, years in live:
         width = q.implied_vol * math.sqrt(years)
-        amount = q.open_interest * q.multiplier * 0.01 / (width * _SQRT_2PI)
-        if amount:
-            amount *= q.forward_ratio  # GEX(S) = S * ratio * ...: the underlying of the quote is S * ratio
-            out.append((math.log(q.strike / q.forward_ratio), width, (rate + 0.5 * q.implied_vol * q.implied_vol) * years / width,
-                        amount if q.is_call else -amount))
+        if not q.open_interest or not q.multiplier:
+            continue
+        # GEX(S) = S * ratio * ...: the underlying of the quote is S * ratio. Divided first, so a tiny open interest
+        # with a tiny width does not vanish on the way.
+        amount = q.open_interest / width * (q.multiplier * 0.01 / _SQRT_2PI) * q.forward_ratio
+        if amount == 0 or not math.isfinite(amount) or width < 1e-300:
+            raise FlipSearchIncomplete("a quote is outside what floats can carry: the sign cannot be certified")
+        out.append((math.log(q.strike / q.forward_ratio), width, (rate + 0.5 * q.implied_vol * q.implied_vol) * years / width,
+                    amount if q.is_call else -amount))
     return out
 
 
@@ -219,16 +224,20 @@ def _scaled(terms: Sequence[tuple[float, float, float, float]], price: float) ->
     The largest term is taken out as ``exp(exponent)``, so far from every strike the value does not underflow to a
     false zero. A mantissa within rounding noise of zero is returned as exactly 0.0 (sign unknown at this point)."""
     log_price = math.log(price)
-    exponents = [-0.5 * ((log_price - log_strike) / width + shift) ** 2 for log_strike, width, shift, _ in terms]
-    top = max(exponents)
-    total = gross = 0.0
-    for (_, _, _, amount), exponent in zip(terms, exponents):
-        part = amount * math.exp(exponent - top)
-        total += part
-        gross += abs(part)
+    ds = [(log_price - log_strike) / width + shift for log_strike, width, shift, _ in terms]
+    top = max(-0.5 * d * d for d in ds)
+    total = gross = noise = 0.0
+    for (_, width, _, amount), d in zip(terms, ds):
+        part = abs(amount) * math.exp(-0.5 * d * d - top)
+        total += part if amount > 0 else -part
+        gross += part
+        # d carries the float error of the two logarithms divided by the width; with a very small width that is no
+        # longer nothing. The term may be wrong by this factor (first order, doubled to be on the safe side).
+        slack = _LOG_ERROR / width
+        noise += part * min(1.0, 2.0 * (abs(d) * slack + slack * slack))
     if not math.isfinite(total):
         raise ValueError("total GEX is not finite")
-    return (0.0 if abs(total) <= ROUNDING * gross else total), top
+    return (0.0 if abs(total) <= ROUNDING * gross + noise else total), top
 
 
 def _certified(terms: Sequence[tuple[float, float, float, float]], a: float, b: float,
@@ -247,7 +256,8 @@ def _certified(terms: Sequence[tuple[float, float, float, float]], a: float, b: 
     log_low, log_high = math.log(a), math.log(b)
     rows = []
     for log_strike, width, shift, amount in terms:
-        d_low, d_high = (log_low - log_strike) / width + shift, (log_high - log_strike) / width + shift
+        slack = _LOG_ERROR / width  # float error of d: the stretch is taken that much wider, so the bounds still hold
+        d_low, d_high = (log_low - log_strike) / width + shift - slack, (log_high - log_strike) / width + shift + slack
         nearest = 0.0 if d_low <= 0.0 <= d_high else min(abs(d_low), abs(d_high))
         rows.append((amount, -0.5 * nearest * nearest, -0.5 * max(d_low * d_low, d_high * d_high),
                      max(abs(1.0 - d_low / width), abs(1.0 - d_high / width))))

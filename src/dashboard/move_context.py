@@ -342,11 +342,17 @@ def _gamma(event: Mapping[str, Any], gamma: Mapping[str, Any] | None,
         return missing
     as_of, inp = max(usable, key=lambda item: item[0])
     flip = inp.get("gamma_flip")
-    sign = sign_at(float(event["close"]), inp.get("gamma_flips") or [], inp.get("net_gex"),
+    # The move is measured on the perpetual, every gamma level is a price of the Deribit index. The close is moved to
+    # the index scale with the ratio the snapshot saw; without one it is compared as it is and that is said.
+    ratio = inp.get("perp_ratio")
+    known = isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and 0.5 < ratio < 2.0
+    close = float(event["close"]) / ratio if known else float(event["close"])
+    sign = sign_at(close, inp.get("gamma_flips") or [], inp.get("net_gex"),
                    inp.get("flip_search_low"), inp.get("flip_search_high"),
                    inp.get("flip_unsettled") or (), inp.get("flip_sign_low"))
     return {"status": OK, "as_of": _iso(as_of), "flip": flip, "sign_at_close": sign, "call_wall": inp.get("call_wall"), "put_wall": inp.get("put_wall"),
-            "net_gex": inp.get("net_gex"), "below_flip": None if flip is None else float(event["close"]) < float(flip), "source": inp.get("source")}
+            "net_gex": inp.get("net_gex"), "below_flip": None if flip is None else close < float(flip), "source": inp.get("source"),
+            "close_on_index": round(close, 2), "perp_basis_known": known}
 
 
 NEWS_BEFORE = timedelta(hours=2)

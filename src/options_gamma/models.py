@@ -212,8 +212,9 @@ def model_profile(chain: Sequence[OptionQuote], spot: float, as_of: datetime, mo
         charm_x += sign * size * charm(underlying, q.strike, years, q.implied_vol) / 365.0 * q.multiplier * underlying
     net = sum(c + p for c, p in per_strike.values())
     abs_gex = sum(abs(c) + abs(p) for c, p in per_strike.values())
-    calls = [(k, c) for k, (c, _) in per_strike.items() if c != 0]
-    puts = [(k, p) for k, (_, p) in per_strike.items() if p != 0]
+    # the registered wall definition (levels.py): calls at or above the price, puts at or below
+    calls = [(k, c) for k, (c, _) in per_strike.items() if c != 0 and k >= spot]
+    puts = [(k, p) for k, (_, p) in per_strike.items() if p != 0 and k <= spot]
     call_wall = max(calls, key=lambda kv: (abs(kv[1]), -kv[0]))[0] if calls else None
     put_wall = max(puts, key=lambda kv: (abs(kv[1]), kv[0]))[0] if puts else None
     varying = model in SIGN_VARYING

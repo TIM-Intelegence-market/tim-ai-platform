@@ -104,8 +104,9 @@ def confirm(levels: Sequence[Mapping[str, Any]], walls: Sequence[Mapping[str, An
         if not near:
             continue
         wall = max(near, key=lambda w: w["qty"])
-        zones.append({"key": level["key"], "name": level["name"], "level": price, "side": wall["side"],
-                      "low": min(price, wall["low"]), "high": max(price, wall["high"]),
+        # the band lies on the chart's own scale (the perpetual), from the moved level to the wall
+        zones.append({"key": level["key"], "name": level["name"], "level": price, "level_on_perp": on_perp, "side": wall["side"],
+                      "low": min(on_perp, wall["low"]), "high": max(on_perp, wall["high"]),
                       "wall_low": wall["low"], "wall_high": wall["high"], "wall_qty": wall["qty"],
                       "wall_usd": wall["notional_usd"], "wall_ratio": wall["ratio"], "wall_since_ms": wall["since_ms"]})
     merged: list[dict[str, Any]] = []
@@ -145,7 +146,7 @@ def gamma_check(gamma: Mapping[str, Any] | None, now: datetime) -> tuple[str, st
     if moment is None:
         return "NO_GAMMA", "Gamma-Stand ohne gültige Zeit, Zonen ausgeblendet", times
     source = _parse_time(gamma.get("source_as_of"))
-    newest = _parse_time(gamma.get("source_as_of_newest")) if gamma.get("source_as_of_newest") is not None else source
+    newest = _parse_time(gamma.get("source_as_of_newest")) if "source_as_of_newest" in gamma else source  # gamma_data.source_span
     age = now - (source or moment)
     times = {"gamma_as_of": moment.isoformat(), "gamma_age_seconds": int(age.total_seconds()) if source else None,
              "gamma_source_as_of": source.isoformat() if source else None,
@@ -406,11 +407,14 @@ def chart_drawings(view: Mapping[str, Any] | None, watch: Mapping[str, Any] | No
     if not view:
         return [], []
     now = now or datetime.now(timezone.utc)
-    if now - datetime.fromisoformat(str(view["as_of"])) > STALE_AFTER:
+    age = now - datetime.fromisoformat(str(view["as_of"]))
+    if age < timedelta(0):  # a view from after ``now`` could not be known yet
+        return [], []
+    if age > STALE_AFTER:
         return [], [f"Gamma-Zonen: {READER_STOPPED_NOTE}."]
     if view.get("status") == "OK":  # the book itself can have grown old since the view was built from it
         try:
-            if now - datetime.fromisoformat(str(view["walls_as_of"])) > STALE_AFTER:
+            if not timedelta(0) <= now - datetime.fromisoformat(str(view["walls_as_of"])) <= STALE_AFTER:
                 return [], [f"Gamma-Zonen: {BOOK_NOTES['STALE']}."]
         except (KeyError, TypeError, ValueError):
             return [], []

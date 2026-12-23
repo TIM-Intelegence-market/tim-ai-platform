@@ -19,11 +19,26 @@ def _s41_summarize(*args, **kwargs) -> dict:
 
 _s41.summarize = _s41_summarize
 
-_S41_MODULE = "src.research_lab.forward.gamma_callwall"
-_argv = list(getattr(_sys, "orig_argv", ()))
-_at = next((i for i, word in enumerate(_argv[1:], 1)  # "-m mod", "-mmod", "-Bm mod", "-Bmmod", after any options
-            if word == _S41_MODULE or (word.startswith("-") and word.endswith("m" + _S41_MODULE))), None)
-if _at is not None and _sys.argv[:1] == ["-m"]:
-    # ``python -m`` (with whatever interpreter options before it) would run the frozen file again as a fresh,
-    # unlocked module: run the locked one instead.
-    raise SystemExit(_s41.main(_argv[_at + 1:]))
+
+
+class _S41LockedLoader:
+    """Loader of the frozen module that hands ``runpy`` the locked module instead of the frozen source.
+
+    ``python -m <module>`` and ``runpy.run_module`` do not use the imported module: they ask its loader for the code
+    and run that afresh, unlocked. They find the loader through the module already imported here, so this one
+    answers with a few lines that call the locked ``main``. Everything else is passed on to the real loader."""
+
+    def __init__(self, loader) -> None:
+        self._loader = loader
+
+    def __getattr__(self, name):
+        return getattr(self._loader, name)
+
+    def get_code(self, fullname):
+        return compile("import sys\nfrom src.research_lab.forward import gamma_callwall as _locked\n"
+                       "if __name__ == '__main__':\n    raise SystemExit(_locked.main(sys.argv[1:]))\n"
+                       "globals().update({k: v for k, v in vars(_locked).items() if not k.startswith('__')})\n",
+                       f"<S41 locked: {fullname}>", "exec")
+
+
+_s41.__spec__.loader = _S41LockedLoader(_s41.__spec__.loader)

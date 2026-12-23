@@ -90,6 +90,7 @@ class Tracker:
     def scan(self, t_ms: int, book: Book) -> None:
         bids, asks, mid = buckets(book, self.width)
         if mid is None:
+            self.reset()  # empty or crossed book: nothing is known now, an older mid and its walls do not stand for it
             return
         if self.last_scan_ms is not None and t_ms - self.last_scan_ms > 3 * SCAN_SECONDS * 1000:
             self.walls.clear()  # a hole in the recording: nothing is known about the time between
@@ -169,6 +170,7 @@ class Tail:
         self.last_event_ms: int | None = None
         self.caught_up = False
         self.error: str | None = None  # why the archive cannot be followed, for the status message
+        self._inode: int | None = None
 
     def _open(self, path: Path, replaced: bool = False) -> None:
         same_run = not replaced and self.path is not None and self.path.name.split(".")[1] == path.name.split(".")[1]
@@ -177,6 +179,10 @@ class Tail:
             self.book.reset()
             self.tracker.reset()
         self.path, self.offset, self._rest = path, 0, b""
+        try:
+            self._inode = path.stat().st_ino
+        except OSError:
+            self._inode = None
         self.error = None       # a fault belongs to the file it was found in
         self._inflate = zlib.decompressobj(16 + zlib.MAX_WBITS)
 
@@ -244,14 +250,15 @@ class Tail:
         while True:
             assert self.path is not None
             try:
-                size = self.path.stat().st_size
+                stat = self.path.stat()
+                size = stat.st_size
             except OSError as exc:
                 if not isinstance(exc, FileNotFoundError):  # a rotated file is opened anew, a refused one is a fault
                     self.error = "ARCHIVE_UNREADABLE"
                 self.path = None
                 self.caught_up = False
                 return False
-            if size < self.offset:  # file replaced: start it again, with an empty book
+            if size < self.offset or stat.st_ino != self._inode:  # file replaced (shorter, or another file under the name): start it again, with an empty book
                 self._open(self.path, replaced=True)
             with self.path.open("rb") as fh:
                 fh.seek(self.offset)

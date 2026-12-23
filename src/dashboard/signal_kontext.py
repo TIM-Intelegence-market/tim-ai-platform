@@ -30,6 +30,7 @@ Nur Daten bis zum Einstieg; ein Fehler in einem Punkt lässt nur diesen Punkt fe
 """
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -104,12 +105,21 @@ def gamma(richtung: str, ziel_1: float, at: datetime, snapshot: Mapping[str, Any
     short = richtung == "SHORT"
     wand_preis = inp.get("put_wall" if short else "call_wall")
     spanne = inp.get("expected_move_low" if short else "expected_move_high")
-    if not any(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (wand_preis, spanne)):
+    def preis(v: Any) -> float | None:
+        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0 else None
+
+    wand_preis, spanne = preis(wand_preis), preis(spanne)
+    if wand_preis is None and spanne is None:
         return _fehlt("Gamma-Stand ohne Wand und ohne erwartete Spanne")  # nothing to measure the target against
-    out = {"status": "GEMESSEN", "wand": wand_preis, "spanne_rand": spanne}
-    if isinstance(wand_preis, (int, float)) and (ziel_1 < wand_preis if short else ziel_1 > wand_preis):
+    # The target is a price of the perpetual, wall and range are prices of the Deribit index: the target is moved to
+    # the index scale with the ratio the snapshot saw; without one it is compared as it is and that is said.
+    ratio = inp.get("perp_ratio")
+    bekannt = isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and 0.5 < ratio < 2.0
+    ziel_1 = ziel_1 / ratio if bekannt else ziel_1
+    out = {"status": "GEMESSEN", "wand": wand_preis, "spanne_rand": spanne, "perp_abstand_bekannt": bekannt}
+    if wand_preis is not None and (ziel_1 < wand_preis if short else ziel_1 > wand_preis):
         return {**out, "lage": "ziel_hinter_wand"}
-    if isinstance(spanne, (int, float)) and (ziel_1 < spanne if short else ziel_1 > spanne):
+    if spanne is not None and (ziel_1 < spanne if short else ziel_1 > spanne):
         return {**out, "lage": "ziel_ausserhalb_spanne"}
     return {**out, "lage": "frei"}
 

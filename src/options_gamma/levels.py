@@ -26,7 +26,7 @@ REGISTER: dict[str, dict[str, str]] = {
     "put_oi_wall": {"kind": OBSERVED, "unit": "USD (Strike)",
                     "definition": "Strike mit dem größten Put-Open-Interest am oder unter dem Indexpreis, alle Verfälle, Strikes ±35 %"},
     "max_pain": {"kind": COMPUTED, "unit": "USD (Strike)",
-                 "definition": "Strike mit der kleinsten Auszahlung an Optionshalter, nur Hauptverfall, Strikes ±35 %; kein Kursziel"},
+                 "definition": "Strike mit der kleinsten Auszahlung an Optionshalter, nur Hauptverfall, alle Strikes; kein Kursziel"},
     "expected_move_high": {"kind": COMPUTED, "unit": "USD", "definition": "Indexpreis + 1 Sigma (ATM-IV) bis Hauptverfall"},
     "expected_move_low": {"kind": COMPUTED, "unit": "USD", "definition": "Indexpreis − 1 Sigma (ATM-IV) bis Hauptverfall"},
 }

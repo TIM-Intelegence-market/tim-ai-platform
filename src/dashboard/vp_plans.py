@@ -33,7 +33,7 @@ Paper only: no order, no real money.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Mapping, Sequence
 
 from src.dashboard.structure_plan import STOP_BUFFER
@@ -82,8 +82,15 @@ def gex_context(snapshot: Mapping[str, Any] | None, level: float, at: datetime) 
     except (KeyError, TypeError, ValueError):
         return None
     age = (at - taken).total_seconds()
-    if age < 0 or age > GEX_MAX_AGE_SECONDS:
-        return {"as_of": snapshot.get("as_of"), "usable": False, "reason": "after the close" if age < 0 else "stale"}
+    if age < 0:
+        return {"as_of": snapshot.get("as_of"), "usable": False, "reason": "after the close"}
+    if "source_as_of" in snapshot:  # the age of the data, not of its receipt (one rule: gamma_data.known_at)
+        from src.dashboard.gamma_data import known_at, source_span
+        if known_at(snapshot, at, timedelta(seconds=GEX_MAX_AGE_SECONDS)) is None:
+            return {"as_of": snapshot.get("as_of"), "usable": False, "reason": "stale"}
+        age = (at - source_span(snapshot)[0]).total_seconds()
+    if age > GEX_MAX_AGE_SECONDS:
+        return {"as_of": snapshot.get("as_of"), "usable": False, "reason": "stale"}
 
     def distance(price: Any) -> float | None:
         return None if price is None else round((float(price) - level) / level * 100, 3)

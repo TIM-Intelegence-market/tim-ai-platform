@@ -107,22 +107,31 @@ def known_at(snapshot: Mapping[str, Any], moment: datetime, fresh: timedelta) ->
     unusable. Only a stored book without that field (replay) is judged by its receipt."""
     inp = snapshot.get("analysis_input") or {}
 
-    def moment_of(value: Any) -> datetime:
-        parsed = datetime.fromisoformat(str(value))
-        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
-
     try:
-        received = moment_of(inp.get("as_of") or snapshot["as_of"])
+        received = datetime.fromisoformat(str(inp.get("as_of") or snapshot["as_of"]))
+        if received.tzinfo is None:  # stored books name their receipt in UTC without saying so
+            received = received.replace(tzinfo=timezone.utc)
         if received > moment:
             return None
         holder = inp if "source_as_of" in inp else snapshot if "source_as_of" in snapshot else None
         if holder is None:
             return received if moment - received <= fresh else None
-        oldest = moment_of(holder["source_as_of"])
-        newest = moment_of(holder.get("source_as_of_newest") or holder["source_as_of"])
+        oldest, newest = source_span(holder)
     except (KeyError, TypeError, ValueError):
         return None
-    return received if oldest <= newest <= received and moment - oldest <= fresh else None
+    return received if newest <= received and moment - oldest <= fresh else None
+
+
+def source_span(holder: Mapping[str, Any]) -> tuple[datetime, datetime]:
+    """Oldest and newest source time of a snapshot that names ``source_as_of``; ValueError when they cannot be trusted.
+
+    One rule for every reader (chart, zones, look-back): both times must be readable and carry a zone, the oldest
+    cannot be after the newest. Where the field of the newest is absent it is the oldest; present but empty is an error."""
+    oldest = datetime.fromisoformat(str(holder["source_as_of"]))
+    newest = datetime.fromisoformat(str(holder["source_as_of_newest"])) if "source_as_of_newest" in holder else oldest
+    if oldest.tzinfo is None or newest.tzinfo is None or oldest > newest:
+        raise ValueError("source times unusable")
+    return oldest, newest
 
 
 def source_times(rows: Sequence[Any], received: datetime) -> dict[str, Any]:
@@ -181,7 +190,9 @@ def refresh(state: Any, symbol: str, fetch: Fetch | None = None, now: datetime |
         recent = [item for item in getattr(state, "gamma_recent", {}).get(symbol, ())
                   if datetime.fromisoformat(snapshot["as_of"]) - datetime.fromisoformat(item["as_of"]) <= RECENT_KEPT]
         state.gamma_recent = {**getattr(state, "gamma_recent", {}), symbol: [*recent, kept]}
-    if log_path is not None:
+    # The level log is what the chart later draws as "stood here". Data that was already old or of unknown age when
+    # it arrived was never shown as current, so it is not logged as observed either.
+    if log_path is not None and not with_age(snapshot, datetime.fromisoformat(snapshot["as_of"]))["stale"]:
         append_level_log(snapshot, symbol, Path(log_path))
     return snapshot
 
@@ -199,6 +210,11 @@ def level_since(snapshot: Mapping[str, Any], previous: Mapping[str, Any] | None)
     level was somewhere else, and look like a reaction that never happened.
     """
     known = (previous or {}).get("level_since") or {}
+    try:  # nobody looked in between: a line must not bridge that time, every level starts anew
+        if datetime.fromisoformat(str(snapshot["as_of"])) - datetime.fromisoformat(str((previous or {})["as_of"])) > STALE_AFTER:
+            known = {}
+    except (KeyError, TypeError, ValueError):
+        pass  # starts read back from the log carry no time of their own; since_from_log already stops at a gap
     out = {}
     for item in snapshot["levels"]:
         old = known.get(item["key"])
@@ -361,10 +377,10 @@ def history_drawings(path: Path | None, symbol: str, window_start: float, now: d
     (``{key: iso}``), because after a restart ``since_from_log`` reads back about a day only. Display only."""
     if path is None:
         return [], {}
-    records = _read_log(Path(path)).get(symbol) or []
+    now = now or datetime.now(timezone.utc)
+    records = [item for item in _read_log(Path(path)).get(symbol) or [] if item[0] <= now.timestamp()]  # nothing from after ``now``
     if not records:
         return [], {}
-    now = now or datetime.now(timezone.utc)
     fresh = now.timestamp() - max(item[0] for item in records) <= STALE_AFTER.total_seconds()
     drawings: list[dict[str, Any]] = []
     open_since: dict[str, str] = {}
@@ -481,11 +497,10 @@ def with_age(snapshot: Mapping[str, Any] | None, now: datetime | None = None) ->
     source_problem = None
     if "source_as_of" in snapshot:
         try:
-            source = datetime.fromisoformat(str(snapshot["source_as_of"]))
+            source, newest = source_span(snapshot)
             source_age = now - source
-            newest = datetime.fromisoformat(str(snapshot.get("source_as_of_newest") or snapshot["source_as_of"]))
-            # no row may be newer than the receipt or than now, and the oldest cannot be after the newest
-            impossible = source_age < timedelta(0) or not source <= newest <= min(now, datetime.fromisoformat(str(snapshot["as_of"])))
+            # no row may be newer than the receipt or than now
+            impossible = source_age < timedelta(0) or newest > min(now, datetime.fromisoformat(str(snapshot["as_of"])))
         except (TypeError, ValueError):
             source_problem = "unknown"
         else:  # the same rule as gamma_zones.gamma_check: a source time after the receipt or after now cannot be
@@ -538,6 +553,9 @@ def state_note(snapshot: Mapping[str, Any]) -> str | None:
         return None
     flips = ", ".join(f"{item['price']:,.0f} ({'− → +' if item['direction'] == NEG_TO_POS else '+ → −'})"
                       for item in overall["flips"]) or "keine"
+    unsettled = overall.get("flip_unsettled") or []
+    if unsettled:  # a stretch narrower than a cent or so in which the curve touches or crosses zero
+        flips += f"; {len(unsettled)} sehr schmale Stelle(n) mit unbekanntem Vorzeichen bei " + ", ".join(f"{low:,.2f}" for low, _ in unsettled[:3])
     gross = overall.get("gross_gex_usd_per_1pct")
     spread = "" if not gross else f" Je nach Annahme läge das Modell-GEX zwischen −{gross / 1e6:,.1f} und +{gross / 1e6:,.1f} Mio. USD je 1 %."
     basis = snapshot.get("perp_basis") or {}

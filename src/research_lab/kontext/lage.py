@@ -78,7 +78,10 @@ def _dvol(data: Any) -> float | None:
 def _gamma(snapshot: dict[str, Any] | None, now: datetime) -> dict[str, Any] | None:
     if snapshot is None:
         return None
-    built = build_gamma_snapshot(snapshot["rows"], float(snapshot["index_price"]), now)
+    taken = datetime.fromisoformat(str(snapshot["as_of"]))
+    if taken > now:
+        raise ValueError("options snapshot from after the evaluation time")  # it could not be known yet
+    built = build_gamma_snapshot(snapshot["rows"], float(snapshot["index_price"]), taken)  # computed for its own moment
     overall = built["all_expiries"]
     return {"as_of": snapshot["as_of"], "flip": overall["gamma_flip"], "price_vs_flip": overall["price_vs_flip"],
             "regime": overall["regime"], "call_wall": overall["call_wall"], "put_wall": overall["put_wall"],

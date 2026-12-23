@@ -20,6 +20,8 @@ value is an estimate. Context only: never a signal, never an order.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
 from dataclasses import dataclass
@@ -92,10 +94,13 @@ FORWARD_RATIO_LIMITS = (0.5, 2.0)  # an underlying price further from the index 
 
 def _read_rows(rows: Sequence[Mapping[str, Any]], currency: str, as_of: datetime,
                specs: Mapping[str, Mapping[str, Any]] | None,
-               spot: float | None = None) -> tuple[list[OptionQuote], list[Position], dict[str, int]]:
+               spot: float | None = None, doubtful: list[datetime] | None = None) -> tuple[list[OptionQuote], list[Position], dict[str, int]]:
     """``spot``: the index the snapshot is built on. With it every quote carries the ratio of its own underlying
     (Deribit ``underlying_price``, the future of its expiry) to that index; a row without a usable underlying price
-    is computed on the index itself and counted as ``index_instead_of_forward``."""
+    is computed on the index itself and counted as ``index_instead_of_forward``.
+
+    ``doubtful`` collects the expiry of every live instrument with open interest that had to be left out although it
+    exists (two rows that contradict each other, no contract specification): its position is unknown, not zero."""
     skipped = {"unparsed": 0, "other_currency": 0, "expired": 0, "no_open_interest": 0, "no_iv": 0}
     stated: dict[str, set] = {}
     for row in rows:
@@ -128,12 +133,16 @@ def _read_rows(rows: Sequence[Mapping[str, Any]], currency: str, as_of: datetime
             continue
         if len(stated[name]) > 1:  # two different rows for one instrument: neither can be trusted
             skip("conflicting_duplicate")
+            if doubtful is not None and name not in seen:
+                doubtful.append(expiry)
             continue
         if name in seen:  # the same instrument twice would count its open interest twice
             skip("duplicate")
             continue
         if contract_size(name, currency, specs) is None:
             skip("no_contract_spec")
+            if doubtful is not None:
+                doubtful.append(expiry)
             continue
         seen.add(name)
         # Open interest is already in base currency, so the contract size is checked but never multiplied in.
@@ -238,31 +247,8 @@ def _cents(search: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[list[f
     return flips, stretches
 
 
-def _missing_iv_bound(positions: Sequence[Position], with_iv: set, spot: float, as_of: datetime) -> tuple[float, float]:
-    """Open interest of live options without a mark IV and the most their gamma exposure could be (USD per 1 %).
-
-    The gamma of an option without IV is unknown, but for a strike away from the price it has a largest possible
-    value over all volatilities: phi(d1) / w with w = iv * sqrt(t) is largest at w*w = 2 * (sqrt(1 + m*m) - 1),
-    m = ln(spot / strike). At the money there is no limit (inf)."""
-    oi = bound = 0.0
-    limit = timedelta(seconds=SETTLEMENT_WINDOW_SECONDS)
-    for q in positions:
-        if (q.strike, q.expiry, q.is_call) in with_iv or q.expiry - as_of <= limit:
-            continue
-        oi += q.open_interest
-        m = math.log(spot / q.strike)
-        w2 = 2.0 * (math.sqrt(1.0 + m * m) - 1.0)
-        if w2 <= 0.0:
-            bound = math.inf
-            continue
-        w = math.sqrt(w2)
-        d1 = m / w + w / 2.0
-        bound += q.open_interest * spot * 0.01 * math.exp(-0.5 * d1 * d1) / (w * math.sqrt(2.0 * math.pi))
-    return oi, bound
-
-
 def _summary(quotes: Sequence[OptionQuote], positions: Sequence[Position], spot: float, as_of: datetime,
-             strike_window: float | None = None) -> dict[str, Any]:
+             strike_window: float | None = None, doubtful: int = 0) -> dict[str, Any]:
     """Figures of one set of options. Net and gross GEX, regime, scenarios, sign changes, open interest and max pain
     are statements about the whole set and are computed from all of it. Only the walls are "the largest strike near
     the price" by their registered definition and look at strikes within ``strike_window`` of spot."""
@@ -275,10 +261,13 @@ def _summary(quotes: Sequence[OptionQuote], positions: Sequence[Position], spot:
     limit = timedelta(seconds=SETTLEMENT_WINDOW_SECONDS)
     settling = [q for q in positions if timedelta(0) < q.expiry - as_of <= limit]  # with or without a mark IV
     priced = [q for q in quotes if q.expiry - as_of > limit]
-    missing_oi, missing_bound = _missing_iv_bound(positions, {(q.strike, q.expiry, q.is_call) for q in quotes}, spot, as_of)
-    # The options without IV are not in the sum. The sign of the net GEX is only a statement about the whole set when
-    # even their largest possible exposure could not turn it around; otherwise it is unknown.
-    complete = bool(priced) and (missing_oi == 0 or abs(profile.net_gex) > missing_bound)
+    with_iv = {(q.strike, q.expiry, q.is_call) for q in quotes}
+    missing_oi = sum(q.open_interest for q in positions if (q.strike, q.expiry, q.is_call) not in with_iv and q.expiry - as_of > limit)
+    # Options without IV are not in the sum, and neither are instruments whose rows contradict each other or have no
+    # contract specification (``doubtful``). Their gamma has no upper limit that would hold at every price (near the
+    # strike it is unbounded as the volatility falls), so with any of them the sign of the net GEX is unknown: the
+    # partial sum is shown as a number, never as a regime or a sign.
+    complete = bool(priced) and missing_oi == 0 and doubtful == 0
     flips: list[dict[str, Any]] = []
     unsettled: list[list[float]] = []
     sign_low, searched = None, False
@@ -301,9 +290,7 @@ def _summary(quotes: Sequence[OptionQuote], positions: Sequence[Position], spot:
         "sign_depends_on_assumption": bool(priced) and gross > 0,
         "settling": {"contracts": len(settling), "open_interest": round(sum(q.open_interest for q in settling), 1),
                      "window_minutes": SETTLEMENT_WINDOW_SECONDS // 60},
-        "missing_iv": {"open_interest": round(missing_oi, 1),
-                       "max_gex_usd_per_1pct": None if math.isinf(missing_bound) else round(missing_bound, 2),
-                       "sign_of_net_gex_certain": complete},
+        "missing_iv": {"open_interest": missing_oi, "doubtful_rows": doubtful, "sign_of_net_gex_certain": complete},
         "contracts": len(quotes),
         "open_interest": round(sum(q.open_interest for q in positions), 1),
         "net_gex_usd_per_1pct": round(profile.net_gex, 2) if priced else None,  # no IV at all: unknown, not zero
@@ -312,7 +299,8 @@ def _summary(quotes: Sequence[OptionQuote], positions: Sequence[Position], spot:
         "flips": flips,
         "flip_unsettled": unsettled,
         "flip_sign_low": sign_low,
-        "flip_search": [round(spot * (1 - FLIP_WINDOW), 2), round(spot * (1 + FLIP_WINDOW), 2)] if searched else None,
+        # rounded inwards: a cent beyond the searched stretch nothing was certified
+        "flip_search": [math.ceil(spot * (1 - FLIP_WINDOW) * 100) / 100, math.floor(spot * (1 + FLIP_WINDOW) * 100) / 100] if searched else None,
         "price_vs_flip": None if flip is None else ("ABOVE_FLIP" if spot > flip else "BELOW_FLIP" if spot < flip else "AT_FLIP"),
         "call_wall": walls.call_wall,
         "put_wall": walls.put_wall,
@@ -401,12 +389,13 @@ def build_gamma_snapshot(rows: Sequence[Mapping[str, Any]], spot: float, as_of: 
         raise ValueError("as_of must be timezone-aware")
     if not isinstance(spot, (int, float)) or not math.isfinite(spot) or spot <= 0:
         raise ValueError("spot must be a positive number")
-    quotes, all_positions, skipped = _read_rows(rows, currency, as_of, specs, spot)
+    doubtful: list[datetime] = []
+    quotes, all_positions, skipped = _read_rows(rows, currency, as_of, specs, spot, doubtful)
     inside = [q for q in quotes if abs(q.strike / spot - 1) <= strike_window]
     positions = [q for q in all_positions if abs(q.strike / spot - 1) <= strike_window]
     skipped["outside_strike_window"] = len(quotes) - len(inside)
-    if not positions:
-        raise ValueError("no live option with open interest inside the strike window")
+    if not all_positions:  # the window only limits walls and profile; it never decides whether there is a snapshot
+        raise ValueError("no live option with open interest")
     # Statements about the chain (main expiry, its share, max pain, net GEX, sign changes) use every live option.
     # The window only says which strikes the walls and the chart profile look at.
     total_oi = sum(q.open_interest for q in all_positions)
@@ -417,9 +406,9 @@ def build_gamma_snapshot(rows: Sequence[Mapping[str, Any]], spot: float, as_of: 
     main_expiry = max(soon, key=lambda expiry: (soon[expiry], -expiry.timestamp())) if soon else min(by_expiry)
     main_quotes = [q for q in quotes if q.expiry == main_expiry]
     main_positions = [q for q in all_positions if q.expiry == main_expiry]
-    overall = _summary(quotes, all_positions, spot, as_of, strike_window)
+    overall = _summary(quotes, all_positions, spot, as_of, strike_window, len(doubtful))
     overall["max_pain_mixed"] = overall.pop("max_pain")
-    main = _summary(main_quotes, main_positions, spot, as_of, strike_window)
+    main = _summary(main_quotes, main_positions, spot, as_of, strike_window, sum(1 for expiry in doubtful if expiry == main_expiry))
     main["expiry"] = main_expiry.isoformat()
     main["share_of_open_interest"] = round(by_expiry[main_expiry] / total_oi, 4)
     move = _expected_move(quotes, spot, as_of, main_expiry)
@@ -453,13 +442,23 @@ def build_gamma_snapshot(rows: Sequence[Mapping[str, Any]], spot: float, as_of: 
         if item["key"] == "flip":
             item["direction"] = next(f["direction"] for f in overall["flips"] if f["price"] == item["price"])
 
+    basis = _perp_basis(spot, perp)
+    input_hash = chain_input_hash(currency, spot, as_of, quotes, 0.0)
+    unpriced = sorted([q.strike, q.expiry.isoformat(), q.is_call, q.open_interest] for q in all_positions if (q.strike, q.expiry, q.is_call) not in
+                      {(x.strike, x.expiry, x.is_call) for x in quotes})
+    if unpriced or doubtful:  # what the result depends on besides the priced quotes; hashes of complete chains stay as they were
+        input_hash = hashlib.sha256(json.dumps([input_hash, unpriced, sorted(e.isoformat() for e in doubtful)]).encode()).hexdigest()
     analysis_input = {
         "as_of": as_of.isoformat(), "source": SOURCE, "spot": spot,
         "gamma_flip": overall["gamma_flip"], "call_wall": overall["call_wall"], "put_wall": overall["put_wall"],
         "gamma_flips": overall["flips"], "flip_unsettled": overall["flip_unsettled"], "flip_sign_low": overall["flip_sign_low"],
         "flip_search_low": (overall["flip_search"] or [None, None])[0], "flip_search_high": (overall["flip_search"] or [None, None])[1],
         "assumption": level_register.ASSUMPTION,
-        "net_gex": overall["net_gex_usd_per_1pct"], "max_pain": main["max_pain"],
+        # an uncertain partial sum is not passed on as the net GEX: a reader would turn it into a regime again
+        "net_gex": overall["net_gex_usd_per_1pct"] if overall["missing_iv"]["sign_of_net_gex_certain"] else None,
+        "net_gex_partial": None if overall["missing_iv"]["sign_of_net_gex_certain"] else overall["net_gex_usd_per_1pct"],
+        "perp_ratio": basis["perp"] / spot if basis["status"] == "OK" else None,  # perpetual / index at this moment
+        "max_pain": main["max_pain"],
         "expected_move_low": None if move is None else move["low"], "expected_move_high": None if move is None else move["high"],
         "main_expiry": main_expiry.isoformat(),
     }
@@ -473,7 +472,7 @@ def build_gamma_snapshot(rows: Sequence[Mapping[str, Any]], spot: float, as_of: 
         "contract_spec": {"source": "public/get_instruments" if specs is not None else "VERIFIED_CONTRACTS (23.12.2026)",
                           **_contract_sizes(positions, rows, currency, specs)},
         "strike_window": strike_window,
-        "perp_basis": _perp_basis(spot, perp),
+        "perp_basis": basis,
         "mode": "OBSERVE",
         "skipped": skipped,
         "all_expiries": overall,
@@ -482,5 +481,5 @@ def build_gamma_snapshot(rows: Sequence[Mapping[str, Any]], spot: float, as_of: 
         "levels": levels,
         "gex_profile": _gex_profile(inside, positions, spot, as_of, rows, currency, specs),
         "analysis_input": analysis_input,
-        "input_hash": chain_input_hash(currency, spot, as_of, quotes, 0.0),
+        "input_hash": input_hash,
     }
