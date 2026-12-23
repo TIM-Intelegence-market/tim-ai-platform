@@ -213,7 +213,10 @@ def _terms(live: Sequence[tuple[OptionQuote, float]], rate: float) -> list[tuple
         amount = q.open_interest / width * (q.multiplier * 0.01 / _SQRT_2PI) * q.forward_ratio
         # every factor and the product well inside the normal float range: a subnormal factor or intermediate value
         # is rounded with a large relative error, and no later bound would know about it
-        sound = all(1e-200 < abs(x) < 1e200 for x in (q.open_interest, q.multiplier, q.forward_ratio, width, amount))
+        # The same for the volatility: far below anything quoted the float error of the logarithms is as large as the
+        # width, above 10,000 % the weights round to one value. Such a quote makes the sign unknown.
+        sound = (all(1e-200 < abs(x) < 1e200 for x in (q.open_interest, q.multiplier, q.forward_ratio, width, amount))
+                 and 1e-9 <= q.implied_vol <= 100.0)
         if not sound or amount == 0 or not math.isfinite(amount) or width < 1e-300:
             raise FlipSearchIncomplete("a quote is outside what floats can carry: the sign cannot be certified")
         out.append((math.log(q.strike / q.forward_ratio), width, (rate + 0.5 * q.implied_vol * q.implied_vol) * years / width,

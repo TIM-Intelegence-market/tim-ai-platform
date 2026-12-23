@@ -84,7 +84,7 @@ def gex_context(snapshot: Mapping[str, Any] | None, level: float, at: datetime, 
     age = (at - taken).total_seconds()
     if age < 0:
         return {"as_of": snapshot.get("as_of"), "usable": False, "reason": "after the close"}
-    if "source_as_of" in snapshot:  # the age of the data, not of its receipt (one rule: gamma_data.known_at)
+    if "source_as_of" in snapshot or "source_as_of_newest" in snapshot:  # the age of the data, not of its receipt (one rule: gamma_data.known_at)
         from src.dashboard.gamma_data import known_at, source_span
         if known_at(snapshot, at, timedelta(seconds=GEX_MAX_AGE_SECONDS)) is None:
             return {"as_of": snapshot.get("as_of"), "usable": False, "reason": "stale"}

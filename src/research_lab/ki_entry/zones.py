@@ -45,7 +45,8 @@ def _since(drawing: Mapping[str, Any]) -> float | None:
     """Since when an option mark stands where it is (epoch), from the drawing's own start; None when it names none."""
     from datetime import datetime
     try:
-        return datetime.fromisoformat(str(drawing["start"])).timestamp()
+        # ``price_since``: since when the level has this very price (a level keeps its ``start`` while it drifts a little)
+        return datetime.fromisoformat(str(drawing.get("price_since") or drawing["start"])).timestamp()
     except (KeyError, TypeError, ValueError):
         return None
 
@@ -108,8 +109,8 @@ def build(model: Mapping[str, Any], price: float, history: Sequence[Mapping[str,
           known_by: float | None = None) -> list[dict[str, Any]]:
     """Zones near ``price``, strongest first. ``history``: closed candles before the current one (rejections).
 
-    A zone made of option levels only did not exist before those levels did: candles from before count no rejection
-    for it (they reacted to something else, if to anything)."""
+    Option levels did not exist before their start: a zone of option levels only counts rejections from its newest
+    level on, a mixed zone counts earlier candles against the part its other marks made."""
     points = sorted(marks(model, price, known_by), key=lambda m: m["price"])
     clusters: list[list[dict[str, Any]]] = []
     for m in points:
@@ -125,12 +126,21 @@ def build(model: Mapping[str, Any], price: float, history: Sequence[Mapping[str,
         high = max(m["high"] for m in members) + pad
         zone = {"low": round(low, 1), "high": round(high, 1), "center": round((low + high) / 2, 1),
                 "sources": [m["label"] for m in members], "groups": sorted({m["group"] for m in members})}
-        starts = [m.get("since") for m in members]
-        if all(m["group"] in OPTION_GROUPS for m in members) and all(s is not None for s in starts):
-            first = min(starts)
-            bounce = rejections(zone, [c for c in recent if float(c["time"]) >= first])
-        else:
+        option = [m for m in members if m["group"] in OPTION_GROUPS]
+        others = [m for m in members if m["group"] not in OPTION_GROUPS]
+        if not option:
             bounce = rejections(zone, recent)
+        elif others:
+            # a mixed zone: before the option levels existed there was only the part made of the other marks
+            earlier = {"low": min(m["low"] for m in others) - pad, "high": max(m["high"] for m in others) + pad}
+            starts = [m.get("since") for m in option]
+            last = max(starts) if all(s is not None for s in starts) else None
+            bounce = (rejections(zone, recent) if last is None else
+                      rejections(earlier, [c for c in recent if float(c["time"]) < last]) + rejections(zone, [c for c in recent if float(c["time"]) >= last]))
+        else:
+            # option levels only: the zone as it is exists since its newest level; without a start nothing is counted
+            starts = [m.get("since") for m in option]
+            bounce = rejections(zone, [c for c in recent if float(c["time"]) >= max(starts)]) if all(s is not None for s in starts) else 0
         bonus = min(REACT_MAX, bounce * REACT_EACH)
         zone["rejections"] = bounce
         zone["strength"] = round(sum(m["weight"] for m in members) + bonus, 2)

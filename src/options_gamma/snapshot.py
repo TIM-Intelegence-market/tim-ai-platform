@@ -258,7 +258,8 @@ def _summary(quotes: Sequence[OptionQuote], positions: Sequence[Position], spot:
     are statements about the whole set and are computed from all of it. Only the walls are "the largest strike near
     the price" by their registered definition and look at strikes within ``strike_window`` of spot."""
     def near(items: Sequence[Any]) -> list[Any]:
-        return list(items) if strike_window is None else [q for q in items if abs(q.strike / spot - 1) <= strike_window]
+        # a hair wider than the window: a strike exactly on its edge must not fall out by float rounding
+        return list(items) if strike_window is None else [q for q in items if abs(q.strike / spot - 1) <= strike_window + 1e-9]
 
     profile = compute_gex_profile("X", spot, as_of, quotes, with_flip=False)  # the flips are searched once, below
     walls = compute_gex_profile("X", spot, as_of, near(quotes), with_flip=False)
@@ -475,7 +476,8 @@ def build_gamma_snapshot(rows: Sequence[Mapping[str, Any]], spot: float, as_of: 
         "flip_search_low": (overall["flip_search"] or [None, None])[0], "flip_search_high": (overall["flip_search"] or [None, None])[1],
         "assumption": level_register.ASSUMPTION,
         # an uncertain partial sum is not passed on as the net GEX: a reader would turn it into a regime again
-        "net_gex": overall["net_gex_exact"], "net_gex_partial": overall["partial_net_gex_usd_per_1pct"],
+        # a sum that underflowed to exactly zero is not "neutral": its amount is unknown (the regime is from the search)
+        "net_gex": overall["net_gex_exact"] or None, "net_gex_partial": overall["partial_net_gex_usd_per_1pct"],
         "perp_ratio": basis["perp"] / spot if basis["status"] == "OK" else None,  # perpetual / index at this moment
         "max_pain": main["max_pain"],
         "expected_move_low": None if move is None else move["low"], "expected_move_high": None if move is None else move["high"],

@@ -113,7 +113,8 @@ def known_at(snapshot: Mapping[str, Any], moment: datetime, fresh: timedelta) ->
             received = received.replace(tzinfo=timezone.utc)
         if received > moment:
             return None
-        holder = inp if "source_as_of" in inp else snapshot if "source_as_of" in snapshot else None
+        named = lambda item: "source_as_of" in item or "source_as_of_newest" in item  # noqa: E731 - half a pair is named too, and fails below
+        holder = inp if named(inp) else snapshot if named(snapshot) else None
         if holder is None:
             return received if moment - received <= fresh else None
         oldest, newest = source_span(holder)
@@ -235,6 +236,9 @@ def level_since(snapshot: Mapping[str, Any], previous: Mapping[str, Any] | None)
         out[item["key"]] = dict(old) if keep else {"since": snapshot["as_of"], "price": item["price"]}
         if item["key"] == "max_pain":
             out[item["key"]]["expiry"] = expiry
+        entry = out[item["key"]]  # the start survives a small drift; since when the level has this very price is kept too
+        if entry.get("current") != item["price"]:
+            entry["current"], entry["current_since"] = item["price"], snapshot["as_of"]
     return out
 
 
@@ -379,7 +383,7 @@ def _level_runs(records: Sequence[tuple[float, Mapping[str, Any], str | None]], 
             if run is not None:
                 if candidate is not None:
                     run["brief"].append({"price": candidate["price"], "start": candidate["start"], "last": candidate["last"]})
-                runs.append({**run, "end": run["last"] + REFRESH_SECONDS, "open": False})
+                runs.append({**run, "end": min(run["last"] + REFRESH_SECONDS, moment), "open": False})
             run = candidate = None
             previous = moment
             continue
@@ -395,6 +399,13 @@ def _level_runs(records: Sequence[tuple[float, Mapping[str, Any], str | None]], 
         if run is None:
             if price is not None:
                 run = {"start": moment, "last": moment, "price": price, "expiry": expiry, "brief": []}
+            continue
+        if key == "max_pain" and price is not None and expiry != run["expiry"]:
+            # another expiry is another level at once: never smoothed away as a brief change
+            if candidate is not None:
+                run["brief"].append({"price": candidate["price"], "start": candidate["start"], "last": candidate["last"]})
+            runs.append({**run, "end": moment, "open": False})
+            run, candidate = {"start": moment, "last": moment, "price": price, "expiry": expiry, "brief": []}, None
             continue
         if price is not None and _same_level(price, run["price"]) and (key != "max_pain" or expiry == run["expiry"]):
             if candidate is not None:
@@ -560,13 +571,13 @@ def with_age(snapshot: Mapping[str, Any] | None, now: datetime | None = None) ->
     # A live snapshot names its source time. Unknown, unreadable, without zone, ahead of now or old: not fresh.
     # A replay of a stored book has no such field and is judged by ``as_of`` alone.
     source_problem = None
-    if "source_as_of" in snapshot:
+    if "source_as_of" in snapshot or "source_as_of_newest" in snapshot:  # half a pair is named too, and is unusable
         try:
             source, newest = source_span(snapshot)
             source_age = now - source
             # no row may be newer than the receipt or than now
             impossible = source_age < timedelta(0) or newest > min(now, datetime.fromisoformat(str(snapshot["as_of"])))
-        except (TypeError, ValueError):
+        except (KeyError, TypeError, ValueError):
             source_problem = "unknown"
         else:  # the same rule as gamma_zones.gamma_check: a source time after the receipt or after now cannot be
             source_problem = "unknown" if impossible else "old" if source_age > STALE_AFTER else None
@@ -657,6 +668,7 @@ def chart_drawings(snapshot: Mapping[str, Any] | None, now: datetime | None = No
         color, style = LEVEL_STYLE.get(item["key"], ("#ffb020", "dashed"))
         drawings.append({"group": "gamma", "tf": "Opt", "name": item["name"], "label": f"Opt {item['name']}", "key": item["key"],
                          "price": float(item["price"]), "start": (since.get(item["key"]) or {}).get("since", current["as_of"]),
+                         "price_since": (since.get(item["key"]) or {}).get("current_since", current["as_of"]),
                          "note": _flip_note(current, item) if item["key"] == "flip" else item["note"],
                          "color": color, "style": style, **({"direction": item["direction"]} if "direction" in item else {}),
                          # every sign change and the searched window, so a reader can tell the sign at any price

@@ -1530,7 +1530,7 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
                     item["start"] = run["since"]
                 if run["brief"]:
                     gamma_notes.append(f"{item['label']}: geglättet, {run['brief']} kürzere Wechsel unter 15 Min nicht gezeichnet.")
-        if model.get("market") == "perp" and gamma_items:
+        if model.get("candle_market") == "perp" and gamma_items:
             # Gamma levels are prices of the Deribit index. On a perpetual chart each line is drawn where that level
             # lies on the perpetual (index level x the ratio the snapshot saw), so line and reading agree; without a
             # ratio the lines stay on the index value and say so.

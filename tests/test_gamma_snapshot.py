@@ -318,8 +318,10 @@ def test_level_since_is_kept_while_the_price_stands_and_reset_when_it_moves(tmp_
     third = {**second, "as_of": (later + timedelta(minutes=5)).isoformat(),
              "levels": [{**item, "price": item["price"] * (1.004 if item["key"] == "put_wall" else 1.002)} for item in second["levels"]]}
     moved = gamma_data.level_since(third, second)
-    assert moved["put_wall"] == {"since": third["as_of"], "price": third["levels"][2]["price"]}
-    assert moved["call_wall"] == second["level_since"]["call_wall"]
+    assert moved["put_wall"] == {"since": third["as_of"], "price": third["levels"][2]["price"],
+                                 "current": third["levels"][2]["price"], "current_since": third["as_of"]}
+    assert {k: moved["call_wall"][k] for k in ("since", "price")} == {k: second["level_since"]["call_wall"][k] for k in ("since", "price")}
+    assert moved["call_wall"]["current_since"] == third["as_of"]   # the start is kept, the very price is from now
     fourth = {**third, "as_of": (later + timedelta(minutes=10)).isoformat(),
               "levels": [{**item, "price": item["price"] * 1.002} for item in third["levels"]]}
     assert gamma_data.level_since(fourth, {**third, "level_since": moved})["call_wall"]["since"] == fourth["as_of"]

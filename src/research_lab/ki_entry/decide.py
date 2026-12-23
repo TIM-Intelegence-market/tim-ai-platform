@@ -291,7 +291,7 @@ def trigger(model: Mapping[str, Any], records: Sequence[Mapping[str, Any]], now:
     if any(r.get("kind") == "decision" and r.get("candle") == last["time"] for r in records):
         return {"why": "Kerze schon gefragt"}
     price = float(last["close"])
-    found = [z for z in zones.build(model, price, candles[:-1])
+    found = [z for z in zones.build(model, price, candles[:-1], float(last["time"]) + BAR_S)  # no option level from after the close
              if z["strength"] >= zones.STRONG and float(last["low"]) <= z["high"] and float(last["high"]) >= z["low"]]
     if not found:
         return {"why": "keine starke Zone berührt"}
@@ -313,7 +313,7 @@ def build_context(model: Mapping[str, Any], zone: Mapping[str, Any], now: float)
     before = candles[-2]
     came = "von oben" if float(before["close"]) > zone["high"] else ("von unten" if float(before["close"]) < zone["low"] else "aus der Zone")
     where = "unter der Zone (Bruch nach unten)" if price < zone["low"] else ("über der Zone (Bruch nach oben)" if price > zone["high"] else "in der Zone")
-    others = [z for z in zones.build(model, price, candles[:-1]) if z["center"] != zone["center"] and z["strength"] >= 2]
+    others = [z for z in zones.build(model, price, candles[:-1], float(candles[-1]["time"]) + BAR_S) if z["center"] != zone["center"] and z["strength"] >= 2]
     above = sorted([z for z in others if z["low"] > price], key=lambda z: z["low"])[:3]
     below = sorted([z for z in others if z["high"] < price], key=lambda z: -z["high"])[:3]
 
