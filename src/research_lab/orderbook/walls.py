@@ -168,6 +168,7 @@ class Tail:
         self._rest = b""
         self.last_event_ms: int | None = None
         self.caught_up = False
+        self.error: str | None = None  # why the archive cannot be followed, for the status message
 
     def _open(self, path: Path) -> None:
         same_run = self.path is not None and self.path.name.split(".")[1] == path.name.split(".")[1]
@@ -192,6 +193,7 @@ class Tail:
                 self.tracker.reset()
             if result != "applied":
                 return
+            self.error = None
             t = int(row["msg"].get("E", row.get("recv_ms", 0)))
             self.last_event_ms = t
             last = self.tracker.last_scan_ms
@@ -206,6 +208,7 @@ class Tail:
                 # damaged member: give this file up, the next one starts clean
                 self._rest, self.offset = b"", self.path.stat().st_size if self.path else 0
                 self.book.reset()
+                self.error = "ARCHIVE_DAMAGED"
                 return
             lines = (self._rest + text).split(b"\n")
             self._rest = lines.pop()
@@ -236,7 +239,9 @@ class Tail:
             assert self.path is not None
             try:
                 size = self.path.stat().st_size
-            except OSError:
+            except OSError as exc:
+                if not isinstance(exc, FileNotFoundError):  # a rotated file is opened anew, a refused one is a fault
+                    self.error = "ARCHIVE_UNREADABLE"
                 self.path = None
                 self.caught_up = False
                 return False
@@ -262,7 +267,8 @@ class Tail:
             self._open(newer[0])
 
     def view(self) -> dict[str, Any]:
-        return {"ruleset": RULESET, "symbol": self.symbol, "source": "Binance USD-M Perp, eigenes Orderbuch-Archiv",
+        broken = self.error == "ARCHIVE_UNREADABLE" or (self.error is not None and not self.book.synced)
+        return {**({"archive_status": self.error} if broken else {}), "ruleset": RULESET, "symbol": self.symbol, "source": "Binance USD-M Perp, eigenes Orderbuch-Archiv",
                 "caught_up": self.caught_up, "synced": self.book.synced, "last_event_ms": self.last_event_ms,
                 "mid": self.tracker.mid, "bucket_usd": self.tracker.width, "stand_seconds": STAND_SECONDS,
                 "walls": self.tracker.standing(), "walls_all": self.tracker.standing(None), "candidates": len(self.tracker.walls),

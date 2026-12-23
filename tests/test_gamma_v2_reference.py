@@ -112,7 +112,7 @@ def test_contract_size_is_never_assumed() -> None:
         quotes, skipped = quotes_from_book_summary(rows, "BTC", NOW, specs)
         assert quotes == [] and skipped["no_contract_spec"] == 1
     quotes, _ = quotes_from_book_summary(rows, "BTC", NOW, {"BTC-24DEC26-100000-C": {"contract_size": 0.1, "instrument_type": "reversed"}})
-    assert quotes[0].multiplier == 0.1
+    assert quotes[0].multiplier == 1.0 and quotes[0].open_interest == 10.0  # OI is already in base currency
     quotes, skipped = quotes_from_book_summary([_row("SOL-24DEC26-200-C")], "SOL", NOW)
     assert quotes == [] and skipped["no_contract_spec"] == 1 and set(VERIFIED_CONTRACTS) == {"BTC", "ETH"}
 

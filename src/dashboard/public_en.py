@@ -154,6 +154,7 @@ NOTES_EN: tuple[tuple[str, str], ...] = (
     (r"^Gamma-Zonen: Ordner der Orderbuch-Aufzeichnung nicht gefunden.*", "Gamma zones: order book recording folder not found, zones hidden."),
     (r"^Gamma-Zonen: Orderbuch-Aufzeichnung ist nicht lesbar.*", "Gamma zones: order book recording cannot be read (permissions or file error), zones hidden."),
     (r"^Gamma-Zonen: Ordner der Orderbuch-Aufzeichnung enthält keine Datei.*", "Gamma zones: order book recording folder holds no file, zones hidden."),
+    (r"^Gamma-Zonen: Orderbuch-Aufzeichnung ist beschädigt.*", "Gamma zones: order book recording is damaged and cannot be unpacked, zones hidden."),
     (r"^Gamma-Zonen: Orderbuch-Archiv wird noch eingelesen.*", "Gamma zones: order book archive is still being read in, zones hidden."),
     (r"^Gamma-Zonen: Orderbuch-Archiv gelesen, aber ohne.*", "Gamma zones: order book archive read, but it has no usable book update, zones hidden."),
     (r"^Gamma-Zonen: Orderbuch-Zeit liegt in der Zukunft.*", "Gamma zones: order book time lies in the future, zones hidden."),

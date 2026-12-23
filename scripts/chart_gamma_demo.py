@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import chart_exo_demo as demo  # noqa: E402
 from src.dashboard import chart_live  # noqa: E402
+from src.options_gamma.snapshot import PROFILE_COLUMNS
 from src.dashboard.app import DashboardState  # noqa: E402
 from src.dashboard.server import DashboardServer  # noqa: E402
 
@@ -58,7 +59,7 @@ def main() -> None:
         "all_expiries": {"regime": "NEGATIVE_GAMMA", "gamma_flip": last + 180, "net_gex_usd_per_1pct": -12.4e6,
                          "call_wall": round(last + 620), "put_wall": round(last - 540),
                          "flips": [{"price": last + 180, "direction": "NEG_TO_POS"}], "flip_search": [last * 0.85, last * 1.15]},
-        "gex_profile": {"strikes": _gex_rows(rng, last), "has_volume": True},
+        "gex_profile": {"columns": PROFILE_COLUMNS, "units": {"open_interest": "BTC"}, "strikes": _gex_rows(rng, last), "has_volume": True},
         "levels": [{"key": k, "name": n, "price": round(p), "note": f"{n} (Testdaten)", **({"direction": "NEG_TO_POS"} if k == "flip" else {})}
                    for k, n, p in levels],
         "level_since": {k: {"since": since} for k, _, _ in levels}}}

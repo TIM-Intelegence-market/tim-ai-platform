@@ -408,7 +408,9 @@ def with_age(snapshot: Mapping[str, Any] | None, now: datetime | None = None) ->
     now = now or datetime.now(timezone.utc)
     age = now - datetime.fromisoformat(str(snapshot["as_of"]))
     future = age < timedelta(0)
-    return {**snapshot, "age_seconds": int(age.total_seconds()), "future": future, "stale": future or age > STALE_AFTER}
+    source = snapshot.get("source_as_of")  # data that was already old when it arrived is old too
+    source_old = bool(source) and now - datetime.fromisoformat(str(source)) > STALE_AFTER
+    return {**snapshot, "age_seconds": int(age.total_seconds()), "future": future, "stale": future or age > STALE_AFTER or source_old}
 
 
 def prep_block(snapshot: Mapping[str, Any] | None, now: datetime | None = None) -> dict[str, Any]:
@@ -472,5 +474,8 @@ def chart_drawings(snapshot: Mapping[str, Any] | None, now: datetime | None = No
         color, style = LEVEL_STYLE.get(item["key"], ("#ffb020", "dashed"))
         drawings.append({"group": "gamma", "tf": "Opt", "name": item["name"], "label": f"Opt {item['name']}", "key": item["key"],
                          "price": float(item["price"]), "start": (since.get(item["key"]) or {}).get("since", current["as_of"]), "note": item["note"],
-                         "color": color, "style": style, **({"direction": item["direction"]} if "direction" in item else {})})
+                         "color": color, "style": style, **({"direction": item["direction"]} if "direction" in item else {}),
+                         # every sign change and the searched window, so a reader can tell the sign at any price
+                         **({"flips": current["all_expiries"].get("flips"), "flip_search": current["all_expiries"].get("flip_search")}
+                            if item["key"] == "flip" else {})})
     return drawings, notes

@@ -30,6 +30,7 @@ from urllib.parse import urlencode
 from urllib.request import urlopen
 
 from src.dashboard.chart_model import _nice_step, analytical_series, clean_candles, structure_events, swing_points
+from src.options_gamma.snapshot import PROFILE_COLUMNS
 
 # PAXGUSDT = tokenised gold (1 PAXG = 1 troy ounce), the gold market Binance offers with the
 # same public klines (Uzi 27.10.2026: gold into the analysis). It trades 24/7, real gold does not.
@@ -1332,14 +1333,16 @@ def _usdt_dominance_model(model: dict[str, Any], timeframe: str, context: Mappin
 
 def _gex_view(snapshot: Mapping[str, Any]) -> dict[str, Any] | None:
     """The part of a gamma snapshot the GEX bar profile needs; None when the snapshot has no profile."""
-    rows = (snapshot.get("gex_profile") or {}).get("strikes")
-    if not rows:
+    profile = snapshot.get("gex_profile") or {}
+    rows = profile.get("strikes")
+    if not rows or profile.get("columns") != PROFILE_COLUMNS:  # an older layout would be read as other quantities
         return None
     overall = snapshot.get("all_expiries") or {}
     return {"as_of": snapshot.get("as_of"), "spot": snapshot.get("spot"), "regime": overall.get("regime"),
             "net": overall.get("net_gex_usd_per_1pct"), "flip": overall.get("gamma_flip"),
             "call_wall": overall.get("call_wall"), "put_wall": overall.get("put_wall"), "strikes": rows,
-            "source_as_of": snapshot.get("source_as_of"), "oi_delay_hours": snapshot.get("open_interest_delay_hours")}
+            "source_as_of": snapshot.get("source_as_of"), "oi_delay_hours": snapshot.get("open_interest_delay_hours"),
+            "currency": (profile.get("units") or {}).get("open_interest")}
 
 
 def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
@@ -1507,14 +1510,15 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
         past_gamma, open_since = gamma_history(gamma_log, symbol, window_start, now)
         drawings += past_gamma
     if gamma and gamma.get(symbol):
-        from src.dashboard.gamma_data import chart_drawings as gamma_drawings
+        from src.dashboard.gamma_data import chart_drawings as gamma_drawings, with_age
 
         gamma_items, gamma_notes = gamma_drawings(gamma[symbol], now)
         for item in gamma_items:  # the level log knows the start of a level standing longer than the restart reach
             since = open_since.get(item.get("key"))
             if since and _epoch(since) < _epoch(item["start"]):
                 item["start"] = since
-        model["gex"] = _gex_view(gamma[symbol])
+        current = with_age(gamma[symbol], now)  # stale lines are hidden, so are the bars
+        model["gex"] = None if current["stale"] else _gex_view(gamma[symbol])
         model["gamma_as_of"] = gamma[symbol].get("as_of")  # when TIM fetched the Deribit book summary (P14/P18)
         drawings += gamma_items
         model["notes"].extend(gamma_notes)

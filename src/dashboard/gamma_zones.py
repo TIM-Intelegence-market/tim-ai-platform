@@ -151,6 +151,7 @@ BOOK_NOTES = {
     "ARCHIVE_UNREADABLE": "Orderbuch-Aufzeichnung ist nicht lesbar (Rechte oder Dateifehler)",
     "ARCHIVE_EMPTY": "Ordner der Orderbuch-Aufzeichnung enthält keine Datei",
     "CATCHING_UP": "Orderbuch-Archiv wird noch eingelesen",
+    "ARCHIVE_DAMAGED": "Orderbuch-Aufzeichnung ist beschädigt und lässt sich nicht entpacken",
     "NO_BOOK_EVENT": "Orderbuch-Archiv gelesen, aber ohne verwertbare Buchänderung",
     "FUTURE_BOOK": "Orderbuch-Zeit liegt in der Zukunft",
     "STALE": "Orderbuch-Stand ist alt, die Aufzeichnung liefert nichts Neues",

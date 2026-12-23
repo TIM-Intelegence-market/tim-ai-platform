@@ -1485,7 +1485,7 @@
             if (!gexBars.visible || !gexBars.series || !gex || !gex.strikes || !gex.strikes.length) return;
             target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
               const rows = gex.strikes.map(([strike, callGex, putGex, callOi, putOi, callVol, putVol]) => ({ strike, callGex, putGex, callOi, putOi, callVol, putVol })).sort((a, b) => a.strike - b.strike);
-              const fmtBtc = v => `${Math.round(v).toLocaleString(EN ? 'en-US' : 'de-DE')} BTC`;
+              const fmtBtc = v => `${Math.round(v).toLocaleString(EN ? 'en-US' : 'de-DE')} ${gex.currency || ''}`;
               const columns = [
                 { title: EN ? 'OI (8 h old)' : 'OI (8 h alt)', call: r => r.callOi, put: r => r.putOi, fmt: fmtBtc },
                 { title: EN ? 'GEX (model)' : 'GEX (Modell)', call: r => r.callGex, put: r => -r.putGex, fmt: v => `${(v / 1e6).toFixed(1)} ${EN ? 'M$' : 'Mio $'}/1 %` },

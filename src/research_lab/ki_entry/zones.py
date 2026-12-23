@@ -28,7 +28,7 @@ GROUP_WEIGHT = {"gamma_ob": 4.0, "year": 3.0, "quarter": 3.0, "month": 3.0, "wee
 def weight(group: str, label: str) -> float:
     """Weight of one chart mark; 0 = not a zone mark (trend lines, history, targets, bands)."""
     if group == "gamma":
-        if "Call Wall" in label or "Put Wall" in label:
+        if any(name in label for name in ("Call Wall", "Put Wall", "Call Gamma Wall", "Put Gamma Wall")):
             return 3.0
         if "OI-Wand" in label or "Flip" in label:
             return 2.0
@@ -43,7 +43,7 @@ def marks(model: Mapping[str, Any], price: float) -> list[dict[str, Any]]:
     out, seen = [], set()
     for d in model.get("drawings") or []:
         group, label = str(d.get("group") or ""), str(d.get("label") or d.get("name") or "")
-        if d.get("finished") or d.get("curve") or d.get("price") is None:
+        if d.get("finished") or d.get("past") or d.get("curve") or d.get("price") is None:
             continue
         w = weight(group, label)
         if w <= 0:

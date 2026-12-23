@@ -127,12 +127,12 @@ LAYOUTS: tuple[tuple[str, str, str, str, str, str, str], ...] = (
      "hat TIM noch keine Ebene.",
      "Reading the market top down, always in the same order.", "Den Markt von oben nach unten lesen, immer in derselben Reihenfolge."),
     ("tim:gex", "GEX", "GEX",
-     "Bitcoin 1 h perp, options view: bars at the right edge show the gamma per price step (green calls, red puts, the thin "
-     "bright bar is the same gamma counted from the options traded in the last 24 hours), plus the option lines (flip, call wall, put wall, max pain, "
-     "expected move) and the zones where an option line meets a wall in the perp order book. A model from Deribit data, no signal.",
-     "Bitcoin 1 Std Perp, Options-Ansicht: Balken am rechten Rand zeigen das Gamma je Preisstufe (grün Calls, rot Puts, der "
-     "dünne helle Balken ist dasselbe Gamma, gerechnet aus den in den letzten 24 Stunden gehandelten Optionen), dazu die Options-Linien (Flip, Call Wall, Put "
-     "Wall, Max Pain, erwartete Spanne) und die Zonen, an denen eine Options-Linie auf eine Wand im Perp-Orderbuch trifft. Ein Modell aus Deribit-Daten, kein Signal.",
+     "Bitcoin 1 h perp, options view: three separate columns per price step at the right edge (open interest, model gamma, "
+     "options traded in 24 hours; calls blue, puts orange), plus the option lines (flip, call gamma wall, put gamma wall, max pain, "
+     "expected move) and the zones where an option line meets a wall in the perp order book. The dealer position is an assumption, no signal.",
+     "Bitcoin 1 Std Perp, Options-Ansicht: drei getrennte Spalten je Preisstufe am rechten Rand (offener Bestand, Modell-Gamma, "
+     "in 24 Stunden gehandelte Optionen; Calls blau, Puts orange), dazu die Options-Linien (Flip, Call-Gamma-Wand, Put-Gamma-Wand, "
+     "Max Pain, erwartete Spanne) und die Zonen, an denen eine Options-Linie auf eine Wand im Perp-Orderbuch trifft. Die Händler-Position ist eine Annahme, kein Signal.",
      "Seeing where the options sit and whether swings get amplified or dampened.",
      "Sehen, wo die Optionen liegen und ob Ausschläge verstärkt oder gedämpft werden."),
     ("tim:standard", "TIM standard", "TIM Standard",

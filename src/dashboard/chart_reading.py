@@ -31,6 +31,8 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from statistics import median
 from typing import Any
+
+from src.options_gamma.gex import sign_at
 from zoneinfo import ZoneInfo
 
 from src.dashboard.helpers import _safe
@@ -80,8 +82,8 @@ TEXT = {
         "o_res": "{p} = resistance", "o_res_t": "{label}. Above it: buyers have the upper hand again",
         "o_sup": "{p} = support", "o_sup_t": "{label}. Below it: sellers have the upper hand",
         "o_thin": "Thin zone {a} – {b}", "o_thin_t": "Few trades here = little to slow price down",
-        "o_flip": "Gamma flip ~{p}", "o_flip_neg": "{side}: model GEX negative, swings could grow (assumption)",
-        "o_flip_pos": "{side}: model GEX positive, swings could be damped (assumption)", "o_flip_unknown": "Model GEX changes sign here, direction unknown", "o_above": "Above it", "o_below": "Below it",
+        "o_flip": "Gamma flip ~{p}", "o_flip_neg": "At the price: model GEX negative, swings could grow (assumption)",
+        "o_flip_pos": "At the price: model GEX positive, swings could be damped (assumption)", "o_flip_unknown": "Model GEX changes sign here, sign at the price unknown",
         "o_now": "Now ~{p}", "o_now_both": "Between support and resistance", "o_now_one": "See the levels",
         "o_head": "TIM reading · {stamp} · not financial advice",
         "t_big": "The big picture", "stamp_big": " The big picture comes from the last {n} 4h bars.",
@@ -114,8 +116,8 @@ TEXT = {
         "o_res": "{p} = Widerstand", "o_res_t": "{label}. Darüber sind Käufer wieder im Vorteil",
         "o_sup": "{p} = Stütze", "o_sup_t": "{label}. Darunter sind Verkäufer im Vorteil",
         "o_thin": "Dünne Zone {a} – {b}", "o_thin_t": "Wenig Handel hier = wenig bremst den Preis",
-        "o_flip": "Gamma-Flip ~{p}", "o_flip_neg": "{side}: Modell-GEX negativ, Ausschläge könnten größer werden (Annahme)",
-        "o_flip_pos": "{side}: Modell-GEX positiv, Ausschläge könnten gedämpft werden (Annahme)", "o_flip_unknown": "Hier wechselt das Modell-GEX das Vorzeichen, Richtung unbekannt", "o_above": "Darüber", "o_below": "Darunter",
+        "o_flip": "Gamma-Flip ~{p}", "o_flip_neg": "Am Kurs: Modell-GEX negativ, Ausschläge könnten größer werden (Annahme)",
+        "o_flip_pos": "Am Kurs: Modell-GEX positiv, Ausschläge könnten gedämpft werden (Annahme)", "o_flip_unknown": "Hier wechselt das Modell-GEX das Vorzeichen, Vorzeichen am Kurs unbekannt",
         "o_now": "Jetzt ~{p}", "o_now_both": "Zwischen Stütze und Widerstand", "o_now_one": "Siehe die Marken",
         "o_head": "TIM-Deutung · {stamp} · keine Anlageberatung",
         "t_big": "Das große Bild", "stamp_big": " Das große Bild kommt aus den letzten {n} 4h-Kerzen.",
@@ -178,7 +180,7 @@ def _levels(model: Mapping[str, Any], low: float, high: float) -> list[dict[str,
     span = max(high - low, 1e-9)
     out, seen = [], set()
     for d in model.get("drawings") or []:
-        if d.get("group") not in LEVEL_GROUPS or d.get("finished") or d.get("curve") or d.get("price") is None:
+        if d.get("group") not in LEVEL_GROUPS or d.get("finished") or d.get("past") or d.get("curve") or d.get("price") is None:
             continue
         price = float(d["price"])
         if not (low - span <= price <= high + span):
@@ -498,12 +500,11 @@ def render(reading: Mapping[str, Any], drawing: bool = True) -> str:
 MAX_FLIP_PCT = 15.0  # a gamma flip further away than this is left out of the overlay
 
 
-def _flip_text(T: Mapping[str, str], direction: str | None, below: bool) -> str:
-    """The side of the flip the price is on, with the sign that side really has (from the crossing's direction)."""
-    if direction not in ("NEG_TO_POS", "POS_TO_NEG"):
-        return T["o_flip_unknown"]
-    negative = below == (direction == "NEG_TO_POS")
-    return T["o_flip_neg" if negative else "o_flip_pos"].format(side=T["o_below" if below else "o_above"])
+def _flip_text(T: Mapping[str, str], line: Mapping[str, Any], price: float) -> str:
+    """Sign of model GEX at the price, from every sign change the snapshot found, never from one flip line."""
+    low, high = line.get("flip_search") or (None, None)
+    sign = sign_at(price, line.get("flips") or [], None, low, high) if line.get("flips") else None
+    return T["o_flip_unknown" if sign is None else "o_flip_neg" if sign == "NEGATIVE" else "o_flip_pos"]
 
 
 def _boxes(reading: Mapping[str, Any], model: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -531,7 +532,7 @@ def _boxes(reading: Mapping[str, Any], model: Mapping[str, Any]) -> list[dict[st
     flip = None if line is None else float(line["price"])
     price = reading["price"]
     if flip and abs(flip - price) / price * 100 <= MAX_FLIP_PCT:
-        boxes.append({"title": T["o_flip"].format(p=_k(flip, lang)), "text": _flip_text(T, line.get("direction"), price < flip),
+        boxes.append({"title": T["o_flip"].format(p=_k(flip, lang)), "text": _flip_text(T, line, price),
                       "tone": "warn", "time": None, "price": flip})
     candles = reading["candles"]
     both = reading.get("support") and reading.get("resistance")

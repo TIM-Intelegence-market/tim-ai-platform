@@ -21,7 +21,8 @@ from typing import Any, Mapping, Sequence
 from src.options_gamma.greeks import bs_gamma
 
 SECONDS_PER_YEAR = 365.0 * 24 * 3600
-FLIP_GRID_STEPS = 400
+FLIP_WINDOW = 0.15  # the flip is searched within ±15 % of spot
+FLIP_STEPS = 300
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,19 +166,32 @@ def sign_at(price: float, flips: Sequence[Mapping[str, Any]], net_gex: float | N
     return "NEGATIVE" if ordered[0]["direction"] == NEG_TO_POS else "POSITIVE"
 
 
-def _gamma_flip(live: Sequence[tuple[OptionQuote, float]], rate: float, spot: float) -> float | None:
-    """Hypothetical spot where total GEX changes sign, scanned over the strike range.
+def _search_grid(live: Sequence[tuple[OptionQuote, float]], spot: float, window: float, steps: int) -> list[float]:
+    """Even grid over ±window of spot, refined around every quote whose gamma peak is narrower than a few steps.
 
-    If several crossings exist, the one nearest to ``spot`` is returned (the same rule as the snapshot). None if
-    there is no crossing.
-    """
-    low = min(q.strike for q, _ in live)
-    high = max(q.strike for q, _ in live)
-    if high <= low:
-        return None
-    grid = [low + (high - low) * i / FLIP_GRID_STEPS for i in range(FLIP_GRID_STEPS + 1)]
-    found = zero_crossings(grid, [_total_gex(live, price, rate) for price in grid])
-    return min((item["price"] for item in found), key=lambda price: (abs(price - spot), price)) if found else None
+    Gamma of one option is concentrated within about strike * iv * sqrt(years) of its strike. Close to expiry that
+    is far less than one grid step, and two sign changes could sit unseen between two grid points."""
+    low, high = spot * (1 - window), spot * (1 + window)
+    step = (high - low) / steps
+    grid = {low + step * i for i in range(steps + 1)}
+    for strike, width in {(q.strike, q.implied_vol * math.sqrt(years)) for q, years in live}:
+        if strike * width < 5 * step:
+            grid.update(p for p in (strike * math.exp(k / 2 * width) for k in range(-10, 11)) if low <= p <= high)
+    return sorted(grid)
+
+
+def search_flips(chain: Sequence[OptionQuote], spot: float, as_of: datetime, rate: float = 0.0,
+                 window: float = FLIP_WINDOW, steps: int = FLIP_STEPS) -> list[dict[str, Any]]:
+    """Every sign change of model GEX within ±window of ``spot``, lowest price first, each with its direction."""
+    live = [(q, years) for q, years in ((q, _years(as_of, q.expiry)) for q in chain) if years > 0]
+    if not live:
+        return []
+    grid = _search_grid(live, spot, window, steps)
+    return zero_crossings(grid, [_total_gex(live, price, rate) for price in grid])
+
+
+def nearest_flip(flips: Sequence[Mapping[str, Any]], spot: float) -> float | None:
+    return min((item["price"] for item in flips), key=lambda price: (abs(price - spot), price)) if flips else None
 
 
 def compute_gex_profile(
@@ -200,8 +214,9 @@ def compute_gex_profile(
         side = 0 if quote.is_call else 1
         bucket[side] = _finite(bucket[side] + _quote_gex(quote, spot, years, rate), "strike GEX")
     strikes = tuple(StrikeExposure(k, v[0], v[1]) for k, v in sorted(per_strike.items()))
-    calls = [s for s in strikes if s.call_gex > 0]
-    puts = [s for s in strikes if s.put_gex < 0]
+    # One definition per wall (level register): calls at or above the price, puts at or below.
+    calls = [s for s in strikes if s.call_gex > 0 and s.strike >= spot]
+    puts = [s for s in strikes if s.put_gex < 0 and s.strike <= spot]
     call_wall = max(calls, key=lambda s: (s.call_gex, -s.strike)).strike if calls else None
     put_wall = min(puts, key=lambda s: (s.put_gex, -s.strike)).strike if puts else None
     return GexProfile(
@@ -212,7 +227,7 @@ def compute_gex_profile(
         net_gex=_finite(sum(s.net_gex for s in strikes), "net GEX"),
         call_wall=call_wall,
         put_wall=put_wall,
-        gamma_flip=_gamma_flip(live, rate, spot) if live else None,
+        gamma_flip=nearest_flip(search_flips(chain, spot, as_of, rate), spot),
         skipped_expired=skipped,
         input_hash=chain_input_hash(symbol, spot, as_of, chain, rate),
     )

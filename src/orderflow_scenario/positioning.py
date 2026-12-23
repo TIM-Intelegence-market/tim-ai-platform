@@ -38,6 +38,7 @@ percent of the mid price: negative means more resting asks than bids.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -230,12 +231,14 @@ def _parse_gamma(raw: Any, rejected: list[str]) -> GammaContext | None:
         except ValueError as exc:
             rejected.append(f"gamma.{key}:{exc}")
     flips = raw.get("gamma_flips")
-    if flips is not None:
+    if flips is None:  # no search result is not the same as a search that found no sign change
+        values.pop("flip_search_low", None)
+    else:
         try:
             values["gamma_flips"] = tuple((float(item["price"]), str(item["direction"])) for item in flips)
-            if any(direction not in (NEG_TO_POS, POS_TO_NEG) for _price_, direction in values["gamma_flips"]):
-                raise ValueError("unknown direction")
-        except (KeyError, TypeError, ValueError) as exc:
+            if any(direction not in (NEG_TO_POS, POS_TO_NEG) or not math.isfinite(price) for price, direction in values["gamma_flips"]):
+                raise ValueError("unknown direction or price")
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
             values.pop("gamma_flips", None)
             values.pop("flip_search_low", None)  # without the crossings the window says nothing about the sign
             rejected.append(f"gamma.gamma_flips:{exc}")

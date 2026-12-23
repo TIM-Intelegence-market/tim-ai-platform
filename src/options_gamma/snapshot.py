@@ -22,17 +22,17 @@ from __future__ import annotations
 
 import math
 import re
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Sequence
 
 from src.options_gamma import levels as level_register
-from src.options_gamma.gex import NEG_TO_POS, OptionQuote, chain_input_hash, compute_gex_profile, gex_at, zero_crossings
+from src.options_gamma.gex import (FLIP_STEPS, FLIP_WINDOW, NEG_TO_POS, OptionQuote, chain_input_hash, compute_gex_profile,
+                                   nearest_flip, search_flips)
 
 SOURCE = "DERIBIT_PUBLIC_OPTIONS_BOOK_SUMMARY"
 CONVENTION = "Annahme: Händler long Calls, short Puts (Open Interest zeigt nicht, wer long ist)"
 STRIKE_WINDOW = 0.35  # strikes within ±35 % of spot (same window as the OpenMarket GEX layout)
-FLIP_WINDOW = 0.15  # the flip is searched within ±15 % of spot
-FLIP_STEPS = 300
 MAIN_EXPIRY_DAYS = 7
 EXPIRY_HOUR_UTC = 8  # Deribit options settle at 08:00 UTC
 _MONTHS = {name: index for index, name in enumerate(("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"), start=1)}
@@ -69,42 +69,73 @@ def contract_size(name: str, currency: str, specs: Mapping[str, Mapping[str, Any
     return float(size)
 
 
-def quotes_from_book_summary(rows: Sequence[Mapping[str, Any]], currency: str, as_of: datetime,
-                             specs: Mapping[str, Mapping[str, Any]] | None = None) -> tuple[list[OptionQuote], dict[str, int]]:
-    """Live quotes with open interest and mark IV; the counts say what was left out and why."""
+@dataclass(frozen=True, slots=True)
+class Position:
+    """Observed open interest of one live option, with or without a mark IV."""
+    strike: float
+    expiry: datetime
+    is_call: bool
+    open_interest: float  # base currency, as Deribit reports it
+    multiplier: float = 1.0
+
+
+def _positive(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
+
+
+def _read_rows(rows: Sequence[Mapping[str, Any]], currency: str, as_of: datetime,
+               specs: Mapping[str, Mapping[str, Any]] | None) -> tuple[list[OptionQuote], list[Position], dict[str, int]]:
     skipped = {"unparsed": 0, "other_currency": 0, "expired": 0, "no_open_interest": 0, "no_iv": 0}
+    stated: dict[str, set] = {}
+    for row in rows:
+        stated.setdefault(str(row.get("instrument_name", "")), set()).add((str(row.get("open_interest")), str(row.get("mark_iv"))))
     quotes: list[OptionQuote] = []
+    positions: list[Position] = []
     seen: set[str] = set()
+
+    def skip(reason: str) -> None:
+        skipped[reason] = skipped.get(reason, 0) + 1
+
     for row in rows:
         name = str(row.get("instrument_name", ""))
         try:
             cur, expiry, strike, is_call = parse_instrument(name)
         except ValueError:
-            skipped["unparsed"] += 1
+            skip("unparsed")
             continue
         if cur != currency:
-            skipped["other_currency"] += 1
+            skip("other_currency")
             continue
         if expiry <= as_of:
-            skipped["expired"] += 1
+            skip("expired")
             continue
         oi, iv = row.get("open_interest"), row.get("mark_iv")
-        if not isinstance(oi, (int, float)) or isinstance(oi, bool) or not math.isfinite(oi) or oi <= 0:
-            skipped["no_open_interest"] += 1
+        if not _positive(oi):
+            skip("no_open_interest")
             continue
-        if not isinstance(iv, (int, float)) or isinstance(iv, bool) or not math.isfinite(iv) or iv <= 0:
-            skipped["no_iv"] += 1
+        if len(stated[name]) > 1:  # two different rows for one instrument: neither can be trusted
+            skip("conflicting_duplicate")
             continue
         if name in seen:  # the same instrument twice would count its open interest twice
-            skipped["duplicate"] = skipped.get("duplicate", 0) + 1
+            skip("duplicate")
             continue
-        size = contract_size(name, currency, specs)
-        if size is None:
-            skipped["no_contract_spec"] = skipped.get("no_contract_spec", 0) + 1
+        if contract_size(name, currency, specs) is None:
+            skip("no_contract_spec")
             continue
         seen.add(name)
-        quotes.append(OptionQuote(strike=strike, expiry=expiry, is_call=is_call, open_interest=float(oi),
-                                  implied_vol=float(iv) / 100.0, multiplier=size))
+        # Open interest is already in base currency, so the contract size is checked but never multiplied in.
+        positions.append(Position(strike, expiry, is_call, float(oi)))
+        if not _positive(iv):
+            skip("no_iv")
+            continue
+        quotes.append(OptionQuote(strike=strike, expiry=expiry, is_call=is_call, open_interest=float(oi), implied_vol=float(iv) / 100.0))
+    return quotes, positions, skipped
+
+
+def quotes_from_book_summary(rows: Sequence[Mapping[str, Any]], currency: str, as_of: datetime,
+                             specs: Mapping[str, Mapping[str, Any]] | None = None) -> tuple[list[OptionQuote], dict[str, int]]:
+    """Live quotes with open interest and mark IV; the counts say what was left out and why."""
+    quotes, _, skipped = _read_rows(rows, currency, as_of, specs)
     return quotes, skipped
 
 
@@ -122,18 +153,13 @@ def max_pain(quotes: Sequence[OptionQuote]) -> float | None:
 
 def flips_in_window(quotes: Sequence[OptionQuote], spot: float, as_of: datetime, window: float = FLIP_WINDOW,
                     steps: int = FLIP_STEPS) -> list[dict[str, Any]]:
-    """Every sign change of model GEX within ±window of ``spot``, lowest price first, each with its direction."""
-    if not quotes:
-        return []
-    low, high = spot * (1 - window), spot * (1 + window)
-    grid = [low + (high - low) * i / steps for i in range(steps + 1)]
-    return zero_crossings(grid, [gex_at(quotes, price, as_of) for price in grid])
+    """Every sign change of model GEX within ±window of ``spot`` (the one search shared with the GEX profile)."""
+    return search_flips(quotes, spot, as_of, window=window, steps=steps)
 
 
 def flip_nearest(quotes: Sequence[OptionQuote], spot: float, as_of: datetime, window: float = FLIP_WINDOW, steps: int = FLIP_STEPS) -> float | None:
     """Price where total estimated GEX changes sign, nearest to ``spot`` within ±window."""
-    found = flips_in_window(quotes, spot, as_of, window, steps)
-    return min((item["price"] for item in found), key=lambda price: (abs(price - spot), price)) if found else None
+    return nearest_flip(flips_in_window(quotes, spot, as_of, window, steps), spot)
 
 
 def flip_note(flips: Sequence[Mapping[str, Any]], price: float) -> str:
@@ -157,11 +183,7 @@ def _expected_move(quotes: Sequence[OptionQuote], spot: float, as_of: datetime, 
 
 def _walls(quotes: Sequence[OptionQuote], spot: float, as_of: datetime) -> dict[str, Any]:
     profile = compute_gex_profile("X", spot, as_of, quotes)
-    above = [s for s in profile.strikes if s.strike >= spot and s.call_gex > 0]
-    below = [s for s in profile.strikes if s.strike <= spot and s.put_gex < 0]
-    call_wall = max(above, key=lambda s: (s.call_gex, -s.strike)).strike if above else None
-    put_wall = min(below, key=lambda s: (s.put_gex, -s.strike)).strike if below else None
-    return {"profile": profile, "call_wall": call_wall, "put_wall": put_wall}
+    return {"profile": profile, "call_wall": profile.call_wall, "put_wall": profile.put_wall}
 
 
 def _oi_walls(quotes: Sequence[OptionQuote], spot: float, count: int = 3) -> dict[str, list[list[float]]]:
@@ -175,7 +197,7 @@ def _oi_walls(quotes: Sequence[OptionQuote], spot: float, count: int = 3) -> dic
     return {"calls": [[k, round(v, 1)] for k, v in top_calls], "puts": [[k, round(v, 1)] for k, v in top_puts]}
 
 
-def _summary(quotes: Sequence[OptionQuote], spot: float, as_of: datetime) -> dict[str, Any]:
+def _summary(quotes: Sequence[OptionQuote], positions: Sequence[Position], spot: float, as_of: datetime) -> dict[str, Any]:
     walls = _walls(quotes, spot, as_of)
     profile = walls["profile"]
     flips = flips_in_window(quotes, spot, as_of)
@@ -183,7 +205,7 @@ def _summary(quotes: Sequence[OptionQuote], spot: float, as_of: datetime) -> dic
     top = sorted(profile.strikes, key=lambda s: (-abs(s.net_gex), s.strike))[:8]
     return {
         "contracts": len(quotes),
-        "open_interest": round(sum(q.open_interest for q in quotes), 1),
+        "open_interest": round(sum(q.open_interest for q in positions), 1),
         "net_gex_usd_per_1pct": round(profile.net_gex, 2),
         "regime": profile.regime,
         "gamma_flip": None if flip is None else round(flip, 2),
@@ -192,8 +214,8 @@ def _summary(quotes: Sequence[OptionQuote], spot: float, as_of: datetime) -> dic
         "price_vs_flip": None if flip is None else ("ABOVE_FLIP" if spot > flip else "BELOW_FLIP" if spot < flip else "AT_FLIP"),
         "call_wall": walls["call_wall"],
         "put_wall": walls["put_wall"],
-        "max_pain": max_pain(quotes),
-        "oi_walls": _oi_walls(quotes, spot),
+        "max_pain": max_pain(positions),
+        "oi_walls": _oi_walls(positions, spot),
         "top_strikes": [{"strike": s.strike, "net": round(s.net_gex, 2), "call": round(s.call_gex, 2), "put": round(s.put_gex, 2)} for s in top],
     }
 
@@ -202,7 +224,7 @@ GEX_VIEW_WINDOW = 0.20  # strikes within ±20 % of spot go into the chart profil
 PROFILE_COLUMNS = ["strike", "call_gex", "put_gex", "call_oi", "put_oi", "call_volume", "put_volume"]
 
 
-def _gex_profile(quotes: Sequence[OptionQuote], spot: float, as_of: datetime, rows: Sequence[Mapping[str, Any]] = (),
+def _gex_profile(quotes: Sequence[OptionQuote], positions: Sequence[Position], spot: float, as_of: datetime, rows: Sequence[Mapping[str, Any]] = (),
                  currency: str = "BTC", specs: Mapping[str, Mapping[str, Any]] | None = None) -> dict[str, Any]:
     """Per strike (all expiries), three separate quantities for the chart, never mixed:
 
@@ -211,8 +233,8 @@ def _gex_profile(quotes: Sequence[OptionQuote], spot: float, as_of: datetime, ro
     into an exposure."""
     gex = {x.strike: (x.call_gex, x.put_gex) for x in compute_gex_profile("X", spot, as_of, quotes).strikes} if quotes else {}
     oi: dict[float, list[float]] = {}
-    for q in quotes:
-        oi.setdefault(q.strike, [0.0, 0.0])[0 if q.is_call else 1] += q.open_interest * q.multiplier
+    for q in positions:
+        oi.setdefault(q.strike, [0.0, 0.0])[0 if q.is_call else 1] += q.open_interest
     volume: dict[float, list[float]] = {}
     seen: set[str] = set()
     for row in rows:
@@ -228,7 +250,7 @@ def _gex_profile(quotes: Sequence[OptionQuote], spot: float, as_of: datetime, ro
             continue
         seen.add(name)
         volume.setdefault(strike, [0.0, 0.0])[0 if is_call else 1] += float(traded)  # Deribit: already base currency
-    strikes = sorted(k for k in set(gex) | set(volume) if abs(k / spot - 1) <= GEX_VIEW_WINDOW)
+    strikes = sorted(k for k in set(gex) | set(oi) | set(volume) if abs(k / spot - 1) <= GEX_VIEW_WINDOW)
     out = [[k, round(gex.get(k, (0.0, 0.0))[0], 2), round(gex.get(k, (0.0, 0.0))[1], 2),
             *(round(v, 1) for v in oi.get(k, (0.0, 0.0))), *(round(v, 1) for v in volume.get(k, (0.0, 0.0)))]
            for k in strikes]
@@ -244,21 +266,23 @@ def build_gamma_snapshot(rows: Sequence[Mapping[str, Any]], spot: float, as_of: 
         raise ValueError("as_of must be timezone-aware")
     if not isinstance(spot, (int, float)) or not math.isfinite(spot) or spot <= 0:
         raise ValueError("spot must be a positive number")
-    quotes, skipped = quotes_from_book_summary(rows, currency, as_of, specs)
+    quotes, all_positions, skipped = _read_rows(rows, currency, as_of, specs)
     inside = [q for q in quotes if abs(q.strike / spot - 1) <= strike_window]
+    positions = [q for q in all_positions if abs(q.strike / spot - 1) <= strike_window]
     skipped["outside_strike_window"] = len(quotes) - len(inside)
     if not inside:
         raise ValueError("no live option with open interest inside the strike window")
-    total_oi = sum(q.open_interest for q in inside)
+    total_oi = sum(q.open_interest for q in positions)
     by_expiry: dict[datetime, float] = {}
-    for q in inside:
+    for q in positions:
         by_expiry[q.expiry] = by_expiry.get(q.expiry, 0.0) + q.open_interest
     soon = {expiry: oi for expiry, oi in by_expiry.items() if expiry - as_of <= timedelta(days=MAIN_EXPIRY_DAYS)}
     main_expiry = max(soon, key=lambda expiry: (soon[expiry], -expiry.timestamp())) if soon else min(by_expiry)
     main_quotes = [q for q in inside if q.expiry == main_expiry]
-    overall = _summary(inside, spot, as_of)
+    main_positions = [q for q in positions if q.expiry == main_expiry]
+    overall = _summary(inside, positions, spot, as_of)
     overall["max_pain_mixed"] = overall.pop("max_pain")
-    main = _summary(main_quotes, spot, as_of)
+    main = _summary(main_quotes, main_positions, spot, as_of)
     main["expiry"] = main_expiry.isoformat()
     main["share_of_open_interest"] = round(by_expiry[main_expiry] / total_oi, 4)
     move = _expected_move(inside, spot, as_of, main_expiry)
@@ -317,7 +341,7 @@ def build_gamma_snapshot(rows: Sequence[Mapping[str, Any]], spot: float, as_of: 
         "main_expiry": main,
         "expected_move": move,
         "levels": levels,
-        "gex_profile": _gex_profile(inside, spot, as_of, rows, currency, specs),
+        "gex_profile": _gex_profile(inside, positions, spot, as_of, rows, currency, specs),
         "analysis_input": analysis_input,
         "input_hash": chain_input_hash(currency, spot, as_of, inside, 0.0),
     }
