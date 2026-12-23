@@ -20,6 +20,7 @@ from src.models.market_data import Trade
 from src.orderflow.live_state import LiveOrderflowTracker
 from src.research_lab.depth.book import ASK, BID, to_units
 from src.research_lab.depth.sync import DepthSync
+from tools.rust.engine.lage import RustLage
 
 BINARY = Path(__file__).resolve().parents[1] / "tools" / "rust" / "engine" / "target" / "release" / "tim-engine"
 # TIM_ENGINE_REQUIRED=1 turns a missing build into failures instead of skips.
@@ -109,6 +110,17 @@ def _trade(trade: tuple) -> Trade:
     return Trade("BTCUSDT", float(trade[2]), float(trade[3]), _time(trade[1]), trade[0], trade[4])
 
 
+def _context(moment: int) -> tuple[list[dict], dict, dict | None]:
+    """Levels near the price, a perp store and on every other snapshot a running day profile, all made from the time."""
+    rng = random.Random(moment)
+    start = moment // 300_000 * 300 - 900
+    perp = {"symbol": "BTCUSDT", "bucket_seconds": 300, "updated_at": _time(moment - 1000).isoformat(),
+            "days": {"x": [[start + 300 * i, 60000, rng.random(), rng.random()] for i in range(3)]}}
+    levels = [{"name": f"L{i}", "price": 60000 + rng.randint(-600, 600) + rng.random()} for i in range(5)]
+    profile = {"rows": [{"price": 59900.0, "volume": 1}, {"price": 60100.0, "volume": 2}], "step": 5, "delta": 12.34567}
+    return levels, perp, profile if moment % 2 else None
+
+
 def _reference(stream: list[tuple]) -> tuple[list[tuple], list[tuple]]:
     """What the Python tracker itself accepts, and per snapshot (state, minutes, accepted trades it could see)."""
     tracker, kept, states = LiveOrderflowTracker("BTCUSDT", float(LEVEL)), [], []
@@ -117,7 +129,7 @@ def _reference(stream: list[tuple]) -> tuple[list[tuple], list[tuple]]:
             if tracker.ingest([_trade(payload[0])], available_at=_time(payload[1])):
                 kept.append((payload[0], tracker._last_available * 1000))
         else:
-            state = tracker.snapshot(_time(payload))
+            state = tracker.snapshot(_time(payload), *_context(payload))
             states.append((state, tracker._minutes(payload / 1000, 23), [t for t, seen in kept if seen <= payload + 1e-3]))
     return [t for t, _ in kept], states
 
@@ -131,13 +143,14 @@ def test_random_markets_match_python(seed: int) -> None:
     candles, holes, snapshots = _rows(_lines(market.stream))
     kept, states = _reference(market.stream)
     _check_candles(candles, kept)
-    used = {t[0] for t in kept}
+    used, lage = {t[0] for t in kept}, RustLage("BTCUSDT", LEVEL)
+    levels = 0
     moments = [payload for kind, payload in market.stream if kind == "S"]
     assert len(snapshots) == len(states) == len(moments) > 20
     for now, got, (want, minutes, seen) in zip(moments, snapshots, states):
         assert got["price"] == want["price"]
         assert (None if got["last_trade_ms"] is None else _time(got["last_trade_ms"]).isoformat()) == want["last_trade_at"]
-        assert got["not_yet_visible"] == want["future_trades"]
+        assert got["reader"]["not_yet_visible"] == want["future_trades"]
         assert got["computed_through"] == (seen[-1][0] if seen else None)
         assert (got["status"] in ("VERZUG", "UNBEKANNT")) == want["stale"]
         for name, window in want["windows"].items():
@@ -145,12 +158,14 @@ def test_random_markets_match_python(seed: int) -> None:
             assert {k: mine[k] for k in SAME} == {k: window[k] for k in SAME}
             assert (mine["known_text"], mine["unknown_text"]) == (window["side_evidence"]["known"], window["side_evidence"]["unknown"])
         assert [(m["volume"], m["delta"]) for m in got["minutes"]] == [(m["volume"], m["delta"]) for m in minutes]
-        if want["day"]["high"] is None:
-            assert got["day"] is None
-        else:
+        mine = lage.state(got, *_context(now))
+        assert {**mine, "late_dropped": None} == {**want, "late_dropped": None}  # Python counts a repeated late trade twice
+        levels += sum(row["tested_15m"] for row in want["levels"])
+        today = [t for t in seen if t[1] >= now - now % 86_400_000]
+        assert (got["day"] is None) == (not today)
+        if got["day"]:
             day = got["day"]
-            assert (day["high"], day["low"]) == (want["day"]["high"], want["day"]["low"])
-            today = [t for t in seen if t[1] >= day["start_ms"]]
+            assert (day["high"], day["low"]) == (max(float(t[2]) for t in today), min(float(t[2]) for t in today))
             assert day["cvd_units"] == sum(to_units(t[3]) * {True: -1, False: 1, None: 0}[t[4]] for t in today)
             assert day["unknown_units"] == sum(to_units(t[3]) for t in today if t[4] is None)
         # Nothing that is known to be missing hides behind "complete": compare with the market as it really was.
@@ -165,6 +180,7 @@ def test_random_markets_match_python(seed: int) -> None:
         assert got["status"] != "OK" or all(m["complete"] for m in got["minutes"])
         if got["day"]:
             assert not (got["day"]["complete"] and any(got["day"]["start_ms"] <= ms <= now for ms in lost))
+    assert levels > 20  # there was something to judge
     # A complete candle no hole row reaches into has exactly the trades of the real market.
     for candle in candles:
         width = TIMEFRAME_SECONDS[candle["timeframe"]] * 1000
@@ -202,7 +218,7 @@ def test_later_deliveries_never_change_an_earlier_snapshot(seed: int) -> None:
     afterwards = _rows(trades + moments)[2]  # the whole future is already read in when the first snapshot is taken
     assert any(x["counts"]["missing_ids"] for x in live) and any(x["counts"]["late"] for x in live)
     for state in live + afterwards:
-        state.pop("not_yet_visible")
+        state.pop("reader")
         # A long read-in keeps older ids, so it can still tell a repeat where the live run no longer can.
         counts = state["counts"]
         counts["again"] = counts.pop("duplicates") + counts.pop("unchecked")
@@ -235,7 +251,7 @@ def test_a_gap_counts_only_once_it_is_visible() -> None:  # F2
     state = _rows([*steady, before])[2][0]
     assert state["status"] == "OK" and state["day"]["complete"] and all(m["complete"] for m in state["minutes"])
     known = _rows([*steady, future, before, f"S {now + 5000}"])[2]
-    assert known[0].pop("not_yet_visible") == 1 and state.pop("not_yet_visible") == 0
+    assert known[0].pop("reader")["not_yet_visible"] == 1 and state.pop("reader")["not_yet_visible"] == 0
     assert known[0] == state
     assert known[1]["status"] == "LÜCKE" and not known[1]["day"]["complete"] and known[1]["counts"] == _counts(missing_ids=1)
 

@@ -126,9 +126,10 @@ fn history(rng: &mut Rng, count: usize) -> Vec<Trade> {
     }).collect()
 }
 
-/// The state without the counters of harmless repeats.
+/// The state without the counters of harmless repeats and the bookkeeping of the reader (refills arrive later).
 fn plain(state: impl serde::Serialize) -> serde_json::Value {
     let mut value = serde_json::to_value(state).unwrap();
+    value.as_object_mut().unwrap().remove("reader");
     let counts = value["counts"].as_object_mut().unwrap();
     counts.remove("duplicates");
     counts.remove("unchecked");

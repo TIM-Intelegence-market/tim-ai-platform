@@ -26,7 +26,7 @@ Eingabe: `T <verfügbar_ms> <aggTrade-JSON>` für einen Trade, `S <jetzt_ms>` f�
   billige Coins zu wenig.
 - **Sichtbarkeit wie im Python-Tracker:** Eine Lage sieht nur Trades, die bis dahin geschehen und verfügbar waren, immer als
   lückenlosen Anfang des Stroms. Das gilt auch für Lücken und Zähler: Was später bekannt wird, ändert keine frühere Lage.
-  Ausnahme ist `not_yet_visible`, eine reine Buchführung des Lesers.
+  Ausnahme ist `reader`, die Buchführung des Lesers. `held_back` daraus steht wie in Python im `snapshot_hash`.
 - **Späte Trades** werden gezählt, nie rückwirkend eingefügt, und verschieben die Nummerngrenze nicht.
 - **Lücken sind nie still:** `status` ist `OK` (alle 23 Minuten belegt), `LÜCKE`, `VERZUG` (letzter Trade älter als 120 s) oder
   `UNBEKANNT`. Kerzen, Fenster, einzelne Minuten und der Tag tragen `complete`. Eine Lücken-Zeile kann eine schon ausgegebene Kerze
@@ -34,6 +34,18 @@ Eingabe: `T <verfügbar_ms> <aggTrade-JSON>` für einen Trade, `S <jetzt_ms>` f�
   Erkannt wird das an fortlaufenden Nummern, also bei Binance. Hyperliquid braucht eine eigene Regel.
 - **Wiederholung, Nachlieferung, Widerspruch** werden unterschieden, solange die Nummern noch im Speicher sind (30 Minuten). Danach
   zählt die Lieferung als `unchecked`.
+
+## Die ganze Orderflow-Lage (`tools/rust/engine/lage.py`)
+
+Rust liefert die Summen, auch je Preisstufe der letzten 15 Minuten. Tempo, Welle, Urteil an den Leveln, Perp-Delta und Text rechnen die
+unveränderten Funktionen aus `src/orderflow/live_state.py`. Das Ergebnis ist dieselbe Lage mit demselben `snapshot_hash`. Einziger Unterschied
+außerhalb des Hashs: Einen zweimal gelieferten späten Trade zählt Python doppelt.
+
+Die Preisstufen addiert Python als Kommazahlen ab Fensterbeginn. Damit das bitgleich bleibt, summiert Rust sie als Einziges bei jeder Lage neu.
+
+Gemessen in der Cloud mit 95.600 künstlichen Trades in 30 Minuten (53 je Sekunde): 0,7 ms in Rust plus 0,2 ms in Python, gegen 378 ms für die
+heutige volle Rechnung. Ohne Übertragung zwischen den Prozessen. Im ungünstigsten Fall, Preise zufällig über 60 USD verteilt, 4,3 ms bei
+189 und 54 ms bei 1.393 Trades je Sekunde über 30 Minuten.
 
 ## Bewusst anders als Python
 
@@ -44,7 +56,7 @@ ihn wie sonst als verspätet, so wie es der Kerzen-Teil von TIM verlangt.
 
 `tests/test_engine_rust.py` vergleicht ohne Toleranz mit Python: 100 Zufallsmärkte über gut zwei Stunden mit Lücken, Wiederholungen,
 Nachlieferungen, späten Trades, Trades ohne Seite, langen Pausen und Tageswechsel, mit Lagen genau vor, auf und nach den Fenstergrenzen.
-Welche Trades zählen, entscheidet der Python-Tracker selbst. `complete` wird gegen den vollen Zufallsmarkt geprüft. 20 weitere Märkte
+Verglichen wird die ganze Lage samt `snapshot_hash`. Welche Trades zählen, entscheidet der Python-Tracker selbst. `complete` wird gegen den vollen Zufallsmarkt geprüft. 20 weitere Märkte
 zeigen, dass spätere Lieferungen keine frühere Lage ändern. Jeder Fund der ersten Prüfrunde hat einen eigenen Test.
 
 **Ohne gebautes Programm werden die Tests übersprungen, auch in der CI.** Mit `TIM_ENGINE_REQUIRED=1` schlagen sie dann fehl.
@@ -82,5 +94,5 @@ simulierten echten Buch überein. Der Spot-Strom hat andere Anschlussregeln und 
 
 ## Noch nicht enthalten
 
-Absorption an Leveln, Welle und Text, Perp-Delta, Börsenempfang, echter Datenbank-Schreiber, laufender Austausch mit Python. Nicht mit
-echten Börsentagen geprüft.
+Börsenempfang, echter Datenbank-Schreiber, laufender Austausch mit Python. Der Ablauf
+mit Wiederanlauf gibt bisher nur Lagen aus, keine Kerzen. Nicht mit echten Börsentagen geprüft.

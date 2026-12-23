@@ -4,7 +4,7 @@
 //! Quantities and prices are integers in units of 1e-8, like `src/research_lab/depth/book.py`. Candles also carry the
 //! float volume summed in trade order, because that is the value TIM stores today.
 use serde::Serialize;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 pub const SCALE: i64 = 100_000_000;
 pub const TIMEFRAMES: [(&str, i64); 4] = [("1m", 60), ("5m", 300), ("15m", 900), ("1h", 3600)];
@@ -207,6 +207,9 @@ pub struct Day {
     start_ms: i64,
     cvd_units: i64,
     unknown_units: i64,
+    /// The same two as float sums in trade order: the values the Python tracker rounds and reports.
+    cvd: f64,
+    unknown_volume: f64,
     high: f64,
     low: f64,
     /// False when the engine started inside this UTC day or trades of it are missing.
@@ -225,10 +228,30 @@ pub struct Snapshot {
     /// The last 23 minutes, oldest first, the last one ending at `as_of_ms`.
     pub minutes: Vec<Minute>,
     pub day: Option<Day>,
+    /// Price levels traded in the 15m window, in the order they were first traded.
+    pub levels: Vec<Level>,
     /// Counters as known at `as_of_ms`.
     pub counts: Counts,
     /// Bookkeeping of the reader, the only field that later deliveries may change.
+    pub reader: Reader,
+}
+
+/// One price level of the 15m window. Float sums in trade order, like `_levels` of the Python tracker.
+#[derive(Clone, Copy, Serialize)]
+pub struct Level {
+    low: f64,
+    high: f64,
+    sell: f64,
+    buy: f64,
+    unknown: f64,
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+pub struct Reader {
     pub not_yet_visible: usize,
+    /// Trades that had to wait for an earlier one, and the longest wait.
+    pub held_back: u64,
+    pub held_back_max_ms: i64,
 }
 
 #[derive(Clone, Copy, Default, Serialize)]
@@ -260,6 +283,16 @@ struct Entry {
     day: Cell,
     day_high: f64,
     day_low: f64,
+    day_cvd: f64,
+    day_unknown: f64,
+    level: f64,
+}
+
+/// Number of the price level a price is in: `price // tick` exactly as Python computes it for floats.
+fn level_of(price: f64, tick: f64) -> f64 {
+    let quotient = (price - price % tick) / tick;
+    let whole = quotient.floor();
+    if quotient - whole > 0.5 { whole + 1.0 } else { whole }
 }
 
 /// Highest/lowest price of one window over the visible trades, updated only with what enters and leaves.
@@ -314,6 +347,7 @@ pub struct Engine {
     /// Known holes that can still reach into the 23 minutes, and the newest end of any known hole.
     holes: Vec<Hole>,
     hole_until: i64,
+    held_back: (u64, i64),
 }
 
 impl Engine {
@@ -341,6 +375,7 @@ impl Engine {
             counts: Counts::default(),
             holes: vec![],
             hole_until: i64::MIN,
+            held_back: (0, 0),
         })
     }
 
@@ -439,9 +474,20 @@ impl Engine {
         let mut day = same_day.map_or(Cell::default(), |e| e.day);
         let day_high = same_day.map_or(t.price_f, |e| e.day_high.max(t.price_f));
         let day_low = same_day.map_or(t.price_f, |e| e.day_low.min(t.price_f));
+        let (mut day_cvd, mut day_unknown) = same_day.map_or((0.0, 0.0), |e| (e.day_cvd, e.day_unknown));
+        match t.side {
+            Side::Buy => day_cvd += t.qty_f,
+            Side::Sell => day_cvd -= t.qty_f,
+            Side::Unknown => day_unknown += t.qty_f,
+        }
         total.add(t.side, t.qty);
         day.add(t.side, t.qty)?;
-        self.entries.push_back(Entry { index: self.taken, trade: *t, seen_ms, total, day_start, day, day_high, day_low });
+        let waited = seen_ms - t.time_ms.max(t.available_ms);
+        self.held_back = (self.held_back.0 + u64::from(waited > 0), self.held_back.1.max(waited));
+        self.entries.push_back(Entry {
+            index: self.taken, trade: *t, seen_ms, total, day_start, day, day_high, day_low, day_cvd, day_unknown,
+            level: level_of(t.price_f, self.level as f64 / SCALE as f64),
+        });
         self.taken += 1;
         Ok(())
     }
@@ -526,6 +572,26 @@ impl Engine {
                     && !self.holes.iter().any(|h| h.from_ms < end_ms && h.until_ms >= start_ms),
             });
         }
+        // Python adds these floats in trade order from the start of the window, so they are the one thing summed anew.
+        let (mut slots, mut levels) = (HashMap::new(), Vec::<Level>::new());
+        let mut current = (f64::NAN, 0); // neighbours mostly trade at the same level
+        for e in entries.range(before(now_ms - 900_000)..end) {
+            let t = &e.trade;
+            if e.level != current.0 {
+                current = (e.level, *slots.entry(e.level.to_bits()).or_insert_with(|| {
+                    levels.push(Level { low: t.price_f, high: t.price_f, sell: 0.0, buy: 0.0, unknown: 0.0 });
+                    levels.len() - 1
+                }));
+            }
+            let level = &mut levels[current.1];
+            level.low = level.low.min(t.price_f);
+            level.high = level.high.max(t.price_f);
+            match t.side {
+                Side::Buy => level.buy += t.qty_f,
+                Side::Sell => level.sell += t.qty_f,
+                Side::Unknown => level.unknown += t.qty_f,
+            }
+        }
         let last = end.checked_sub(1).map(|i| &entries[i]);
         // After 30 quiet minutes there is no price any more, but the day and the position in the stream stay.
         let state = last.or(self.carry.as_ref());
@@ -537,15 +603,19 @@ impl Engine {
         };
         let today = now_ms - now_ms % DAY_MS;
         Ok(Snapshot {
-            schema: "engine-state/2", as_of_ms: now_ms, status,
+            schema: "engine-state/3", as_of_ms: now_ms, status,
             computed_through: state.map(|e| e.trade.id),
             price: last.map(|e| e.trade.price_f), last_trade_ms: last.map(|e| e.trade.time_ms),
             windows, minutes,
             day: state.filter(|e| e.day_start == today).map(|e| Day {
                 start_ms: e.day_start, cvd_units: e.day.buy - e.day.sell, unknown_units: e.day.unknown,
+                cvd: e.day_cvd, unknown_volume: e.day_unknown,
                 high: e.day_high, low: e.day_low, complete: whole_since(e.day_start),
             }),
-            counts: self.counts, not_yet_visible: entries.len() - end,
+            levels, counts: self.counts,
+            reader: Reader {
+                not_yet_visible: entries.len() - end, held_back: self.held_back.0, held_back_max_ms: self.held_back.1,
+            },
         })
     }
 }
