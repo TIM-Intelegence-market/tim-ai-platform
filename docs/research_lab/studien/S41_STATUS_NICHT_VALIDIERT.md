@@ -24,6 +24,14 @@ nicht die 4-Stunden-Stichprobe der Studie. Die Liste liegt nicht im Repo (Log am
 - Das Level-Log behält das Feld `call_wall` mit derselben Bedeutung. Neue Zeilen nennen die Definition mit
   (`schema`, `definitions`).
 
+## Grenze der Ausgabesperre
+
+Die Sperre sitzt im Paket (`src/research_lab/forward/__init__.py`), weil die eingefrorene Datei nicht geändert wird.
+Sie greift bei jedem Import und bei jedem Aufruf über `python -m` (auch mit Optionen davor). Wer die Datei direkt
+als Skript startet (`python src/research_lab/forward/gamma_callwall.py`), umgeht das Paket und sieht das Urteil der
+eingefrorenen Regel. Das ließe sich nur durch eine Änderung an der eingefrorenen Datei oder ihrem Ort verhindern und
+braucht deshalb Uzis Wort. Der registrierte Befehl in der Präregistrierung ist der `-m`-Aufruf.
+
 ## Nächster Schritt (nicht freigegeben, Paket G-8)
 
 Neue Version mit neuem Start und getrennten Merkmalen `call_oi_wall` und `call_gamma_wall`. Die alten Stände

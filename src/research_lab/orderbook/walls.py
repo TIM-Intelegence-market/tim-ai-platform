@@ -170,9 +170,10 @@ class Tail:
         self.caught_up = False
         self.error: str | None = None  # why the archive cannot be followed, for the status message
 
-    def _open(self, path: Path) -> None:
-        same_run = self.path is not None and self.path.name.split(".")[1] == path.name.split(".")[1]
-        if not same_run:        # another run starts with a gap row; do not carry a book or a standing time across it
+    def _open(self, path: Path, replaced: bool = False) -> None:
+        same_run = not replaced and self.path is not None and self.path.name.split(".")[1] == path.name.split(".")[1]
+        if not same_run:        # another run starts with a gap row; do not carry a book or a standing time across it.
+            # The same holds for a file that was replaced or cut short: what was read from the old one is not in it.
             self.book.reset()
             self.tracker.reset()
         self.path, self.offset, self._rest = path, 0, b""
@@ -250,8 +251,8 @@ class Tail:
                 self.path = None
                 self.caught_up = False
                 return False
-            if size < self.offset:  # file replaced: start it again
-                self._open(self.path)
+            if size < self.offset:  # file replaced: start it again, with an empty book
+                self._open(self.path, replaced=True)
             with self.path.open("rb") as fh:
                 fh.seek(self.offset)
                 while budget > 0:

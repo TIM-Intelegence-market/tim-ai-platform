@@ -92,7 +92,37 @@ def fetch_snapshot(currency: str = "BTC", fetch: Fetch | None = None, now: datet
     specs = {str(item.get("instrument_name")): item for item in instruments if isinstance(item, Mapping)}
     received = now or datetime.now(timezone.utc)
     snapshot = build_gamma_snapshot(rows, float(spot), received, currency=currency, specs=specs, perp=perp)
-    return {**snapshot, **source_times(rows, received)}
+    times = source_times(rows, received)
+    # the analyses that look back read ``analysis_input`` alone, so it carries the source times as well
+    return {**snapshot, **times, "analysis_input": {**snapshot["analysis_input"], "source_as_of": times["source_as_of"],
+                                                    "source_as_of_newest": times["source_as_of_newest"]}}
+
+
+def known_at(snapshot: Mapping[str, Any], moment: datetime, fresh: timedelta) -> datetime | None:
+    """When TIM received ``snapshot``, if it may be used for a statement about ``moment``; otherwise None.
+
+    Usable means: received at or before ``moment`` (a later one would be look-ahead) and its data no older than
+    ``fresh`` then. The age counts from the oldest source time when the snapshot names one (a book received a minute
+    ago can be hours old); a source time that is missing, unreadable, after the receipt or out of order makes it
+    unusable. Only a stored book without that field (replay) is judged by its receipt."""
+    inp = snapshot.get("analysis_input") or {}
+
+    def moment_of(value: Any) -> datetime:
+        parsed = datetime.fromisoformat(str(value))
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+    try:
+        received = moment_of(inp.get("as_of") or snapshot["as_of"])
+        if received > moment:
+            return None
+        holder = inp if "source_as_of" in inp else snapshot if "source_as_of" in snapshot else None
+        if holder is None:
+            return received if moment - received <= fresh else None
+        oldest = moment_of(holder["source_as_of"])
+        newest = moment_of(holder.get("source_as_of_newest") or holder["source_as_of"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return received if oldest <= newest <= received and moment - oldest <= fresh else None
 
 
 def source_times(rows: Sequence[Any], received: datetime) -> dict[str, Any]:
@@ -122,8 +152,8 @@ def _perp_price(state: Any, symbol: str, now: datetime) -> dict[str, Any] | None
 
     with state.lock:
         view = (getattr(state, "gamma_zones", None) or {}).get(symbol) or {}
-    try:
-        seen = datetime.fromisoformat(str(view.get("as_of")))
+    try:  # the time of the book itself (its last event), not the moment the view was built from it
+        seen = datetime.fromisoformat(str(view.get("walls_as_of")))
         fresh = timedelta(0) <= now - seen <= PERP_FRESH
     except (TypeError, ValueError):
         return None
@@ -304,6 +334,11 @@ def _level_runs(records: Sequence[tuple[float, Mapping[str, Any], str | None]], 
             runs.append({**run, "end": candidate["start"], "open": False})
             run = {**candidate, "brief": []} if candidate["price"] is not None else None
             candidate = None
+    if run is not None and candidate is not None:
+        # The newest snapshots show another price that has not held for MIN_HOLD yet. It is what the chart draws now,
+        # so the stretch before it ends where it began; should the old price come back, the next reading joins them.
+        runs.append({**run, "end": candidate["start"], "open": False})
+        run = {**candidate, "brief": []} if candidate["price"] is not None else None
     if run is not None:
         runs.append({**run, "end": run["last"] + REFRESH_SECONDS, "open": True})
     return runs
@@ -318,7 +353,7 @@ def _local(moment: float) -> str:
 def history_drawings(path: Path | None, symbol: str, window_start: float, now: datetime | None = None
                      ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """Earlier positions of the gamma levels from the level log: finished segments (group "gamma") and the
-    start of each level's current run.
+    start of each level's current run (``{key: {"since": iso, "price": price, "brief": n}}``).
 
     A segment stands at the price where the level stood, from the first to the last snapshot that saw it there,
     and carries its own ``end``; segments that ended before ``window_start`` (epoch) are left out. The run still
@@ -337,7 +372,8 @@ def history_drawings(path: Path | None, symbol: str, window_start: float, now: d
         color, style = LEVEL_STYLE[key]
         for run in _level_runs(records, key):
             if run["open"] and fresh:
-                open_since[key] = datetime.fromtimestamp(run["start"], timezone.utc).isoformat()
+                open_since[key] = {"since": datetime.fromtimestamp(run["start"], timezone.utc).isoformat(),
+                                   "price": run["price"], "brief": len(run["brief"])}
                 continue
             if run["end"] <= window_start:
                 continue
@@ -447,7 +483,9 @@ def with_age(snapshot: Mapping[str, Any] | None, now: datetime | None = None) ->
         try:
             source = datetime.fromisoformat(str(snapshot["source_as_of"]))
             source_age = now - source
-            impossible = source_age < timedelta(0) or source > datetime.fromisoformat(str(snapshot["as_of"]))
+            newest = datetime.fromisoformat(str(snapshot.get("source_as_of_newest") or snapshot["source_as_of"]))
+            # no row may be newer than the receipt or than now, and the oldest cannot be after the newest
+            impossible = source_age < timedelta(0) or not source <= newest <= min(now, datetime.fromisoformat(str(snapshot["as_of"])))
         except (TypeError, ValueError):
             source_problem = "unknown"
         else:  # the same rule as gamma_zones.gamma_check: a source time after the receipt or after now cannot be
@@ -494,7 +532,8 @@ def state_note(snapshot: Mapping[str, Any]) -> str | None:
     if not overall.get("flip_search"):  # a snapshot without the search result says nothing about the sign
         return None
     low, high = overall["flip_search"]
-    sign = sign_at(float(snapshot["spot"]), overall["flips"], overall.get("net_gex_usd_per_1pct"), low, high)
+    sign = sign_at(float(snapshot["spot"]), overall["flips"], overall.get("net_gex_usd_per_1pct"), low, high,
+                   overall.get("flip_unsettled") or (), overall.get("flip_sign_low"))
     if sign is None:
         return None
     flips = ", ".join(f"{item['price']:,.0f} ({'− → +' if item['direction'] == NEG_TO_POS else '+ → −'})"
@@ -538,6 +577,8 @@ def chart_drawings(snapshot: Mapping[str, Any] | None, now: datetime | None = No
                          "note": _flip_note(current, item) if item["key"] == "flip" else item["note"],
                          "color": color, "style": style, **({"direction": item["direction"]} if "direction" in item else {}),
                          # every sign change and the searched window, so a reader can tell the sign at any price
-                         **({"flips": current["all_expiries"].get("flips"), "flip_search": current["all_expiries"].get("flip_search")}
+                         **({"flips": current["all_expiries"].get("flips"), "flip_search": current["all_expiries"].get("flip_search"),
+                             "flip_unsettled": current["all_expiries"].get("flip_unsettled") or [],
+                             "flip_sign_low": current["all_expiries"].get("flip_sign_low")}
                             if item["key"] == "flip" else {})})
     return drawings, notes

@@ -503,7 +503,8 @@ MAX_FLIP_PCT = 15.0  # a gamma flip further away than this is left out of the ov
 def _flip_text(T: Mapping[str, str], line: Mapping[str, Any], price: float) -> str:
     """Sign of model GEX at the price, from every sign change the snapshot found, never from one flip line."""
     low, high = line.get("flip_search") or (None, None)
-    sign = sign_at(price, line.get("flips") or [], None, low, high) if line.get("flips") else None
+    sign = (sign_at(price, line.get("flips") or [], None, low, high, line.get("flip_unsettled") or (), line.get("flip_sign_low"))
+            if line.get("flips") else None)
     return T["o_flip_unknown" if sign is None else "o_flip_neg" if sign == "NEGATIVE" else "o_flip_pos"]
 
 

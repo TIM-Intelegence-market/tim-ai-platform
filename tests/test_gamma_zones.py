@@ -218,7 +218,7 @@ def test_refresh_and_update_write_only_state_and_their_own_file(tmp_path: Path) 
     saved = gamma_zones.update(path, view, view["mid"], now)
     assert saved["ruleset"] == gamma_zones.RULESET and gamma_zones.load(path)["last_price"] == view["mid"]
     assert gamma_zones.update(path, None, 1.0) is None
-    assert sorted(p.name for p in (tmp_path / "journal").iterdir()) == ["watch.gamma-orderbuch-1.3.json"]
+    assert sorted(p.name for p in (tmp_path / "journal").iterdir()) == ["watch.gamma-orderbuch-1.4.json"]
 
 
 def test_chart_model_carries_the_group_and_the_script_draws_the_band() -> None:
@@ -261,7 +261,7 @@ def test_zone_uses_every_standing_wall_not_only_the_five_largest() -> None:
     assert any(w["low"] == 99_000.0 for w in every) and len(every) == 6
     now = datetime(2027, 1, 15, 12, tzinfo=timezone.utc)
     view = _view(now, walls=shown, walls_all=every)
-    assert view["ruleset"] == "gamma-orderbuch/1.3" and len(view["walls"]) == 5
+    assert view["ruleset"] == "gamma-orderbuch/1.4" and len(view["walls"]) == 5
     (zone,) = view["zones"]
     assert zone["wall_low"] == 99_000.0 and "Put Wall" in zone["name"]
     assert _view(now, walls=shown)["zones"] == []               # an old reader without walls_all keeps the old answer

@@ -58,6 +58,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from src.dashboard.gamma_data import known_at
 from src.dashboard.helpers import _safe
 from src.options_gamma.gex import sign_at
 
@@ -333,21 +334,17 @@ def _gamma(event: Mapping[str, Any], gamma: Mapping[str, Any] | None,
     missing = {"status": FEHLT, "note": "kein Gamma-Stand aus der Stunde vor dem Ende der Bewegung (Deribit hat keine Historie)"}
     usable = []
     for snapshot in (*recent, gamma or {}):
-        inp = snapshot.get("analysis_input") or {}
-        try:
-            as_of = datetime.fromisoformat(str(inp.get("as_of") or snapshot.get("as_of")))
-        except ValueError:
-            continue
-        if as_of.tzinfo is None:
-            as_of = as_of.replace(tzinfo=timezone.utc)
-        if event["end"] - GAMMA_FRESH <= as_of <= event["end"]:  # a snapshot from after the move would be look-ahead
-            usable.append((as_of, inp))
+        # received before the move ended (a later one would be look-ahead) and its source data from that hour
+        as_of = known_at(snapshot, event["end"], GAMMA_FRESH)
+        if as_of is not None:
+            usable.append((as_of, snapshot.get("analysis_input") or {}))
     if not usable:
         return missing
     as_of, inp = max(usable, key=lambda item: item[0])
     flip = inp.get("gamma_flip")
     sign = sign_at(float(event["close"]), inp.get("gamma_flips") or [], inp.get("net_gex"),
-                   inp.get("flip_search_low"), inp.get("flip_search_high"))
+                   inp.get("flip_search_low"), inp.get("flip_search_high"),
+                   inp.get("flip_unsettled") or (), inp.get("flip_sign_low"))
     return {"status": OK, "as_of": _iso(as_of), "flip": flip, "sign_at_close": sign, "call_wall": inp.get("call_wall"), "put_wall": inp.get("put_wall"),
             "net_gex": inp.get("net_gex"), "below_flip": None if flip is None else float(event["close"]) < float(flip), "source": inp.get("source")}
 

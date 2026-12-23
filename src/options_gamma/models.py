@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
 
-from src.options_gamma.gex import SECONDS_PER_YEAR, FlipSearchIncomplete, OptionQuote, flips_of_terms, nearest_flip
+from src.options_gamma.gex import SECONDS_PER_YEAR, SETTLEMENT_WINDOW_SECONDS, FlipSearchIncomplete, OptionQuote, flips_of_terms, nearest_flip
 from src.options_gamma.greeks import bs_gamma
 
 FLIP_RANGE = 0.10   # flip search over spot * (1 +- 10 %)
@@ -157,9 +157,10 @@ def _quote_gamma_usd(q: OptionQuote, price: float, years: float, variant: str,
 
 def _live(chain: Sequence[OptionQuote], as_of: datetime, model: DealerModel, pos: Positioning):
     live, skipped = [], 0
+    limit = SETTLEMENT_WINDOW_SECONDS / SECONDS_PER_YEAR  # one rule with gex.live_quotes: no gamma once the price is being fixed
     for q in chain:
         years = _years(as_of, q.expiry)
-        ss = _sign_and_size(model, q, pos) if years > 0 else None
+        ss = _sign_and_size(model, q, pos) if years > limit else None
         if ss is None:
             skipped += 1
             continue

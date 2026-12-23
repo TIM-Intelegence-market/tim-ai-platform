@@ -163,6 +163,8 @@ NOTES_EN: tuple[tuple[str, str], ...] = (
     (r"^Gamma-Zonen: Orderbuch-Stand ist alt.*", "Gamma zones: order book is old, the recording delivers nothing new, zones hidden."),
     (r"^Gamma-Zonen: Orderbuch ohne Anschluss.*", "Gamma zones: order book out of sync (gap in the recording, waiting for a new full book), zones hidden."),
     (r"^Gamma-Zonen: Zonen-Stand ist veraltet.*", "Gamma zones: zone view is outdated, the zone reader is not running, zones hidden."),
+    (r"^Gamma-Zonen: Gamma-Quellzeit widersprüchlich.*", "Gamma zones: source times of the gamma snapshot contradict each other, zones hidden."),
+    (r"^(Opt .+): geglättet, (\d+) kürzere Wechsel unter 15 Min nicht gezeichnet\.$", r"\1: smoothed, \2 shorter changes under 15 min not drawn."),
     (r"^Gamma-Zonen: Gamma-Quellzeit unbekannt.*", "Gamma zones: source time of the gamma snapshot unknown, zones hidden."),
     (r"^Gamma-Zonen: .*", "Gamma zones: hidden for a reason without an English text (see the German view)."),
     (r"^Kerzen aus der TIM-Runtime", "Candles from the TIM runtime (exchange not reachable)."),

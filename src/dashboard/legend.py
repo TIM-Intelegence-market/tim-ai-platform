@@ -158,7 +158,7 @@ LAYERS: dict[str, list[Mark]] = {
     ],
     "gamma_ob": [
         (("line", "#ffd24a", "solid"), "Gelbes Band: Gamma-Level, an dem im Orderbuch (Binance Perp, eigene Aufzeichnung) seit mindestens 30 Minuten eine große Auftragsmauer steht", "Yellow band: gamma level with a large order book wall (Binance perp, own recording) standing for at least 30 minutes"),
-        (("line", "#ffd24a", "solid"), "Mauer = Preisstufe mit mindestens 5-fach so viel wartenden Aufträgen wie üblich; Aufträge können jederzeit zurückgezogen werden. Nur BTC, nur Anzeige; ob die Zonen halten, wird mitgezählt (Urteil ab 30 Berührungen)", "Wall = price step with at least 5 times the usual resting orders; orders can be pulled at any time. BTC only, display only; whether the zones hold is being counted (verdict from 30 visits)"),
+        (("line", "#ffd24a", "solid"), "Mauer = Preisstufe mit mindestens 5-fach so viel wartenden Aufträgen wie üblich; Aufträge können jederzeit zurückgezogen werden. Nur BTC, nur Anzeige; ob die Zonen halten, wird nur mitgezählt (ohne Vergleichsgruppe, kein Beleg)", "Wall = price step with at least 5 times the usual resting orders; orders can be pulled at any time. BTC only, display only; whether the zones hold is only being counted (no control group, no evidence)"),
     ],
     "gex": [
         (("line", "#4ea8ff", "solid"), "Blau = Calls, Orange = Puts (die Optionsart, nicht Long oder Short). Drei getrennte Spalten rechts, jede mit eigener Einheit und Skala", "Blue = calls, orange = puts (the option type, not long or short). Three separate columns at the right, each with its own unit and scale"),

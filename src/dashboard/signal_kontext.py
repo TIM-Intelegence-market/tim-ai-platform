@@ -34,6 +34,8 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from src.dashboard.gamma_data import known_at
+
 RULESET = "signal-kontext/1"
 PUNKTE = ("wand", "gamma", "termin", "delta", "hebel", "erschoepfung")
 WAND_ALT = timedelta(minutes=10)
@@ -94,15 +96,16 @@ def wand(richtung: str, einstieg: float, stop: float, ziel_1: float, at: datetim
 
 def gamma(richtung: str, ziel_1: float, at: datetime, snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
     inp = (snapshot or {}).get("analysis_input") or {}
-    try:
-        stand = _zeit(inp.get("as_of") or (snapshot or {})["as_of"])
-    except (KeyError, TypeError, ValueError):
+    if not inp.get("as_of") and not (snapshot or {}).get("as_of"):
         return _fehlt("kein Gamma-Stand")
-    if stand > at or at - stand > GAMMA_ALT:  # a snapshot from after the entry would be look-ahead
+    # received before the entry (a later one would be look-ahead) and its source data not older than GAMMA_ALT then
+    if known_at(snapshot or {}, at, GAMMA_ALT) is None:
         return _fehlt("Gamma-Stand nicht aus der Zeit des Einstiegs")
     short = richtung == "SHORT"
     wand_preis = inp.get("put_wall" if short else "call_wall")
     spanne = inp.get("expected_move_low" if short else "expected_move_high")
+    if not any(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (wand_preis, spanne)):
+        return _fehlt("Gamma-Stand ohne Wand und ohne erwartete Spanne")  # nothing to measure the target against
     out = {"status": "GEMESSEN", "wand": wand_preis, "spanne_rand": spanne}
     if isinstance(wand_preis, (int, float)) and (ziel_1 < wand_preis if short else ziel_1 > wand_preis):
         return {**out, "lage": "ziel_hinter_wand"}

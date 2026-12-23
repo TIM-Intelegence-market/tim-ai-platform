@@ -219,7 +219,7 @@ def test_server_serves_gamma_and_adds_it_to_prep(monkeypatch, tmp_path) -> None:
         gamma_data.refresh(state, "BTCUSDT", fetch=_fake_deribit(), now=AS_OF)
         with state.lock:  # the fixture's expiries lie in the past later on: only the age is made current
             current = datetime.now(timezone.utc).isoformat()
-            state.gamma["BTCUSDT"] = {**state.gamma["BTCUSDT"], "as_of": current, "source_as_of": current}
+            state.gamma["BTCUSDT"] = {**state.gamma["BTCUSDT"], "as_of": current, "source_as_of": current, "source_as_of_newest": current}
         with urlopen(f"http://127.0.0.1:{port}/api/gamma?symbol=BTCUSDT", timeout=5) as response:
             body = json.loads(response.read())
         assert body["stale"] is False and body["all_expiries"]["call_wall"] == 80000.0

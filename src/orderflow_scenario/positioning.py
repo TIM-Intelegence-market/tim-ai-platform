@@ -199,6 +199,8 @@ class GammaContext:
     gamma_flips: tuple[tuple[float, str], ...] = ()  # (price, direction) of every sign change of model GEX
     flip_search_low: Decimal | None = None
     flip_search_high: Decimal | None = None
+    flip_unsettled: tuple[tuple[float, float], ...] = ()  # stretches in which the sign of model GEX is unknown
+    flip_sign_low: str | None = None  # sign at the low end of the searched window
 
     def __post_init__(self) -> None:
         if self.call_wall is not None and self.put_wall is not None and self.call_wall < self.put_wall:
@@ -246,8 +248,16 @@ def _parse_gamma(raw: Any, rejected: list[str]) -> GammaContext | None:
                 raise ValueError("flip outside the searched window")
             if prices != sorted(set(prices)) or any(a[1] == b[1] for a, b in zip(values["gamma_flips"], values["gamma_flips"][1:])):
                 raise ValueError("flips not rising or directions not alternating")
+            values["flip_unsettled"] = tuple((float(a), float(b)) for a, b in raw.get("flip_unsettled") or ())
+            if any(not (math.isfinite(a) and math.isfinite(b) and a <= b) for a, b in values["flip_unsettled"]):
+                raise ValueError("unsettled stretch not a rising pair of prices")
+            if raw.get("flip_sign_low") not in (None, "POSITIVE", "NEGATIVE"):
+                raise ValueError("unknown sign at the low end")
+            values["flip_sign_low"] = raw.get("flip_sign_low")
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             values.pop("gamma_flips", None)
+            values.pop("flip_unsettled", None)
+            values.pop("flip_sign_low", None)
             values.pop("flip_search_low", None)  # without the crossings the window says nothing about the sign
             rejected.append(f"gamma.gamma_flips:{exc}")
     if raw.get("net_gex") is not None:
@@ -729,7 +739,8 @@ def interpret_gamma(gamma: GammaContext | None, last_price: Decimal | None) -> t
     low, high = gamma.flip_search_low, gamma.flip_search_high
     sign = sign_at(float(last_price), [{"price": p, "direction": d} for p, d in gamma.gamma_flips],
                    None if gamma.net_gex is None else float(gamma.net_gex),
-                   None if low is None else float(low), None if high is None else float(high))
+                   None if low is None else float(low), None if high is None else float(high),
+                   gamma.flip_unsettled, gamma.flip_sign_low)
     if sign is not None:
         effect = "dampen" if sign == "POSITIVE" else "amplify"
         summary["model_gex_sign_at_price"] = sign

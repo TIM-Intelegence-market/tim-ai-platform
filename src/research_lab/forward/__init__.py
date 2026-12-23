@@ -19,6 +19,11 @@ def _s41_summarize(*args, **kwargs) -> dict:
 
 _s41.summarize = _s41_summarize
 
-if "src.research_lab.forward.gamma_callwall" in getattr(_sys, "orig_argv", ())[1:3] and _sys.argv[:1] == ["-m"]:
-    # ``python -m`` would run the frozen file again as a fresh, unlocked module: run the locked one instead.
-    raise SystemExit(_s41.main(_sys.orig_argv[_sys.orig_argv.index("src.research_lab.forward.gamma_callwall") + 1:]))
+_S41_MODULE = "src.research_lab.forward.gamma_callwall"
+_argv = list(getattr(_sys, "orig_argv", ()))
+_at = next((i for i, word in enumerate(_argv[1:], 1)  # "-m mod", "-mmod", "-Bm mod", "-Bmmod", after any options
+            if word == _S41_MODULE or (word.startswith("-") and word.endswith("m" + _S41_MODULE))), None)
+if _at is not None and _sys.argv[:1] == ["-m"]:
+    # ``python -m`` (with whatever interpreter options before it) would run the frozen file again as a fresh,
+    # unlocked module: run the locked one instead.
+    raise SystemExit(_s41.main(_argv[_at + 1:]))

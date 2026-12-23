@@ -47,7 +47,10 @@ from src.research_lab.orderbook import walls as wall_rules
 # 1.3 (23.12.2026, Gamma V2): a zone takes only a wall on the level's own side of the mid (asks above, bids below);
 # "wall pulled" is read from the standing walls, not from the zone list (a zone also ends when the gamma level moves);
 # walls rule 1.2 ends every standing time at an unobserved stretch. Open visits of 1.2 end as censored.
-RULESET = "gamma-orderbuch/1.3"
+# 1.4 (23.12.2026): levels are moved from the Deribit index to the perpetual's scale before they are compared with
+# the walls (``confirm``). "wall pulled" only says the wall is no longer standing: pulled or filled, the log cannot
+# tell which.
+RULESET = "gamma-orderbuch/1.4"
 SCHEMA = "tim_gamma_zone_watch/1"
 LEVEL_KEYS = ("flip", "call_wall", "put_wall", "oi_call", "oi_put")  # expected move and max pain are no gamma levels
 TOLERANCE_PCT = 0.003   # wall within 0.3 % of the gamma level
@@ -82,17 +85,22 @@ def archive_root() -> Path:
 
 
 def confirm(levels: Sequence[Mapping[str, Any]], walls: Sequence[Mapping[str, Any]],
-            mid: float | None = None) -> list[dict[str, Any]]:
+            mid: float | None = None, perp_ratio: float = 1.0) -> list[dict[str, Any]]:
     """Gamma levels with a standing wall close by. One zone per level, with the largest wall in tolerance on the
-    level's own side of ``mid`` (sell orders at a level above the price, buy orders at one below)."""
+    level's own side of ``mid`` (sell orders at a level above the price, buy orders at one below).
+
+    A gamma level is a price of the Deribit index, walls and ``mid`` are prices of the Binance perpetual. With
+    ``perp_ratio`` (perpetual / index when the snapshot was taken) the level is moved to the perpetual's scale for
+    the comparison (1.4); the zone keeps the level's own price."""
     zones = []
     for level in levels:
         if level.get("key") not in LEVEL_KEYS:
             continue
         price = float(level["price"])
-        tolerance = price * TOLERANCE_PCT
-        near = [w for w in walls if w["low"] - tolerance <= price <= w["high"] + tolerance
-                and (mid is None or w["side"] == ("ask" if price >= mid else "bid"))]
+        on_perp = price * perp_ratio
+        tolerance = on_perp * TOLERANCE_PCT
+        near = [w for w in walls if w["low"] - tolerance <= on_perp <= w["high"] + tolerance
+                and (mid is None or w["side"] == ("ask" if on_perp >= mid else "bid"))]
         if not near:
             continue
         wall = max(near, key=lambda w: w["qty"])
@@ -137,11 +145,14 @@ def gamma_check(gamma: Mapping[str, Any] | None, now: datetime) -> tuple[str, st
     if moment is None:
         return "NO_GAMMA", "Gamma-Stand ohne gültige Zeit, Zonen ausgeblendet", times
     source = _parse_time(gamma.get("source_as_of"))
+    newest = _parse_time(gamma.get("source_as_of_newest")) if gamma.get("source_as_of_newest") is not None else source
     age = now - (source or moment)
     times = {"gamma_as_of": moment.isoformat(), "gamma_age_seconds": int(age.total_seconds()) if source else None,
              "gamma_source_as_of": source.isoformat() if source else None,
              "gamma_clock_skew_suspect": now - moment < -FUTURE_SKEW or age < -FUTURE_SKEW}
-    if now - moment < timedelta(0) or (source is not None and source > moment) or age < timedelta(0):
+    if source is not None and (newest is None or newest < source):
+        return "UNKNOWN_GAMMA_TIME", "Gamma-Quellzeit widersprüchlich, Zonen ausgeblendet", times
+    if now - moment < timedelta(0) or (source is not None and (source > moment or newest > moment)) or age < timedelta(0):
         return "FUTURE_GAMMA", "Gamma-Stand liegt in der Zukunft, Zonen ausgeblendet", times
     if source is None:
         return "UNKNOWN_GAMMA_TIME", "Gamma-Quellzeit unbekannt (nur Empfangszeit), Zonen ausgeblendet", times
@@ -233,7 +244,11 @@ def build(gamma: Mapping[str, Any] | None, walls_view: Mapping[str, Any] | None,
     # Offline check 22.11.2026 (5 h real book): with only the 5 largest walls per side a smaller wall right at the
     # put wall dropped out, zones were missing in 130 of 319 minutes and flickered. Zones look at every standing wall.
     every = walls_view.get("walls_all")
-    out["zones"] = confirm(gamma["levels"], [dict(w) for w in (every if every is not None else out["walls"])], out["mid"])
+    basis = gamma.get("perp_basis") or {}
+    known = basis.get("status") == "OK" and isinstance(basis.get("perp"), (int, float)) and isinstance(basis.get("index"), (int, float)) and basis["index"] > 0
+    out["perp_basis_pct"] = basis.get("basis_pct") if known else None  # None: levels compared on the index scale
+    out["zones"] = confirm(gamma["levels"], [dict(w) for w in (every if every is not None else out["walls"])], out["mid"],
+                           basis["perp"] / basis["index"] if known else 1.0)
     return out
 
 
@@ -393,6 +408,12 @@ def chart_drawings(view: Mapping[str, Any] | None, watch: Mapping[str, Any] | No
     now = now or datetime.now(timezone.utc)
     if now - datetime.fromisoformat(str(view["as_of"])) > STALE_AFTER:
         return [], [f"Gamma-Zonen: {READER_STOPPED_NOTE}."]
+    if view.get("status") == "OK":  # the book itself can have grown old since the view was built from it
+        try:
+            if now - datetime.fromisoformat(str(view["walls_as_of"])) > STALE_AFTER:
+                return [], [f"Gamma-Zonen: {BOOK_NOTES['STALE']}."]
+        except (KeyError, TypeError, ValueError):
+            return [], []
     if view.get("status") == "OK":
         # P21-2-01: a gamma snapshot that expires between build and draw draws nothing; the age counts from the
         # source time (1.2), not from the receipt. Views that are not OK carry no zones, only their note.

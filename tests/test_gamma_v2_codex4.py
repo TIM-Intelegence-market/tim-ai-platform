@@ -64,10 +64,13 @@ def test_a_search_that_cannot_be_settled_says_unknown(monkeypatch) -> None:
 
 
 def test_two_flips_on_one_cent_cancel_instead_of_turning_the_sign() -> None:
-    from src.options_gamma.snapshot import _rounded_flips
+    from src.options_gamma.snapshot import _cents
     flips = [{"price": 99_000.004, "direction": "NEG_TO_POS"}, {"price": 100_000.001, "direction": "POS_TO_NEG"},
              {"price": 100_000.004, "direction": "NEG_TO_POS"}]
-    assert _rounded_flips(flips) == [{"price": 99_000.0, "direction": "NEG_TO_POS"}]
+    unsettled = [[99_000.001, 99_000.006], [100_000.0005, 100_000.002], [100_000.003, 100_000.0045]]
+    # the pair on one cent cancels, and the stretch it lies in is named as unknown (Codex 5: never read from one point)
+    assert _cents({"flips": flips, "unsettled": unsettled}) == (
+        [{"price": 99_000.0, "direction": "NEG_TO_POS"}], [[99_000.0, 99_000.01], [100_000.0, 100_000.01]])
 
 
 def test_chart_and_zones_agree_on_a_source_time_after_the_receipt() -> None:

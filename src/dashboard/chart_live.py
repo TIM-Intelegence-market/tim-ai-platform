@@ -1510,13 +1510,16 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
         past_gamma, open_since = gamma_history(gamma_log, symbol, window_start, now)
         drawings += past_gamma
     if gamma and gamma.get(symbol):
-        from src.dashboard.gamma_data import chart_drawings as gamma_drawings, with_age
+        from src.dashboard.gamma_data import _same_level as gamma_same_level, chart_drawings as gamma_drawings, with_age
 
         gamma_items, gamma_notes = gamma_drawings(gamma[symbol], now)
         for item in gamma_items:  # the level log knows the start of a level standing longer than the restart reach
-            since = open_since.get(item.get("key"))
-            if since and _epoch(since) < _epoch(item["start"]):
-                item["start"] = since
+            run = open_since.get(item.get("key"))  # only the run of this very price: a level that just moved starts now
+            if run and gamma_same_level(item["price"], run["price"]):
+                if _epoch(run["since"]) < _epoch(item["start"]):
+                    item["start"] = run["since"]
+                if run["brief"]:
+                    gamma_notes.append(f"{item['label']}: geglättet, {run['brief']} kürzere Wechsel unter 15 Min nicht gezeichnet.")
         current = with_age(gamma[symbol], now)  # stale lines are hidden, so are the bars
         model["gex"] = None if current["stale"] else _gex_view(gamma[symbol])
         model["gamma_as_of"] = gamma[symbol].get("as_of")  # when TIM fetched the Deribit book summary (P14/P18)

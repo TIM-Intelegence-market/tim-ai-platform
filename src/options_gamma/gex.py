@@ -164,15 +164,22 @@ def zero_crossings(prices: Sequence[float], values: Sequence[float]) -> list[dic
 
 
 def sign_at(price: float, flips: Sequence[Mapping[str, Any]], net_gex: float | None,
-            low: float | None, high: float | None) -> str | None:
+            low: float | None, high: float | None, unsettled: Sequence[Sequence[float]] = (),
+            sign_low: str | None = None) -> str | None:
     """Sign of model GEX at ``price``: "POSITIVE", "NEGATIVE" or None (unknown).
 
-    Read from the crossing next to the price and its direction, never from "above or below the flip". Without a
-    crossing the sign of the net GEX holds across the searched window. Outside the window nothing is known."""
+    Read from the crossing next to the price and its direction, never from "above or below the flip". Outside the
+    searched window nothing is known, and neither inside an ``unsettled`` stretch (a piece narrower than the search
+    resolution in which the curve touches or crosses zero). Without a crossing the sign is the one the search found
+    at the low end of the window (``sign_low``); snapshots from before that field fall back to the net GEX at spot."""
     if low is None or high is None or not low <= price <= high:
+        return None
+    if any(float(a) <= price <= float(b) for a, b in unsettled):
         return None
     ordered = sorted(flips, key=lambda item: float(item["price"]))
     if not ordered:
+        if sign_low in ("POSITIVE", "NEGATIVE"):
+            return sign_low
         return None if not net_gex else "POSITIVE" if net_gex > 0 else "NEGATIVE"
     below = [item for item in ordered if float(item["price"]) < price]
     if any(float(item["price"]) == price for item in ordered):
@@ -184,7 +191,7 @@ def sign_at(price: float, flips: Sequence[Mapping[str, Any]], net_gex: float | N
 
 FLIP_RESOLUTION = 1e-7  # a crossing is pinned down to this fraction of spot (one cent at 100,000)
 FLIP_BUDGET = 10_000    # points one search may evaluate (a real chain minutes before an expiry needs about 2,500)
-NEGLIGIBLE_GEX = 1e-9   # USD per 1 %: below this the curve is zero for every purpose
+ROUNDING = 1e-11        # a sum smaller than this share of its absolute terms is rounding noise, read as zero
 _SQRT_2PI = math.sqrt(2.0 * math.pi)
 
 
@@ -206,65 +213,121 @@ def _terms(live: Sequence[tuple[OptionQuote, float]], rate: float) -> list[tuple
     return out
 
 
-def _value(terms: Sequence[tuple[float, float, float, float]], price: float) -> float:
-    log_price, total = math.log(price), 0.0
-    for log_strike, width, shift, amount in terms:
-        d = (log_price - log_strike) / width + shift
-        total += amount * math.exp(-0.5 * d * d)
-    return _finite(total * price, "total GEX")
+def _scaled(terms: Sequence[tuple[float, float, float, float]], price: float) -> tuple[float, float]:
+    """GEX at ``price`` as (mantissa, exponent): GEX = price * mantissa * exp(exponent).
+
+    The largest term is taken out as ``exp(exponent)``, so far from every strike the value does not underflow to a
+    false zero. A mantissa within rounding noise of zero is returned as exactly 0.0 (sign unknown at this point)."""
+    log_price = math.log(price)
+    exponents = [-0.5 * ((log_price - log_strike) / width + shift) ** 2 for log_strike, width, shift, _ in terms]
+    top = max(exponents)
+    total = gross = 0.0
+    for (_, _, _, amount), exponent in zip(terms, exponents):
+        part = amount * math.exp(exponent - top)
+        total += part
+        gross += abs(part)
+    if not math.isfinite(total):
+        raise ValueError("total GEX is not finite")
+    return (0.0 if abs(total) <= ROUNDING * gross else total), top
 
 
-def _slope_bound(terms: Sequence[tuple[float, float, float, float]], low: float, high: float) -> float:
-    """Upper bound of |dGEX/dS| on [low, high]. One term has the slope amount * exp(-d*d/2) * (1 - d / width) and d
-    rises with the price, so both factors are bounded from the two ends of the stretch."""
-    log_low, log_high, total = math.log(low), math.log(high), 0.0
+def _certified(terms: Sequence[tuple[float, float, float, float]], a: float, b: float,
+               fa: tuple[float, float], fb: tuple[float, float]) -> bool:
+    """True when the curve provably keeps one sign on [a, b]. Two independent proofs, either is enough:
+
+    * slope: both ends on one side of zero and further from it than the steepest possible slope can cover. One term
+      has the slope amount * exp(-d*d/2) * (1 - d / width) and d rises with the price, so both factors are bounded
+      from the two ends of the stretch;
+    * dominance: the smallest the terms of one sign can be on the stretch exceeds the largest the others can be.
+
+    Everything is compared on the scale of the largest term of the stretch, so tiny values far from every strike are
+    judged like any other (no cut-off below which the curve is simply called zero)."""
+    if fa[0] == 0 or fb[0] == 0 or (fa[0] > 0) != (fb[0] > 0):
+        return False
+    log_low, log_high = math.log(a), math.log(b)
+    rows = []
     for log_strike, width, shift, amount in terms:
         d_low, d_high = (log_low - log_strike) / width + shift, (log_high - log_strike) / width + shift
         nearest = 0.0 if d_low <= 0.0 <= d_high else min(abs(d_low), abs(d_high))
-        total += abs(amount) * math.exp(-0.5 * nearest * nearest) * max(abs(1.0 - d_low / width), abs(1.0 - d_high / width))
-    return total
+        rows.append((amount, -0.5 * nearest * nearest, -0.5 * max(d_low * d_low, d_high * d_high),
+                     max(abs(1.0 - d_low / width), abs(1.0 - d_high / width))))
+    top = max(row[1] for row in rows)
+    reach = sum(abs(amount) * math.exp(most - top) * steep for amount, most, _, steep in rows) * (b - a)
+    ends = a * abs(fa[0]) * math.exp(fa[1] - top) + b * abs(fb[0]) * math.exp(fb[1] - top)
+    if ends > reach * (1.0 + 1e-9):
+        return True
+    positive = fa[0] > 0
+    least = sum(abs(amount) * math.exp(fewest - top) for amount, _, fewest, _ in rows if (amount > 0) == positive)
+    most = sum(abs(amount) * math.exp(most - top) for amount, most, _, _ in rows if (amount > 0) != positive)
+    return least > most * (1.0 + 1e-9)
 
 
 def search_flips(chain: Sequence[OptionQuote], spot: float, as_of: datetime, rate: float = 0.0,
                  window: float = FLIP_WINDOW, steps: int = FLIP_STEPS) -> list[dict[str, Any]]:
     """Every sign change of model GEX within ±window of ``spot``, lowest price first, each with its direction.
 
-    Not a sampling guess: a stretch between two points is left alone only when the curve provably cannot reach zero
-    there (both ends on one side and further from zero than the steepest possible slope could cover) or when it is
-    narrower than ``FLIP_RESOLUTION``. Every other stretch is halved. Raises ``FlipSearchIncomplete`` when that takes
+    Not a sampling guess: a stretch between two points is left alone only when the curve provably keeps its sign
+    there (``_certified``) or when it is narrower than ``FLIP_RESOLUTION``; the latter stretches are the unsettled
+    ones ``certified_flips`` names. Every other stretch is halved. Raises ``FlipSearchIncomplete`` when that takes
     more than ``FLIP_BUDGET`` evaluations; the caller then reports the sign as unknown."""
     return flips_of_terms(_terms(live_quotes(chain, as_of), rate), spot, window, steps)
 
 
 def flips_of_terms(terms: Sequence[tuple[float, float, float, float]], spot: float, window: float = FLIP_WINDOW,
                    steps: int = FLIP_STEPS) -> list[dict[str, Any]]:
-    """The certified search itself, for any signed set of terms (see ``_terms``)."""
+    """The sign changes of the certified search for any signed set of terms (see ``_terms``)."""
+    return certified_flips(terms, spot, window, steps)["flips"]
+
+
+def certified_flips(terms: Sequence[tuple[float, float, float, float]], spot: float, window: float = FLIP_WINDOW,
+                    steps: int = FLIP_STEPS) -> dict[str, Any]:
+    """The certified search itself: ``flips`` (price, direction), ``unsettled`` ([low, high] stretches no wider than
+    the resolution in which the curve touches or crosses zero; the sign inside them is unknown, outside them it is
+    proven) and ``sign_low``, the sign at the low end of the window ("POSITIVE", "NEGATIVE" or None)."""
     if not terms:
-        return []
+        return {"flips": [], "unsettled": [], "sign_low": None}
     low, high = spot * (1 - window), spot * (1 + window)
     resolution = spot * FLIP_RESOLUTION
     prices = [low + (high - low) * i / steps for i in range(steps)] + [high]
-    points = {price: _value(terms, price) for price in prices}
+    points = {price: _scaled(terms, price) for price in prices}
     spent = len(points)
     open_stretches = list(zip(prices, prices[1:]))
+    unsettled: list[tuple[float, float]] = []
     while open_stretches:
         a, b = open_stretches.pop()
-        fa, fb = points[a], points[b]
-        if b - a <= resolution:
+        if _certified(terms, a, b, points[a], points[b]):
             continue
-        reach = _slope_bound(terms, a, b) * (b - a)
-        if (fa > 0) == (fb > 0) and fa != 0 and fb != 0 and abs(fa) + abs(fb) > reach:
-            continue  # the curve cannot get to zero between a and b
-        if max(abs(fa), abs(fb)) + reach / 2 < NEGLIGIBLE_GEX:
+        if b - a <= resolution:
+            unsettled.append((a, b))
             continue
         spent += 1
         if spent > FLIP_BUDGET:
             raise FlipSearchIncomplete("flip search not settled within its budget")
         middle = (a + b) / 2
-        points[middle] = _value(terms, middle)
+        points[middle] = _scaled(terms, middle)
         open_stretches += [(a, middle), (middle, b)]
-    ordered = sorted(points)
-    return zero_crossings(ordered, [points[price] for price in ordered])
+    flips: list[dict[str, Any]] = []
+    last: tuple[float, float, float] | None = None  # last point whose sign is known: price, mantissa, exponent
+    sign_low = None
+    for price in sorted(points):
+        mantissa, exponent = points[price]
+        if mantissa == 0:
+            continue
+        if last is None:
+            sign_low = "POSITIVE" if mantissa > 0 else "NEGATIVE"
+        elif (last[1] > 0) != (mantissa > 0):
+            top = max(last[2], exponent)
+            before, here = last[0] * last[1] * math.exp(last[2] - top), price * mantissa * math.exp(exponent - top)
+            flips.append({"price": last[0] + (price - last[0]) * (-before) / (here - before),
+                          "direction": NEG_TO_POS if mantissa > 0 else POS_TO_NEG})
+        last = (price, mantissa, exponent)
+    merged: list[list[float]] = []
+    for a, b in sorted(unsettled):
+        if merged and a <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    return {"flips": flips, "unsettled": merged, "sign_low": sign_low}
 
 
 def _flip_or_none(chain: Sequence[OptionQuote], spot: float, as_of: datetime, rate: float) -> float | None:
@@ -327,6 +390,7 @@ def load_chain_snapshot(data: dict[str, Any]) -> tuple[str, float, datetime, lis
                 open_interest=float(row["open_interest"]),
                 implied_vol=float(row["implied_vol"]),
                 multiplier=multiplier,
+                forward_ratio=float(row.get("forward_ratio", 1.0)),  # underlying of the expiry / spot, when stored
             )
         )
     spot = float(data["spot"])
