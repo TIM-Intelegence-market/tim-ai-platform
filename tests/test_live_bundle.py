@@ -16,6 +16,7 @@ from src.data_ingestion.latency import LatencyLog
 from tests.test_durable_ingestion_database_v2 import DATABASE_URL, database, trade  # noqa: F401
 
 needs_database = pytest.mark.skipif(not DATABASE_URL, reason="isolated durable-ingestion PostgreSQL URL not provided")
+pytestmark = pytest.mark.xdist_group("postgres-test-db")  # the database fixture empties the shared test database
 
 
 async def _picture(database, symbol: str) -> dict:  # noqa: F811
