@@ -1466,9 +1466,9 @@
   };
   candles.attachPrimitive(zoneFill);
 
-  // GEX profile (layer "gex", Uzi 22.12.2026 "eine vernünftige GEX Ansicht"): the gamma exposure per strike as bars at
-  // the right edge, green = calls (dealers hold long gamma there), red = puts. The regime comes as text at the top left; flip and walls are the normal gamma lines.
-  // Display only: a model of Deribit open interest (gamma_data.py), no signal.
+  // Options per strike (layer "gex", Gamma V2): three separate columns at the right edge, never on one scale:
+  // open interest (observed, BTC), GEX (model, USD per 1 %) and 24 h option volume (observed, BTC).
+  // Colour says the option type (calls blue, puts orange), not long or short. Display only, no signal.
   const gexBars = {
     chart: null, series: null, requestUpdate: null, visible: false,
     attached(param) { this.chart = param.chart; this.series = param.series; this.requestUpdate = param.requestUpdate; },
@@ -1484,32 +1484,48 @@
             const gex = model && model.gex;
             if (!gexBars.visible || !gexBars.series || !gex || !gex.strikes || !gex.strikes.length) return;
             target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
-              const rows = gex.strikes.map(([strike, call, put, vCall, vPut]) => ({ strike, call, put, vCall: vCall || 0, vPut: vPut || 0 })).sort((a, b) => a.strike - b.strike);
-              const max = Math.max(...rows.map(r => Math.max(r.call, -r.put)), 1e-12);
-              const vMax = Math.max(...rows.map(r => Math.max(r.vCall, -r.vPut)), 1e-12);  // volume bars have their own scale: traded today, not standing
+              const rows = gex.strikes.map(([strike, callGex, putGex, callOi, putOi, callVol, putVol]) => ({ strike, callGex, putGex, callOi, putOi, callVol, putVol })).sort((a, b) => a.strike - b.strike);
+              const fmtBtc = v => `${Math.round(v).toLocaleString(EN ? 'en-US' : 'de-DE')} BTC`;
+              const columns = [
+                { title: EN ? 'OI (8 h old)' : 'OI (8 h alt)', call: r => r.callOi, put: r => r.putOi, fmt: fmtBtc },
+                { title: EN ? 'GEX (model)' : 'GEX (Modell)', call: r => r.callGex, put: r => -r.putGex, fmt: v => `${(v / 1e6).toFixed(1)} ${EN ? 'M$' : 'Mio $'}/1 %` },
+                { title: 'Vol 24 h', call: r => r.callVol, put: r => r.putVol, fmt: fmtBtc },
+              ];
               const step = rows.length > 1 ? Math.min(...rows.slice(1).map((r, i) => r.strike - rows[i].strike).filter(d => d > 0)) : 1000;
-              const maxWidth = mediaSize.width * 0.16, right = mediaSize.width - 2;
-              for (const r of rows) {
-                const yTop = gexBars.series.priceToCoordinate(r.strike + step * 0.4), yBottom = gexBars.series.priceToCoordinate(r.strike - step * 0.4);
-                if (yTop === null || yBottom === null) continue;
-                const height = Math.max(2, yBottom - yTop), half = height / 2;
-                if (r.call > 0) { const w = Math.max(1, maxWidth * r.call / max); ctx.fillStyle = 'rgba(61,220,151,0.55)'; ctx.fillRect(right - w, yTop, w, Math.max(1, half - 0.5)); }
-                if (r.put < 0) { const w = Math.max(1, maxWidth * -r.put / max); ctx.fillStyle = 'rgba(255,92,122,0.55)'; ctx.fillRect(right - w, yTop + half, w, Math.max(1, half - 0.5)); }
-                // Thin bright bar on top: the same gamma, but of the option volume traded in the last 24 h.
-                const thin = Math.max(1, Math.min(3, half * 0.45));
-                if (r.vCall > 0) { ctx.fillStyle = 'rgba(190,255,225,0.95)'; ctx.fillRect(right - Math.max(1, maxWidth * r.vCall / vMax), yTop + (half - thin) / 2, Math.max(1, maxWidth * r.vCall / vMax), thin); }
-                if (r.vPut < 0) { ctx.fillStyle = 'rgba(255,200,210,0.95)'; ctx.fillRect(right - Math.max(1, maxWidth * -r.vPut / vMax), yTop + half + (half - thin) / 2, Math.max(1, maxWidth * -r.vPut / vMax), thin); }
-              }
-              // The biggest bar on each side and the flip get a text on the bars; the regime sits in the top right corner.
+              const colWidth = mediaSize.width * 0.075, gap = 10, maxWidth = colWidth - gap;
+              columns.forEach((column, index) => {
+                const right = mediaSize.width - 2 - (columns.length - 1 - index) * colWidth;
+                const max = Math.max(...rows.map(r => Math.max(column.call(r) || 0, column.put(r) || 0)), 1e-12);
+                for (const r of rows) {
+                  const yTop = gexBars.series.priceToCoordinate(r.strike + step * 0.4), yBottom = gexBars.series.priceToCoordinate(r.strike - step * 0.4);
+                  if (yTop === null || yBottom === null) continue;
+                  const height = Math.max(2, yBottom - yTop), half = height / 2;
+                  [[column.call(r), 'rgba(78,168,255,0.7)', yTop], [column.put(r), 'rgba(255,159,67,0.7)', yTop + half]].forEach(([value, color, y]) => {
+                    if (!(value > 0)) return;
+                    const w = Math.max(1, maxWidth * value / max);
+                    ctx.fillStyle = color; ctx.fillRect(right - w, y, w, Math.max(1, half - 0.5));
+                  });
+                }
+                // Title and scale at the top of the column, on their own backdrop so no bar runs through them.
+                ctx.fillStyle = 'rgba(11,14,20,0.92)'; ctx.fillRect(right - maxWidth, 2, maxWidth, 28);
+                ctx.textAlign = 'right'; ctx.textBaseline = 'middle'; ctx.fillStyle = '#c0c6d4'; ctx.font = '10px system-ui, sans-serif';
+                ctx.fillText(column.title, right, 10);
+                ctx.fillStyle = '#8a94a6';
+                ctx.fillText(max > 1e-11 ? `max ${column.fmt(max)}` : (EN ? 'no data' : 'keine Daten'), right, 22);
+              });
+              // Header: the assumption first and large, then regime, then where the numbers come from.
               const net = gex.net, mio = net == null ? null : (net / 1e6);
               const regimeText = gex.regime === 'NEGATIVE_GAMMA'
-                ? (EN ? 'GEX negative: moves get amplified' : 'GEX negativ: Ausschläge werden verstärkt')
-                : gex.regime === 'POSITIVE_GAMMA' ? (EN ? 'GEX positive: moves get dampened' : 'GEX positiv: Ausschläge werden gedämpft') : 'GEX neutral';
-              ctx.font = '12px system-ui, sans-serif'; ctx.fillStyle = gex.regime === 'NEGATIVE_GAMMA' ? '#ff5c7a' : '#3ddc97';
+                ? (EN ? 'Model GEX negative: hedging could amplify moves' : 'Modell-GEX negativ: Absicherung könnte verstärken')
+                : gex.regime === 'POSITIVE_GAMMA' ? (EN ? 'Model GEX positive: hedging could dampen moves' : 'Modell-GEX positiv: Absicherung könnte dämpfen') : (EN ? 'Model GEX neutral' : 'Modell-GEX neutral');
+              const stamp = gex.source_as_of || gex.as_of;
               ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
-              ctx.fillText(`${regimeText}${mio === null ? '' : ` (${mio.toFixed(1)} Mio $ / 1 %)`}`, 10, 16);
+              ctx.fillStyle = '#ffb020'; ctx.font = 'bold 12px system-ui, sans-serif';
+              ctx.fillText(EN ? 'ASSUMPTION, not observed: dealers long calls, short puts' : 'ANNAHME, nicht beobachtet: Händler long Calls, short Puts', 10, 16);
+              ctx.fillStyle = '#e6e9f0'; ctx.font = '12px system-ui, sans-serif';
+              ctx.fillText(`${regimeText}${mio === null ? '' : ` (${mio.toFixed(1)} ${EN ? 'M$' : 'Mio $'} / 1 %)`}`, 10, 32);
               ctx.fillStyle = '#8a94a6'; ctx.font = '10px system-ui, sans-serif';
-              ctx.fillText(EN ? 'Dull bars: open interest. Thin bright bars: traded volume 24 h. Model, no signal' : 'Matt: Bestand. Dünn hell: gehandeltes Volumen 24 h. Modell, kein Signal', 10, 31);
+              ctx.fillText(`Deribit, index ${gex.spot ? Math.round(gex.spot).toLocaleString(EN ? 'en-US' : 'de-DE') : '?'}${stamp ? ` · ${stamp.slice(11, 16)} UTC` : ''} · ${EN ? 'blue calls, orange puts' : 'blau Calls, orange Puts'} · ${EN ? 'no signal' : 'kein Signal'}`, 10, 46);
             });
           },
         };
@@ -2158,13 +2174,13 @@
         fpDelta: 'Footprint: delta bars', fpCells: 'Footprint: bid × ask', fpProfile: 'Footprint: profile', other: 'Other', footprint: 'Footprint', tpo: 'TPO', vp: 'Volume profile',
         standard: 'TIM standard (all default layers)', read: 'Read (few layers, start)', pro: 'Orderflow Pro (BTC 15m perp)', orderflow: 'Orderflow', profile: 'Profiles (VP, TPO)', levels: 'Levels',
         vwap: 'VWAP', structure: 'Structure', positioning: 'Positioning', macro: 'Macro', trades: "TIM's trades",
-        exo: 'Exo workspace: VWAP, bubbles, OI, CVD', exoVp: 'Exo profile: VP range, VPOC', exoTpo: 'Exo TPO: sessions and profiles', usdtd: 'USDT.D (dominance)', gammaZones: 'Gamma zones (BTC 30m): zones, reaction, no signal', desk: 'Market read (BTC 1h): day profiles, naked POCs, CVD, OI', ai: 'TIM AI overlay (BTC 30m): reading in boxes, no signal', tape: 'Tape & order book (BTC 1m perp): big orders, live book', mine: 'My trading (BTC 15m): zones, big orders, order book', nasdaq: 'Nasdaq (5m): levels, volume, buying vs. selling estimated, no gamma yet', order: 'My order (BTC 30m): auction, TPO, volume profile, VWAP, order flow', gex: 'GEX (BTC 1h): gamma per strike, flip, walls, no signal' }
+        exo: 'Exo workspace: VWAP, bubbles, OI, CVD', exoVp: 'Exo profile: VP range, VPOC', exoTpo: 'Exo TPO: sessions and profiles', usdtd: 'USDT.D (dominance)', gammaZones: 'Gamma zones (BTC 30m): zones, reaction, no signal', desk: 'Market read (BTC 1h): day profiles, naked POCs, CVD, OI', ai: 'TIM AI overlay (BTC 30m): reading in boxes, no signal', tape: 'Tape & order book (BTC 1m perp): big orders, live book', mine: 'My trading (BTC 15m): zones, big orders, order book', nasdaq: 'Nasdaq (5m): levels, volume, buying vs. selling estimated, no gamma yet', order: 'My order (BTC 30m): auction, TPO, volume profile, VWAP, order flow', gex: 'Options (BTC 1h): open interest, model GEX, volume per strike, no signal' }
     : { label: 'Layout', tim: 'TIM-Layouts (immer mit Level und Struktur)', own: 'Eigene Layouts', changed: 'geändert, nicht gespeichert', save: 'Speichern unter…', rename: 'Umbenennen', remove: 'Löschen',
         ask: 'Name des Layouts:', taken: 'Dieser Name gehört zu einem TIM-Layout.', confirm: name => `Layout "${name}" löschen?`,
         fpDelta: 'Footprint: Delta-Balken', fpCells: 'Footprint: Bid × Ask', fpProfile: 'Footprint: Profil', other: 'Sonstiges', footprint: 'Footprint', tpo: 'TPO', vp: 'Volume Profile',
         standard: 'TIM Standard (alle Standard-Ebenen)', read: 'Lesen (wenige Ebenen, Start)', pro: 'Orderflow Pro (BTC 15m Perp)', orderflow: 'Orderflow', profile: 'Profile (VP, TPO)', levels: 'Level',
         vwap: 'VWAP', structure: 'Struktur', positioning: 'Positionierung', macro: 'Makro', trades: 'TIMs Trades',
-        exo: 'Exo-Workspace: VWAP, Bubbles, OI, CVD', exoVp: 'Exo-Profil: VP-Range, VPOC', exoTpo: 'Exo-TPO: Sessions und Profile', usdtd: 'USDT.D (Dominanz)', gammaZones: 'Gamma-Zonen (BTC 30m): Zonen, Reaktion, kein Signal', desk: 'Markt-Read (BTC 1h): Tagesprofile, nackte POCs, CVD, OI', ai: 'TIM-KI-Deutung (BTC 30m): Erklärung in Kästen, kein Signal', tape: 'Tape & Orderbuch (BTC 1m Perp): Großorders, Orderbuch live', mine: 'Mein Trading (BTC 15m): Zonen, Großorders, Orderbuch', nasdaq: 'Nasdaq (5m): Level, Volumen, Kauf/Verkauf geschätzt, Gamma fehlt noch', order: 'Meine Reihenfolge (BTC 30m): Auktion, TPO, Volume Profile, VWAP, Orderflow', gex: 'GEX (BTC 1h): Gamma je Preisstufe, Flip, Walls, kein Signal' };
+        exo: 'Exo-Workspace: VWAP, Bubbles, OI, CVD', exoVp: 'Exo-Profil: VP-Range, VPOC', exoTpo: 'Exo-TPO: Sessions und Profile', usdtd: 'USDT.D (Dominanz)', gammaZones: 'Gamma-Zonen (BTC 30m): Zonen, Reaktion, kein Signal', desk: 'Markt-Read (BTC 1h): Tagesprofile, nackte POCs, CVD, OI', ai: 'TIM-KI-Deutung (BTC 30m): Erklärung in Kästen, kein Signal', tape: 'Tape & Orderbuch (BTC 1m Perp): Großorders, Orderbuch live', mine: 'Mein Trading (BTC 15m): Zonen, Großorders, Orderbuch', nasdaq: 'Nasdaq (5m): Level, Volumen, Kauf/Verkauf geschätzt, Gamma fehlt noch', order: 'Meine Reihenfolge (BTC 30m): Auktion, TPO, Volume Profile, VWAP, Orderflow', gex: 'Optionen (BTC 1h): Bestand, Modell-GEX, Volumen je Preisstufe, kein Signal' };
   // Every layer belongs to exactly one category (Uzi 09.11.2026: each layout a category); a category is a
   // layout of its own, and the ticks under "edit layout" are sorted the same way.
   const CATEGORIES = [
@@ -2490,7 +2506,7 @@
     const count = model.candles.length;
     let to = count + 8;
     if (shownGroups().has('vp_range')) to = count + EXO.vp.offset + EXO.vp.width + 3;  // room for the profile right of the last candle
-    if (shownGroups().has('gex')) to = Math.max(to, count + Math.round(width * 0.2));  // room for the GEX bars at the right edge
+    if (shownGroups().has('gex')) to = Math.max(to, count + Math.round(width * 0.25));  // room for the three option columns at the right edge
     if (shownGroups().has('depth')) to = Math.max(to, count + Math.round(width * 0.25));  // room for the order book at the right edge
     const ev = shownGroups().has('macro') && (model.macro_ahead || [])[0];
     const step = model.interval_seconds, last = count ? model.candles[count - 1] : null;

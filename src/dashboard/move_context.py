@@ -59,6 +59,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from src.dashboard.helpers import _safe
+from src.options_gamma.gex import sign_at
 
 SCHEMA = "tim_move_event/1"
 MOVE_RULES = "move-context/0.2"
@@ -337,7 +338,9 @@ def _gamma(event: Mapping[str, Any], gamma: Mapping[str, Any] | None) -> dict[st
     if not (event["end"] - GAMMA_FRESH <= as_of <= event["end"] + GAMMA_FRESH):
         return {"status": FEHLT, "note": "kein Gamma-Stand innerhalb 1 h um das Ende der Bewegung (Deribit hat keine Historie)"}
     flip = inp.get("gamma_flip")
-    return {"status": OK, "as_of": _iso(as_of), "flip": flip, "call_wall": inp.get("call_wall"), "put_wall": inp.get("put_wall"),
+    sign = sign_at(float(event["close"]), inp.get("gamma_flips") or [], inp.get("net_gex"),
+                   inp.get("flip_search_low"), inp.get("flip_search_high"))
+    return {"status": OK, "as_of": _iso(as_of), "flip": flip, "sign_at_close": sign, "call_wall": inp.get("call_wall"), "put_wall": inp.get("put_wall"),
             "net_gex": inp.get("net_gex"), "below_flip": None if flip is None else float(event["close"]) < float(flip), "source": inp.get("source")}
 
 
@@ -579,9 +582,10 @@ def explain(event: Mapping[str, Any], ctx: Mapping[str, Any]) -> list[dict[str, 
                             f"{len(news['items'])} headline(s) in the window, connection not shown.", titles, titles))
 
     gamma = ctx.get("gamma") or {}
-    if gamma.get("status") == OK and gamma.get("below_flip"):
-        out.append(_finding("gamma", "VERMUTUNG", "Der Kurs lag unter dem Gamma-Flip: Options-Händler verstärken dort eher Bewegungen.",
-                            "Price was below the gamma flip, where option dealers tend to amplify moves.",
+    if gamma.get("status") == OK and gamma.get("sign_at_close") == "NEGATIVE":
+        out.append(_finding("gamma", "VERMUTUNG",
+                            "Das Modell-GEX war am Kurs negativ: Falls die Annahme (Händler long Calls, short Puts) stimmt, kann Absicherung Bewegungen verstärken.",
+                            "Model GEX was negative at the price: if the assumption (dealers long calls, short puts) holds, hedging can amplify moves.",
                             f"Flip {gamma['flip']} (Deribit-Stand {gamma['as_of']})", f"flip {gamma['flip']} (Deribit snapshot {gamma['as_of']})"))
 
     vol = ctx.get("volume") or {}

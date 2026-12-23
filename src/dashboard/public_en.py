@@ -60,7 +60,7 @@ GROUPS_EN = {
     "plans_old": "TIM plans, test versions 30m",
     "gamma": "Options gamma (Deribit)",
     "gamma_ob": "Gamma levels with an order book wall nearby",
-    "gex": "GEX profile (gamma exposure per strike, green calls / red puts, Deribit)",
+    "gex": "Options per strike: open interest, model GEX, 24 h volume (calls blue / puts orange, Deribit)",
     "reading": "TIM reading, English (login only)", "reading_de": "TIM reading, German (login only)",
     "liq": "Liquidation heatmap (estimate)",
     "liqev": "Liquidations (real, Binance + Bybit)",
@@ -115,8 +115,10 @@ TEXT_EN: tuple[tuple[str, str], ...] = (
     # Options gamma levels (gamma_data.py).
     (r"^(Opt )?EM hoch ", r"\1EM high "),
     (r"^(Opt )?EM tief ", r"\1EM low "),
-    (r"^darüber dämpfen Händler eher, darunter verstärken sie Bewegungen$",
-     "above it dealer hedging tends to dampen moves, below it to amplify them (estimate)"),
+    (r"^Modell-GEX wechselt hier das Vorzeichen: darunter negativ, darüber positiv \(bis zur nächsten Nullstelle(?:, nächste von (\d+) Nullstellen)?; Annahme, keine Messung\)$",
+     "model GEX changes sign here: negative below, positive above (up to the next zero crossing; an assumption, not a measurement)"),
+    (r"^Modell-GEX wechselt hier das Vorzeichen: darunter positiv, darüber negativ \(bis zur nächsten Nullstelle(?:, nächste von (\d+) Nullstellen)?; Annahme, keine Messung\)$",
+     "model GEX changes sign here: positive below, negative above (up to the next zero crossing; an assumption, not a measurement)"),
     (r"^größtes Call-Gamma über dem Preis, wandert mit dem Preis$", "largest call gamma above the price, moves with the price (estimate)"),
     (r"^größtes Put-Gamma unter dem Preis, wandert mit dem Preis$", "largest put gamma below the price, moves with the price (estimate)"),
     (r"^(Opt )?Call-OI-Wand$", r"\1Most open calls"),
@@ -148,7 +150,18 @@ NOTES_EN: tuple[tuple[str, str], ...] = (
     (r"^Gamma-Zonen: Gamma-Stand ohne gültige Zeit", "Gamma zones: gamma snapshot without a valid time, zones hidden."),
     (r"^Gamma-Zonen: Gamma-Stand ist alt", "Gamma zones: gamma snapshot is old, zones hidden."),
     (r"^Gamma-Zonen: Gamma-Stand liegt in der Zukunft", "Gamma zones: gamma snapshot time lies in the future, zones hidden."),
-    (r"^Gamma-Zonen: ", "Gamma zones: order book data not available, zones hidden."),
+    (r"^Gamma-Zonen: der Orderbuch-Leser hat noch nichts gemeldet.*", "Gamma zones: the order book reader has not reported yet, zones hidden."),
+    (r"^Gamma-Zonen: Ordner der Orderbuch-Aufzeichnung nicht gefunden.*", "Gamma zones: order book recording folder not found, zones hidden."),
+    (r"^Gamma-Zonen: Orderbuch-Aufzeichnung ist nicht lesbar.*", "Gamma zones: order book recording cannot be read (permissions or file error), zones hidden."),
+    (r"^Gamma-Zonen: Ordner der Orderbuch-Aufzeichnung enthält keine Datei.*", "Gamma zones: order book recording folder holds no file, zones hidden."),
+    (r"^Gamma-Zonen: Orderbuch-Archiv wird noch eingelesen.*", "Gamma zones: order book archive is still being read in, zones hidden."),
+    (r"^Gamma-Zonen: Orderbuch-Archiv gelesen, aber ohne.*", "Gamma zones: order book archive read, but it has no usable book update, zones hidden."),
+    (r"^Gamma-Zonen: Orderbuch-Zeit liegt in der Zukunft.*", "Gamma zones: order book time lies in the future, zones hidden."),
+    (r"^Gamma-Zonen: Orderbuch-Stand ist alt.*", "Gamma zones: order book is old, the recording delivers nothing new, zones hidden."),
+    (r"^Gamma-Zonen: Orderbuch ohne Anschluss.*", "Gamma zones: order book out of sync (gap in the recording, waiting for a new full book), zones hidden."),
+    (r"^Gamma-Zonen: Zonen-Stand ist veraltet.*", "Gamma zones: zone view is outdated, the zone reader is not running, zones hidden."),
+    (r"^Gamma-Zonen: Gamma-Quellzeit unbekannt.*", "Gamma zones: source time of the gamma snapshot unknown, zones hidden."),
+    (r"^Gamma-Zonen: .*", "Gamma zones: hidden for a reason without an English text (see the German view)."),
     (r"^Kerzen aus der TIM-Runtime", "Candles from the TIM runtime (exchange not reachable)."),
     (r"^Keine Kerzen", "No candles for this selection."),
     (r"^Keine Tages-/Wochenlevel", "No day/week levels yet: too few closed 30m and 1h candles."),
@@ -172,6 +185,9 @@ NOTES_EN: tuple[tuple[str, str], ...] = (
                                          "(Mon-Fri 9:30-16:00 New York), none at weekends and overnight. Index volume is 0, no trades, no footprint, "
                                          "no paper trading; display only, for comparison with BTC."),
     (r"^Nasdaq-100: Zeitrahmen (\w+) gibt es nicht", r"Nasdaq-100: timeframe \1 is not available (the source offers 1m, 5m, 15m, 30m, 1h, 2h, 4h, 1d, 1w, 1M)."),
+    (r"^Gamma-Zustand: Modell-GEX am Indexpreis (NEGATIV|POSITIV) \(Händler-Absicherung könnte Bewegungen (?:verstärken|dämpfen)\)\. Vorzeichenwechsel bei steigendem Preis \(±15 %\): (.*)\. Schätzung, Annahme: Händler long Calls, short Puts; Open Interest 8 h alt\.$",
+     lambda m: f"Gamma state: model GEX at the index price is {'NEGATIVE (dealer hedging could amplify moves)' if m[1] == 'NEGATIV' else 'POSITIVE (dealer hedging could damp moves)'}. "
+               f"Sign changes as price rises (±15 %): {m[2].replace('keine', 'none')}. Estimate, assumption: dealers long calls, short puts; open interest 8 h old."),
     (r"^Gamma: Deribit-Stand ist (\d+) min alt", r"Gamma: Deribit data is \1 min old, levels hidden."),
     (r"^Liquidations-Heatmap: Binance-Stand ist (\d+) min alt", r"Liquidation heatmap: Binance data is \1 min old, hidden."),
     (r"^Liquidations-Heatmap \(Kurzfrist, 5 Min, 3 Tage\)", "Liquidation heatmap (short-term, 5 min, 3 days): a model from open interest and price, not real liquidations; checked 15.12.: bright bands hit 1.5 times as often as chance (weak)."),
@@ -225,7 +241,7 @@ def english_note(note: Any) -> Any:
     for pattern, replacement in NOTES_EN:
         match = re.search(pattern, note)
         if match:
-            return match.expand(replacement)
+            return replacement(match) if callable(replacement) else match.expand(replacement)
     return "Data note available in TIM's German view." if _GERMAN.search(note) else note
 
 

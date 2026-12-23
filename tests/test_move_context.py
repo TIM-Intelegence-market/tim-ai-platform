@@ -131,6 +131,11 @@ def test_gamma_only_from_the_moves_last_hour():
     assert M.build(_series(), {"gamma": late}, END + timedelta(minutes=1))[0]["context"]["gamma"]["status"] == M.FEHLT
     row = M.build(_series(), {"gamma": fresh}, END + timedelta(minutes=1))[0]
     assert row["context"]["gamma"]["below_flip"] is True
+    assert not any(f["key"] == "gamma" for f in row["findings"])  # below the flip alone says nothing about the sign
+    signed = {"analysis_input": {**fresh["analysis_input"], "gamma_flips": [{"price": 95000.0, "direction": "NEG_TO_POS"}],
+                                 "flip_search_low": 80000.0, "flip_search_high": 110000.0}}
+    row = M.build(_series(), {"gamma": signed}, END + timedelta(minutes=1))[0]
+    assert row["context"]["gamma"]["sign_at_close"] == "NEGATIVE"
     assert any(f["key"] == "gamma" and f["level"] == "VERMUTUNG" for f in row["findings"])
 
 

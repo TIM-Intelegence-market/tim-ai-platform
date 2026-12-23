@@ -144,6 +144,41 @@ def gamma_check(gamma: Mapping[str, Any] | None, now: datetime) -> tuple[str, st
     return "OK", None, times
 
 
+# One note per cause (Gamma V2, G-1): different technical failures never share a message. public_en.py translates each.
+BOOK_NOTES = {
+    "MISSING": "der Orderbuch-Leser hat noch nichts gemeldet",
+    "NO_ARCHIVE_FOLDER": "Ordner der Orderbuch-Aufzeichnung nicht gefunden",
+    "ARCHIVE_UNREADABLE": "Orderbuch-Aufzeichnung ist nicht lesbar (Rechte oder Dateifehler)",
+    "ARCHIVE_EMPTY": "Ordner der Orderbuch-Aufzeichnung enthält keine Datei",
+    "CATCHING_UP": "Orderbuch-Archiv wird noch eingelesen",
+    "NO_BOOK_EVENT": "Orderbuch-Archiv gelesen, aber ohne verwertbare Buchänderung",
+    "FUTURE_BOOK": "Orderbuch-Zeit liegt in der Zukunft",
+    "STALE": "Orderbuch-Stand ist alt, die Aufzeichnung liefert nichts Neues",
+    "UNSYNCED": "Orderbuch ohne Anschluss (Lücke in der Aufzeichnung, warte auf neuen Gesamtstand)",
+}
+READER_STOPPED_NOTE = "Zonen-Stand ist veraltet, der Zonen-Leser läuft nicht"
+
+
+def archive_status(root: Path, symbol: str) -> str | None:
+    """Why the recording of ``symbol`` cannot be read at all, or None when there is something to read."""
+    folder = Path(root) / symbol
+    try:
+        if not folder.is_dir():
+            folder.stat()  # raises PermissionError when a parent may not be entered
+            return "NO_ARCHIVE_FOLDER"
+        list(folder.iterdir())  # glob() would silently give nothing for a folder we may not list
+        files = wall_rules.segments(root, symbol)
+        if not files:
+            return "ARCHIVE_EMPTY"
+        with files[-1].open("rb"):
+            pass
+    except FileNotFoundError:
+        return "NO_ARCHIVE_FOLDER"
+    except OSError:
+        return "ARCHIVE_UNREADABLE"
+    return None
+
+
 def build(gamma: Mapping[str, Any] | None, walls_view: Mapping[str, Any] | None, now: datetime | None = None) -> dict[str, Any]:
     """View for state, API and chart from a gamma snapshot and the walls view of :class:`walls.Tail`.
 
@@ -155,18 +190,28 @@ def build(gamma: Mapping[str, Any] | None, walls_view: Mapping[str, Any] | None,
     out: dict[str, Any] = {"ruleset": RULESET, "walls_ruleset": wall_rules.RULESET, "as_of": now.isoformat(),
                            "status": "OK", "note": None, "walls": [], "zones": [], "mid": None,
                            "walls_as_of": None, "walls_clock_skew_suspect": False, **gamma_times}
-    if not walls_view or walls_view.get("last_event_ms") is None:
-        return {**out, "status": "MISSING", "note": "kein Orderbuch-Archiv gefunden oder noch kein Stand"}
+    def blocked(status: str) -> dict[str, Any]:
+        return {**out, "status": status, "note": BOOK_NOTES[status]}
+
+    if not walls_view:
+        return blocked("MISSING")
+    if walls_view.get("archive_status"):
+        return blocked(walls_view["archive_status"])
+    if walls_view.get("last_event_ms") is None:
+        # The reader works through the day file in small steps; before the first applied row there is no time yet.
+        return blocked("NO_BOOK_EVENT" if walls_view.get("caught_up") else "CATCHING_UP")
     out["mid"] = walls_view.get("mid")
     walls_at = datetime.fromtimestamp(walls_view["last_event_ms"] / 1000, timezone.utc)
     out["walls_as_of"] = walls_at.isoformat()
     out["walls_clock_skew_suspect"] = walls_at - now > FUTURE_SKEW
     if walls_at > now:
-        return {**out, "status": "FUTURE_BOOK", "note": "Orderbuch-Zeit liegt in der Zukunft, Zonen ausgeblendet"}
+        return blocked("FUTURE_BOOK")
     if not walls_view.get("caught_up"):
-        return {**out, "status": "CATCHING_UP", "note": "Orderbuch-Archiv wird noch eingelesen"}
-    if now - walls_at > STALE_AFTER or not walls_view.get("synced"):
-        return {**out, "status": "STALE", "note": "Orderbuch-Stand ist alt oder ohne Anschluss, Zonen ausgeblendet"}
+        return blocked("CATCHING_UP")
+    if now - walls_at > STALE_AFTER:
+        return blocked("STALE")
+    if not walls_view.get("synced"):
+        return blocked("UNSYNCED")
     out["walls"] = [dict(w) for w in walls_view.get("walls") or []]   # the largest per side, for the display
     if gamma_status != "OK":
         return {**out, "status": gamma_status, "note": gamma_note}
@@ -183,14 +228,21 @@ def refresh(state: Any, symbol: str, root: Path | None = None, now: datetime | N
         return None
     root = Path(root) if root is not None else archive_root()
     key = (str(root), symbol)
-    tail = _TAILS.get(key)
-    if tail is None:
-        moment = now or datetime.now(timezone.utc)
-        tail = _TAILS[key] = wall_rules.Tail(root, symbol, int(moment.timestamp() * 1000) - wall_rules.LOOKBACK_SECONDS * 1000)
-    tail.advance()
+    unreadable = archive_status(root, symbol)
+    walls_view: Mapping[str, Any] = {"archive_status": unreadable}
+    if unreadable is None:
+        tail = _TAILS.get(key)
+        if tail is None:
+            moment = now or datetime.now(timezone.utc)
+            tail = _TAILS[key] = wall_rules.Tail(root, symbol, int(moment.timestamp() * 1000) - wall_rules.LOOKBACK_SECONDS * 1000)
+        try:
+            tail.advance()
+            walls_view = tail.view()
+        except OSError:
+            walls_view = {"archive_status": "ARCHIVE_UNREADABLE"}
     with state.lock:
         gamma = state.gamma.get(symbol)
-    view = build(gamma, tail.view(), now)
+    view = build(gamma, walls_view, now)
     with state.lock:
         state.gamma_zones = {**getattr(state, "gamma_zones", {}), symbol: view}
     history = getattr(state, "gamma_zone_history_path", None)
@@ -325,7 +377,7 @@ def chart_drawings(view: Mapping[str, Any] | None, watch: Mapping[str, Any] | No
         return [], []
     now = now or datetime.now(timezone.utc)
     if now - datetime.fromisoformat(str(view["as_of"])) > STALE_AFTER:
-        return [], []
+        return [], [f"Gamma-Zonen: {READER_STOPPED_NOTE}."]
     if view.get("status") == "OK":
         # P21-2-01: a gamma snapshot that expires between build and draw draws nothing; the age counts from the
         # source time (1.2), not from the receipt. Views that are not OK carry no zones, only their note.

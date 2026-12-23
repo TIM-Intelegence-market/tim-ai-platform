@@ -16,7 +16,7 @@ import json
 import math
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from src.options_gamma.greeks import bs_gamma
 
@@ -124,26 +124,60 @@ def gex_at(chain: Sequence[OptionQuote], price: float, as_of: datetime, rate: fl
     return _total_gex([(q, years) for q, years in live if years > 0], price, rate)
 
 
-def _gamma_flip(live: Sequence[tuple[OptionQuote, float]], rate: float) -> float | None:
+NEG_TO_POS = "NEG_TO_POS"  # as the price rises, model GEX turns from negative to positive
+POS_TO_NEG = "POS_TO_NEG"
+
+
+def zero_crossings(prices: Sequence[float], values: Sequence[float]) -> list[dict[str, Any]]:
+    """Every sign change of ``values`` over rising ``prices``, each with its direction (linear interpolation).
+
+    A grid point that is exactly zero counts once, and only if the signs on both sides differ (a touch is no flip)."""
+    out: list[dict[str, Any]] = []
+    last: tuple[float, float] | None = None  # last point with a non-zero value
+    zero_at: float | None = None
+    for price, value in zip(prices, values):
+        if value == 0:
+            zero_at = price if zero_at is None else zero_at
+            continue
+        if last is not None and (last[1] < 0) != (value < 0):
+            cross = zero_at if zero_at is not None else last[0] + (price - last[0]) * (-last[1]) / (value - last[1])
+            out.append({"price": cross, "direction": NEG_TO_POS if value > 0 else POS_TO_NEG})
+        last, zero_at = (price, value), None
+    return out
+
+
+def sign_at(price: float, flips: Sequence[Mapping[str, Any]], net_gex: float | None,
+            low: float | None, high: float | None) -> str | None:
+    """Sign of model GEX at ``price``: "POSITIVE", "NEGATIVE" or None (unknown).
+
+    Read from the crossing next to the price and its direction, never from "above or below the flip". Without a
+    crossing the sign of the net GEX holds across the searched window. Outside the window nothing is known."""
+    if low is None or high is None or not low <= price <= high:
+        return None
+    ordered = sorted(flips, key=lambda item: float(item["price"]))
+    if not ordered:
+        return None if not net_gex else "POSITIVE" if net_gex > 0 else "NEGATIVE"
+    below = [item for item in ordered if float(item["price"]) < price]
+    if any(float(item["price"]) == price for item in ordered):
+        return None
+    if below:
+        return "POSITIVE" if below[-1]["direction"] == NEG_TO_POS else "NEGATIVE"
+    return "NEGATIVE" if ordered[0]["direction"] == NEG_TO_POS else "POSITIVE"
+
+
+def _gamma_flip(live: Sequence[tuple[OptionQuote, float]], rate: float, spot: float) -> float | None:
     """Hypothetical spot where total GEX changes sign, scanned over the strike range.
 
-    If several crossings exist, the one with the lowest price is returned. None if no crossing.
+    If several crossings exist, the one nearest to ``spot`` is returned (the same rule as the snapshot). None if
+    there is no crossing.
     """
     low = min(q.strike for q, _ in live)
     high = max(q.strike for q, _ in live)
     if high <= low:
         return None
-    step = (high - low) / FLIP_GRID_STEPS
-    prev_s, prev_v = low, _total_gex(live, low, rate)
-    for i in range(1, FLIP_GRID_STEPS + 1):
-        s = low + i * step
-        v = _total_gex(live, s, rate)
-        if prev_v == 0:
-            return prev_s
-        if (prev_v < 0) != (v < 0):
-            return prev_s + (s - prev_s) * (-prev_v) / (v - prev_v)
-        prev_s, prev_v = s, v
-    return prev_s if prev_v == 0 else None
+    grid = [low + (high - low) * i / FLIP_GRID_STEPS for i in range(FLIP_GRID_STEPS + 1)]
+    found = zero_crossings(grid, [_total_gex(live, price, rate) for price in grid])
+    return min((item["price"] for item in found), key=lambda price: (abs(price - spot), price)) if found else None
 
 
 def compute_gex_profile(
@@ -169,7 +203,7 @@ def compute_gex_profile(
     calls = [s for s in strikes if s.call_gex > 0]
     puts = [s for s in strikes if s.put_gex < 0]
     call_wall = max(calls, key=lambda s: (s.call_gex, -s.strike)).strike if calls else None
-    put_wall = min(puts, key=lambda s: (s.put_gex, s.strike)).strike if puts else None
+    put_wall = min(puts, key=lambda s: (s.put_gex, -s.strike)).strike if puts else None
     return GexProfile(
         symbol=symbol,
         spot=spot,
@@ -178,7 +212,7 @@ def compute_gex_profile(
         net_gex=_finite(sum(s.net_gex for s in strikes), "net GEX"),
         call_wall=call_wall,
         put_wall=put_wall,
-        gamma_flip=_gamma_flip(live, rate) if live else None,
+        gamma_flip=_gamma_flip(live, rate, spot) if live else None,
         skipped_expired=skipped,
         input_hash=chain_input_hash(symbol, spot, as_of, chain, rate),
     )

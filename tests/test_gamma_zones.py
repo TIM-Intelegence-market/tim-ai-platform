@@ -154,7 +154,7 @@ def test_build_hides_zones_when_the_book_is_old_or_still_read_in() -> None:
     stale = _view(now, last_event_ms=int((now - timedelta(minutes=11)).timestamp() * 1000))
     assert (stale["status"], stale["zones"]) == ("STALE", [])
     assert _view(now, caught_up=False)["status"] == "CATCHING_UP"
-    assert _view(now, synced=False)["status"] == "STALE"
+    assert _view(now, synced=False)["status"] == "UNSYNCED"
     assert gamma_zones.build({"levels": LEVELS}, None, now)["status"] == "MISSING"
     assert gamma_zones.build(None, {"last_event_ms": int(now.timestamp() * 1000), "caught_up": True, "synced": True, "walls": [WALL]}, now)["status"] == "NO_GAMMA"
 
@@ -169,7 +169,8 @@ def test_chart_drawing_is_a_band_with_a_plain_note() -> None:
     stood_since = _view(now)["zones"][0]["wall_since_ms"] / 1000
     assert datetime.fromisoformat(drawing["start"]).timestamp() == stood_since + 1800  # drawn from when it could be known
     assert notes == ["Gamma-Level mit Orderbuch-Mauer: 1, Berührungen 2 (1 gehalten, 1 gebrochen), Urteil ab 30."]
-    assert gamma_zones.chart_drawings(_view(now), None, now + timedelta(minutes=11)) == ([], [])
+    assert gamma_zones.chart_drawings(_view(now), None, now + timedelta(minutes=11)) == (
+            [], ["Gamma-Zonen: Zonen-Stand ist veraltet, der Zonen-Leser läuft nicht."])
 
 
 def test_shadow_log_counts_held_broken_and_pulled() -> None:
@@ -424,7 +425,7 @@ def test_invalid_states_never_open_a_visit_and_open_visits_close_by_price() -> N
                gamma_zones.build(_gamma(NOW), _walls_view(NOW, synced=False), NOW),
                gamma_zones.build(_gamma(NOW), _walls_view(NOW, last_event_ms=future_ms), NOW),
                {**ok, "status": "STALE_GAMMA"}]                       # zones left over in the view: still no visit
-    assert [v["status"] for v in invalid] == ["STALE_GAMMA", "FUTURE_GAMMA", "NO_GAMMA", "STALE", "FUTURE_BOOK", "STALE_GAMMA"]
+    assert [v["status"] for v in invalid] == ["STALE_GAMMA", "FUTURE_GAMMA", "NO_GAMMA", "UNSYNCED", "FUTURE_BOOK", "STALE_GAMMA"]
 
     def at(minute: int) -> str:
         return (NOW + timedelta(minutes=minute)).isoformat()

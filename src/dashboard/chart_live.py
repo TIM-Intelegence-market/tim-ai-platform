@@ -1338,7 +1338,8 @@ def _gex_view(snapshot: Mapping[str, Any]) -> dict[str, Any] | None:
     overall = snapshot.get("all_expiries") or {}
     return {"as_of": snapshot.get("as_of"), "spot": snapshot.get("spot"), "regime": overall.get("regime"),
             "net": overall.get("net_gex_usd_per_1pct"), "flip": overall.get("gamma_flip"),
-            "call_wall": overall.get("call_wall"), "put_wall": overall.get("put_wall"), "strikes": rows}
+            "call_wall": overall.get("call_wall"), "put_wall": overall.get("put_wall"), "strikes": rows,
+            "source_as_of": snapshot.get("source_as_of"), "oi_delay_hours": snapshot.get("open_interest_delay_hours")}
 
 
 def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,

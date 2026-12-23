@@ -39,6 +39,10 @@ def _fake_deribit(calls: list | None = None):
         if method == "get_book_summary_by_currency":
             assert params == {"currency": "BTC", "kind": "option"}
             return {"jsonrpc": "2.0", "result": DATA["result"]}
+        if method == "get_instruments":
+            assert params == {"currency": "BTC", "kind": "option", "expired": "false"}
+            return {"jsonrpc": "2.0", "result": [{"instrument_name": row["instrument_name"], "contract_size": 1.0,
+                                                  "instrument_type": "reversed"} for row in DATA["result"]]}
         assert method == "get_index_price" and params == {"index_name": "btc_usd"}
         return {"jsonrpc": "2.0", "result": {"index_price": SPOT}}
     return fetch
@@ -134,11 +138,11 @@ def test_snapshot_rejects_bad_inputs() -> None:
 # --- Control Center ------------------------------------------------------------------------------
 
 
-def test_refresh_stores_snapshot_and_reads_two_public_endpoints(tmp_path) -> None:
+def test_refresh_stores_snapshot_and_reads_three_public_endpoints(tmp_path) -> None:
     state, calls = DashboardState(gamma_log_path=tmp_path / "gamma_levels.jsonl"), []
     snap = gamma_data.refresh(state, "BTCUSDT", fetch=_fake_deribit(calls), now=AS_OF)
     assert state.gamma["BTCUSDT"] is snap and snap["spot"] == SPOT
-    assert [method for method, _ in calls] == ["get_book_summary_by_currency", "get_index_price"]
+    assert [method for method, _ in calls] == ["get_book_summary_by_currency", "get_index_price", "get_instruments"]
     assert gamma_data.refresh(state, "SOLUSDT", fetch=_fake_deribit()) is None  # no options data for SOL
     assert gamma_data.DERIBIT_PUBLIC.startswith("https://www.deribit.com/api/v2/public")
 
@@ -173,9 +177,9 @@ def test_chart_draws_gamma_group_with_own_colours_also_in_the_public_view() -> N
     snap["level_since"] = {"flip": {"since": (CHART_NOW - timedelta(hours=6)).isoformat(), "price": 0.0}}
     model = build_live_chart("BTCUSDT", "30m", None, cache=KlineCache(fake_fetch()), now=CHART_NOW, gamma={"BTCUSDT": snap})
     gamma = [d for d in model["drawings"] if d["group"] == "gamma"]
-    assert {d["label"] for d in gamma} >= {"Opt Gamma Flip", "Opt Call Wall", "Opt Put Wall", "Opt Call-OI-Wand", "Opt Put-OI-Wand"}
+    assert {d["label"] for d in gamma} >= {"Opt Gamma Flip", "Opt Call Gamma Wall", "Opt Put Gamma Wall", "Opt Call-OI-Wand", "Opt Put-OI-Wand"}
     # No line reaches back before its level existed: a new level is one candle long, not a day.
-    wall = next(d for d in gamma if d["name"] == "Call Wall")
+    wall = next(d for d in gamma if d["name"] == "Call Gamma Wall")
     assert wall["bars"] == 1 and wall["start"] == snap["as_of"] and "wandert mit dem Preis" in wall["note"]
     assert next(d for d in gamma if d["name"] == "Gamma Flip")["bars"] == 12
     flip = next(d for d in gamma if d["name"] == "Gamma Flip")
@@ -190,7 +194,7 @@ def test_chart_draws_gamma_group_with_own_colours_also_in_the_public_view() -> N
     assert public["groups"]["gamma"] == "Options gamma (Deribit)" and "gamma" in public["default_groups"]
     public_gamma = [d for d in public["drawings"] if d["group"] == "gamma"]
     labels = {d["label"] for d in public_gamma}
-    assert {"Opt Gamma Flip", "Opt Call Wall", "Opt Put Wall", "Opt Most open calls", "Opt Most open puts"} <= labels
+    assert {"Opt Gamma Flip", "Opt Call Gamma Wall", "Opt Put Gamma Wall", "Opt Most open calls", "Opt Most open puts"} <= labels
     assert any(label.startswith("Opt EM high ") for label in labels) and any(label.startswith("Opt EM low ") for label in labels)
     for d in public_gamma:
         assert not re.search(r"[äöüß]|hoch|tief|Händler|Verfall|Wand|Bestand|wandert", f"{d['name']} {d['label']} {d['note']}"), d
@@ -242,12 +246,12 @@ def test_interpret_gamma_reads_location_without_score() -> None:
     above, summary = interpret_gamma(gamma, Decimal("80500"))
     texts = [s.text for s in above]
     assert summary["price_vs_flip"] == "ABOVE_FLIP" and summary["regime"] == "POSITIVE_GAMMA"
-    assert "above_gamma_flip_dealer_hedging_dampens_moves" in texts
+    assert "model_gex_positive_at_price_hedging_may_dampen_moves_if_assumption_holds" in texts
     assert summary["expected_move_location"] == "INSIDE_EXPECTED_MOVE"
     assert all(s.kind.value != "CONFIRMATION" for s in above)
     below, summary = interpret_gamma(gamma, Decimal("76000"))
     assert summary["price_vs_flip"] == "BELOW_FLIP" and summary["expected_move_location"] == "OUTSIDE_EXPECTED_MOVE"
-    assert "below_gamma_flip_dealer_hedging_amplifies_moves" in [s.text for s in below]
+    assert "model_gex_negative_at_price_hedging_may_amplify_moves_if_assumption_holds" in [s.text for s in below]
     at, summary = interpret_gamma(gamma, Decimal(str(gamma.gamma_flip)))
     assert summary["price_vs_flip"] == "AT_FLIP"
     assert interpret_gamma(None, Decimal("80000")) == ((), {})
@@ -318,7 +322,7 @@ def test_level_since_is_kept_while_the_price_stands_and_reset_when_it_moves(tmp_
     assert gamma_data.level_since(fourth, {**third, "level_since": moved})["call_wall"]["since"] == fourth["as_of"]
     # The chart starts each line at that moment, and at the snapshot time when nothing is known.
     drawings, _ = gamma_data.chart_drawings(second, later)
-    assert {d["start"] for d in drawings if d["name"] in ("Call Wall", "Put-OI-Wand")} == {AS_OF.isoformat()}
+    assert {d["start"] for d in drawings if d["name"] in ("Call Gamma Wall", "Put-OI-Wand")} == {AS_OF.isoformat()}
     assert all(d["start"] == first["as_of"] for d in gamma_data.chart_drawings(_snapshot(), AS_OF)[0])
 
 
@@ -446,10 +450,10 @@ def test_chart_model_carries_the_gex_profile_only_with_a_snapshot() -> None:
     assert "gex" in chart_live.GROUP_NAMES and "gex" in english_chart_model({"groups": chart_live.GROUP_NAMES, "candles": [], "drawings": [], "notes": []}).get("groups", {})
 
 
-def test_gex_profile_adds_a_volume_weighted_side_when_the_rows_carry_volume() -> None:
+def test_gex_profile_keeps_the_option_volume_in_its_own_columns() -> None:
     assert _snapshot()["gex_profile"]["has_volume"] is False  # the fixture has no volume field
     rows = [{**row, "volume": 10.0} if "-C" in row["instrument_name"] else row for row in DATA["result"]]
     profile = build_gamma_snapshot(rows, SPOT, AS_OF)["gex_profile"]
     assert profile["has_volume"] is True
-    assert all(len(r) == 5 and r[3] >= 0 and r[4] == 0 for r in profile["strikes"])  # volume only on calls: puts stay 0
-    assert any(r[3] > 0 for r in profile["strikes"])
+    assert all(len(r) == 7 and r[5] >= 0 and r[6] == 0 for r in profile["strikes"])  # volume only on calls: puts stay 0
+    assert any(r[5] > 0 for r in profile["strikes"])

@@ -30,6 +30,8 @@ from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from src.options_gamma import levels as level_register
+from src.options_gamma.gex import NEG_TO_POS, sign_at
 from src.options_gamma.snapshot import build_gamma_snapshot
 
 DERIBIT_PUBLIC = "https://www.deribit.com/api/v2/public"
@@ -44,13 +46,13 @@ MAX_BYTES = 8_000_000
 # Colour and line style per level key in the chart.
 LEVEL_STYLE = {
     "flip": ("#ffb020", "solid"),
-    "call_wall": ("#3ddc97", "solid"),
-    "put_wall": ("#ff5c7a", "solid"),
+    "call_wall": ("#4ea8ff", "solid"),   # calls blue, puts orange: green/red would read as long/short
+    "put_wall": ("#ff9f43", "solid"),
     "max_pain": ("#c0c6d4", "dashed"),
     "em_high": ("#8a94a6", "dotted"),
     "em_low": ("#8a94a6", "dotted"),
-    "oi_call": ("#3ddc97", "dashed"),
-    "oi_put": ("#ff5c7a", "dashed"),
+    "oi_call": ("#4ea8ff", "dashed"),
+    "oi_put": ("#ff9f43", "dashed"),
 }
 
 Fetch = Callable[[str, Mapping[str, str]], Any]
@@ -82,8 +84,12 @@ def fetch_snapshot(currency: str = "BTC", fetch: Fetch | None = None, now: datet
     spot = index.get("index_price") if isinstance(index, Mapping) else None
     if not isinstance(spot, (int, float)) or isinstance(spot, bool):
         raise ValueError("deribit index price missing")
+    instruments = _result(fetch("get_instruments", {"currency": currency, "kind": "option", "expired": "false"}), "instruments")
+    if not isinstance(instruments, list) or not instruments:
+        raise ValueError("deribit instruments: contract specification unknown")
+    specs = {str(item.get("instrument_name")): item for item in instruments if isinstance(item, Mapping)}
     received = now or datetime.now(timezone.utc)
-    snapshot = build_gamma_snapshot(rows, float(spot), received, currency=currency)
+    snapshot = build_gamma_snapshot(rows, float(spot), received, currency=currency, specs=specs)
     return {**snapshot, **source_times(rows, received)}
 
 
@@ -187,7 +193,7 @@ def since_from_log(snapshot: Mapping[str, Any], symbol: str, path: Path) -> dict
 
 # --- past levels for the chart (history_drawings) ------------------------------------------------------------------
 
-HISTORY_NAMES = {"flip": "Gamma Flip", "call_wall": "Call Wall", "put_wall": "Put Wall",
+HISTORY_NAMES = {"flip": "Gamma Flip", "call_wall": "Call Gamma Wall", "put_wall": "Put Gamma Wall",
                  "oi_call": "Call-OI-Wand", "oi_put": "Put-OI-Wand"}   # max pain carries its expiry: "Max Pain dd.mm."
 MIN_HOLD = timedelta(minutes=15)  # a level must stand this long at a new price before the old segment ends
 MAX_HISTORY = 120  # newest finished segments per chart; older ones lie far left of any shown window anyway
@@ -324,6 +330,8 @@ def level_record(snapshot: Mapping[str, Any], symbol: str) -> dict[str, Any]:
     """The compact line of the level log: walls, flip, max pain and regime of one snapshot."""
     overall, main = snapshot["all_expiries"], snapshot["main_expiry"]
     return {
+        "schema": level_register.LOG_SCHEMA,
+        "definitions": {key: level_register.LEVEL_IDS[key] for key in ("call_wall", "put_wall", "max_pain")},
         "symbol": symbol, "as_of": snapshot["as_of"], "spot": snapshot["spot"],
         "call_wall": overall["call_wall"], "put_wall": overall["put_wall"], "gamma_flip": overall["gamma_flip"],
         "regime": overall["regime"], "price_vs_flip": overall["price_vs_flip"],
@@ -430,20 +438,24 @@ def prep_block(snapshot: Mapping[str, Any] | None, now: datetime | None = None) 
 
 
 STATE_TEXT = {
-    "BELOW_FLIP": "NEGATIV (Preis unter dem Flip: Händler verstärken Bewegungen eher)",
-    "ABOVE_FLIP": "POSITIV (Preis über dem Flip: Händler dämpfen Bewegungen eher)",
-    "AT_FLIP": "NEUTRAL (Preis am Flip)",
+    "NEGATIVE": "Modell-GEX am Indexpreis NEGATIV (Händler-Absicherung könnte Bewegungen verstärken)",
+    "POSITIVE": "Modell-GEX am Indexpreis POSITIV (Händler-Absicherung könnte Bewegungen dämpfen)",
 }
 
 
 def state_note(snapshot: Mapping[str, Any]) -> str | None:
-    """One line for the chart: gamma state by price against the flip. An estimate, never a signal."""
+    """One line for the chart: the sign of model GEX at the price and every sign change nearby. Never a signal."""
     overall = snapshot["all_expiries"]
-    text = STATE_TEXT.get(overall.get("price_vs_flip"))
-    if text is None:
+    if not overall.get("flip_search"):  # a snapshot without the search result says nothing about the sign
         return None
-    flip = overall.get("gamma_flip")
-    return f"Gamma-Zustand: {text}, Flip {flip:,.0f}. Schätzung aus Deribit-Open-Interest, nur Beobachtung."
+    low, high = overall["flip_search"]
+    sign = sign_at(float(snapshot["spot"]), overall["flips"], overall.get("net_gex_usd_per_1pct"), low, high)
+    if sign is None:
+        return None
+    flips = ", ".join(f"{item['price']:,.0f} ({'− → +' if item['direction'] == NEG_TO_POS else '+ → −'})"
+                      for item in overall["flips"]) or "keine"
+    return (f"Gamma-Zustand: {STATE_TEXT[sign]}. Vorzeichenwechsel bei steigendem Preis (±15 %): {flips}. "
+            "Schätzung, Annahme: Händler long Calls, short Puts; Open Interest 8 h alt.")
 
 
 def chart_drawings(snapshot: Mapping[str, Any] | None, now: datetime | None = None) -> tuple[list[dict[str, Any]], list[str]]:
@@ -460,5 +472,5 @@ def chart_drawings(snapshot: Mapping[str, Any] | None, now: datetime | None = No
         color, style = LEVEL_STYLE.get(item["key"], ("#ffb020", "dashed"))
         drawings.append({"group": "gamma", "tf": "Opt", "name": item["name"], "label": f"Opt {item['name']}", "key": item["key"],
                          "price": float(item["price"]), "start": (since.get(item["key"]) or {}).get("since", current["as_of"]), "note": item["note"],
-                         "color": color, "style": style})
+                         "color": color, "style": style, **({"direction": item["direction"]} if "direction" in item else {})})
     return drawings, notes

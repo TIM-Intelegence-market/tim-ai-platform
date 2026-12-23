@@ -44,6 +44,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping, Sequence
 
 from .domain import OrderflowStatement, OrderflowStatementKind
+from src.options_gamma.gex import NEG_TO_POS, POS_TO_NEG, sign_at
 
 ZERO = Decimal("0")
 ONE = Decimal("1")
@@ -194,6 +195,9 @@ class GammaContext:
     expected_move_high: Decimal | None = None
     as_of: datetime | None = None
     source: str | None = None
+    gamma_flips: tuple[tuple[float, str], ...] = ()  # (price, direction) of every sign change of model GEX
+    flip_search_low: Decimal | None = None
+    flip_search_high: Decimal | None = None
 
     def __post_init__(self) -> None:
         if self.call_wall is not None and self.put_wall is not None and self.call_wall < self.put_wall:
@@ -220,11 +224,21 @@ def _parse_gamma(raw: Any, rejected: list[str]) -> GammaContext | None:
         rejected.append("gamma:not_an_object")
         return None
     values: dict[str, Any] = {}
-    for key in ("gamma_flip", "call_wall", "put_wall", "max_pain", "expected_move_low", "expected_move_high"):
+    for key in ("gamma_flip", "call_wall", "put_wall", "max_pain", "expected_move_low", "expected_move_high", "flip_search_low", "flip_search_high"):
         try:
             values[key] = _price(raw.get(key), f"gamma.{key}")
         except ValueError as exc:
             rejected.append(f"gamma.{key}:{exc}")
+    flips = raw.get("gamma_flips")
+    if flips is not None:
+        try:
+            values["gamma_flips"] = tuple((float(item["price"]), str(item["direction"])) for item in flips)
+            if any(direction not in (NEG_TO_POS, POS_TO_NEG) for _price_, direction in values["gamma_flips"]):
+                raise ValueError("unknown direction")
+        except (KeyError, TypeError, ValueError) as exc:
+            values.pop("gamma_flips", None)
+            values.pop("flip_search_low", None)  # without the crossings the window says nothing about the sign
+            rejected.append(f"gamma.gamma_flips:{exc}")
     if raw.get("net_gex") is not None:
         try:
             values["net_gex"] = _dec(raw["net_gex"], "gamma.net_gex")
@@ -700,12 +714,16 @@ def interpret_gamma(gamma: GammaContext | None, last_price: Decimal | None) -> t
         location = "AT_FLIP" if abs(distance) <= GAMMA_NEAR else "ABOVE_FLIP" if distance > ZERO else "BELOW_FLIP"
         summary["price_vs_flip"] = location
         statements.append(_statement(obs, f"price_{location.lower()} gamma_flip={flip}", ("gamma",)))
-        if location == "ABOVE_FLIP":
-            statements.append(_statement(interp, "above_gamma_flip_dealer_hedging_dampens_moves", ("gamma",), "0.4"))
-        elif location == "BELOW_FLIP":
-            statements.append(_statement(interp, "below_gamma_flip_dealer_hedging_amplifies_moves", ("gamma",), "0.4"))
-        else:
-            statements.append(_statement(hyp, "at_gamma_flip_regime_can_switch", ("gamma",), "0.3"))
+    # What the model says at this price comes from the direction of the crossings, never from "above/below the flip".
+    low, high = gamma.flip_search_low, gamma.flip_search_high
+    sign = sign_at(float(last_price), [{"price": p, "direction": d} for p, d in gamma.gamma_flips],
+                   None if gamma.net_gex is None else float(gamma.net_gex),
+                   None if low is None else float(low), None if high is None else float(high))
+    if sign is not None:
+        effect = "dampen" if sign == "POSITIVE" else "amplify"
+        summary["model_gex_sign_at_price"] = sign
+        statements.append(_statement(interp, f"model_gex_{sign.lower()}_at_price_hedging_may_{effect}_moves_if_assumption_holds",
+                                     ("gamma",), "0.4"))
     if gamma.call_wall is not None and gamma.call_wall > last_price:
         statements.append(_statement(obs, f"call_wall_above_price={gamma.call_wall}", ("gamma",)))
     if gamma.put_wall is not None and gamma.put_wall < last_price:
