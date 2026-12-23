@@ -189,6 +189,8 @@ NOTES_EN: tuple[tuple[str, str], ...] = (
     (r"^Gamma-Zustand: Modell-GEX am Indexpreis (NEGATIV|POSITIV) \(Händler-Absicherung könnte Bewegungen (?:verstärken|dämpfen)\)\. Vorzeichenwechsel bei steigendem Preis \(±15 %\): (.*)\. Schätzung, Annahme: Händler long Calls, short Puts; Open Interest 8 h alt\.$",
      lambda m: f"Gamma state: model GEX at the index price is {'NEGATIVE (dealer hedging could amplify moves)' if m[1] == 'NEGATIV' else 'POSITIVE (dealer hedging could damp moves)'}. "
                f"Sign changes as price rises (±15 %): {m[2].replace('keine', 'none')}. Estimate, assumption: dealers long calls, short puts; open interest 8 h old."),
+    (r"^Gamma: Quellzeit von Deribit unbekannt.*", "Gamma: Deribit source time unknown or invalid, levels hidden."),
+    (r"^Modell-GEX wechselt hier das Vorzeichen \(Richtung unbekannt.*", "model GEX changes sign here (direction unknown; an assumption, not a measurement)"),
     (r"^Gamma: Deribit-Stand ist (\d+) min alt", r"Gamma: Deribit data is \1 min old, levels hidden."),
     (r"^Liquidations-Heatmap: Binance-Stand ist (\d+) min alt", r"Liquidation heatmap: Binance data is \1 min old, hidden."),
     (r"^Liquidations-Heatmap \(Kurzfrist, 5 Min, 3 Tage\)", "Liquidation heatmap (short-term, 5 min, 3 days): a model from open interest and price, not real liquidations; checked 15.12.: bright bands hit 1.5 times as often as chance (weak)."),

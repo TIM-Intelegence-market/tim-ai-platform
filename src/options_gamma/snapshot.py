@@ -79,6 +79,10 @@ class Position:
     multiplier: float = 1.0
 
 
+def _number(value: Any) -> Any:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else repr(value)
+
+
 def _positive(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
 
@@ -88,7 +92,7 @@ def _read_rows(rows: Sequence[Mapping[str, Any]], currency: str, as_of: datetime
     skipped = {"unparsed": 0, "other_currency": 0, "expired": 0, "no_open_interest": 0, "no_iv": 0}
     stated: dict[str, set] = {}
     for row in rows:
-        stated.setdefault(str(row.get("instrument_name", "")), set()).add((str(row.get("open_interest")), str(row.get("mark_iv"))))
+        stated.setdefault(str(row.get("instrument_name", "")), set()).add((_number(row.get("open_interest")), _number(row.get("mark_iv"))))
     quotes: list[OptionQuote] = []
     positions: list[Position] = []
     seen: set[str] = set()
@@ -182,7 +186,7 @@ def _expected_move(quotes: Sequence[OptionQuote], spot: float, as_of: datetime, 
 
 
 def _walls(quotes: Sequence[OptionQuote], spot: float, as_of: datetime) -> dict[str, Any]:
-    profile = compute_gex_profile("X", spot, as_of, quotes)
+    profile = compute_gex_profile("X", spot, as_of, quotes, with_flip=False)  # the callers search all flips once
     return {"profile": profile, "call_wall": profile.call_wall, "put_wall": profile.put_wall}
 
 
@@ -206,8 +210,8 @@ def _summary(quotes: Sequence[OptionQuote], positions: Sequence[Position], spot:
     return {
         "contracts": len(quotes),
         "open_interest": round(sum(q.open_interest for q in positions), 1),
-        "net_gex_usd_per_1pct": round(profile.net_gex, 2),
-        "regime": profile.regime,
+        "net_gex_usd_per_1pct": round(profile.net_gex, 2) if quotes else None,  # no IV at all: unknown, not zero
+        "regime": profile.regime if quotes else "UNKNOWN_GAMMA",
         "gamma_flip": None if flip is None else round(flip, 2),
         "flips": [{"price": round(item["price"], 2), "direction": item["direction"]} for item in flips],
         "flip_search": [round(spot * (1 - FLIP_WINDOW), 2), round(spot * (1 + FLIP_WINDOW), 2)],
@@ -231,12 +235,15 @@ def _gex_profile(quotes: Sequence[OptionQuote], positions: Sequence[Position], s
     modelled gamma exposure (USD per 1 %, put side negative), open interest (base currency, 8 h old) and traded
     24 h option volume (base currency). Volume says nothing about opening or closing positions, so it is not turned
     into an exposure."""
-    gex = {x.strike: (x.call_gex, x.put_gex) for x in compute_gex_profile("X", spot, as_of, quotes).strikes} if quotes else {}
+    gex = {x.strike: (x.call_gex, x.put_gex) for x in compute_gex_profile("X", spot, as_of, quotes, with_flip=False).strikes} if quotes else {}
     oi: dict[float, list[float]] = {}
     for q in positions:
         oi.setdefault(q.strike, [0.0, 0.0])[0 if q.is_call else 1] += q.open_interest
     volume: dict[float, list[float]] = {}
     seen: set[str] = set()
+    stated: dict[str, set] = {}
+    for row in rows:
+        stated.setdefault(str(row.get("instrument_name", "")), set()).add(_number(row.get("volume")))
     for row in rows:
         name, traded = str(row.get("instrument_name", "")), row.get("volume")
         if isinstance(traded, bool) or not isinstance(traded, (int, float)) or not math.isfinite(traded) or traded <= 0:
@@ -246,7 +253,7 @@ def _gex_profile(quotes: Sequence[OptionQuote], positions: Sequence[Position], s
         except ValueError:
             continue
         size = contract_size(name, cur, specs)
-        if cur != currency or expiry <= as_of or size is None or name in seen:
+        if cur != currency or expiry <= as_of or size is None or name in seen or len(stated[name]) > 1:
             continue
         seen.add(name)
         volume.setdefault(strike, [0.0, 0.0])[0 if is_call else 1] += float(traded)  # Deribit: already base currency
@@ -256,6 +263,14 @@ def _gex_profile(quotes: Sequence[OptionQuote], positions: Sequence[Position], s
            for k in strikes]
     return {"columns": PROFILE_COLUMNS, "units": {"gex": "USD je 1 % Preisbewegung", "open_interest": currency, "volume": currency},
             "strikes": out, "has_volume": any(r[5] or r[6] for r in out)}
+
+
+def _contract_sizes(positions: Sequence[Position], rows: Sequence[Mapping[str, Any]], currency: str,
+                    specs: Mapping[str, Mapping[str, Any]] | None) -> dict[str, Any]:
+    """The contract sizes actually read for the instruments used; None when they differ."""
+    sizes = {contract_size(str(row.get("instrument_name", "")), currency, specs) for row in rows} - {None}
+    size = sizes.pop() if len(sizes) == 1 else None
+    return {"contract_size": size, "unit": f"1 contract = {'varying' if size is None else f'{size:g}'} {currency}, inverse option"}
 
 
 def build_gamma_snapshot(rows: Sequence[Mapping[str, Any]], spot: float, as_of: datetime, currency: str = "BTC",
@@ -270,7 +285,7 @@ def build_gamma_snapshot(rows: Sequence[Mapping[str, Any]], spot: float, as_of: 
     inside = [q for q in quotes if abs(q.strike / spot - 1) <= strike_window]
     positions = [q for q in all_positions if abs(q.strike / spot - 1) <= strike_window]
     skipped["outside_strike_window"] = len(quotes) - len(inside)
-    if not inside:
+    if not positions:
         raise ValueError("no live option with open interest inside the strike window")
     total_oi = sum(q.open_interest for q in positions)
     by_expiry: dict[datetime, float] = {}
@@ -312,7 +327,7 @@ def build_gamma_snapshot(rows: Sequence[Mapping[str, Any]], spot: float, as_of: 
 
     for item in levels:
         scope = "ALL_EXPIRIES" if item["key"] in ("flip", "call_wall", "put_wall", "oi_call", "oi_put") else main_expiry.isoformat()
-        item.update(level_register.describe(item["key"], as_of.isoformat(), scope, SOURCE))
+        item.update(level_register.describe(item["key"], as_of.isoformat(), scope, SOURCE, strike_window))
         if item["key"] == "flip":
             item["direction"] = next(f["direction"] for f in overall["flips"] if f["price"] == item["price"])
 
@@ -333,7 +348,7 @@ def build_gamma_snapshot(rows: Sequence[Mapping[str, Any]], spot: float, as_of: 
         "convention": CONVENTION,
         "open_interest_delay_hours": OI_DELAY_HOURS,
         "contract_spec": {"source": "public/get_instruments" if specs is not None else "VERIFIED_CONTRACTS (23.12.2026)",
-                          "unit": f"1 contract = 1 {currency}, inverse option"},
+                          **_contract_sizes(positions, rows, currency, specs)},
         "strike_window": strike_window,
         "mode": "OBSERVE",
         "skipped": skipped,

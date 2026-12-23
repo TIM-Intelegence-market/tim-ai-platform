@@ -174,7 +174,8 @@ def archive_status(root: Path, symbol: str) -> str | None:
         with files[-1].open("rb"):
             pass
     except FileNotFoundError:
-        return "NO_ARCHIVE_FOLDER"
+        # a segment rotated away between listing and opening leaves the folder in place
+        return None if folder.is_dir() else "NO_ARCHIVE_FOLDER"
     except OSError:
         return "ARCHIVE_UNREADABLE"
     return None

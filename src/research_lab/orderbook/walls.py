@@ -228,6 +228,8 @@ class Tail:
 
     def advance(self, max_bytes: int = MAX_STEP_BYTES) -> bool:
         """Read what the recorder wrote since the last call (at most ``max_bytes``). True when caught up."""
+        if self.error == "ARCHIVE_UNREADABLE":  # judged anew on every step, a repaired permission clears it
+            self.error = None
         files = segments(self.root, self.symbol)
         if not files:
             self.caught_up = False

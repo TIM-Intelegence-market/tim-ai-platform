@@ -32,12 +32,13 @@ from urllib.request import Request, urlopen
 
 from src.options_gamma import levels as level_register
 from src.options_gamma.gex import NEG_TO_POS, sign_at
-from src.options_gamma.snapshot import build_gamma_snapshot
+from src.options_gamma.snapshot import build_gamma_snapshot, flip_note
 
 DERIBIT_PUBLIC = "https://www.deribit.com/api/v2/public"
 CURRENCY_BY_SYMBOL = {"BTCUSDT": "BTC", "ETHUSDT": "ETH"}
 REFRESH_SECONDS = 300
 STALE_AFTER = timedelta(minutes=20)  # four missed refreshes
+CLOCK_SKEW = timedelta(minutes=2)  # the exchange's clock and ours never agree exactly
 SAME_LEVEL = 0.0025  # a level within 0.25 % of its anchor counts as unchanged (strikes lie further apart)
 LOG_TAIL_BYTES = 200_000  # roughly the last day of the level log
 TIMEOUT_SECONDS = 15
@@ -332,7 +333,7 @@ def level_record(snapshot: Mapping[str, Any], symbol: str) -> dict[str, Any]:
     return {
         "schema": level_register.LOG_SCHEMA,
         "definitions": {key: level_register.LEVEL_IDS[key] for key in ("call_wall", "put_wall", "max_pain")},
-        "symbol": symbol, "as_of": snapshot["as_of"], "spot": snapshot["spot"],
+        "symbol": symbol, "as_of": snapshot["as_of"], "spot": snapshot["spot"], "strike_window": snapshot.get("strike_window"),
         "call_wall": overall["call_wall"], "put_wall": overall["put_wall"], "gamma_flip": overall["gamma_flip"],
         "regime": overall["regime"], "price_vs_flip": overall["price_vs_flip"],
         "net_gex_usd_per_1pct": overall["net_gex_usd_per_1pct"],
@@ -408,9 +409,18 @@ def with_age(snapshot: Mapping[str, Any] | None, now: datetime | None = None) ->
     now = now or datetime.now(timezone.utc)
     age = now - datetime.fromisoformat(str(snapshot["as_of"]))
     future = age < timedelta(0)
-    source = snapshot.get("source_as_of")  # data that was already old when it arrived is old too
-    source_old = bool(source) and now - datetime.fromisoformat(str(source)) > STALE_AFTER
-    return {**snapshot, "age_seconds": int(age.total_seconds()), "future": future, "stale": future or age > STALE_AFTER or source_old}
+    # A live snapshot names its source time. Unknown, unreadable, without zone, ahead of now or old: not fresh.
+    # A replay of a stored book has no such field and is judged by ``as_of`` alone.
+    source_problem = None
+    if "source_as_of" in snapshot:
+        try:
+            source_age = now - datetime.fromisoformat(str(snapshot["source_as_of"]))
+        except (TypeError, ValueError):
+            source_problem = "unknown"
+        else:
+            source_problem = "unknown" if source_age < -CLOCK_SKEW else "old" if source_age > STALE_AFTER else None
+    return {**snapshot, "age_seconds": int(age.total_seconds()), "future": future, "source_problem": source_problem,
+            "stale": future or age > STALE_AFTER or source_problem is not None}
 
 
 def prep_block(snapshot: Mapping[str, Any] | None, now: datetime | None = None) -> dict[str, Any]:
@@ -460,20 +470,34 @@ def state_note(snapshot: Mapping[str, Any]) -> str | None:
             "Schätzung, Annahme: Händler long Calls, short Puts; Open Interest 8 h alt.")
 
 
+def _flip_note(snapshot: Mapping[str, Any], item: Mapping[str, Any]) -> str:
+    """Always built from the sign changes themselves, so no older wording can reach the chart."""
+    try:
+        return flip_note(snapshot["all_expiries"]["flips"], item["price"])
+    except (KeyError, TypeError, StopIteration):
+        return "Modell-GEX wechselt hier das Vorzeichen (Richtung unbekannt; Annahme, keine Messung)"
+
+
 def chart_drawings(snapshot: Mapping[str, Any] | None, now: datetime | None = None) -> tuple[list[dict[str, Any]], list[str]]:
     """Chart drawings (group "gamma") and notes. Stale snapshots draw nothing."""
     current = with_age(snapshot, now)
     if current is None:
         return [], []
     if current["stale"]:
-        return [], [f"Gamma: Deribit-Stand ist {current['age_seconds'] // 60} min alt, Level ausgeblendet."]
+        if current["source_problem"] == "unknown":
+            return [], ["Gamma: Quellzeit von Deribit unbekannt oder ungültig, Level ausgeblendet."]
+        age = current["age_seconds"]
+        if current["source_problem"] == "old":
+            age = int(((now or datetime.now(timezone.utc)) - datetime.fromisoformat(str(current["source_as_of"]))).total_seconds())
+        return [], [f"Gamma: Deribit-Stand ist {age // 60} min alt, Level ausgeblendet."]
     since = current.get("level_since") or {}
     drawings = []
     notes = [note for note in (state_note(current),) if note]
     for item in current["levels"]:
         color, style = LEVEL_STYLE.get(item["key"], ("#ffb020", "dashed"))
         drawings.append({"group": "gamma", "tf": "Opt", "name": item["name"], "label": f"Opt {item['name']}", "key": item["key"],
-                         "price": float(item["price"]), "start": (since.get(item["key"]) or {}).get("since", current["as_of"]), "note": item["note"],
+                         "price": float(item["price"]), "start": (since.get(item["key"]) or {}).get("since", current["as_of"]),
+                         "note": _flip_note(current, item) if item["key"] == "flip" else item["note"],
                          "color": color, "style": style, **({"direction": item["direction"]} if "direction" in item else {}),
                          # every sign change and the searched window, so a reader can tell the sign at any price
                          **({"flips": current["all_expiries"].get("flips"), "flip_search": current["all_expiries"].get("flip_search")}

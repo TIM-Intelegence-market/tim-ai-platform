@@ -38,7 +38,9 @@ def _fake_deribit(calls: list | None = None):
             calls.append((method, dict(params)))
         if method == "get_book_summary_by_currency":
             assert params == {"currency": "BTC", "kind": "option"}
-            return {"jsonrpc": "2.0", "result": DATA["result"]}
+            # the real endpoint stamps every row; without a stamp the source time is unknown and nothing counts as fresh
+            stamp = int(AS_OF.timestamp() * 1000)
+            return {"jsonrpc": "2.0", "result": [{**row, "creation_timestamp": stamp} for row in DATA["result"]]}
         if method == "get_instruments":
             assert params == {"currency": "BTC", "kind": "option", "expired": "false"}
             return {"jsonrpc": "2.0", "result": [{"instrument_name": row["instrument_name"], "contract_size": 1.0,
@@ -216,7 +218,8 @@ def test_server_serves_gamma_and_adds_it_to_prep(monkeypatch, tmp_path) -> None:
             assert json.loads(response.read())["gamma"]["status"] == "MISSING"
         gamma_data.refresh(state, "BTCUSDT", fetch=_fake_deribit(), now=AS_OF)
         with state.lock:  # the fixture's expiries lie in the past later on: only the age is made current
-            state.gamma["BTCUSDT"] = {**state.gamma["BTCUSDT"], "as_of": datetime.now(timezone.utc).isoformat()}
+            current = datetime.now(timezone.utc).isoformat()
+            state.gamma["BTCUSDT"] = {**state.gamma["BTCUSDT"], "as_of": current, "source_as_of": current}
         with urlopen(f"http://127.0.0.1:{port}/api/gamma?symbol=BTCUSDT", timeout=5) as response:
             body = json.loads(response.read())
         assert body["stale"] is False and body["all_expiries"]["call_wall"] == 80000.0

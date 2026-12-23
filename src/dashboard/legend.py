@@ -162,7 +162,7 @@ LAYERS: dict[str, list[Mark]] = {
     ],
     "gex": [
         (("line", "#4ea8ff", "solid"), "Blau = Calls, Orange = Puts (die Optionsart, nicht Long oder Short). Drei getrennte Spalten rechts, jede mit eigener Einheit und Skala", "Blue = calls, orange = puts (the option type, not long or short). Three separate columns at the right, each with its own unit and scale"),
-        (("line", "#ff9f43", "solid"), "OI = offener Bestand in BTC (Deribit, 8 h alt). GEX = Modell-Gamma-Exposure in USD je 1 %. Vol = in 24 h gehandelte Optionen in BTC (Eröffnung oder Schließung unbekannt)", "OI = open interest in BTC (Deribit, 8 h old). GEX = model gamma exposure in USD per 1 %. Vol = options traded in 24 h in BTC (opening or closing unknown)"),
+        (("line", "#ff9f43", "solid"), "OI = offener Bestand in der Einheit des Coins (Deribit, 8 h alt). GEX = Modell-Gamma-Exposure in USD je 1 %. Vol = in 24 h gehandelte Optionen in der Einheit des Coins (Eröffnung oder Schließung unbekannt; große Block-Geschäfte kommen 8 h verspätet)", "OI = open interest in coin units (Deribit, 8 h old). GEX = model gamma exposure in USD per 1 %. Vol = options traded in 24 h in coin units (opening or closing unknown; large block trades arrive 8 h late)"),
         (("line", "#ffb020", "solid"), "Modellannahme, nicht beobachtet: Händler long Calls, short Puts. Das GEX-Vorzeichen und jedes Regime hängen daran. Nur Anzeige, kein Signal", "Model assumption, not observed: dealers long calls, short puts. The GEX sign and every regime depend on it. Display only, no signal"),
     ],
     "liq": [

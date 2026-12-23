@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Mapping, Sequence
@@ -170,14 +171,43 @@ def _search_grid(live: Sequence[tuple[OptionQuote, float]], spot: float, window:
     """Even grid over ±window of spot, refined around every quote whose gamma peak is narrower than a few steps.
 
     Gamma of one option is concentrated within about strike * iv * sqrt(years) of its strike. Close to expiry that
-    is far less than one grid step, and two sign changes could sit unseen between two grid points."""
+    is far less than one grid step, so there the grid gets points a quarter of that width apart, six widths out.
+    Where several options overlap, points closer together than the finest of them asks for are dropped."""
     low, high = spot * (1 - window), spot * (1 + window)
     step = (high - low) / steps
-    grid = {low + step * i for i in range(steps + 1)}
+    wanted: list[tuple[float, float]] = []
     for strike, width in {(q.strike, q.implied_vol * math.sqrt(years)) for q, years in live}:
         if strike * width < 5 * step:
-            grid.update(p for p in (strike * math.exp(k / 2 * width) for k in range(-10, 11)) if low <= p <= high)
-    return sorted(grid)
+            wanted.extend((p, strike * width / 4) for p in (strike * math.exp(k / 4 * width) for k in range(-24, 25))
+                          if low <= p <= high)
+    grid = [low + step * i for i in range(steps + 1)]
+    last, last_gap = -math.inf, math.inf
+    for price, gap in sorted(wanted):
+        if price - last >= 0.99 * min(gap, last_gap):
+            grid.append(price)
+            last, last_gap = price, gap
+    return sorted(set(grid))
+
+
+def _hidden_points(prices: Sequence[float], values: Sequence[float], at) -> list[tuple[float, float]]:
+    """Points of the other sign between grid points: where the curve dips towards zero and may cross it twice."""
+    found = []
+    for i in range(1, len(prices) - 1):
+        left, mid, right = values[i - 1], values[i], values[i + 1]
+        if mid == 0 or (left < 0) != (mid < 0) or (right < 0) != (mid < 0):
+            continue
+        sign = 1 if mid > 0 else -1
+        if not (sign * mid <= sign * left and sign * mid <= sign * right) or abs(mid) > 2 * max(abs(left - mid), abs(right - mid)):
+            continue
+        a, b = prices[i - 1], prices[i + 1]
+        for _ in range(60):  # ternary search for the lowest point towards zero
+            x, y = a + (b - a) / 3, b - (b - a) / 3
+            vx, vy = at(x), at(y)
+            if sign * vx < 0 or sign * vy < 0:
+                found.append((x, vx) if sign * vx < 0 else (y, vy))
+                break
+            a, b = (a, y) if sign * vx < sign * vy else (x, b)
+    return found
 
 
 def search_flips(chain: Sequence[OptionQuote], spot: float, as_of: datetime, rate: float = 0.0,
@@ -186,8 +216,25 @@ def search_flips(chain: Sequence[OptionQuote], spot: float, as_of: datetime, rat
     live = [(q, years) for q, years in ((q, _years(as_of, q.expiry)) for q in chain) if years > 0]
     if not live:
         return []
+
+    def at(price: float) -> float:
+        return _total_gex(live, price, rate)
+
     grid = _search_grid(live, spot, window, steps)
-    return zero_crossings(grid, [_total_gex(live, price, rate) for price in grid])
+    points = {price: at(price) for price in grid}
+    points.update(_hidden_points(grid, [points[price] for price in grid], at))
+    prices = sorted(points)
+    flips = zero_crossings(prices, [points[price] for price in prices])
+    for flip in flips:  # pin each crossing down on the curve itself, a straight line between grid points is not enough
+        i = bisect_left(prices, flip["price"])
+        a, b = prices[max(i - 1, 0)], prices[min(i, len(prices) - 1)]
+        if a < b and points[a] * points[b] < 0:
+            negative_below = points[a] < 0
+            for _ in range(40):
+                m = (a + b) / 2
+                a, b = (m, b) if (at(m) < 0) == negative_below else (a, m)
+            flip["price"] = (a + b) / 2
+    return flips
 
 
 def nearest_flip(flips: Sequence[Mapping[str, Any]], spot: float) -> float | None:
@@ -195,7 +242,8 @@ def nearest_flip(flips: Sequence[Mapping[str, Any]], spot: float) -> float | Non
 
 
 def compute_gex_profile(
-    symbol: str, spot: float, as_of: datetime, chain: Sequence[OptionQuote], rate: float = 0.0
+    symbol: str, spot: float, as_of: datetime, chain: Sequence[OptionQuote], rate: float = 0.0,
+    with_flip: bool = True,
 ) -> GexProfile:
     if as_of.tzinfo is None:
         raise ValueError("as_of must be timezone-aware")
@@ -227,7 +275,7 @@ def compute_gex_profile(
         net_gex=_finite(sum(s.net_gex for s in strikes), "net GEX"),
         call_wall=call_wall,
         put_wall=put_wall,
-        gamma_flip=nearest_flip(search_flips(chain, spot, as_of, rate), spot),
+        gamma_flip=nearest_flip(search_flips(chain, spot, as_of, rate), spot) if with_flip else None,
         skipped_expired=skipped,
         input_hash=chain_input_hash(symbol, spot, as_of, chain, rate),
     )

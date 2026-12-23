@@ -37,10 +37,10 @@ LEVEL_IDS = {"flip": "gamma_flip", "call_wall": "call_gamma_wall", "put_wall": "
              "em_high": "expected_move_high", "em_low": "expected_move_low"}
 
 
-def describe(key: str, computed_at: str, expiry_scope: str, source: str) -> dict[str, Any]:
+def describe(key: str, computed_at: str, expiry_scope: str, source: str, strike_window: float) -> dict[str, Any]:
     """Register fields of one level of a snapshot."""
     level_id = LEVEL_IDS[key]
     entry = REGISTER[level_id]
-    return {"level_id": level_id, "definition": entry["definition"], "kind": entry["kind"], "unit": entry["unit"],
+    return {"level_id": level_id, "definition": entry["definition"].replace("±35 %", f"±{strike_window * 100:.0f} %"), "strike_window": strike_window, "kind": entry["kind"], "unit": entry["unit"],
             "source": source, "computed_at": computed_at, "expiry_scope": expiry_scope,
             "assumption": ASSUMPTION if entry["kind"] == ESTIMATED else None}

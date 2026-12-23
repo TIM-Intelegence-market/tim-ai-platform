@@ -231,8 +231,10 @@ def _parse_gamma(raw: Any, rejected: list[str]) -> GammaContext | None:
         except ValueError as exc:
             rejected.append(f"gamma.{key}:{exc}")
     flips = raw.get("gamma_flips")
-    if flips is None:  # no search result is not the same as a search that found no sign change
+    if not isinstance(flips, (list, tuple)):  # no list is not the same as a search that found no sign change
         values.pop("flip_search_low", None)
+        if flips is not None:
+            rejected.append("gamma.gamma_flips:not_a_list")
     else:
         try:
             values["gamma_flips"] = tuple((float(item["price"]), str(item["direction"])) for item in flips)
