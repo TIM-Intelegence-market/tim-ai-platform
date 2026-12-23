@@ -199,7 +199,7 @@ def test_a_snapshot_without_wall_and_range_measures_nothing() -> None:
     bare = {"analysis_input": {"as_of": (at - timedelta(minutes=1)).isoformat()}}
     assert signal_kontext.gamma("LONG", 102_000.0, at, bare)["status"] != "GEMESSEN"
     assert signal_kontext.gamma("LONG", 102_000.0, at, {"analysis_input": {**bare["analysis_input"], "expected_move_high": 103_000.0}}) == {
-        "status": "GEMESSEN", "wand": None, "spanne_rand": 103_000.0, "perp_abstand_bekannt": False, "lage": "frei"}
+        "status": "GEMESSEN", "wand": None, "spanne_rand": 103_000.0, "perp_abstand_bekannt": None, "markt": "spot", "lage": "frei"}
 
 
 def test_a_live_snapshot_carries_its_source_times_into_the_analysis_input() -> None:
@@ -259,7 +259,7 @@ def test_a_level_that_just_moved_starts_now_and_the_old_stretch_is_drawn(tmp_pat
     path = tmp_path / "gamma_levels.jsonl"
     path.write_text("".join(line(m, 100_000.0) for m in range(-60, 5, 5)) + line(5, 105_000.0))
     past, open_since = gamma_data.history_drawings(path, "BTCUSDT", 0, start + timedelta(minutes=6))
-    assert open_since["call_wall"] == {"since": (start + timedelta(minutes=5)).isoformat(), "price": 105_000.0, "brief": 0}
+    assert open_since["call_wall"] == {"since": (start + timedelta(minutes=5)).isoformat(), "price": 105_000.0, "brief": 0, "expiry": None}
     assert [(d["price"], d["end"]) for d in past if d["key"] == "call_wall"] == [(100_000.0, (start + timedelta(minutes=5)).isoformat())]
 
 

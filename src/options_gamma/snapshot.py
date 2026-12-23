@@ -30,7 +30,7 @@ from typing import Any, Mapping, Sequence
 
 from src.options_gamma import levels as level_register
 from src.options_gamma.gex import (FLIP_STEPS, FLIP_WINDOW, NEG_TO_POS, SETTLEMENT_WINDOW_SECONDS, FlipSearchIncomplete, OptionQuote, _terms, certified_flips, chain_input_hash,
-                                   compute_gex_profile, live_quotes, nearest_flip, search_flips)
+                                   compute_gex_profile, live_quotes, nearest_flip, search_flips, sign_at)
 
 SOURCE = "DERIBIT_PUBLIC_OPTIONS_BOOK_SUMMARY"
 CONVENTION = "Annahme: Händler long Calls, short Puts (Open Interest zeigt nicht, wer long ist)"
@@ -284,6 +284,15 @@ def _summary(quotes: Sequence[OptionQuote], positions: Sequence[Position], spot:
         else:
             (flips, unsettled), sign_low, searched = _cents(search), search["sign_low"], True
     flip = min((item["price"] for item in flips), key=lambda price: (abs(price - spot), price)) if flips else None
+    # A gamma wall is "the largest gamma strike near the price". With a position near the price that could not be
+    # priced (or rows nobody could place) the largest is not known: no wall is named, the open-interest walls stay.
+    unpriced_near = doubtful > 0 or any((q.strike, q.expiry, q.is_call) not in with_iv and q.expiry - as_of > limit for q in near(positions))
+    regime = profile.regime if complete else "UNKNOWN_GAMMA"
+    if complete and profile.net_gex == 0:
+        # the direct sum can fall below what floats carry (far strikes shortly before expiry) while the scaled search
+        # still knows the sign: the regime follows the search, and without a certified sign it is unknown, not neutral
+        sign = sign_at(spot, flips, None, spot * (1 - FLIP_WINDOW), spot * (1 + FLIP_WINDOW), unsettled, sign_low) if searched else None
+        regime = {"POSITIVE": "POSITIVE_GAMMA", "NEGATIVE": "NEGATIVE_GAMMA"}.get(sign, "UNKNOWN_GAMMA")
     top = sorted(walls.strikes, key=lambda s: (-abs(s.net_gex), s.strike))[:8]
     return {
         # Nobody sees the dealers' side. The same open interest gives every net GEX between -gross and +gross,
@@ -302,7 +311,7 @@ def _summary(quotes: Sequence[OptionQuote], positions: Sequence[Position], spot:
         "open_interest": round(sum(q.open_interest for q in positions), 1),
         "net_gex_usd_per_1pct": round(profile.net_gex, 2) if complete else None,  # unknown, not zero
         "net_gex_exact": profile.net_gex if complete else None,  # unrounded, so a tiny net keeps the sign its regime has
-        "regime": profile.regime if complete else "UNKNOWN_GAMMA",
+        "regime": regime,
         "gamma_flip": flip,
         "flips": flips,
         "flip_unsettled": unsettled,
@@ -310,8 +319,9 @@ def _summary(quotes: Sequence[OptionQuote], positions: Sequence[Position], spot:
         # rounded inwards: a cent beyond the searched stretch nothing was certified
         "flip_search": [math.ceil(spot * (1 - FLIP_WINDOW) * 100) / 100, math.floor(spot * (1 + FLIP_WINDOW) * 100) / 100] if searched else None,
         "price_vs_flip": None if flip is None else ("ABOVE_FLIP" if spot > flip else "BELOW_FLIP" if spot < flip else "AT_FLIP"),
-        "call_wall": walls.call_wall,
-        "put_wall": walls.put_wall,
+        "call_wall": None if unpriced_near else walls.call_wall,
+        "put_wall": None if unpriced_near else walls.put_wall,
+        "walls_known": not unpriced_near,
         "max_pain": max_pain(positions),
         "oi_walls": _oi_walls(near(positions), spot),
         "top_strikes": [{"strike": s.strike, "net": round(s.net_gex, 2), "call": round(s.call_gex, 2), "put": round(s.put_gex, 2)} for s in top],
@@ -382,7 +392,9 @@ def _perp_basis(index: float, perp: Mapping[str, Any] | None) -> dict[str, Any]:
     if not _positive(price):
         return {"status": "UNKNOWN", "index": index, "note": "kein frischer Perp-Preis zum Zeitpunkt des Abrufs"}
     return {"status": "OK", "index": index, "perp": float(price), "basis_usd": round(price - index, 2),
-            "basis_pct": round((price / index - 1) * 100, 4), "perp_as_of": perp.get("as_of"), "source": perp.get("source")}
+            "basis_pct": round((price / index - 1) * 100, 4), "perp_as_of": perp.get("as_of"), "source": perp.get("source"),
+            # the perpetual's price is the mid of the last book scan and can be up to two minutes older than the index
+            "note": "Perp-Preis bis zu 2 Minuten älter als der Index: Abstand in schnellen Märkten ungenau"}
 
 
 def build_gamma_snapshot(rows: Sequence[Mapping[str, Any]], spot: float, as_of: datetime, currency: str = "BTC",

@@ -202,6 +202,8 @@ def refresh(state: Any, symbol: str, fetch: Fetch | None = None, now: datetime |
     # it arrived was never shown as current, so it is not logged as observed either.
     if log_path is not None and not arrived_stale:
         append_level_log(snapshot, symbol, Path(log_path))
+    elif log_path is not None:
+        note_unobserved(snapshot, symbol, Path(log_path))
     return snapshot
 
 
@@ -223,11 +225,16 @@ def level_since(snapshot: Mapping[str, Any], previous: Mapping[str, Any] | None)
             known = {}
     except (KeyError, TypeError, ValueError):
         pass  # starts read back from the log carry no time of their own; since_from_log already stops at a gap
+    expiry = (snapshot.get("main_expiry") or {}).get("expiry")
     out = {}
     for item in snapshot["levels"]:
         old = known.get(item["key"])
         keep = isinstance(old, Mapping) and _same_level(item["price"], old.get("price"))
+        if keep and item["key"] == "max_pain" and old.get("expiry") != expiry:
+            keep = False  # max pain of another expiry is another level, also at the same price
         out[item["key"]] = dict(old) if keep else {"since": snapshot["as_of"], "price": item["price"]}
+        if item["key"] == "max_pain":
+            out[item["key"]]["expiry"] = expiry
     return out
 
 
@@ -258,16 +265,54 @@ def since_from_log(snapshot: Mapping[str, Any], symbol: str, path: Path) -> dict
                 records.append(record)
         except (ValueError, KeyError, TypeError):
             continue
+    expiry = (snapshot.get("main_expiry") or {}).get("expiry")
+    breaks = _unobserved(path, symbol)
     out = {}
     for item in snapshot["levels"]:
         since = None
         for newer, record in zip([snapshot] + records[::-1], records[::-1]):
-            gap = datetime.fromisoformat(str(newer["as_of"])) - datetime.fromisoformat(str(record["as_of"]))
-            if gap > STALE_AFTER or not _same_level(_logged_levels(record).get(item["key"]), item["price"]):
+            later, earlier = datetime.fromisoformat(str(newer["as_of"])), datetime.fromisoformat(str(record["as_of"]))
+            if later - earlier > STALE_AFTER or not _same_level(_logged_levels(record).get(item["key"]), item["price"]):
                 break
+            if item["key"] == "max_pain" and record.get("main_expiry") != expiry:
+                break
+            if any(earlier.timestamp() < moment < later.timestamp() for moment in breaks):
+                break  # in between a snapshot arrived that was not shown: nobody saw the level then
             since = record["as_of"]
         if since is not None:
             out[item["key"]] = {"since": since, "price": item["price"]}
+            if item["key"] == "max_pain":
+                out[item["key"]]["expiry"] = expiry
+    return out
+
+
+def _unobserved_path(path: Path) -> Path:
+    return path.with_name(path.stem + "_unobserved.jsonl")
+
+
+def note_unobserved(snapshot: Mapping[str, Any], symbol: str, path: Path) -> None:
+    """Beside the level log: the moment a snapshot arrived that was not shown (its data already old or of unknown
+    age). The level log itself keeps its format and holds observed levels only; this file lets the history end a line
+    there instead of bridging a time nobody saw the level."""
+    side = _unobserved_path(path)
+    side.parent.mkdir(parents=True, exist_ok=True)
+    with side.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"symbol": symbol, "as_of": snapshot["as_of"]}, sort_keys=True) + "\n")
+
+
+def _unobserved(path: Path, symbol: str) -> list[float]:
+    try:
+        lines = _unobserved_path(path).read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            record = json.loads(line)
+            if record.get("symbol") == symbol:
+                out.append(datetime.fromisoformat(str(record["as_of"])).timestamp())
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
     return out
 
 
@@ -330,10 +375,20 @@ def _level_runs(records: Sequence[tuple[float, Mapping[str, Any], str | None]], 
     candidate: dict[str, Any] | None = None   # a different price (None = level gone) not yet held long enough
     previous = None
     for moment, levels, expiry in sorted(records, key=lambda item: item[0]):
+        if levels.get("_unobserved"):  # a snapshot that was not shown: the line ends, the next one starts anew
+            if run is not None:
+                if candidate is not None:
+                    run["brief"].append({"price": candidate["price"], "start": candidate["start"], "last": candidate["last"]})
+                runs.append({**run, "end": run["last"] + REFRESH_SECONDS, "open": False})
+            run = candidate = None
+            previous = moment
+            continue
         price = levels.get(key)
         price = float(price) if isinstance(price, (int, float)) and not isinstance(price, bool) and price > 0 else None
         if previous is not None and moment - previous > gap:
             if run is not None:
+                if candidate is not None:  # a price shown just before the gap is not lost: it is in the brief list
+                    run["brief"].append({"price": candidate["price"], "start": candidate["start"], "last": candidate["last"]})
                 runs.append({**run, "end": run["last"] + REFRESH_SECONDS, "open": False})
             run = candidate = None
         previous = moment
@@ -390,7 +445,8 @@ def history_drawings(path: Path | None, symbol: str, window_start: float, now: d
     records = [item for item in _read_log(Path(path)).get(symbol) or [] if item[0] <= now.timestamp()]  # nothing from after ``now``
     if not records:
         return [], {}
-    fresh = now.timestamp() - max(item[0] for item in records) <= STALE_AFTER.total_seconds()
+    records = records + [(moment, {"_unobserved": True}, None) for moment in _unobserved(Path(path), symbol) if moment <= now.timestamp()]
+    fresh = now.timestamp() - max(item[0] for item in records if not item[1].get("_unobserved")) <= STALE_AFTER.total_seconds()
     drawings: list[dict[str, Any]] = []
     open_since: dict[str, str] = {}
     for key in ("flip", "call_wall", "put_wall", "max_pain", "oi_call", "oi_put"):
@@ -398,7 +454,7 @@ def history_drawings(path: Path | None, symbol: str, window_start: float, now: d
         for run in _level_runs(records, key):
             if run["open"] and fresh:
                 open_since[key] = {"since": datetime.fromtimestamp(run["start"], timezone.utc).isoformat(),
-                                   "price": run["price"], "brief": len(run["brief"])}
+                                   "price": run["price"], "brief": len(run["brief"]), "expiry": run["expiry"]}
                 continue
             if run["end"] <= window_start:
                 continue

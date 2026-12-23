@@ -85,6 +85,8 @@ def _gamma(snapshot: dict[str, Any] | None, now: datetime) -> dict[str, Any] | N
     overall = built["all_expiries"]
     stamps = [row.get("creation_timestamp") for row in snapshot["rows"] if isinstance(row, dict)]
     numbers = [s for s in stamps if isinstance(s, (int, float)) and not isinstance(s, bool) and s > 0]
+    if numbers and max(numbers) / 1000 > taken.timestamp():
+        raise ValueError("options rows with a source time after their receipt")  # times that cannot be trusted
     # the age of the data, not of its receipt (as the dashboard judges it); rows without a source time leave the receipt
     data_as_of = datetime.fromtimestamp(min(numbers) / 1000, timezone.utc).isoformat() if numbers and len(numbers) == len(stamps) else snapshot["as_of"]
     return {"as_of": snapshot["as_of"], "data_as_of": data_as_of, "flip": overall["gamma_flip"], "price_vs_flip": overall["price_vs_flip"],

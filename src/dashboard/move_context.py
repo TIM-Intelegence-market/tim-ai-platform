@@ -329,8 +329,11 @@ def _macro(event: Mapping[str, Any], calendar: Sequence[Mapping[str, Any]] | Non
 
 
 def _gamma(event: Mapping[str, Any], gamma: Mapping[str, Any] | None,
-           recent: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
-    """Gamma context from the newest snapshot received in the hour before the move ended, never from a later one."""
+           recent: Sequence[Mapping[str, Any]] = (), market: str = "spot") -> dict[str, Any]:
+    """Gamma context from the newest snapshot received in the hour before the move ended, never from a later one.
+
+    ``market``: where the move's candles come from. TIM's own candles are spot, so that is the default; only a
+    perpetual's close is moved to the index scale."""
     missing = {"status": FEHLT, "note": "kein Gamma-Stand aus der Stunde vor dem Ende der Bewegung (Deribit hat keine Historie)"}
     usable = []
     for snapshot in (*recent, gamma or {}):
@@ -342,17 +345,19 @@ def _gamma(event: Mapping[str, Any], gamma: Mapping[str, Any] | None,
         return missing
     as_of, inp = max(usable, key=lambda item: item[0])
     flip = inp.get("gamma_flip")
-    # The move is measured on the perpetual, every gamma level is a price of the Deribit index. The close is moved to
-    # the index scale with the ratio the snapshot saw; without one it is compared as it is and that is said.
+    # Every gamma level is a price of the Deribit index. A close of the perpetual is moved to the index scale with
+    # the ratio the snapshot saw; without one it is compared as it is and that is said. A spot close is not moved
+    # (the distance between spot and the index is not measured).
     ratio = inp.get("perp_ratio")
-    known = isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and 0.5 < ratio < 2.0
+    perp = market == "perp"
+    known = (isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and 0.5 < ratio < 2.0) if perp else None
     close = float(event["close"]) / ratio if known else float(event["close"])
     sign = sign_at(close, inp.get("gamma_flips") or [], inp.get("net_gex"),
                    inp.get("flip_search_low"), inp.get("flip_search_high"),
                    inp.get("flip_unsettled") or (), inp.get("flip_sign_low"))
     return {"status": OK, "as_of": _iso(as_of), "flip": flip, "sign_at_close": sign, "call_wall": inp.get("call_wall"), "put_wall": inp.get("put_wall"),
             "net_gex": inp.get("net_gex"), "below_flip": None if flip is None else close < float(flip), "source": inp.get("source"),
-            "close_on_index": round(close, 2), "perp_basis_known": known}
+            "close_on_index": round(close, 2), "perp_basis_known": known, "price_market": market}
 
 
 NEWS_BEFORE = timedelta(hours=2)
@@ -597,8 +602,8 @@ def explain(event: Mapping[str, Any], ctx: Mapping[str, Any]) -> list[dict[str, 
         out.append(_finding("gamma", "VERMUTUNG",
                             "Das Modell-GEX war am Kurs negativ: Falls die Annahme (Händler long Calls, short Puts) stimmt, kann Absicherung Bewegungen verstärken.",
                             "Model GEX was negative at the price: if the assumption (dealers long calls, short puts) holds, hedging can amplify moves.",
-                            f"Flip {gamma['flip']} (Deribit-Stand {gamma['as_of']}){'' if gamma.get('perp_basis_known', True) else '; Abstand Perp/Deribit-Index unbekannt, ohne Umrechnung verglichen'}",
-                            f"flip {gamma['flip']} (Deribit snapshot {gamma['as_of']}){'' if gamma.get('perp_basis_known', True) else '; perpetual/index distance unknown, compared unadjusted'}"))
+                            f"Flip {gamma['flip']} (Deribit-Stand {gamma['as_of']}){'' if gamma.get('perp_basis_known') is not False else '; Abstand Perp/Deribit-Index unbekannt, ohne Umrechnung verglichen'}",
+                            f"flip {gamma['flip']} (Deribit snapshot {gamma['as_of']}){'' if gamma.get('perp_basis_known') is not False else '; perpetual/index distance unknown, compared unadjusted'}"))
 
     vol = ctx.get("volume") or {}
     if vol.get("status") == OK and vol.get("ratio") and vol["ratio"] >= VOLUME_HIGH:

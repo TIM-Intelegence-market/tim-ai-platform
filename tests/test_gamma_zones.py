@@ -168,7 +168,8 @@ def test_chart_drawing_is_a_band_with_a_plain_note() -> None:
     assert "Kaufmauer" in drawing["note"] and "zurückgezogen" in drawing["note"]
     stood_since = _view(now)["zones"][0]["wall_since_ms"] / 1000
     assert datetime.fromisoformat(drawing["start"]).timestamp() == stood_since + 1800  # drawn from when it could be known
-    assert notes == ["Gamma-Level mit Orderbuch-Mauer: 1, Berührungen 2 (1 gehalten, 1 gebrochen), Urteil ab 30; Zählung ohne Vergleichsgruppe, kein Beleg für Halt."]
+    assert notes == ["Gamma-Level mit Orderbuch-Mauer: 1, Berührungen 2 (1 gehalten, 1 gebrochen), Urteil ab 30; Zählung ohne Vergleichsgruppe, kein Beleg für Halt.",
+                     "Gamma-Zonen ohne bekannten Abstand zwischen Perp und Deribit-Index verglichen: Zuordnung unsicher."]
     assert gamma_zones.chart_drawings(_view(now), None, now + timedelta(minutes=11)) == (
             [], ["Gamma-Zonen: Zonen-Stand ist veraltet, der Zonen-Leser läuft nicht."])
 
@@ -340,7 +341,7 @@ def test_public_page_gets_the_zones_in_english() -> None:
     (drawing,) = model["drawings"]
     assert drawing["label"].startswith("Gamma zone ") and drawing["band"] == [99_000.0, 99_200.0]
     assert drawing["note"].startswith("Gamma level ") and "buy wall" in drawing["note"] and "pulled at any time" in drawing["note"]
-    assert model["notes"] == ["Gamma levels with an order book wall nearby: 1, touches 2 (1 held, 1 broken), verdict from 30; counted without a comparison group, no evidence of holding. Display only, not a signal."]
+    assert model["notes"][:1] == ["Gamma levels with an order book wall nearby: 1, touches 2 (1 held, 1 broken), verdict from 30; counted without a comparison group, no evidence of holding. Display only, not a signal."] and "uncertain" in model["notes"][1]
     script = (Path(__file__).resolve().parents[1] / "src/dashboard/public_server.py").read_text(encoding="utf-8")
     assert "gamma_zones=gamma_zones" in script
 
@@ -477,7 +478,7 @@ def test_rollback_1_1_to_1_2_to_1_1_mixes_nothing_and_loses_nothing(tmp_path: Pa
     again = gamma_zones.update(path, ok, 99_500.0, NOW + timedelta(minutes=3))   # back on 1.2: its file goes on
     assert len(again["visits"]) == 1 and again["started_at"] == NOW.isoformat()
     _, notes = gamma_zones.chart_drawings(ok, gamma_zones.load(path), NOW)
-    assert notes == ["Gamma-Level mit Orderbuch-Mauer: 1, Berührungen 1 (1 gehalten, 0 gebrochen), Urteil ab 30; Zählung ohne Vergleichsgruppe, kein Beleg für Halt."]
+    assert notes[0] == "Gamma-Level mit Orderbuch-Mauer: 1, Berührungen 1 (1 gehalten, 0 gebrochen), Urteil ab 30; Zählung ohne Vergleichsgruppe, kein Beleg für Halt."
 
 
 def test_retention_archives_visits_beyond_the_cap(tmp_path: Path, monkeypatch) -> None:

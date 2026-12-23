@@ -105,12 +105,12 @@ def test_look_back_and_entry_context_move_the_perp_price_to_the_index_scale() ->
     at = datetime(2026, 12, 23, 10, tzinfo=timezone.utc)
     inp = {"as_of": (at - timedelta(minutes=1)).isoformat(), "call_wall": 100_000.0, "gamma_flip": 100_000.0, "perp_ratio": 1.006,
            "gamma_flips": [{"price": 100_000.0, "direction": "POS_TO_NEG"}], "flip_search_low": 85_000.0, "flip_search_high": 115_000.0}
-    seen = _gamma({"end": at, "close": 100_300.0}, {"analysis_input": inp})   # 100,300 on the perp = 99,701.79 on the index
+    seen = _gamma({"end": at, "close": 100_300.0}, {"analysis_input": inp}, market="perp")   # 100,300 on the perp = 99,701.79 on the index
     assert seen["sign_at_close"] == "POSITIVE" and seen["below_flip"] is True and seen["perp_basis_known"] is True
     assert seen["close_on_index"] == pytest.approx(99_701.79, abs=0.01)
-    assert signal_kontext.gamma("LONG", 100_300.0, at, {"analysis_input": inp})["lage"] == "frei"          # below the wall on the index
-    assert signal_kontext.gamma("LONG", 100_700.0, at, {"analysis_input": inp})["lage"] == "ziel_hinter_wand"
-    plain = _gamma({"end": at, "close": 100_300.0}, {"analysis_input": {**inp, "perp_ratio": None}})
+    assert signal_kontext.gamma("LONG", 100_300.0, at, {"analysis_input": inp}, "perp")["lage"] == "frei"          # below the wall on the index
+    assert signal_kontext.gamma("LONG", 100_700.0, at, {"analysis_input": inp}, "perp")["lage"] == "ziel_hinter_wand"
+    plain = _gamma({"end": at, "close": 100_300.0}, {"analysis_input": {**inp, "perp_ratio": None}}, market="perp")
     assert plain["perp_basis_known"] is False and plain["sign_at_close"] == "NEGATIVE"  # compared as it is, and said so
 
 

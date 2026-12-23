@@ -1524,11 +1524,25 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
         gamma_items, gamma_notes = gamma_drawings(gamma[symbol], now)
         for item in gamma_items:  # the level log knows the start of a level standing longer than the restart reach
             run = open_since.get(item.get("key"))  # only the run of this very price: a level that just moved starts now
-            if run and gamma_same_level(item["price"], run["price"]):
+            same_expiry = item.get("key") != "max_pain" or run is None or run.get("expiry") == (gamma[symbol].get("main_expiry") or {}).get("expiry")
+            if run and same_expiry and gamma_same_level(item["price"], run["price"]):
                 if _epoch(run["since"]) < _epoch(item["start"]):
                     item["start"] = run["since"]
                 if run["brief"]:
                     gamma_notes.append(f"{item['label']}: geglättet, {run['brief']} kürzere Wechsel unter 15 Min nicht gezeichnet.")
+        if model.get("market") == "perp" and gamma_items:
+            # Gamma levels are prices of the Deribit index. On a perpetual chart each line is drawn where that level
+            # lies on the perpetual (index level x the ratio the snapshot saw), so line and reading agree; without a
+            # ratio the lines stay on the index value and say so.
+            ratio = (gamma[symbol].get("analysis_input") or {}).get("perp_ratio")
+            if isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and 0.5 < ratio < 2.0:
+                for item in gamma_items:
+                    item.update(index_level=item["price"], price=round(float(item["price"]) * ratio, 2), chart_scale="perp")
+                gamma_notes.append("Gamma-Linien auf den Perp umgerechnet (Level gelten für den Deribit-Index).")
+            else:
+                for item in gamma_items:
+                    item["chart_scale"] = "perp_unknown"
+                gamma_notes.append("Gamma-Linien stehen auf dem Index-Wert: Abstand zwischen Perp und Deribit-Index unbekannt.")
         current = with_age(gamma[symbol], now)  # stale lines are hidden, so are the bars
         model["gex"] = None if current["stale"] else _gex_view(gamma[symbol])
         model["gamma_as_of"] = gamma[symbol].get("as_of")  # when TIM fetched the Deribit book summary (P14/P18)

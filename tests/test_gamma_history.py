@@ -44,7 +44,7 @@ def test_a_moved_level_leaves_a_finished_segment_where_it_stood(tmp_path) -> Non
     assert [(d["price"], d["start"], d["end"]) for d in calls] == [(115_000.0, start.isoformat(), (start + timedelta(hours=4)).isoformat())]
     assert calls[0]["label"] == "Opt Call Gamma Wall" and calls[0]["past"] and "Früherer Stand bis" in calls[0]["note"]
     # The stretch still standing is the live line's business; only its start comes back.
-    assert open_since["call_wall"] == {"since": (start + timedelta(hours=4)).isoformat(), "price": 118_000.0, "brief": 0}
+    assert {k: v for k, v in open_since["call_wall"].items() if k != "expiry"} == {"since": (start + timedelta(hours=4)).isoformat(), "price": 118_000.0, "brief": 0}
     # Window: segments that ended before the first shown candle are left out.
     assert not [d for d in gamma_data.history_drawings(path, "BTCUSDT", (start + timedelta(hours=5)).timestamp(), CHART_NOW)[0]
                 if d["key"] == "call_wall"]

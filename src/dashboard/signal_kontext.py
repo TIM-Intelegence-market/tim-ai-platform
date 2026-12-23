@@ -95,7 +95,7 @@ def wand(richtung: str, einstieg: float, stop: float, ziel_1: float, at: datetim
     return {"status": "GEMESSEN", "lage": "frei", "waende": len(waende)}
 
 
-def gamma(richtung: str, ziel_1: float, at: datetime, snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
+def gamma(richtung: str, ziel_1: float, at: datetime, snapshot: Mapping[str, Any] | None, markt: str = "spot") -> dict[str, Any]:
     inp = (snapshot or {}).get("analysis_input") or {}
     if not inp.get("as_of") and not (snapshot or {}).get("as_of"):
         return _fehlt("kein Gamma-Stand")
@@ -111,12 +111,13 @@ def gamma(richtung: str, ziel_1: float, at: datetime, snapshot: Mapping[str, Any
     wand_preis, spanne = preis(wand_preis), preis(spanne)
     if wand_preis is None and spanne is None:
         return _fehlt("Gamma-Stand ohne Wand und ohne erwartete Spanne")  # nothing to measure the target against
-    # The target is a price of the perpetual, wall and range are prices of the Deribit index: the target is moved to
-    # the index scale with the ratio the snapshot saw; without one it is compared as it is and that is said.
+    # Wall and range are prices of the Deribit index. A target on the perpetual is moved to the index scale with the
+    # ratio the snapshot saw; without one it is compared as it is and that is said. TIM's plans are spot prices
+    # (``markt`` "spot", the default): those are not moved, the distance between spot and index is not measured.
     ratio = inp.get("perp_ratio")
-    bekannt = isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and 0.5 < ratio < 2.0
+    bekannt = (isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and 0.5 < ratio < 2.0) if markt == "perp" else None
     ziel_1 = ziel_1 / ratio if bekannt else ziel_1
-    out = {"status": "GEMESSEN", "wand": wand_preis, "spanne_rand": spanne, "perp_abstand_bekannt": bekannt}
+    out = {"status": "GEMESSEN", "wand": wand_preis, "spanne_rand": spanne, "perp_abstand_bekannt": bekannt, "markt": markt}
     if wand_preis is not None and (ziel_1 < wand_preis if short else ziel_1 > wand_preis):
         return {**out, "lage": "ziel_hinter_wand"}
     if spanne is not None and (ziel_1 < spanne if short else ziel_1 > spanne):
@@ -243,7 +244,7 @@ def vermerk(trade: Mapping[str, Any], at: Any, quellen: Mapping[str, Any] | None
     except (KeyError, TypeError, ValueError, IndexError):
         return {**out, **{p: _fehlt("Trade unlesbar") for p in PUNKTE}}
     schritte = {"wand": lambda: wand(richtung, einstieg, stop, ziel_1, moment, q.get("gamma_zones")),
-                "gamma": lambda: gamma(richtung, ziel_1, moment, q.get("gamma")),
+                "gamma": lambda: gamma(richtung, ziel_1, moment, q.get("gamma"), str(trade.get("market") or "spot")),
                 "termin": lambda: termin(moment, q.get("calendar")),
                 "delta": lambda: delta(richtung, moment, trades),
                 "hebel": lambda: hebel(moment, q.get("open_interest"), q.get("funding")),

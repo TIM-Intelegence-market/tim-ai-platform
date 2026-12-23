@@ -505,9 +505,13 @@ MAX_FLIP_PCT = 15.0  # a gamma flip further away than this is left out of the ov
 def _flip_text(T: Mapping[str, str], line: Mapping[str, Any], price: float) -> str:
     """Sign of model GEX at the price, from every sign change the snapshot found, never from one flip line."""
     low, high = line.get("flip_search") or (None, None)
-    ratio = line.get("perp_ratio")  # the chart price is the perpetual's, the flips are index prices
-    known = isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and 0.5 < ratio < 2.0
-    price = price / ratio if known else price  # without a ratio compared as it is, and the text says so
+    # The flips are prices of the Deribit index. On a perpetual chart (``chart_scale`` "perp": the line was moved
+    # there with the snapshot's ratio) the price goes back to the index scale; "perp_unknown": no ratio, compared as it
+    # is and the text says so. A spot chart is compared as it is.
+    scale, ratio = line.get("chart_scale"), line.get("perp_ratio")
+    known = scale != "perp_unknown"
+    if scale == "perp" and isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and 0.5 < ratio < 2.0:
+        price = price / ratio
     sign = (sign_at(price, line.get("flips") or [], None, low, high, line.get("flip_unsettled") or (), line.get("flip_sign_low"))
             if line.get("flips") else None)
     text = T["o_flip_unknown" if sign is None else "o_flip_neg" if sign == "NEGATIVE" else "o_flip_pos"]

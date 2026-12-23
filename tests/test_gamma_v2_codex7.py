@@ -31,19 +31,19 @@ def _context(**over):
 
 def test_the_analysis_moves_the_perp_price_to_the_index_scale() -> None:
     # 101,000 on the perpetual is 99,019.61 on the index when the perpetual trades 2 % above it: below the flip.
-    _, summary = interpret_gamma(_context(perp_ratio=1.02), Decimal("101000"))
+    _, summary = interpret_gamma(_context(perp_ratio=1.02), Decimal("101000"), perp=True)
     assert summary["price_vs_flip"] == "BELOW_FLIP" and summary["perp_basis_known"] is True and summary["price_on_index"] == "99019.61"
-    statements, plain = interpret_gamma(_context(), Decimal("101000"))
+    statements, plain = interpret_gamma(_context(), Decimal("101000"), perp=True)
     assert plain["price_vs_flip"] == "ABOVE_FLIP" and plain["perp_basis_known"] is False
     assert any("perp_vs_index_distance_unknown" in s.text for s in statements)
     assert parse_context({"gamma": {"as_of": NOW.isoformat(), "gamma_flip": 100_000.0, "perp_ratio": 3.0}}).rejected != []
 
 
 def test_the_chart_text_moves_the_price_and_says_when_it_cannot() -> None:
-    line = {"flips": [{"price": 100_000, "direction": "POS_TO_NEG"}], "flip_search": [85_000, 115_000], "perp_ratio": 1.006}
+    line = {"flips": [{"price": 100_000, "direction": "POS_TO_NEG"}], "flip_search": [85_000, 115_000], "perp_ratio": 1.006, "chart_scale": "perp"}
     T = chart_reading.TEXT["de"]
     assert chart_reading._flip_text(T, line, 100_300) == T["o_flip_pos"]
-    assert chart_reading._flip_text(T, {**line, "perp_ratio": None}, 100_300) == T["o_flip_neg"] + T["o_flip_basis"]
+    assert chart_reading._flip_text(T, {**line, "perp_ratio": None, "chart_scale": "perp_unknown"}, 100_300) == T["o_flip_neg"] + T["o_flip_basis"]
 
 
 def test_the_plan_context_measures_distances_on_the_index_scale() -> None:
@@ -51,18 +51,18 @@ def test_the_plan_context_measures_distances_on_the_index_scale() -> None:
     at = NOW + timedelta(minutes=1)
     snap = {"as_of": NOW.isoformat(), "analysis_input": {"perp_ratio": 1.01},
             "all_expiries": {"call_wall": 100.0, "put_wall": 90.0, "gamma_flip": 95.0, "regime": "POSITIVE_GAMMA"}}
-    seen = gex_context(snap, 101.0, at)            # 101 on the perpetual = 100 on the index: at the wall
+    seen = gex_context(snap, 101.0, at, market="perp")            # 101 on the perpetual = 100 on the index: at the wall
     assert seen["call_wall_dist_pct"] == 0.0 and seen["perp_basis_known"] is True
-    assert gex_context({**snap, "analysis_input": {}}, 101.0, at)["perp_basis_known"] is False
+    assert gex_context({**snap, "analysis_input": {}}, 101.0, at, market="perp")["perp_basis_known"] is False
 
 
 def test_the_texts_say_when_the_distance_between_perp_and_index_is_unknown() -> None:
     from src.dashboard import signal_kontext
     at = datetime(2026, 12, 23, 10, tzinfo=timezone.utc)
     inp = {"as_of": (at - timedelta(minutes=1)).isoformat(), "call_wall": 100_000.0}
-    k = {"gamma": signal_kontext.gamma("LONG", 100_700.0, at, {"analysis_input": inp})}
+    k = {"gamma": signal_kontext.gamma("LONG", 100_700.0, at, {"analysis_input": inp}, "perp")}
     assert k["gamma"]["perp_abstand_bekannt"] is False and "Abstand Perp/Deribit-Index unbekannt" in signal_kontext.text_de(k)[0]
-    known = {"gamma": signal_kontext.gamma("LONG", 100_700.0, at, {"analysis_input": {**inp, "perp_ratio": 1.0}})}
+    known = {"gamma": signal_kontext.gamma("LONG", 100_700.0, at, {"analysis_input": {**inp, "perp_ratio": 1.0}}, "perp")}
     assert "unbekannt" not in signal_kontext.text_de(known)[0]
 
 
@@ -73,11 +73,11 @@ def test_the_pipeline_takes_no_gamma_from_after_the_analysis() -> None:
     from src.orderflow_scenario.engines.pipeline import _gamma_known
     close = datetime(2026, 12, 23, 10, 30, tzinfo=timezone.utc)
     candles = [SimpleNamespace(close_time=close)]
-    gamma = SimpleNamespace(as_of=close + timedelta(minutes=10))
+    gamma = SimpleNamespace(as_of=close + timedelta(minutes=10), source_as_of=None)
     assert _gamma_known(SimpleNamespace(gamma=gamma, observed_at=None, candles=candles)) is None            # replay: the candle is the clock
     assert _gamma_known(SimpleNamespace(gamma=gamma, observed_at=close + timedelta(minutes=5), candles=candles)) is None
     assert _gamma_known(SimpleNamespace(gamma=gamma, observed_at=close + timedelta(minutes=15), candles=candles)) is gamma
-    assert _gamma_known(SimpleNamespace(gamma=SimpleNamespace(as_of=None), observed_at=close, candles=candles)) is None
+    assert _gamma_known(SimpleNamespace(gamma=SimpleNamespace(as_of=None, source_as_of=None), observed_at=close, candles=candles)) is None
 
 
 # --- partial sums are no totals ---------------------------------------------------------------------------------------
@@ -115,7 +115,7 @@ def test_a_model_without_live_contracts_has_no_regime() -> None:
 # --- an enormous term next to a tiny width (constructed) ---------------------------------------------------------------
 
 def test_a_huge_position_with_a_huge_volatility_does_not_vanish() -> None:
-    quotes = [OptionQuote(100_000, NOW + timedelta(days=30), True, 1e300, 80.0),
+    quotes = [OptionQuote(100_000, NOW + timedelta(days=30), True, 1e150, 80.0),
               OptionQuote(100_000, NOW + timedelta(days=30), False, 1.0, 0.5)]
     from src.options_gamma import gex
     found = certified_flips(gex._terms(gex.live_quotes(quotes, NOW), 0.0), 100_000.0)

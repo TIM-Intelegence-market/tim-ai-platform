@@ -50,7 +50,7 @@ class _S41Finder:
         if name != _S41_MODULE:
             return None
         for finder in _sys.meta_path:
-            find = None if finder is self else getattr(finder, "find_spec", None)
+            find = None if type(finder).__name__ == "_S41Finder" else getattr(finder, "find_spec", None)
             spec = find(name, path, target) if find else None
             if spec is not None and spec.loader is not None:
                 spec.loader = _S41Loader(spec.loader)
@@ -58,8 +58,10 @@ class _S41Finder:
         return None
 
 
-if not any(isinstance(finder, _S41Finder) for finder in _sys.meta_path):
-    _sys.meta_path.insert(0, _S41Finder())
-if _S41_MODULE in _sys.modules and not isinstance(getattr(_sys.modules[_S41_MODULE].__spec__, "loader", None), _S41Loader):
+# A reload of this package defines the classes anew: finders and loaders of the earlier definition are recognised by
+# their name, the old finder is replaced (two of them would wrap each other's loader).
+_sys.meta_path[:] = [finder for finder in _sys.meta_path if type(finder).__name__ != "_S41Finder"]
+_sys.meta_path.insert(0, _S41Finder())
+if _S41_MODULE in _sys.modules and type(getattr(_sys.modules[_S41_MODULE].__spec__, "loader", None)).__name__ != "_S41Loader":
     del _sys.modules[_S41_MODULE]  # imported before the lock existed: load it again, locked
 from src.research_lab.forward import gamma_callwall as _s41  # noqa: E402,F401

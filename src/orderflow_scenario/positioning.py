@@ -202,6 +202,7 @@ class GammaContext:
     flip_unsettled: tuple[tuple[float, float], ...] = ()  # stretches in which the sign of model GEX is unknown
     flip_sign_low: str | None = None  # sign at the low end of the searched window
     perp_ratio: Decimal | None = None  # perpetual / Deribit index when the snapshot was taken; None: unknown
+    source_as_of: datetime | None = None  # oldest source time of the data (``as_of`` is its receipt); None: not named
 
     def __post_init__(self) -> None:
         if self.call_wall is not None and self.put_wall is not None and self.call_wall < self.put_wall:
@@ -281,6 +282,18 @@ def _parse_gamma(raw: Any, rejected: list[str]) -> GammaContext | None:
             rejected.append(f"gamma.as_of:{exc}")
     if isinstance(raw.get("source"), str):
         values["source"] = raw["source"][:80]
+    if "source_as_of" in raw or "source_as_of_newest" in raw:
+        # the same rule as every other reader (gamma_data.source_span / known_at): both times readable with a zone,
+        # oldest <= newest <= receipt. A snapshot whose times cannot be trusted is not used at all.
+        try:
+            oldest = _time(raw.get("source_as_of"), "gamma.source_as_of")
+            newest = _time(raw["source_as_of_newest"], "gamma.source_as_of_newest") if "source_as_of_newest" in raw else oldest
+            if values.get("as_of") is None or not oldest <= newest <= values["as_of"]:
+                raise ValueError("source times out of order or after the receipt")
+            values["source_as_of"] = oldest
+        except (ValueError, TypeError) as exc:
+            rejected.append(f"gamma.source_time:{exc}")
+            return None
     try:
         gamma = GammaContext(**values)
     except ValueError as exc:
@@ -720,8 +733,12 @@ def interpret_profile(profile: ProfileLevels | None, last_price: Decimal | None)
 GAMMA_NEAR = Decimal("0.003")  # within 0.3 % of the flip counts as AT_FLIP
 
 
-def interpret_gamma(gamma: GammaContext | None, last_price: Decimal | None) -> tuple[tuple[OrderflowStatement, ...], dict[str, Any]]:
-    """Where price trades relative to the options gamma levels. Context only: no score hint."""
+def interpret_gamma(gamma: GammaContext | None, last_price: Decimal | None, perp: bool = False
+                    ) -> tuple[tuple[OrderflowStatement, ...], dict[str, Any]]:
+    """Where price trades relative to the options gamma levels. Context only: no score hint.
+
+    ``perp``: ``last_price`` is a price of the perpetual. Only then is it moved to the index scale; a spot price is
+    compared as it is (the distance between spot and the Deribit index is not measured)."""
     if gamma is None:
         return (), {}
     obs, interp, hyp = OrderflowStatementKind.OBSERVATION, OrderflowStatementKind.INTERPRETATION, OrderflowStatementKind.HYPOTHESIS
@@ -738,13 +755,14 @@ def interpret_gamma(gamma: GammaContext | None, last_price: Decimal | None) -> t
         statements.append(_statement(obs, f"options_net_gex={gamma.net_gex} regime={regime}", ("gamma",)))
     if last_price is None:
         return tuple(statements), summary
-    # The candles are prices of the perpetual, every gamma level is a price of the Deribit index: the price is moved
-    # to the index scale with the ratio the snapshot saw. Without one it is compared as it is, and that is said.
-    summary["perp_basis_known"] = gamma.perp_ratio is not None
-    if gamma.perp_ratio is not None:
+    # Every gamma level is a price of the Deribit index. A price of the perpetual is moved to the index scale with
+    # the ratio the snapshot saw; without one it is compared as it is, and that is said. A spot price is not moved.
+    summary["price_market"] = "perp" if perp else "spot"
+    summary["perp_basis_known"] = (gamma.perp_ratio is not None) if perp else None
+    if perp and gamma.perp_ratio is not None:
         last_price = last_price / gamma.perp_ratio
         summary["price_on_index"] = str(last_price.quantize(Decimal("0.01")))
-    else:
+    elif perp:
         statements.append(_statement(obs, "perp_vs_index_distance_unknown_levels_compared_unadjusted", ("gamma",)))
     flip = gamma.gamma_flip
     if flip is not None:

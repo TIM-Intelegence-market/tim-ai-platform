@@ -250,6 +250,7 @@ def build(gamma: Mapping[str, Any] | None, walls_view: Mapping[str, Any] | None,
     basis = gamma.get("perp_basis") or {}
     known = basis.get("status") == "OK" and isinstance(basis.get("perp"), (int, float)) and isinstance(basis.get("index"), (int, float)) and basis["index"] > 0
     out["perp_basis_pct"] = basis.get("basis_pct") if known else None  # None: levels compared on the index scale
+    out["perp_basis_known"] = bool(known)
     out["zones"] = confirm(gamma["levels"], [dict(w) for w in (every if every is not None else out["walls"])], out["mid"],
                            basis["perp"] / basis["index"] if known else 1.0)
     return out
@@ -299,7 +300,7 @@ def record_history(path: Path, symbol: str, view: Mapping[str, Any], now: dateti
     Only ``ok`` views know the zones; any other status is written as ``ok: false`` (zones unknown, not gone)."""
     now = now or datetime.now(timezone.utc)
     ok = view.get("status") == "OK"
-    zones = [{k: z.get(k) for k in ("key", "name", "level", "low", "high", "side", "wall_qty")} for z in view.get("zones") or []] if ok else []
+    zones = [{k: z.get(k) for k in ("key", "name", "level", "level_on_perp", "low", "high", "side", "wall_qty")} for z in view.get("zones") or []] if ok else []
     signature = (ok, sorted(_zone_id(z) for z in zones))
     key = (str(path), symbol)
     last = _HISTORY_LAST.get(key)
@@ -358,7 +359,9 @@ def history_drawings(path: Path | None, symbol: str, window_start: float, now: d
         zone = run["zone"]
         until = datetime.fromtimestamp(run["end"], timezone.utc)
         out.append({"group": "gamma_ob", "tf": "Opt", "name": f"Zone {zone['name']}", "label": f"Gamma-Zone {zone['name']}",
-                    "price": float(zone["level"]), "band": [float(zone["low"]), float(zone["high"])], "past": True,
+                    # on the perpetual's scale like its band; history lines from before that field keep the index level
+                    "price": float(zone.get("level_on_perp") or zone["level"]), "index_level": float(zone["level"]),
+                    "band": [float(zone["low"]), float(zone["high"])], "past": True,
                     "start": datetime.fromtimestamp(run["start"], timezone.utc).isoformat(), "end": until.isoformat(),
                     "note": f"Früherer Stand bis {until.astimezone(LOCAL).strftime('%d.%m. %H:%M')} Uhr "
                             f"({SIDE_DE.get(zone.get('side'), 'Mauer')} im Orderbuch, TIMs Aufzeichnung)",
@@ -454,6 +457,11 @@ def chart_drawings(view: Mapping[str, Any] | None, watch: Mapping[str, Any] | No
             if counts.get("censored"):
                 text += f", {counts['censored']} wegen Beobachtungslücke ohne Ergebnis"
         notes.append(text + ".")
+        if drawings and view.get("perp_basis_known") is False:
+            # the book is the perpetual's, the levels are index prices: without their distance "at the level" is uncertain
+            notes.append("Gamma-Zonen ohne bekannten Abstand zwischen Perp und Deribit-Index verglichen: Zuordnung unsicher.")
+            for item in drawings:
+                item["perp_basis_known"] = False
     elif view.get("note"):
         notes.append(f"Gamma-Zonen: {view['note']}.")
     return drawings, notes

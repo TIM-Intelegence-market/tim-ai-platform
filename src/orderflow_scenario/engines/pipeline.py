@@ -216,6 +216,7 @@ class Pipeline:
                     positioning=inputs.positioning,
                     profile=inputs.profile,
                     gamma=_gamma_known(inputs),
+                    price_is_perp=str(inputs.market_context.market_type).upper() in ("FUTURES", "PERP", "PERPETUAL"),
                 )
             )
             levels = _with_profile(inputs.levels or self._levels_from_candles(inputs.candles, inputs.price_now), inputs.profile)
@@ -463,13 +464,19 @@ def _with_leverage(plan, leverage: Decimal):
     return _with_trace(plan, {"requested_leverage": leverage})
 
 
+GAMMA_MAX_AGE = timedelta(minutes=30)  # as the entry context (signal_kontext.GAMMA_ALT)
+
+
 def _gamma_known(inputs: "PipelineInputs") -> Any:
     """The gamma snapshot, when it could be known at the time of the analysis: not from after the stated time of the
-    analysis and, where none is stated (a replay), not from after the close of the last candle. Without a time: none."""
+    analysis and, where none is stated (a replay), not from after the close of the last candle; and
+    its source data, where the snapshot names it, not older than ``GAMMA_MAX_AGE`` then. Without a time: none."""
     gamma = inputs.gamma
     if gamma is None:
         return None
     limit = inputs.observed_at or (inputs.candles[-1].close_time if inputs.candles else None)
     if gamma.as_of is None or (limit is not None and gamma.as_of > limit):
         return None
+    if gamma.source_as_of is not None and limit is not None and limit - gamma.source_as_of > GAMMA_MAX_AGE:
+        return None  # received in time, but its data was already old then
     return gamma

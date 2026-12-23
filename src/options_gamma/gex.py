@@ -211,7 +211,10 @@ def _terms(live: Sequence[tuple[OptionQuote, float]], rate: float) -> list[tuple
         # GEX(S) = S * ratio * ...: the underlying of the quote is S * ratio. Divided first, so a tiny open interest
         # with a tiny width does not vanish on the way.
         amount = q.open_interest / width * (q.multiplier * 0.01 / _SQRT_2PI) * q.forward_ratio
-        if amount == 0 or not math.isfinite(amount) or width < 1e-300:
+        # every factor and the product well inside the normal float range: a subnormal factor or intermediate value
+        # is rounded with a large relative error, and no later bound would know about it
+        sound = all(1e-200 < abs(x) < 1e200 for x in (q.open_interest, q.multiplier, q.forward_ratio, width, amount))
+        if not sound or amount == 0 or not math.isfinite(amount) or width < 1e-300:
             raise FlipSearchIncomplete("a quote is outside what floats can carry: the sign cannot be certified")
         out.append((math.log(q.strike / q.forward_ratio), width, (rate + 0.5 * q.implied_vol * q.implied_vol) * years / width,
                     amount if q.is_call else -amount))
@@ -240,7 +243,9 @@ def _scaled(terms: Sequence[tuple[float, float, float, float]], price: float) ->
         noise += part * min(1.0, 2.0 * (abs(d) * slack + slack * slack))
     if not math.isfinite(total):
         raise ValueError("total GEX is not finite")
-    return (0.0 if abs(total) <= ROUNDING * gross + noise else total), top
+    # the mantissa is returned smaller by its own error bound: what is left is certainly there, with this sign
+    error = ROUNDING * gross + noise
+    return (0.0 if abs(total) <= error else total - math.copysign(error, total)), top
 
 
 def _certified(terms: Sequence[tuple[float, float, float, float]], a: float, b: float,
