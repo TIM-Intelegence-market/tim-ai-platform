@@ -6,7 +6,14 @@ positive, put GEX negative. Open interest does not reveal who is long or
 short, so every number here is an estimate.
 
 Unit: USD change of dealer delta per 1 % move of the underlying,
-GEX = gamma * open_interest * multiplier * spot**2 * 0.01.
+GEX = gamma * open_interest * multiplier * underlying**2 * 0.01.
+
+The underlying of one option is the price its exchange prices that expiry on (``spot * forward_ratio``; Deribit:
+``underlying_price``, the future of the expiry). With ratio 1 it is the spot or index itself.
+
+Options inside the settlement window are left out of GEX: Deribit's delivery price is the time-weighted average of
+the index over the last 30 minutes (07:30 to 08:00 UTC), so their value no longer follows the last price the way
+the Black-Scholes gamma assumes, and that gamma would grow without bound in the last seconds.
 """
 
 from __future__ import annotations
@@ -23,6 +30,7 @@ from src.options_gamma.greeks import bs_gamma
 SECONDS_PER_YEAR = 365.0 * 24 * 3600
 FLIP_WINDOW = 0.15  # the flip is searched within ±15 % of spot
 FLIP_STEPS = 300
+SETTLEMENT_WINDOW_SECONDS = 30 * 60  # Deribit: delivery price = average of the index over the last 30 minutes
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,17 +41,18 @@ class OptionQuote:
     open_interest: float
     implied_vol: float
     multiplier: float = 1.0
+    forward_ratio: float = 1.0  # underlying of this expiry / spot at the time of the snapshot
 
     def __post_init__(self) -> None:
         if self.expiry.tzinfo is None:
             raise ValueError("expiry must be timezone-aware")
         # NaN passes every comparison below; NaN and +/-inf must never reach gamma, GEX or flip (P21-1-06).
-        if not all(math.isfinite(value) for value in (self.strike, self.open_interest, self.implied_vol, self.multiplier)):
-            raise ValueError("strike, open_interest, implied_vol and multiplier must be finite")
+        if not all(math.isfinite(value) for value in (self.strike, self.open_interest, self.implied_vol, self.multiplier, self.forward_ratio)):
+            raise ValueError("strike, open_interest, implied_vol, multiplier and forward_ratio must be finite")
         if self.open_interest < 0:
             raise ValueError("open interest must not be negative")
-        if self.strike <= 0 or self.implied_vol <= 0 or self.multiplier <= 0:
-            raise ValueError("strike, implied_vol and multiplier must be positive")
+        if self.strike <= 0 or self.implied_vol <= 0 or self.multiplier <= 0 or self.forward_ratio <= 0:
+            raise ValueError("strike, implied_vol, multiplier and forward_ratio must be positive")
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,8 +89,9 @@ class GexProfile:
 
 
 def chain_input_hash(symbol: str, spot: float, as_of: datetime, chain: Sequence[OptionQuote], rate: float) -> str:
-    rows = sorted(
-        [q.strike, q.expiry.isoformat(), q.is_call, q.open_interest, q.implied_vol, q.multiplier] for q in chain
+    rows = sorted(  # the ratio is listed only where it differs from 1, so hashes of spot-based chains stay as they were
+        [q.strike, q.expiry.isoformat(), q.is_call, q.open_interest, q.implied_vol, q.multiplier]
+        + ([q.forward_ratio] if q.forward_ratio != 1.0 else []) for q in chain
     )
     payload = {"symbol": symbol, "spot": spot, "as_of": as_of.isoformat(), "rate": rate, "chain": rows}
     return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode()).hexdigest()
@@ -99,9 +109,16 @@ def _finite(value: float, what: str) -> float:
     return value
 
 
+def live_quotes(chain: Sequence[OptionQuote], as_of: datetime) -> list[tuple[OptionQuote, float]]:
+    """Quotes that still follow the price, each with its years to expiry: neither expired nor being settled."""
+    limit = SETTLEMENT_WINDOW_SECONDS / SECONDS_PER_YEAR
+    return [(q, years) for q, years in ((q, _years(as_of, q.expiry)) for q in chain) if years > limit]
+
+
 def _quote_gex(quote: OptionQuote, spot: float, years: float, rate: float) -> float:
-    gamma = bs_gamma(spot, quote.strike, years, quote.implied_vol, rate)
-    value = _finite(gamma * quote.open_interest * quote.multiplier * spot * spot * 0.01, "quote GEX")
+    underlying = spot * quote.forward_ratio
+    gamma = bs_gamma(underlying, quote.strike, years, quote.implied_vol, rate)
+    value = _finite(gamma * quote.open_interest * quote.multiplier * underlying * underlying * 0.01, "quote GEX")
     return value if quote.is_call else -value
 
 
@@ -118,11 +135,10 @@ def _check_spot_rate(spot: float, rate: float) -> None:
 
 
 def gex_at(chain: Sequence[OptionQuote], price: float, as_of: datetime, rate: float = 0.0) -> float:
-    """Total estimated GEX if the underlying traded at ``price``; expired quotes are left out."""
+    """Total estimated GEX if spot traded at ``price``; expired quotes and those being settled are left out."""
     if not (math.isfinite(price) and math.isfinite(rate)):  # sign of price unchanged (grids may reach 0)
         raise ValueError("price and rate must be finite numbers")
-    live = [(q, _years(as_of, q.expiry)) for q in chain]
-    return _total_gex([(q, years) for q, years in live if years > 0], price, rate)
+    return _total_gex(live_quotes(chain, as_of), price, rate)
 
 
 NEG_TO_POS = "NEG_TO_POS"  # as the price rises, model GEX turns from negative to positive
@@ -184,7 +200,8 @@ def _terms(live: Sequence[tuple[OptionQuote, float]], rate: float) -> list[tuple
         width = q.implied_vol * math.sqrt(years)
         amount = q.open_interest * q.multiplier * 0.01 / (width * _SQRT_2PI)
         if amount:
-            out.append((math.log(q.strike), width, (rate + 0.5 * q.implied_vol * q.implied_vol) * years / width,
+            amount *= q.forward_ratio  # GEX(S) = S * ratio * ...: the underlying of the quote is S * ratio
+            out.append((math.log(q.strike / q.forward_ratio), width, (rate + 0.5 * q.implied_vol * q.implied_vol) * years / width,
                         amount if q.is_call else -amount))
     return out
 
@@ -216,8 +233,12 @@ def search_flips(chain: Sequence[OptionQuote], spot: float, as_of: datetime, rat
     there (both ends on one side and further from zero than the steepest possible slope could cover) or when it is
     narrower than ``FLIP_RESOLUTION``. Every other stretch is halved. Raises ``FlipSearchIncomplete`` when that takes
     more than ``FLIP_BUDGET`` evaluations; the caller then reports the sign as unknown."""
-    live = [(q, years) for q, years in ((q, _years(as_of, q.expiry)) for q in chain) if years > 0]
-    terms = _terms(live, rate)
+    return flips_of_terms(_terms(live_quotes(chain, as_of), rate), spot, window, steps)
+
+
+def flips_of_terms(terms: Sequence[tuple[float, float, float, float]], spot: float, window: float = FLIP_WINDOW,
+                   steps: int = FLIP_STEPS) -> list[dict[str, Any]]:
+    """The certified search itself, for any signed set of terms (see ``_terms``)."""
     if not terms:
         return []
     low, high = spot * (1 - window), spot * (1 + window)
@@ -264,14 +285,8 @@ def compute_gex_profile(
     if as_of.tzinfo is None:
         raise ValueError("as_of must be timezone-aware")
     _check_spot_rate(spot, rate)
-    live: list[tuple[OptionQuote, float]] = []
-    skipped = 0
-    for quote in chain:
-        years = _years(as_of, quote.expiry)
-        if years <= 0:
-            skipped += 1
-            continue
-        live.append((quote, years))
+    live = live_quotes(chain, as_of)
+    skipped = sum(1 for quote in chain if quote.expiry <= as_of)  # quotes being settled are neither expired nor live
     per_strike: dict[float, list[float]] = {}
     for quote, years in live:
         bucket = per_strike.setdefault(quote.strike, [0.0, 0.0])

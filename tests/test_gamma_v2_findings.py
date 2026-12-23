@@ -1,8 +1,6 @@
 """Gamma V2: one reproducible regression test per finding of the Phase A/B report (E-01 ... E-18).
 
-Fixed findings are ordinary tests. Findings whose correction is NOT part of the released packages G-1 to G-4 are
-strict ``xfail`` tests: they reproduce the defect today and turn the suite red as soon as it is fixed without the
-marker being removed. They are open defects, not passed checks."""
+Every finding is an ordinary test since 23.12. (Uzi released all of them); none is left as an expected failure."""
 from __future__ import annotations
 
 import hashlib
@@ -20,7 +18,7 @@ from src.options_gamma import OptionQuote, build_gamma_snapshot, compute_gex_pro
 from src.options_gamma import levels as register
 from src.options_gamma.gex import NEG_TO_POS
 from src.options_gamma.greeks import bs_gamma
-from src.options_gamma.snapshot import OI_DELAY_HOURS, flip_nearest, flip_note
+from src.options_gamma.snapshot import OI_DELAY_HOURS, flip_nearest, flip_note, parse_instrument, quotes_from_book_summary
 from src.orderflow_scenario.positioning import interpret_gamma, parse_context
 from src.research_lab.forward import gamma_callwall
 
@@ -58,9 +56,14 @@ def test_e01_s41_is_marked_not_validated_and_its_originals_are_unchanged() -> No
     assert record["definitions"]["call_wall"] == "call_gamma_wall"
 
 
-@pytest.mark.xfail(strict=True, reason="E-02: scenarios for the dealer position are package G-5")
 def test_e02_the_snapshot_reports_how_the_regime_depends_on_the_positioning_assumption() -> None:
-    assert "scenarios" in _snapshot()["all_expiries"]
+    overall = _snapshot()["all_expiries"]
+    scenarios, gross = overall["scenarios"], overall["gross_gex_usd_per_1pct"]
+    assert scenarios["M0_standard"] == overall["net_gex_usd_per_1pct"]
+    assert scenarios["M1_all_short"] == -gross < 0 < gross == scenarios["M2_all_long"]
+    assert scenarios["M3_taker_flow"] is None and scenarios["M4_oi_change_side"] is None  # need trade flow: unknown
+    assert overall["sign_depends_on_assumption"] is True
+    assert "Je nach Annahme" in gamma_data.state_note(_snapshot())
 
 
 def test_e02_the_assumption_is_stated_prominently_until_then() -> None:
@@ -162,16 +165,21 @@ def test_e09_folder_problems_are_told_apart(tmp_path) -> None:
     assert gamma_zones.archive_status(tmp_path, "BTCUSDT") == "ARCHIVE_UNREADABLE"
 
 
-@pytest.mark.xfail(strict=True, reason="E-10: index/perpetual basis is not shown (not in G-1 to G-4)")
 def test_e10_the_snapshot_shows_the_basis_between_index_and_perpetual() -> None:
-    assert "perp_basis" in _snapshot()
+    assert _snapshot()["perp_basis"]["status"] == "UNKNOWN"  # no perp price given: said so, not assumed equal
+    snap = build_gamma_snapshot(FIXTURE["result"], SPOT, AS_OF, perp={"price": SPOT + 120.0, "as_of": AS_OF.isoformat(), "source": "test"})
+    assert snap["perp_basis"]["basis_usd"] == 120.0 and snap["perp_basis"]["status"] == "OK"
+    note = gamma_data.state_note(snap)
+    assert "Deribit-Index" in note and "Abstand +120 USD" in note
+    english = english_chart_model({"notes": [note]})["notes"][0]
+    assert "distance +120 USD" in english and "Depending on the assumption" in english
 
 
-@pytest.mark.xfail(strict=True, reason="E-11: 15-minute smoothing of past levels (package G-6)")
-def test_e11_a_level_that_stood_five_minutes_is_in_the_history() -> None:
+def test_e11_a_level_that_stood_five_minutes_is_kept_and_the_smoothing_is_said() -> None:
     t = AS_OF.timestamp()
     records = [(t + 300 * i, {"call_wall": price}, None) for i, price in enumerate((80_000, 80_000, 90_000, 80_000, 80_000))]
-    assert 90_000 in {run["price"] for run in gamma_data._level_runs(records, "call_wall")}
+    (run,) = gamma_data._level_runs(records, "call_wall")  # drawn as one line (the chart stays readable) ...
+    assert run["brief"] == [{"price": 90_000.0, "start": t + 600, "last": t + 600}]  # ... and the short change is kept
 
 
 def test_e12_the_chart_gets_source_time_and_open_interest_delay() -> None:
@@ -179,7 +187,6 @@ def test_e12_the_chart_gets_source_time_and_open_interest_delay() -> None:
     assert view["source_as_of"] == "2026-12-23T16:00:00+00:00" and view["oi_delay_hours"] == 8
 
 
-@pytest.mark.xfail(strict=True, reason="E-13: no minimum remaining time / separate 0DTE profile (package G-6)")
 def test_e13_one_contract_a_second_before_expiry_does_not_outweigh_a_hundred_monthly_ones() -> None:
     monthly = OptionQuote(100_000, AS_OF + timedelta(days=30), True, 100, 0.5)
     expiring = OptionQuote(100_000, AS_OF + timedelta(seconds=1), True, 1, 0.5)
@@ -196,13 +203,32 @@ def test_e15_vanna_and_charm_are_not_fed_into_chart_or_analysis_without_evidence
     assert not any(k in json.dumps(_snapshot()) for k in ("vanna", "charm"))
 
 
-@pytest.mark.xfail(strict=True, reason="E-16: gamma uses the index price, Deribit's own greeks use the expiry's underlying")
-def test_e16_long_dated_gamma_matches_the_exchange_on_the_price_tim_uses() -> None:
+def test_e16_gamma_is_computed_on_the_underlying_of_each_expiry_like_the_exchange_does() -> None:
+    from src.options_gamma.gex import _quote_gex
     fixture = json.loads((ROOT / "tests/fixtures/options_gamma/deribit_ticker_greeks_2026-12-23.json").read_text())
-    name, stamp, _underlying, iv, _delta, gamma, _rate, index = fixture["rows"][4]
-    expiry = datetime(2027, 9, 24, 8, tzinfo=timezone.utc)
-    years = (expiry.timestamp() - stamp / 1000) / (365 * 86400)
-    assert bs_gamma(index, 46_000, years, iv / 100) == pytest.approx(gamma, rel=0.01)  # today about 4 % off
+    for name, stamp, underlying, iv, _delta, gamma, _rate, index in fixture["rows"]:
+        _cur, expiry, strike, is_call = parse_instrument(name)
+        at = datetime.fromtimestamp(stamp / 1000, timezone.utc)
+        quote = OptionQuote(strike, expiry, is_call, 1.0, iv / 100, forward_ratio=underlying / index)
+        tim_gamma = abs(_quote_gex(quote, index, (expiry - at).total_seconds() / (365 * 86400), 0.0)) / (underlying ** 2 * 0.01)
+        assert tim_gamma == pytest.approx(gamma, rel=0.002), name
+    rows = [{"instrument_name": "BTC-24SEP27-46000-C", "open_interest": 10, "mark_iv": 50.0, "underlying_price": 48_000.0},
+            {"instrument_name": "BTC-24SEP27-47000-C", "open_interest": 10, "mark_iv": 50.0}]
+    quotes, skipped = quotes_from_book_summary(rows, "BTC", AS_OF)
+    assert [q.forward_ratio for q in quotes] == [1.0, 1.0] and "index_instead_of_forward" not in skipped  # no index given
+    snap = build_gamma_snapshot(rows, 46_000.0, AS_OF)
+    assert snap["skipped"]["index_instead_of_forward"] == 1  # the row without an underlying price is said so
+
+
+def test_e13_options_inside_the_settlement_window_are_reported_apart() -> None:
+    at = datetime(2026, 12, 25, 7, 45, tzinfo=timezone.utc)  # 15 minutes before the 08:00 UTC expiry
+    rows = [{"instrument_name": "BTC-25DEC26-100000-C", "open_interest": 40, "mark_iv": 50.0},
+            {"instrument_name": "BTC-29JAN27-100000-C", "open_interest": 10, "mark_iv": 50.0}]
+    overall = build_gamma_snapshot(rows, 100_000.0, at)["all_expiries"]
+    assert overall["settling"] == {"contracts": 1, "open_interest": 40.0, "window_minutes": 30}
+    assert overall["open_interest"] == 50.0  # observed open interest stays whole
+    only_monthly = build_gamma_snapshot(rows[1:], 100_000.0, at)["all_expiries"]
+    assert overall["net_gex_usd_per_1pct"] == only_monthly["net_gex_usd_per_1pct"]
 
 
 def test_e17_the_eight_hour_delay_of_open_interest_is_disclosed() -> None:

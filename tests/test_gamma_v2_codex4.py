@@ -28,7 +28,8 @@ def _signs_agree(quotes, spot: float, prices) -> None:
             assert got == ("POSITIVE" if value > 0 else "NEGATIVE") or (got is None and not flips and abs(net) < 0.005), price
 
 
-def test_two_sign_changes_at_the_edge_of_the_window_are_found() -> None:
+def test_two_sign_changes_at_the_edge_of_the_window_are_found(monkeypatch) -> None:
+    monkeypatch.setattr("src.options_gamma.gex.SETTLEMENT_WINDOW_SECONDS", 0)  # the pure curve, without the settlement rule
     soon, later = NOW + timedelta(seconds=60), NOW + timedelta(days=30)
     quotes = [OptionQuote(84_990, soon, True, 1000, 1.0), OptionQuote(85_000, soon, False, 497.60384757, 0.5),
               OptionQuote(100_000, later, True, 1, 0.6)]
@@ -37,7 +38,8 @@ def test_two_sign_changes_at_the_edge_of_the_window_are_found() -> None:
     _signs_agree(quotes, 100_000, [85_000 + 0.01 * i for i in range(3000)])
 
 
-def test_the_sign_from_the_flips_matches_the_curve_for_random_chains() -> None:
+def test_the_sign_from_the_flips_matches_the_curve_for_random_chains(monkeypatch) -> None:
+    monkeypatch.setattr("src.options_gamma.gex.SETTLEMENT_WINDOW_SECONDS", 0)  # the pure curve, without the settlement rule
     for seed in range(60):
         r = random.Random(seed)
         expiry = NOW + timedelta(seconds=r.choice([1, 60, 600, 3600, 86_400, 7 * 86_400]))
@@ -48,6 +50,7 @@ def test_the_sign_from_the_flips_matches_the_curve_for_random_chains() -> None:
 
 def test_a_search_that_cannot_be_settled_says_unknown(monkeypatch) -> None:
     monkeypatch.setattr(gex, "FLIP_BUDGET", 310)
+    monkeypatch.setattr(gex, "SETTLEMENT_WINDOW_SECONDS", 0)
     expiry = NOW + timedelta(seconds=60)
     quotes = [OptionQuote(100_250, expiry, True, 100, 1.0), OptionQuote(100_000, expiry, False, 5.6652, 0.5)]
     with pytest.raises(FlipSearchIncomplete):

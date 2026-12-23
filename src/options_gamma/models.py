@@ -23,14 +23,13 @@ Standard library only. No data is fetched here.
 """
 from __future__ import annotations
 
-import itertools
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
 
-from src.options_gamma.gex import SECONDS_PER_YEAR, OptionQuote
+from src.options_gamma.gex import SECONDS_PER_YEAR, FlipSearchIncomplete, OptionQuote, flips_of_terms, nearest_flip
 from src.options_gamma.greeks import bs_gamma
 
 FLIP_RANGE = 0.10   # flip search over spot * (1 +- 10 %)
@@ -174,15 +173,19 @@ def _total(live, price: float, variant: str, forwards, spot_ref: float) -> float
 
 
 def _flip(live, spot: float, variant: str, forwards) -> float | None:
-    """Sign change of total GEX closest to spot within spot * (1 +- FLIP_RANGE); None if there is none."""
-    steps = round(FLIP_RANGE / FLIP_STEP)
-    grid = [spot * (1.0 + FLIP_STEP * i) for i in range(-steps, steps + 1)]
-    vals = [_total(live, s, variant, forwards, spot) for s in grid]
-    found: list[float] = [s for s, v in zip(grid, vals, strict=True) if v == 0]
-    for (s0, v0), (s1, v1) in itertools.pairwise(zip(grid, vals, strict=True)):
-        if v0 != 0 and v1 != 0 and (v0 < 0) != (v1 < 0):
-            found.append(s0 + (s1 - s0) * (-v0) / (v1 - v0))
-    return min(found, key=lambda s: abs(s - spot)) if found else None
+    """Sign change of total GEX closest to spot within spot * (1 +- FLIP_RANGE); None if there is none or if the
+    search could not be settled. Uses the certified search of ``gex.py`` (no sampling grid that can miss a change)."""
+    terms = []
+    for q, years, sign, size in live:
+        ratio = 1.0 if variant == "spot" else forwards[q.expiry] / spot
+        width = q.implied_vol * math.sqrt(years)
+        amount = sign * size * q.multiplier * 0.01 / (width * math.sqrt(2.0 * math.pi)) * ratio
+        if amount:
+            terms.append((math.log(q.strike / ratio), width, 0.5 * q.implied_vol * q.implied_vol * years / width, amount))
+    try:
+        return nearest_flip(flips_of_terms(terms, spot, FLIP_RANGE, round(2 * FLIP_RANGE / FLIP_STEP)), spot)
+    except FlipSearchIncomplete:
+        return None
 
 
 def model_profile(chain: Sequence[OptionQuote], spot: float, as_of: datetime, model: DealerModel, *,

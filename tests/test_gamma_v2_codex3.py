@@ -23,7 +23,8 @@ def _snap(rows=None, **kw) -> dict:
     return build_gamma_snapshot(rows or [_row("BTC-30DEC26-100000-C")], 100_000, NOW, **kw)
 
 
-def test_sign_is_right_everywhere_a_minute_before_expiry() -> None:
+def test_sign_is_right_everywhere_a_minute_before_expiry(monkeypatch) -> None:
+    monkeypatch.setattr("src.options_gamma.gex.SETTLEMENT_WINDOW_SECONDS", 0)  # the pure curve, without the settlement rule
     expiry = NOW + timedelta(seconds=60)
     quotes = [OptionQuote(100_250, expiry, True, 100, 1.0), OptionQuote(100_000, expiry, False, 5.6652, 0.5)]
     assert gex_at(quotes, 99_916.81, NOW) < 0

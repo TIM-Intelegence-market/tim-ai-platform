@@ -75,7 +75,8 @@ def _result(payload: Any, label: str) -> Any:
     return payload["result"]
 
 
-def fetch_snapshot(currency: str = "BTC", fetch: Fetch | None = None, now: datetime | None = None) -> dict[str, Any]:
+def fetch_snapshot(currency: str = "BTC", fetch: Fetch | None = None, now: datetime | None = None,
+                   perp: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Read the public book summary and index price, return the computed snapshot."""
     fetch = fetch or _fetch_json
     rows = _result(fetch("get_book_summary_by_currency", {"currency": currency, "kind": "option"}), "book summary")
@@ -90,7 +91,7 @@ def fetch_snapshot(currency: str = "BTC", fetch: Fetch | None = None, now: datet
         raise ValueError("deribit instruments: contract specification unknown")
     specs = {str(item.get("instrument_name")): item for item in instruments if isinstance(item, Mapping)}
     received = now or datetime.now(timezone.utc)
-    snapshot = build_gamma_snapshot(rows, float(spot), received, currency=currency, specs=specs)
+    snapshot = build_gamma_snapshot(rows, float(spot), received, currency=currency, specs=specs, perp=perp)
     return {**snapshot, **source_times(rows, received)}
 
 
@@ -112,12 +113,32 @@ def source_times(rows: Sequence[Any], received: datetime) -> dict[str, Any]:
             "received_at": received.isoformat()}
 
 
+PERP_FRESH = timedelta(minutes=2)
+
+
+def _perp_price(state: Any, symbol: str, now: datetime) -> dict[str, Any] | None:
+    """Mid of TIM's own Binance perp order book, when the zone reader saw a fresh book within the last two minutes."""
+    from src.dashboard.gamma_zones import WATCH_STATUSES
+
+    with state.lock:
+        view = (getattr(state, "gamma_zones", None) or {}).get(symbol) or {}
+    try:
+        seen = datetime.fromisoformat(str(view.get("as_of")))
+        fresh = timedelta(0) <= now - seen <= PERP_FRESH
+    except (TypeError, ValueError):
+        return None
+    mid = view.get("mid")
+    if not fresh or view.get("status") not in WATCH_STATUSES or not isinstance(mid, (int, float)) or mid <= 0:
+        return None
+    return {"price": float(mid), "as_of": seen.isoformat(), "source": "Binance USD-M Perp, Mitte des eigenen Orderbuchs"}
+
+
 def refresh(state: Any, symbol: str, fetch: Fetch | None = None, now: datetime | None = None) -> dict[str, Any] | None:
     """Store a new snapshot for ``symbol`` in ``state.gamma``; None for symbols without options data."""
     currency = CURRENCY_BY_SYMBOL.get(symbol)
     if currency is None:
         return None
-    snapshot = fetch_snapshot(currency, fetch=fetch, now=now)
+    snapshot = fetch_snapshot(currency, fetch=fetch, now=now, perp=_perp_price(state, symbol, now or datetime.now(timezone.utc)))
     log_path = getattr(state, "gamma_log_path", None)
     with state.lock:
         previous = state.gamma.get(symbol)
@@ -245,7 +266,8 @@ def _level_runs(records: Sequence[tuple[float, Mapping[str, Any], str | None]], 
 
     A new price (or the level vanishing) only counts once it held for ``MIN_HOLD`` (max pain and the walls flip
     back and forth between two strikes for minutes; without this the chart showed dozens of five-minute pieces).
-    The stretch then ends where the new price began. After a gap longer than ``STALE_AFTER`` (runtime off) it ends
+    The stretch then ends where the new price began. Nothing is hidden by that: every shorter change is kept in the
+    stretch's ``brief`` list (price, start, last) and the chart note counts them. After a gap longer than ``STALE_AFTER`` (runtime off) it ends
     one refresh after its last snapshot, so a line never bridges a time nobody looked."""
     gap = STALE_AFTER.total_seconds()
     hold = MIN_HOLD.total_seconds()
@@ -263,20 +285,24 @@ def _level_runs(records: Sequence[tuple[float, Mapping[str, Any], str | None]], 
         previous = moment
         if run is None:
             if price is not None:
-                run = {"start": moment, "last": moment, "price": price, "expiry": expiry}
+                run = {"start": moment, "last": moment, "price": price, "expiry": expiry, "brief": []}
             continue
         if price is not None and _same_level(price, run["price"]):
+            if candidate is not None:
+                run["brief"].append({"price": candidate["price"], "start": candidate["start"], "last": candidate["last"]})
             run["last"], candidate = moment, None
             continue
         same = candidate is not None and ((price is None and candidate["price"] is None) or
                                          (price is not None and candidate["price"] is not None and _same_level(price, candidate["price"])))
         if not same:
+            if candidate is not None:
+                run["brief"].append({"price": candidate["price"], "start": candidate["start"], "last": candidate["last"]})
             candidate = {"start": moment, "last": moment, "price": price, "expiry": expiry}
         else:
             candidate["last"] = moment
         if candidate["last"] - candidate["start"] >= hold:
             runs.append({**run, "end": candidate["start"], "open": False})
-            run = dict(candidate) if candidate["price"] is not None else None
+            run = {**candidate, "brief": []} if candidate["price"] is not None else None
             candidate = None
     if run is not None:
         runs.append({**run, "end": run["last"] + REFRESH_SECONDS, "open": True})
@@ -325,7 +351,8 @@ def history_drawings(path: Path | None, symbol: str, window_start: float, now: d
             drawings.append({"group": "gamma", "tf": "Opt", "name": name, "label": f"Opt {name}", "key": key,
                              "price": run["price"], "start": datetime.fromtimestamp(run["start"], timezone.utc).isoformat(),
                              "end": datetime.fromtimestamp(run["end"], timezone.utc).isoformat(), "past": True,
-                             "note": f"Früherer Stand bis {_local(run['end'])} Uhr (TIMs Deribit-Aufzeichnung)",
+                             "note": f"Früherer Stand bis {_local(run['end'])} Uhr (TIMs Deribit-Aufzeichnung)" + (
+                                 f"; geglättet: {len(run['brief'])} kürzere Wechsel unter 15 Min nicht gezeichnet" if run["brief"] else ""),
                              "color": color, "style": style})
     drawings.sort(key=lambda item: item["end"])
     return drawings[-MAX_HISTORY:], open_since
@@ -472,8 +499,13 @@ def state_note(snapshot: Mapping[str, Any]) -> str | None:
         return None
     flips = ", ".join(f"{item['price']:,.0f} ({'− → +' if item['direction'] == NEG_TO_POS else '+ → −'})"
                       for item in overall["flips"]) or "keine"
+    gross = overall.get("gross_gex_usd_per_1pct")
+    spread = "" if not gross else f" Je nach Annahme läge das Modell-GEX zwischen −{gross / 1e6:,.1f} und +{gross / 1e6:,.1f} Mio. USD je 1 %."
+    basis = snapshot.get("perp_basis") or {}
+    perp = "" if basis.get("status") != "OK" else (f" Level gelten für den Deribit-Index ({basis['index']:,.0f}); "
+                                                   f"Binance-Perp {basis['perp']:,.0f}, Abstand {basis['basis_usd']:+,.0f} USD.")
     return (f"Gamma-Zustand: {STATE_TEXT[sign]}. Vorzeichenwechsel bei steigendem Preis (±15 %): {flips}. "
-            "Schätzung, Annahme: Händler long Calls, short Puts; Open Interest 8 h alt.")
+            f"Schätzung, Annahme: Händler long Calls, short Puts; Open Interest 8 h alt.{spread}{perp}")
 
 
 def _flip_note(snapshot: Mapping[str, Any], item: Mapping[str, Any]) -> str:

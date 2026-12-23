@@ -127,6 +127,8 @@ TEXT_EN: tuple[tuple[str, str], ...] = (
     (r"^größter offener (Call|Put)-Bestand unter dem Preis \((\d+) (\w+)\)$", r"largest \1 open interest below the price (\2 \3)"),
     (r"^Hauptverfall (\S+) \((\d+) % des OI\)$", r"main expiry \1 (\2 % of open interest)"),
     (r"^erwartete Bewegung bis Verfall, ATM-IV ([\d.]+) %$", r"expected move until expiry, ATM IV \1 %"),
+    (r"^Früherer Stand bis (\S+) (\S+) Uhr \(TIMs Deribit-Aufzeichnung\); geglättet: (\d+) kürzere Wechsel unter 15 Min nicht gezeichnet$",
+     r"Earlier position, stood here until \1 \2 (TIM's Deribit recording); smoothed: \3 shorter changes under 15 min not drawn"),
     (r"^Früherer Stand bis (\S+) (\S+) Uhr \(TIMs Deribit-Aufzeichnung\)$", r"Earlier position, stood here until \1 \2 (TIM's Deribit recording)"),
     (r"^Früherer Stand bis (\S+) (\S+) Uhr \(Kaufmauer im Orderbuch, TIMs Aufzeichnung\)$", r"Earlier zone, stood here until \1 \2 (buy wall in the order book, TIM's recording)"),
     (r"^Früherer Stand bis (\S+) (\S+) Uhr \(Verkaufsmauer im Orderbuch, TIMs Aufzeichnung\)$", r"Earlier zone, stood here until \1 \2 (sell wall in the order book, TIM's recording)"),
@@ -186,9 +188,11 @@ NOTES_EN: tuple[tuple[str, str], ...] = (
                                          "(Mon-Fri 9:30-16:00 New York), none at weekends and overnight. Index volume is 0, no trades, no footprint, "
                                          "no paper trading; display only, for comparison with BTC."),
     (r"^Nasdaq-100: Zeitrahmen (\w+) gibt es nicht", r"Nasdaq-100: timeframe \1 is not available (the source offers 1m, 5m, 15m, 30m, 1h, 2h, 4h, 1d, 1w, 1M)."),
-    (r"^Gamma-Zustand: Modell-GEX am Indexpreis (NEGATIV|POSITIV) \(Händler-Absicherung könnte Bewegungen (?:verstärken|dämpfen)\)\. Vorzeichenwechsel bei steigendem Preis \(±15 %\): (.*)\. Schätzung, Annahme: Händler long Calls, short Puts; Open Interest 8 h alt\.$",
+    (r"^Gamma-Zustand: Modell-GEX am Indexpreis (NEGATIV|POSITIV) \(Händler-Absicherung könnte Bewegungen (?:verstärken|dämpfen)\)\. Vorzeichenwechsel bei steigendem Preis \(±15 %\): (.*)\. Schätzung, Annahme: Händler long Calls, short Puts; Open Interest 8 h alt\.(?: Je nach Annahme läge das Modell-GEX zwischen −([\d,.]+) und \+[\d,.]+ Mio\. USD je 1 %\.)?(?: Level gelten für den Deribit-Index \(([\d,]+)\); Binance-Perp ([\d,]+), Abstand ([+-][\d,]+) USD\.)?$",
      lambda m: f"Gamma state: model GEX at the index price is {'NEGATIVE (dealer hedging could amplify moves)' if m[1] == 'NEGATIV' else 'POSITIVE (dealer hedging could damp moves)'}. "
-               f"Sign changes as price rises (±15 %): {m[2].replace('keine', 'none')}. Estimate, assumption: dealers long calls, short puts; open interest 8 h old."),
+               f"Sign changes as price rises (±15 %): {m[2].replace('keine', 'none')}. Estimate, assumption: dealers long calls, short puts; open interest 8 h old."
+               + (f" Depending on the assumption model GEX would lie between −{m[3]} and +{m[3]} million USD per 1 %." if m[3] else "")
+               + (f" Levels are Deribit index prices ({m[4]}); Binance perp {m[5]}, distance {m[6]} USD." if m[4] else "")),
     (r"^Gamma: Quellzeit von Deribit unbekannt.*", "Gamma: Deribit source time unknown or invalid, levels hidden."),
     (r"^Modell-GEX wechselt hier das Vorzeichen \(Richtung unbekannt.*", "model GEX changes sign here (direction unknown; an assumption, not a measurement)"),
     (r"^Gamma: Deribit-Stand ist (\d+) min alt", r"Gamma: Deribit data is \1 min old, levels hidden."),

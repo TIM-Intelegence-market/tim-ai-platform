@@ -29,7 +29,8 @@ def test_the_renamed_gamma_walls_keep_their_weight_in_the_entry_search() -> None
     assert zones.marks(past, 100_000.0) == []
 
 
-def test_two_sign_changes_between_two_grid_points_are_found() -> None:
+def test_two_sign_changes_between_two_grid_points_are_found(monkeypatch) -> None:
+    monkeypatch.setattr("src.options_gamma.gex.SETTLEMENT_WINDOW_SECONDS", 0)  # the pure curve, without the settlement rule
     quotes = [OptionQuote(100_000, NOW + timedelta(days=30), True, 100, 0.5),
               OptionQuote(100_050, NOW + timedelta(seconds=1), False, 100, 0.5)]
     assert gex_at(quotes, 100_050, NOW) < 0 < gex_at(quotes, 100_000, NOW)

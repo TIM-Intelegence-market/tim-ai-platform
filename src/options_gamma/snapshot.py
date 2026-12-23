@@ -27,7 +27,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Sequence
 
 from src.options_gamma import levels as level_register
-from src.options_gamma.gex import (FLIP_STEPS, FLIP_WINDOW, NEG_TO_POS, FlipSearchIncomplete, OptionQuote, chain_input_hash, compute_gex_profile,
+from src.options_gamma.gex import (FLIP_STEPS, FLIP_WINDOW, NEG_TO_POS, SETTLEMENT_WINDOW_SECONDS, FlipSearchIncomplete, OptionQuote, chain_input_hash, compute_gex_profile,
                                    nearest_flip, search_flips)
 
 SOURCE = "DERIBIT_PUBLIC_OPTIONS_BOOK_SUMMARY"
@@ -87,8 +87,15 @@ def _positive(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
 
 
+FORWARD_RATIO_LIMITS = (0.5, 2.0)  # an underlying price further from the index than this is not believed
+
+
 def _read_rows(rows: Sequence[Mapping[str, Any]], currency: str, as_of: datetime,
-               specs: Mapping[str, Mapping[str, Any]] | None) -> tuple[list[OptionQuote], list[Position], dict[str, int]]:
+               specs: Mapping[str, Mapping[str, Any]] | None,
+               spot: float | None = None) -> tuple[list[OptionQuote], list[Position], dict[str, int]]:
+    """``spot``: the index the snapshot is built on. With it every quote carries the ratio of its own underlying
+    (Deribit ``underlying_price``, the future of its expiry) to that index; a row without a usable underlying price
+    is computed on the index itself and counted as ``index_instead_of_forward``."""
     skipped = {"unparsed": 0, "other_currency": 0, "expired": 0, "no_open_interest": 0, "no_iv": 0}
     stated: dict[str, set] = {}
     for row in rows:
@@ -132,7 +139,15 @@ def _read_rows(rows: Sequence[Mapping[str, Any]], currency: str, as_of: datetime
         if not _positive(iv):
             skip("no_iv")
             continue
-        quotes.append(OptionQuote(strike=strike, expiry=expiry, is_call=is_call, open_interest=float(oi), implied_vol=float(iv) / 100.0))
+        ratio = 1.0
+        if spot is not None:
+            underlying = row.get("underlying_price")
+            if _positive(underlying) and FORWARD_RATIO_LIMITS[0] <= underlying / spot <= FORWARD_RATIO_LIMITS[1]:
+                ratio = float(underlying) / spot
+            else:
+                skip("index_instead_of_forward")
+        quotes.append(OptionQuote(strike=strike, expiry=expiry, is_call=is_call, open_interest=float(oi),
+                                  implied_vol=float(iv) / 100.0, forward_ratio=ratio))
     return quotes, positions, skipped
 
 
@@ -223,7 +238,18 @@ def _summary(quotes: Sequence[OptionQuote], positions: Sequence[Position], spot:
         flips, searched = [], False
     flip = min((item["price"] for item in flips), key=lambda price: (abs(price - spot), price)) if flips else None
     top = sorted(profile.strikes, key=lambda s: (-abs(s.net_gex), s.strike))[:8]
+    gross = sum(abs(s.call_gex) + abs(s.put_gex) for s in profile.strikes)
+    settling = [q for q in quotes if timedelta(0) < q.expiry - as_of <= timedelta(seconds=SETTLEMENT_WINDOW_SECONDS)]
     return {
+        # Nobody sees the dealers' side. The same open interest gives every net GEX between -gross and +gross,
+        # depending on who is long: the standard assumption is one point in that range, not a measurement.
+        "gross_gex_usd_per_1pct": round(gross, 2) if quotes else None,
+        "scenarios": None if not quotes else {
+            "M0_standard": round(profile.net_gex, 2), "M1_all_short": round(-gross, 2), "M2_all_long": round(gross, 2),
+            "M3_taker_flow": None, "M4_oi_change_side": None},  # these two need recorded trade flow
+        "sign_depends_on_assumption": bool(quotes) and gross > 0,
+        "settling": {"contracts": len(settling), "open_interest": round(sum(q.open_interest for q in settling), 1),
+                     "window_minutes": SETTLEMENT_WINDOW_SECONDS // 60},
         "contracts": len(quotes),
         "open_interest": round(sum(q.open_interest for q in positions), 1),
         "net_gex_usd_per_1pct": round(profile.net_gex, 2) if quotes else None,  # no IV at all: unknown, not zero
@@ -299,15 +325,27 @@ def _contract_sizes(positions: Sequence[Position], rows: Sequence[Mapping[str, A
     return {"contract_size": size, "unit": f"1 contract = {'varying' if size is None else f'{size:g}'} {currency}, inverse option"}
 
 
+def _perp_basis(index: float, perp: Mapping[str, Any] | None) -> dict[str, Any]:
+    price = (perp or {}).get("price")
+    if not _positive(price):
+        return {"status": "UNKNOWN", "index": index, "note": "kein frischer Perp-Preis zum Zeitpunkt des Abrufs"}
+    return {"status": "OK", "index": index, "perp": float(price), "basis_usd": round(price - index, 2),
+            "basis_pct": round((price / index - 1) * 100, 4), "perp_as_of": perp.get("as_of"), "source": perp.get("source")}
+
+
 def build_gamma_snapshot(rows: Sequence[Mapping[str, Any]], spot: float, as_of: datetime, currency: str = "BTC",
                          strike_window: float = STRIKE_WINDOW,
-                         specs: Mapping[str, Mapping[str, Any]] | None = None) -> dict[str, Any]:
-    """Everything TIM's analyses read about options gamma, from one book summary."""
+                         specs: Mapping[str, Mapping[str, Any]] | None = None,
+                         perp: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Everything TIM's analyses read about options gamma, from one book summary.
+
+    ``perp``: price, time and source of the perpetual the chart shows, if a fresh one is known. Every level here is a
+    price of the Deribit index; the snapshot states how far the perpetual stood from it."""
     if as_of.tzinfo is None:
         raise ValueError("as_of must be timezone-aware")
     if not isinstance(spot, (int, float)) or not math.isfinite(spot) or spot <= 0:
         raise ValueError("spot must be a positive number")
-    quotes, all_positions, skipped = _read_rows(rows, currency, as_of, specs)
+    quotes, all_positions, skipped = _read_rows(rows, currency, as_of, specs, spot)
     inside = [q for q in quotes if abs(q.strike / spot - 1) <= strike_window]
     positions = [q for q in all_positions if abs(q.strike / spot - 1) <= strike_window]
     skipped["outside_strike_window"] = len(quotes) - len(inside)
@@ -376,6 +414,7 @@ def build_gamma_snapshot(rows: Sequence[Mapping[str, Any]], spot: float, as_of: 
         "contract_spec": {"source": "public/get_instruments" if specs is not None else "VERIFIED_CONTRACTS (23.12.2026)",
                           **_contract_sizes(positions, rows, currency, specs)},
         "strike_window": strike_window,
+        "perp_basis": _perp_basis(spot, perp),
         "mode": "OBSERVE",
         "skipped": skipped,
         "all_expiries": overall,
