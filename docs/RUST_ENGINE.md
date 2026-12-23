@@ -39,7 +39,8 @@ Eingabe: `T <verfügbar_ms> <aggTrade-JSON>` für einen Trade, `S <jetzt_ms>` f�
 
 Rust liefert die Summen, auch je Preisstufe der letzten 15 Minuten. Tempo, Welle, Urteil an den Leveln, Perp-Delta und Text rechnen die
 unveränderten Funktionen aus `src/orderflow/live_state.py`. Das Ergebnis ist dieselbe Lage mit demselben `snapshot_hash`. Einziger Unterschied
-außerhalb des Hashs: Einen zweimal gelieferten späten Trade zählt Python doppelt.
+außerhalb des Hashs ist `late_dropped`: Python zählt eine Nachlieferung mit kleinerer Nummer gar nicht und einen zweimal gelieferten späten
+Trade doppelt.
 Zusätzlich steht in `quality`, ob die Werte auf lückenlosen Daten beruhen. Der Hash deckt das nicht ab, Python kennt es nicht.
 
 Die Preisstufen addiert Python als Kommazahlen ab Fensterbeginn. Damit das bitgleich bleibt, summiert Rust sie als Einziges bei jeder Lage neu.
@@ -61,6 +62,26 @@ Verglichen wird die ganze Lage samt `snapshot_hash`. Welche Trades zählen, ents
 zeigen, dass spätere Lieferungen keine frühere Lage ändern. Jeder Codefund der vier Prüfrunden hat einen eigenen Test.
 
 **Ohne gebautes Programm werden die Tests übersprungen, auch in der CI.** Mit `TIM_ENGINE_REQUIRED=1` schlagen sie dann fehl.
+
+### Echte Börsentage (23.12.2026)
+
+Sechs Tage Binance USD-M BTCUSDT (10.09.2023, 05.03., 04.08., 05.08., 06.08. und 05.12.2024), 19,8 Mio. Trades, Prüfsummen von Binance bestätigt,
+darunter der Absturztag 05.08.2024 mit bis zu 434.960 Trades in 30 Minuten:
+
+- alle 11.064 Kerzen mit Footprint gleich, kein Trade ging an Python zurück,
+- 936 ganze Lagen gleich mit der heutigen und mit der schnelleren Python-Fassung aus Mission A, einschließlich `snapshot_hash`,
+- 312 weitere Lagen mit absichtlich verlorenen, doppelten und verspäteten Trades: `snapshot_hash` gleich, Status immer `LÜCKE`.
+
+Rechenzeit je Lage auf demselben Cloud-Rechner, Mitte aus 40 Lagen im Sekundentakt. Rust mit Übergabe als JSON und Python-Zusammenbau:
+
+| Trades in 30 Minuten | Python heute | Python Mission A | Rust |
+|---:|---:|---:|---:|
+| 30.076 | 110 ms | 17 ms | 0,5 ms |
+| 123.421 | 494 ms | 74 ms | 1,8 ms |
+| 434.468 | 1.963 ms | 318 ms | 3,9 ms |
+
+Die Archivdateien enthalten keine Ankunftszeit, sie war künstlich (20 bis 900 ms). Kurse, Mengen, Seiten und Handelszeiten sind echt. Nicht
+gemessen: Mac, laufender Börsenempfang, Datenbank.
 
 ## Gesichert, Absturz und Wiederanlauf (`src/pipeline.rs`)
 
@@ -105,4 +126,4 @@ simulierten echten Buch überein. Der Spot-Strom hat andere Anschlussregeln und 
 ## Noch nicht enthalten
 
 Börsenempfang, echter Datenbank-Schreiber, laufender Austausch mit Python. Der Ablauf
-mit Wiederanlauf gibt bisher nur Lagen aus, keine Kerzen. Nicht mit echten Börsentagen geprüft.
+mit Wiederanlauf gibt bisher nur Lagen aus, keine Kerzen. Der Rechenkern ist mit echten Börsentagen geprüft, der Wiederanlauf und das Orderbuch nicht.

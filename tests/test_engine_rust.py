@@ -162,7 +162,7 @@ def test_random_markets_match_python(seed: int) -> None:
         quality = mine.pop("quality")
         assert quality["status"] == got["status"] and quality["minutes"] == [m["complete"] for m in got["minutes"]]
         assert quality["windows"] == {name: w["complete"] for name, w in got["windows"].items()}
-        assert {**mine, "late_dropped": None} == {**want, "late_dropped": None}  # Python counts a repeated late trade twice
+        assert {**mine, "late_dropped": None} == {**want, "late_dropped": None}  # Python skips refills here and counts a repeated late trade twice
         levels += sum(row["tested_15m"] for row in want["levels"])
         today = [t for t in seen if t[1] >= now - now % 86_400_000]
         assert (got["day"] is None) == (not today)
