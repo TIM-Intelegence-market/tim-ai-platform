@@ -49,7 +49,7 @@ def test_profile_finds_the_flips_of_two_expiries_on_one_strike() -> None:
 
 def test_the_chart_reading_takes_the_sign_from_all_flips() -> None:
     line = {"flips": [{"price": 95_000, "direction": "NEG_TO_POS"}, {"price": 105_000, "direction": "POS_TO_NEG"}],
-            "flip_search": [85_000, 115_000]}
+            "flip_search": [85_000, 115_000], "perp_ratio": 1.0}
     T = chart_reading.TEXT["de"]
     assert chart_reading._flip_text(T, line, 106_000) == T["o_flip_neg"]
     assert chart_reading._flip_text(T, line, 100_000) == T["o_flip_pos"]

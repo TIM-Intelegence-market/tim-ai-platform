@@ -84,6 +84,7 @@ TEXT = {
         "o_thin": "Thin zone {a} – {b}", "o_thin_t": "Few trades here = little to slow price down",
         "o_flip": "Gamma flip ~{p}", "o_flip_neg": "At the price: model GEX negative, swings could grow (assumption)",
         "o_flip_pos": "At the price: model GEX positive, swings could be damped (assumption)", "o_flip_unknown": "Model GEX changes sign here, sign at the price unknown",
+        "o_flip_basis": "; distance between perpetual and Deribit index unknown, compared unadjusted",
         "o_now": "Now ~{p}", "o_now_both": "Between support and resistance", "o_now_one": "See the levels",
         "o_head": "TIM reading · {stamp} · not financial advice",
         "t_big": "The big picture", "stamp_big": " The big picture comes from the last {n} 4h bars.",
@@ -118,6 +119,7 @@ TEXT = {
         "o_thin": "Dünne Zone {a} – {b}", "o_thin_t": "Wenig Handel hier = wenig bremst den Preis",
         "o_flip": "Gamma-Flip ~{p}", "o_flip_neg": "Am Kurs: Modell-GEX negativ, Ausschläge könnten größer werden (Annahme)",
         "o_flip_pos": "Am Kurs: Modell-GEX positiv, Ausschläge könnten gedämpft werden (Annahme)", "o_flip_unknown": "Hier wechselt das Modell-GEX das Vorzeichen, Vorzeichen am Kurs unbekannt",
+        "o_flip_basis": "; Abstand zwischen Perp und Deribit-Index unbekannt, ohne Umrechnung verglichen",
         "o_now": "Jetzt ~{p}", "o_now_both": "Zwischen Stütze und Widerstand", "o_now_one": "Siehe die Marken",
         "o_head": "TIM-Deutung · {stamp} · keine Anlageberatung",
         "t_big": "Das große Bild", "stamp_big": " Das große Bild kommt aus den letzten {n} 4h-Kerzen.",
@@ -503,9 +505,13 @@ MAX_FLIP_PCT = 15.0  # a gamma flip further away than this is left out of the ov
 def _flip_text(T: Mapping[str, str], line: Mapping[str, Any], price: float) -> str:
     """Sign of model GEX at the price, from every sign change the snapshot found, never from one flip line."""
     low, high = line.get("flip_search") or (None, None)
+    ratio = line.get("perp_ratio")  # the chart price is the perpetual's, the flips are index prices
+    known = isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and 0.5 < ratio < 2.0
+    price = price / ratio if known else price  # without a ratio compared as it is, and the text says so
     sign = (sign_at(price, line.get("flips") or [], None, low, high, line.get("flip_unsettled") or (), line.get("flip_sign_low"))
             if line.get("flips") else None)
-    return T["o_flip_unknown" if sign is None else "o_flip_neg" if sign == "NEGATIVE" else "o_flip_pos"]
+    text = T["o_flip_unknown" if sign is None else "o_flip_neg" if sign == "NEGATIVE" else "o_flip_pos"]
+    return text if known or sign is None else text + T["o_flip_basis"]
 
 
 def _boxes(reading: Mapping[str, Any], model: Mapping[str, Any]) -> list[dict[str, Any]]:

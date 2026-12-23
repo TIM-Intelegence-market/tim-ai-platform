@@ -215,7 +215,7 @@ class Pipeline:
                     footprint=inputs.footprint,
                     positioning=inputs.positioning,
                     profile=inputs.profile,
-                    gamma=inputs.gamma,
+                    gamma=_gamma_known(inputs),
                 )
             )
             levels = _with_profile(inputs.levels or self._levels_from_candles(inputs.candles, inputs.price_now), inputs.profile)
@@ -461,3 +461,15 @@ def _with_trace(plan, extra: dict[str, Any]):
 
 def _with_leverage(plan, leverage: Decimal):
     return _with_trace(plan, {"requested_leverage": leverage})
+
+
+def _gamma_known(inputs: "PipelineInputs") -> Any:
+    """The gamma snapshot, when it could be known at the time of the analysis: not from after the stated time of the
+    analysis and, where none is stated (a replay), not from after the close of the last candle. Without a time: none."""
+    gamma = inputs.gamma
+    if gamma is None:
+        return None
+    limit = inputs.observed_at or (inputs.candles[-1].close_time if inputs.candles else None)
+    if gamma.as_of is None or (limit is not None and gamma.as_of > limit):
+        return None
+    return gamma

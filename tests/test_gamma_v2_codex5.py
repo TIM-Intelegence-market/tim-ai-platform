@@ -168,7 +168,7 @@ def test_open_interest_without_iv_makes_the_sign_unknown() -> None:
             {"instrument_name": "BTC-30DEC26-99000-P", "open_interest": 200, "mark_iv": 0}]
     snap = build_gamma_snapshot(rows, 100_000, NOW)
     overall = snap["all_expiries"]
-    assert overall["net_gex_usd_per_1pct"] > 0  # the partial sum, shown as what it is
+    assert overall["net_gex_usd_per_1pct"] is None and overall["partial_net_gex_usd_per_1pct"] > 0  # a partial sum is no total
     assert overall["regime"] == "UNKNOWN_GAMMA" and overall["flip_search"] is None and overall["flips"] == []
     assert overall["missing_iv"] == {"open_interest": 200.0, "doubtful_rows": 0, "sign_of_net_gex_certain": False}
     assert snap["analysis_input"]["net_gex"] is None and snap["analysis_input"]["net_gex_partial"] > 0
@@ -215,7 +215,8 @@ def test_the_perp_price_and_the_drawn_zones_go_by_the_time_of_the_book() -> None
     from src.dashboard.state import DashboardState
     now = datetime(2026, 12, 23, 10, tzinfo=timezone.utc)
     state = DashboardState(gamma_log_path=None)
-    view = {"status": "OK", "mid": 100_050.0, "as_of": now.isoformat(), "walls_as_of": (now - timedelta(minutes=9)).isoformat()}
+    view = {"status": "OK", "mid": 100_050.0, "as_of": now.isoformat(), "walls_as_of": (now - timedelta(minutes=9)).isoformat(),
+            "mid_as_of": (now - timedelta(seconds=30)).isoformat()}
     state.gamma_zones = {"BTCUSDT": view}
     assert gamma_data._perp_price(state, "BTCUSDT", now) is None
     state.gamma_zones = {"BTCUSDT": {**view, "walls_as_of": (now - timedelta(seconds=30)).isoformat()}}

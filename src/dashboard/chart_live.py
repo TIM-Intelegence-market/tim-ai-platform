@@ -971,8 +971,17 @@ def place_drawings(drawings: Sequence[Mapping[str, Any]], times: Sequence[int]) 
             if item.get("end"):
                 continue  # a finished segment that lies before the shown window
             index = end_index - 1
+        # A gamma line snapped to a candle that opened before the level existed would lie over trading the level could
+        # not have influenced: it begins at the next candle. Where that leaves no length (the level is from the newest
+        # candles) it keeps the earlier candle, dashed, and the drawing says so.
+        early = item["group"] in ("gamma", "gamma_ob") and not item.get("past") and times[index] < start and start >= times[0]
+        if early and index + 1 < end_index:
+            index, early = index + 1, False
         color, style = GROUP_STYLE[item["group"]]
         color, style = item.get("color", color), item.get("style", style)
+        if early:
+            style = "dashed"
+            item = {**item, "starts_inside_candle": True}
         if item["group"] == "structure":
             color = "#35d39a" if item.get("direction") == "UP" else "#ff5c6c"
             if item["name"].startswith("MSS") or item.get("open"):

@@ -221,14 +221,17 @@ def _terms(live: Sequence[tuple[OptionQuote, float]], rate: float) -> list[tuple
 def _scaled(terms: Sequence[tuple[float, float, float, float]], price: float) -> tuple[float, float]:
     """GEX at ``price`` as (mantissa, exponent): GEX = price * mantissa * exp(exponent).
 
-    The largest term is taken out as ``exp(exponent)``, so far from every strike the value does not underflow to a
-    false zero. A mantissa within rounding noise of zero is returned as exactly 0.0 (sign unknown at this point)."""
+    The largest term (weight included) is taken out as ``exp(exponent)``, so neither far from every strike nor with
+    extreme weights the value underflows to a false zero. A mantissa within rounding noise of zero is returned as exactly 0.0 (sign unknown at this point)."""
     log_price = math.log(price)
     ds = [(log_price - log_strike) / width + shift for log_strike, width, shift, _ in terms]
-    top = max(-0.5 * d * d for d in ds)
+    # the size of a term is exp(ln|amount| - d*d/2): the weight is part of the exponent, so neither a huge weight nor a
+    # tiny bell can vanish or overflow on its own before the two are put together
+    sizes = [math.log(abs(amount)) - 0.5 * d * d for (_, _, _, amount), d in zip(terms, ds)]
+    top = max(sizes)
     total = gross = noise = 0.0
-    for (_, width, _, amount), d in zip(terms, ds):
-        part = abs(amount) * math.exp(-0.5 * d * d - top)
+    for (_, width, _, amount), d, size in zip(terms, ds, sizes):
+        part = math.exp(size - top)
         total += part if amount > 0 else -part
         gross += part
         # d carries the float error of the two logarithms divided by the width; with a very small width that is no
@@ -259,16 +262,17 @@ def _certified(terms: Sequence[tuple[float, float, float, float]], a: float, b: 
         slack = _LOG_ERROR / width  # float error of d: the stretch is taken that much wider, so the bounds still hold
         d_low, d_high = (log_low - log_strike) / width + shift - slack, (log_high - log_strike) / width + shift + slack
         nearest = 0.0 if d_low <= 0.0 <= d_high else min(abs(d_low), abs(d_high))
-        rows.append((amount, -0.5 * nearest * nearest, -0.5 * max(d_low * d_low, d_high * d_high),
+        weight = math.log(abs(amount))
+        rows.append((amount, weight - 0.5 * nearest * nearest, weight - 0.5 * max(d_low * d_low, d_high * d_high),
                      max(abs(1.0 - d_low / width), abs(1.0 - d_high / width))))
     top = max(row[1] for row in rows)
-    reach = sum(abs(amount) * math.exp(most - top) * steep for amount, most, _, steep in rows) * (b - a)
+    reach = sum(math.exp(most - top) * steep for _, most, _, steep in rows) * (b - a)
     ends = a * abs(fa[0]) * math.exp(fa[1] - top) + b * abs(fb[0]) * math.exp(fb[1] - top)
     if ends > reach * (1.0 + 1e-9):
         return True
     positive = fa[0] > 0
-    least = sum(abs(amount) * math.exp(fewest - top) for amount, _, fewest, _ in rows if (amount > 0) == positive)
-    most = sum(abs(amount) * math.exp(most - top) for amount, most, _, _ in rows if (amount > 0) != positive)
+    least = sum(math.exp(fewest - top) for amount, _, fewest, _ in rows if (amount > 0) == positive)
+    most = sum(math.exp(most - top) for amount, most, _, _ in rows if (amount > 0) != positive)
     return least > most * (1.0 + 1e-9)
 
 

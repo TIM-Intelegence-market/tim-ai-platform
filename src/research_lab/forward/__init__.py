@@ -2,37 +2,39 @@
 
 import sys as _sys
 
-from src.research_lab.forward import gamma_callwall as _s41
-
 # S41 is NOT VALIDATED (docs/research_lab/studien/S41_STATUS_NICHT_VALIDIERT.md): it measured the call gamma wall, not
 # the registered call open interest wall. The frozen study file stays byte for byte as registered, so the lock sits
-# here: whatever the frozen rule computes is kept as ``verdict_frozen_rule`` and the verdict itself says so.
+# in how the module is loaded: whatever the frozen rule computes is kept as ``verdict_frozen_rule`` and the verdict
+# itself says so. The lock is put on after every execution of the module (import, ``importlib.reload``), and
+# ``python -m`` / ``runpy``, which run a module's code afresh, are handed a few lines that call the locked module.
 S41_NOT_VALIDATED = "NICHT_VALIDIERT"
-_s41_frozen_summarize = _s41.summarize
+_S41_MODULE = "src.research_lab.forward.gamma_callwall"
 
 
-def _s41_summarize(*args, **kwargs) -> dict:
-    result = _s41_frozen_summarize(*args, **kwargs)
-    return {**result, "verdict_frozen_rule": result["verdict"], "verdict": S41_NOT_VALIDATED,
-            "note": "S41 misst nicht das registrierte Merkmal; kein Ergebnis ist ein Beleg (S41_STATUS_NICHT_VALIDIERT.md)"}
+def _s41_lock(module) -> None:
+    frozen = module.summarize
+
+    def summarize(*args, **kwargs) -> dict:
+        result = frozen(*args, **kwargs)
+        return {**result, "verdict_frozen_rule": result["verdict"], "verdict": S41_NOT_VALIDATED,
+                "note": "S41 misst nicht das registrierte Merkmal; kein Ergebnis ist ein Beleg (S41_STATUS_NICHT_VALIDIERT.md)"}
+
+    module.summarize = summarize
 
 
-_s41.summarize = _s41_summarize
-
-
-
-class _S41LockedLoader:
-    """Loader of the frozen module that hands ``runpy`` the locked module instead of the frozen source.
-
-    ``python -m <module>`` and ``runpy.run_module`` do not use the imported module: they ask its loader for the code
-    and run that afresh, unlocked. They find the loader through the module already imported here, so this one
-    answers with a few lines that call the locked ``main``. Everything else is passed on to the real loader."""
-
+class _S41Loader:
     def __init__(self, loader) -> None:
         self._loader = loader
 
     def __getattr__(self, name):
         return getattr(self._loader, name)
+
+    def create_module(self, spec):
+        return self._loader.create_module(spec)
+
+    def exec_module(self, module) -> None:
+        self._loader.exec_module(module)
+        _s41_lock(module)
 
     def get_code(self, fullname):
         return compile("import sys\nfrom src.research_lab.forward import gamma_callwall as _locked\n"
@@ -41,4 +43,23 @@ class _S41LockedLoader:
                        f"<S41 locked: {fullname}>", "exec")
 
 
-_s41.__spec__.loader = _S41LockedLoader(_s41.__spec__.loader)
+class _S41Finder:
+    """First in ``sys.meta_path``: finds the frozen module like every other finder would and wraps its loader."""
+
+    def find_spec(self, name, path=None, target=None):
+        if name != _S41_MODULE:
+            return None
+        for finder in _sys.meta_path:
+            find = None if finder is self else getattr(finder, "find_spec", None)
+            spec = find(name, path, target) if find else None
+            if spec is not None and spec.loader is not None:
+                spec.loader = _S41Loader(spec.loader)
+                return spec
+        return None
+
+
+if not any(isinstance(finder, _S41Finder) for finder in _sys.meta_path):
+    _sys.meta_path.insert(0, _S41Finder())
+if _S41_MODULE in _sys.modules and not isinstance(getattr(_sys.modules[_S41_MODULE].__spec__, "loader", None), _S41Loader):
+    del _sys.modules[_S41_MODULE]  # imported before the lock existed: load it again, locked
+from src.research_lab.forward import gamma_callwall as _s41  # noqa: E402,F401

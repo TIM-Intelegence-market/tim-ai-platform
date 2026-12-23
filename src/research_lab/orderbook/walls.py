@@ -283,6 +283,6 @@ class Tail:
         broken = self.error == "ARCHIVE_UNREADABLE" or (self.error is not None and not self.book.synced)
         return {**({"archive_status": self.error} if broken else {}), "ruleset": RULESET, "symbol": self.symbol, "source": "Binance USD-M Perp, eigenes Orderbuch-Archiv",
                 "caught_up": self.caught_up, "synced": self.book.synced, "last_event_ms": self.last_event_ms,
-                "mid": self.tracker.mid, "bucket_usd": self.tracker.width, "stand_seconds": STAND_SECONDS,
+                "mid": self.tracker.mid, "mid_ms": self.tracker.last_scan_ms if self.tracker.mid is not None else None, "bucket_usd": self.tracker.width, "stand_seconds": STAND_SECONDS,
                 "walls": self.tracker.standing(), "walls_all": self.tracker.standing(None), "candidates": len(self.tracker.walls),
                 "invalid_quantity": self.book.invalid}

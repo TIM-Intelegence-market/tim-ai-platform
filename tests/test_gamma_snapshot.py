@@ -183,7 +183,7 @@ def test_chart_draws_gamma_group_with_own_colours_also_in_the_public_view() -> N
     # No line reaches back before its level existed: a new level is one candle long, not a day.
     wall = next(d for d in gamma if d["name"] == "Call Gamma Wall")
     assert wall["bars"] == 1 and wall["start"] == snap["as_of"] and "wandert mit dem Preis" in wall["note"]
-    assert next(d for d in gamma if d["name"] == "Gamma Flip")["bars"] == 12
+    assert next(d for d in gamma if d["name"] == "Gamma Flip")["bars"] == 11  # from the first candle that opened after the level began
     flip = next(d for d in gamma if d["name"] == "Gamma Flip")
     assert flip["color"] == gamma_data.LEVEL_STYLE["flip"][0] and flip["p1"] == flip["p2"] == flip["price"]
     assert flip["t2"] == model["candles"][-1]["time"] and flip["bars"] > 1
@@ -346,7 +346,7 @@ def test_level_starts_survive_a_restart_through_the_level_log(tmp_path) -> None:
     assert since["em_high"] == snap["as_of"]  # not in the log
     # A gap in the log longer than the stale limit ends the walk back; a broken log gives no starts.
     late = gamma_data.refresh(DashboardState(gamma_log_path=path), "BTCUSDT", fetch=_fake_deribit(), now=AS_OF + timedelta(hours=2))
-    assert late["level_since"]["call_wall"]["since"] == late["as_of"]
+    assert late["level_since"] == {}  # the data was two hours old on arrival: nothing was observed, no start is kept
     assert gamma_data.since_from_log(snap, "BTCUSDT", tmp_path / "missing.jsonl") == {}
 
 

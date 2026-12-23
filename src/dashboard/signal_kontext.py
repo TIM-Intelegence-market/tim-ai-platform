@@ -298,5 +298,7 @@ def text_de(k: Mapping[str, Any] | None) -> list[str]:
     if not isinstance(k, Mapping):
         return []
     teile = [TEXT_DE[p].get((k.get(p) or {}).get("lage"), "") for p in PUNKTE]
+    if (k.get("gamma") or {}).get("perp_abstand_bekannt") is False and teile[PUNKTE.index("gamma")]:
+        teile[PUNKTE.index("gamma")] += " (Abstand Perp/Deribit-Index unbekannt, ohne Umrechnung)"
     teile = [t for t in teile if t]
     return [f"Kontext (nur Vermerk): {', '.join(teile)}"] if teile else []

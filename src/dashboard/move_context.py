@@ -597,7 +597,8 @@ def explain(event: Mapping[str, Any], ctx: Mapping[str, Any]) -> list[dict[str, 
         out.append(_finding("gamma", "VERMUTUNG",
                             "Das Modell-GEX war am Kurs negativ: Falls die Annahme (Händler long Calls, short Puts) stimmt, kann Absicherung Bewegungen verstärken.",
                             "Model GEX was negative at the price: if the assumption (dealers long calls, short puts) holds, hedging can amplify moves.",
-                            f"Flip {gamma['flip']} (Deribit-Stand {gamma['as_of']})", f"flip {gamma['flip']} (Deribit snapshot {gamma['as_of']})"))
+                            f"Flip {gamma['flip']} (Deribit-Stand {gamma['as_of']}){'' if gamma.get('perp_basis_known', True) else '; Abstand Perp/Deribit-Index unbekannt, ohne Umrechnung verglichen'}",
+                            f"flip {gamma['flip']} (Deribit snapshot {gamma['as_of']}){'' if gamma.get('perp_basis_known', True) else '; perpetual/index distance unknown, compared unadjusted'}"))
 
     vol = ctx.get("volume") or {}
     if vol.get("status") == OK and vol.get("ratio") and vol["ratio"] >= VOLUME_HIGH:

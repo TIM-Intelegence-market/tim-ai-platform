@@ -92,12 +92,18 @@ def gex_context(snapshot: Mapping[str, Any] | None, level: float, at: datetime) 
     if age > GEX_MAX_AGE_SECONDS:
         return {"as_of": snapshot.get("as_of"), "usable": False, "reason": "stale"}
 
+    # ``level`` is a price of the perpetual, walls and flip are prices of the Deribit index: the level is moved to the
+    # index scale with the ratio the snapshot saw. Without one it is compared as it is, and the result says so.
+    ratio = (snapshot.get("analysis_input") or {}).get("perp_ratio")
+    basis_known = isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and 0.5 < ratio < 2.0
+    on_index = level / ratio if basis_known else level  # unadjusted, and ``perp_basis_known`` says so
+
     def distance(price: Any) -> float | None:
-        return None if price is None else round((float(price) - level) / level * 100, 3)
+        return None if price is None else round((float(price) - on_index) / on_index * 100, 3)
 
     walls = {"call_wall": overall.get("call_wall"), "put_wall": overall.get("put_wall"), "gamma_flip": overall.get("gamma_flip")}
     dist = {f"{key}_dist_pct": distance(price) for key, price in walls.items()}
-    return {"as_of": snapshot["as_of"], "usable": True, "age_seconds": int(age), "regime": overall.get("regime"), **walls, **dist,
+    return {"as_of": snapshot["as_of"], "usable": True, "age_seconds": int(age), "perp_basis_known": basis_known, "regime": overall.get("regime"), **walls, **dist,
             "wall_at_level": any(v is not None and abs(v) <= WALL_NEAR_PCT for k, v in dist.items() if k != "gamma_flip_dist_pct")}
 
 

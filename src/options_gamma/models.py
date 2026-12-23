@@ -219,7 +219,7 @@ def model_profile(chain: Sequence[OptionQuote], spot: float, as_of: datetime, mo
     put_wall = max(puts, key=lambda kv: (abs(kv[1]), kv[0]))[0] if puts else None
     varying = model in SIGN_VARYING
     regime = None
-    if varying:
+    if varying and live:  # a model that could place no contract at all knows nothing; that is not "neutral"
         regime = "POSITIVE_GAMMA" if net > 0 else "NEGATIVE_GAMMA" if net < 0 else "NEUTRAL_GAMMA"
     return ModelProfile(
         model=model, variant=variant, spot=spot, net_gex=net, abs_gex=abs_gex, regime=regime,

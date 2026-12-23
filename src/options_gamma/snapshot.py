@@ -128,6 +128,11 @@ def _read_rows(rows: Sequence[Mapping[str, Any]], currency: str, as_of: datetime
             skip("expired")
             continue
         oi, iv = row.get("open_interest"), row.get("mark_iv")
+        if isinstance(oi, bool) or not isinstance(oi, (int, float)) or not math.isfinite(oi):
+            skip("open_interest_unreadable")  # not "none": the position of this instrument is unknown
+            if doubtful is not None:
+                doubtful.append(expiry)
+            continue
         if not _positive(oi):
             skip("no_open_interest")
             continue
@@ -283,17 +288,20 @@ def _summary(quotes: Sequence[OptionQuote], positions: Sequence[Position], spot:
     return {
         # Nobody sees the dealers' side. The same open interest gives every net GEX between -gross and +gross,
         # depending on who is long: the standard assumption is one point in that range, not a measurement.
-        "gross_gex_usd_per_1pct": round(gross, 2) if priced else None,
-        "scenarios": None if not priced else {
+        # With positions that could not be priced every total is only a part: it is named as such, never as the figure.
+        "partial_net_gex_usd_per_1pct": round(profile.net_gex, 2) if priced and not complete else None,
+        "gross_gex_usd_per_1pct": round(gross, 2) if complete else None,
+        "scenarios": None if not complete else {
             "M0_standard": round(profile.net_gex, 2), "M1_all_short": round(-gross, 2), "M2_all_long": round(gross, 2),
             "M3_taker_flow": None, "M4_oi_change_side": None},  # these two need recorded trade flow
-        "sign_depends_on_assumption": bool(priced) and gross > 0,
+        "sign_depends_on_assumption": complete and gross > 0,
         "settling": {"contracts": len(settling), "open_interest": round(sum(q.open_interest for q in settling), 1),
                      "window_minutes": SETTLEMENT_WINDOW_SECONDS // 60},
         "missing_iv": {"open_interest": missing_oi, "doubtful_rows": doubtful, "sign_of_net_gex_certain": complete},
         "contracts": len(quotes),
         "open_interest": round(sum(q.open_interest for q in positions), 1),
-        "net_gex_usd_per_1pct": round(profile.net_gex, 2) if priced else None,  # no IV at all: unknown, not zero
+        "net_gex_usd_per_1pct": round(profile.net_gex, 2) if complete else None,  # unknown, not zero
+        "net_gex_exact": profile.net_gex if complete else None,  # unrounded, so a tiny net keeps the sign its regime has
         "regime": profile.regime if complete else "UNKNOWN_GAMMA",
         "gamma_flip": flip,
         "flips": flips,
@@ -455,8 +463,7 @@ def build_gamma_snapshot(rows: Sequence[Mapping[str, Any]], spot: float, as_of: 
         "flip_search_low": (overall["flip_search"] or [None, None])[0], "flip_search_high": (overall["flip_search"] or [None, None])[1],
         "assumption": level_register.ASSUMPTION,
         # an uncertain partial sum is not passed on as the net GEX: a reader would turn it into a regime again
-        "net_gex": overall["net_gex_usd_per_1pct"] if overall["missing_iv"]["sign_of_net_gex_certain"] else None,
-        "net_gex_partial": None if overall["missing_iv"]["sign_of_net_gex_certain"] else overall["net_gex_usd_per_1pct"],
+        "net_gex": overall["net_gex_exact"], "net_gex_partial": overall["partial_net_gex_usd_per_1pct"],
         "perp_ratio": basis["perp"] / spot if basis["status"] == "OK" else None,  # perpetual / index at this moment
         "max_pain": main["max_pain"],
         "expected_move_low": None if move is None else move["low"], "expected_move_high": None if move is None else move["high"],

@@ -167,6 +167,11 @@ def _perp_price(state: Any, symbol: str, now: datetime) -> dict[str, Any] | None
     except (TypeError, ValueError):
         return None
     mid = view.get("mid")
+    try:  # the mid is from the last scan of the book, which can be older than the book's last event
+        seen = datetime.fromisoformat(str(view["mid_as_of"]))
+        fresh = fresh and timedelta(0) <= now - seen <= PERP_FRESH
+    except (KeyError, TypeError, ValueError):
+        return None
     if not fresh or view.get("status") not in WATCH_STATUSES or not isinstance(mid, (int, float)) or mid <= 0:
         return None
     return {"price": float(mid), "as_of": seen.isoformat(), "source": "Binance USD-M Perp, Mitte des eigenen Orderbuchs"}
@@ -183,7 +188,10 @@ def refresh(state: Any, symbol: str, fetch: Fetch | None = None, now: datetime |
         previous = state.gamma.get(symbol)
     if previous is None and log_path is not None:
         previous = {"level_since": since_from_log(snapshot, symbol, Path(log_path))}
-    snapshot["level_since"] = level_since(snapshot, previous)
+    # A snapshot whose data was already old or of unknown age on arrival is not shown; its levels were not observed,
+    # so no start is carried through it: the next fresh snapshot begins every line anew.
+    arrived_stale = with_age(snapshot, datetime.fromisoformat(snapshot["as_of"]))["stale"]
+    snapshot["level_since"] = {} if arrived_stale else level_since(snapshot, previous)
     kept = {"as_of": snapshot["as_of"], "analysis_input": snapshot["analysis_input"]}
     with state.lock:
         state.gamma = {**state.gamma, symbol: snapshot}
@@ -192,7 +200,7 @@ def refresh(state: Any, symbol: str, fetch: Fetch | None = None, now: datetime |
         state.gamma_recent = {**getattr(state, "gamma_recent", {}), symbol: [*recent, kept]}
     # The level log is what the chart later draws as "stood here". Data that was already old or of unknown age when
     # it arrived was never shown as current, so it is not logged as observed either.
-    if log_path is not None and not with_age(snapshot, datetime.fromisoformat(snapshot["as_of"]))["stale"]:
+    if log_path is not None and not arrived_stale:
         append_level_log(snapshot, symbol, Path(log_path))
     return snapshot
 
@@ -333,13 +341,14 @@ def _level_runs(records: Sequence[tuple[float, Mapping[str, Any], str | None]], 
             if price is not None:
                 run = {"start": moment, "last": moment, "price": price, "expiry": expiry, "brief": []}
             continue
-        if price is not None and _same_level(price, run["price"]):
+        if price is not None and _same_level(price, run["price"]) and (key != "max_pain" or expiry == run["expiry"]):
             if candidate is not None:
                 run["brief"].append({"price": candidate["price"], "start": candidate["start"], "last": candidate["last"]})
             run["last"], candidate = moment, None
             continue
         same = candidate is not None and ((price is None and candidate["price"] is None) or
-                                         (price is not None and candidate["price"] is not None and _same_level(price, candidate["price"])))
+                                         (price is not None and candidate["price"] is not None and _same_level(price, candidate["price"])
+                                          and (key != "max_pain" or expiry == candidate["expiry"])))
         if not same:
             if candidate is not None:
                 run["brief"].append({"price": candidate["price"], "start": candidate["start"], "last": candidate["last"]})
@@ -547,7 +556,7 @@ def state_note(snapshot: Mapping[str, Any]) -> str | None:
     if not overall.get("flip_search"):  # a snapshot without the search result says nothing about the sign
         return None
     low, high = overall["flip_search"]
-    sign = sign_at(float(snapshot["spot"]), overall["flips"], overall.get("net_gex_usd_per_1pct"), low, high,
+    sign = sign_at(float(snapshot["spot"]), overall["flips"], overall.get("net_gex_exact", overall.get("net_gex_usd_per_1pct")), low, high,
                    overall.get("flip_unsettled") or (), overall.get("flip_sign_low"))
     if sign is None:
         return None
@@ -597,6 +606,7 @@ def chart_drawings(snapshot: Mapping[str, Any] | None, now: datetime | None = No
                          # every sign change and the searched window, so a reader can tell the sign at any price
                          **({"flips": current["all_expiries"].get("flips"), "flip_search": current["all_expiries"].get("flip_search"),
                              "flip_unsettled": current["all_expiries"].get("flip_unsettled") or [],
-                             "flip_sign_low": current["all_expiries"].get("flip_sign_low")}
+                             "flip_sign_low": current["all_expiries"].get("flip_sign_low"),
+                             "perp_ratio": (current.get("analysis_input") or {}).get("perp_ratio")}
                             if item["key"] == "flip" else {})})
     return drawings, notes

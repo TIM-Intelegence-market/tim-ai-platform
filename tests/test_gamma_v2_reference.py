@@ -92,7 +92,7 @@ def _row(name: str, **over) -> dict:
     (_row("BTC-24DEC26-100000-C", mark_iv=None), "no_iv"),
     (_row("BTC-24DEC26-100000-C", mark_iv=float("nan")), "no_iv"),
     (_row("BTC-24DEC26-100000-C", mark_iv=float("inf")), "no_iv"),
-    (_row("BTC-24DEC26-100000-C", open_interest=None), "no_open_interest"),
+    (_row("BTC-24DEC26-100000-C", open_interest=None), "open_interest_unreadable"),
     (_row("BTC-24DEC26-100000-C", open_interest=-1.0), "no_open_interest"),
 ])
 def test_unusable_rows_are_left_out_with_a_reason(row, reason) -> None:

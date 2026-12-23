@@ -201,6 +201,7 @@ class GammaContext:
     flip_search_high: Decimal | None = None
     flip_unsettled: tuple[tuple[float, float], ...] = ()  # stretches in which the sign of model GEX is unknown
     flip_sign_low: str | None = None  # sign at the low end of the searched window
+    perp_ratio: Decimal | None = None  # perpetual / Deribit index when the snapshot was taken; None: unknown
 
     def __post_init__(self) -> None:
         if self.call_wall is not None and self.put_wall is not None and self.call_wall < self.put_wall:
@@ -260,6 +261,14 @@ def _parse_gamma(raw: Any, rejected: list[str]) -> GammaContext | None:
             values.pop("flip_sign_low", None)
             values.pop("flip_search_low", None)  # without the crossings the window says nothing about the sign
             rejected.append(f"gamma.gamma_flips:{exc}")
+    if raw.get("perp_ratio") is not None:
+        try:
+            ratio = _price(raw["perp_ratio"], "gamma.perp_ratio")
+            if not Decimal("0.5") < ratio < Decimal("2"):
+                raise ValueError("gamma.perp_ratio out of range")
+            values["perp_ratio"] = ratio
+        except ValueError as exc:
+            rejected.append(f"gamma.perp_ratio:{exc}")
     if raw.get("net_gex") is not None:
         try:
             values["net_gex"] = _dec(raw["net_gex"], "gamma.net_gex")
@@ -729,6 +738,14 @@ def interpret_gamma(gamma: GammaContext | None, last_price: Decimal | None) -> t
         statements.append(_statement(obs, f"options_net_gex={gamma.net_gex} regime={regime}", ("gamma",)))
     if last_price is None:
         return tuple(statements), summary
+    # The candles are prices of the perpetual, every gamma level is a price of the Deribit index: the price is moved
+    # to the index scale with the ratio the snapshot saw. Without one it is compared as it is, and that is said.
+    summary["perp_basis_known"] = gamma.perp_ratio is not None
+    if gamma.perp_ratio is not None:
+        last_price = last_price / gamma.perp_ratio
+        summary["price_on_index"] = str(last_price.quantize(Decimal("0.01")))
+    else:
+        statements.append(_statement(obs, "perp_vs_index_distance_unknown_levels_compared_unadjusted", ("gamma",)))
     flip = gamma.gamma_flip
     if flip is not None:
         distance = (last_price - flip) / flip

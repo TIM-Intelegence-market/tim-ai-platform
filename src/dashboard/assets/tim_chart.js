@@ -1517,7 +1517,7 @@
               const net = gex.net, mio = net == null ? null : (net / 1e6);
               const regimeText = gex.regime === 'NEGATIVE_GAMMA'
                 ? (EN ? 'Model GEX negative: hedging could amplify moves' : 'Modell-GEX negativ: Absicherung könnte verstärken')
-                : gex.regime === 'UNKNOWN_GAMMA' ? (EN ? 'Model GEX unknown: no implied volatility' : 'Modell-GEX unbekannt: keine Schwankungswerte')
+                : gex.regime === 'UNKNOWN_GAMMA' ? (EN ? 'Model GEX unknown: data incomplete, no total' : 'Modell-GEX unbekannt: Daten unvollständig, keine Summe')
                 : gex.regime === 'POSITIVE_GAMMA' ? (EN ? 'Model GEX positive: hedging could dampen moves' : 'Modell-GEX positiv: Absicherung könnte dämpfen') : (EN ? 'Model GEX neutral' : 'Modell-GEX neutral');
               const stamp = gex.source_as_of || gex.as_of;
               ctx.textAlign = 'left'; ctx.textBaseline = 'middle';

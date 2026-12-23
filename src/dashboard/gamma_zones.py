@@ -226,6 +226,8 @@ def build(gamma: Mapping[str, Any] | None, walls_view: Mapping[str, Any] | None,
         # The reader works through the day file in small steps; before the first applied row there is no time yet.
         return blocked("NO_BOOK_EVENT" if walls_view.get("caught_up") else "CATCHING_UP")
     out["mid"] = walls_view.get("mid")
+    mid_ms = walls_view.get("mid_ms")
+    out["mid_as_of"] = datetime.fromtimestamp(mid_ms / 1000, timezone.utc).isoformat() if isinstance(mid_ms, (int, float)) else None
     walls_at = datetime.fromtimestamp(walls_view["last_event_ms"] / 1000, timezone.utc)
     out["walls_as_of"] = walls_at.isoformat()
     out["walls_clock_skew_suspect"] = walls_at - now > FUTURE_SKEW
@@ -367,7 +369,7 @@ def history_drawings(path: Path | None, symbol: str, window_start: float, now: d
 
 def _runs(path: Path, symbol: str, now: datetime) -> tuple[list[dict[str, Any]], dict[tuple[Any, ...], dict[str, Any]]]:
     """(finished runs, runs still shown) of the zone history."""
-    records = sorted(_read_history(Path(path)).get(symbol) or [], key=lambda r: r["_t"])
+    records = sorted((r for r in _read_history(Path(path)).get(symbol) or [] if r["_t"] <= now.timestamp()), key=lambda r: r["_t"])  # nothing from after ``now``
     if not records:
         return [], {}
     gap = (HISTORY_HEARTBEAT + STALE_AFTER).total_seconds()
@@ -435,11 +437,12 @@ def chart_drawings(view: Mapping[str, Any] | None, watch: Mapping[str, Any] | No
         if history:
             run = shown.get(_zone_id(zone))  # not in the history yet: first shown with this view
             known = max(known, datetime.fromtimestamp(run["start"], timezone.utc) if run else datetime.fromisoformat(str(view["as_of"])))
+        on_perp = float(zone.get("level_on_perp", zone["level"]))  # the line lies inside its band, on the chart's scale
         note = (f"Gamma-Level {zone['name']} bei {_de(zone['level'])} mit {SIDE_DE[zone['side']]} im Orderbuch: "
                 f"{_de(zone['wall_qty'])} BTC ({_usd(zone['wall_usd'])}), {_de(zone['wall_ratio'], 1)}-fach über üblich, "
                 f"steht seit {since.astimezone(LOCAL).strftime('%d.%m. %H:%M')} Uhr. Aufträge können jederzeit zurückgezogen werden.")
         drawings.append({"group": "gamma_ob", "tf": "Opt", "name": f"Zone {zone['name']}", "label": f"Gamma-Zone {zone['name']}",
-                         "price": float(zone["level"]), "band": [float(zone["low"]), float(zone["high"])],
+                         "price": on_perp, "index_level": float(zone["level"]), "band": [float(zone["low"]), float(zone["high"])],
                          "start": known.isoformat(), "note": note, "color": COLOR, "style": "solid"})
     notes = []
     counts = summary(watch) if watch else None
