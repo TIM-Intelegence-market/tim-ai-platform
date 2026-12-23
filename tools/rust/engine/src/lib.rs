@@ -2,3 +2,4 @@
 pub mod book;
 pub mod core;
 pub mod pipeline;
+pub mod wire;

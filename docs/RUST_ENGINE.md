@@ -127,3 +127,19 @@ simulierten echten Buch überein. Der Spot-Strom hat andere Anschlussregeln und 
 
 Börsenempfang, echter Datenbank-Schreiber, laufender Austausch mit Python. Der Ablauf
 mit Wiederanlauf gibt bisher nur Lagen aus, keine Kerzen. Der Rechenkern ist mit echten Börsentagen geprüft, der Wiederanlauf und das Orderbuch nicht.
+
+## Live-Empfang (getrennter Test)
+
+`tools/rust/receiver` ist ein eigenes Programm, damit der Rechenkern ohne Netz bleibt. Es liest nur öffentliche
+Binance-Spot-Trades (feste Adressen, kein Schlüssel, kein Konto), hält sie im Arbeitsspeicher und schreibt einen Mitschnitt in
+einen neuen Ordner. TIM ruft es nicht auf, eine Datenbank gibt es dort noch nicht.
+
+- Aufruf: `tim-receiver symbol=BTCUSDT seconds=600 out=<neuer Ordner>`.
+- Der Leser stempelt nur die Ankunft; gerechnet wird in einem zweiten Thread. Mehr als 100.000 unverarbeitete Nachrichten,
+  60 s Stille oder ein Fehler beenden die Verbindung; neu verbunden wird nach 2 bis 32 s.
+- Fehlende Trades werden alle 5 s über REST nachgeholt (`429`/`418` mit `Retry-After`). Eine unlesbare Nachricht wird gezählt
+  und fehlt damit in der Nummernfolge, also wird sie ebenfalls nachgeholt.
+- `serverShutdown` wird nur gezählt: die Verbindung wird erst neu aufgebaut, wenn der Server sie wirklich trennt.
+- Prüfung: `tests/test_receiver_rust.py` stellt eine Börse nach (verlorene, doppelte, kaputte und fremde Nachrichten, Stille,
+  Abbrüche, abgelehnte Abrufe). Jeder Trade zwischen dem ersten und dem letzten muss genau einmal und unverändert gespeichert sein.
+  In der CI wird kein Rust gebaut, dort wird der Test übersprungen.

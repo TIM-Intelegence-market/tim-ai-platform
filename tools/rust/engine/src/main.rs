@@ -8,44 +8,13 @@
 //! `m` missing or null is an unknown aggressor side. Anything the engine cannot represent exactly ends with exit code 2,
 //! then the Python reference decides (same rule as tools/rust/aggreduce).
 
-use tim_engine::core::{decimal, units, Engine, Side, Trade};
-use serde::Deserialize;
-use tim_engine::book::Book;
 use std::io::{BufRead, BufWriter, Write};
-
-#[derive(Deserialize)]
-struct Raw<'a> {
-    a: i64,
-    #[serde(borrow)]
-    p: &'a str,
-    #[serde(borrow)]
-    q: &'a str,
-    #[serde(rename = "T")]
-    time_ms: i64,
-    m: Option<bool>,
-}
+use tim_engine::book::Book;
+use tim_engine::core::{units, Engine};
+use tim_engine::wire::agg_trade;
 
 fn number(text: &str) -> Result<i64, String> {
     text.parse().map_err(|_| format!("not a time in ms: {text:?}"))
-}
-
-fn trade(available: &str, json: &str) -> Result<Trade, String> {
-    let raw: Raw = serde_json::from_str(json).map_err(|e| e.to_string())?;
-    let ((price, price_f), (qty, qty_f)) = (decimal(raw.p)?, decimal(raw.q)?);
-    Ok(Trade {
-        id: raw.a,
-        time_ms: raw.time_ms,
-        available_ms: number(available)?,
-        price,
-        qty,
-        price_f,
-        qty_f,
-        side: match raw.m {
-            Some(true) => Side::Sell,
-            Some(false) => Side::Buy,
-            None => Side::Unknown,
-        },
-    })
 }
 
 /// Every line of stdin through `step`; an error names its line.
@@ -73,7 +42,7 @@ fn run(level: &str) -> Result<(), String> {
         match kind {
             "T" => {
                 let (available, json) = rest.split_once(' ').ok_or("expected 'T <available_ms> <json>'")?;
-                engine.trade(&trade(available, json)?)?.iter().try_for_each(|row| print(out, row))
+                engine.trade(&agg_trade(number(available)?, json)?)?.iter().try_for_each(|row| print(out, row))
             }
             "S" => print(out, &engine.snapshot(number(rest)?)?),
             _ => Err("expected 'T' or 'S'".into()),
