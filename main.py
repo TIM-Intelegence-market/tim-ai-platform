@@ -66,6 +66,11 @@ def live_bundle_size(value: str | None) -> int:
     """0 (not set): storage as before bundling. 1: same storage with the latency log. Up to 500: bundles."""
     return min(MAX_LIVE_BUNDLE, max(0, int(value or 0)))
 
+
+def orderflow_interval(value: str | None) -> float:
+    """Seconds between two live orderflow states: 10 as before when not set, never under 0.5 s."""
+    return max(0.5, float(value)) if value else float(ORDERFLOW_LIVE_INTERVAL_SECONDS)
+
 VALIDATION_PROOF_MARGIN = timedelta(minutes=2)  # trades loaded past the 30-min validation target to prove the sequence reached it
 HERMES_NOTES_INTERVAL_SECONDS = 60  # plan second opinion and daily report (comment only)
 GAMMA_ZONES_CATCHUP_SECONDS = 5  # pause between small reading steps while the archive of the day is read in
@@ -868,6 +873,7 @@ class TIMApplication:
 
         tracker = live_state.LiveOrderflowTracker(settings.symbol, TICK_BY_SYMBOL.get(settings.symbol, 5.0))
         since = datetime.now(timezone.utc) - timedelta(seconds=live_state.KEEP_SECONDS)
+        interval = orderflow_interval(os.environ.get("TIM_ORDERFLOW_INTERVAL_SECONDS"))
         while not self.worker_stop.is_set():
             try:
                 trades = await self.repository.agg_trades_since(settings.symbol, since)
@@ -890,7 +896,7 @@ class TIMApplication:
             except Exception as error:  # noqa: BLE001 - a description must not stop the runtime
                 log.warning("orderflow live state failed: %s: %s", type(error).__name__, error)
             try:
-                await asyncio.wait_for(self.worker_stop.wait(), timeout=ORDERFLOW_LIVE_INTERVAL_SECONDS)
+                await asyncio.wait_for(self.worker_stop.wait(), timeout=interval)
             except TimeoutError:
                 pass
 

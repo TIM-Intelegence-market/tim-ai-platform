@@ -38,7 +38,7 @@ import hashlib
 import json
 import math
 import os
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
@@ -332,6 +332,10 @@ class LiveOrderflowTracker:
         self._trades: deque[tuple[float, float, float, int]] = deque()  # (time, price, qty, aggressor side)
         # Parallel to _trades: (available epoch, day key, day cvd, day unknown volume, day high, day low) after the trade.
         self._states: deque[tuple[float, float, float, float, float, float]] = deque()
+        # Parallel to _trades: exact running sums after the trade (buy, sell, unknown quantity, unknown trades). A window
+        # is the difference of two entries: the same exact fractions as summing its trades, without touching them again.
+        self._sums: deque[tuple[Fraction, Fraction, Fraction, int]] = deque()
+        self._sums_before: tuple[Fraction, Fraction, Fraction, int] = (Fraction(0), Fraction(0), Fraction(0), 0)
         self.late_dropped = 0  # trades older than the newest one, delivered late: never inserted back in time
         self.held_back = 0  # trades made visible later than their own availability, waiting for an earlier one
         self.held_back_max_seconds = 0.0  # longest such wait (head-of-line delay of the prefix rule)
@@ -393,6 +397,10 @@ class LiveOrderflowTracker:
             self.day_high = trade.price if self.day_high is None else max(self.day_high, trade.price)
             self.day_low = trade.price if self.day_low is None else min(self.day_low, trade.price)
             self._trades.append((moment, float(trade.price), float(trade.quantity), side))
+            buy, sell, unknown, unknown_count = self._sums[-1] if self._sums else self._sums_before
+            quantity = _exact(float(trade.quantity))
+            self._sums.append((buy + quantity if side == BUY else buy, sell + quantity if side == SELL else sell,
+                               unknown + quantity if side == UNKNOWN else unknown, unknown_count + int(side == UNKNOWN)))
             own = max(moment, available)
             seen = own if self._last_available is None else max(own, self._last_available)
             if seen > own:
@@ -414,6 +422,7 @@ class LiveOrderflowTracker:
         limit = now - self.keep_seconds
         while self._trades and self._trades[0][0] < limit and self._states[0][0] <= now:
             self._trades.popleft()
+            self._sums_before = self._sums.popleft()
             self._carry = self._states.popleft()
 
     def _visible(self, now: float) -> list[int]:
@@ -459,6 +468,37 @@ class LiveOrderflowTracker:
                 buckets[index].append(item)
         return [self._window(bucket) for bucket in buckets]
 
+    def _window_range(self, view: tuple[list, list, list], first: int, end: int) -> dict[str, Any]:
+        """``_window`` of the visible trades ``first .. end-1``, from the running sums (same exact values)."""
+        trades, _times, sums = view
+        buy0, sell0, unknown0, count0 = sums[first - 1] if first else self._sums_before
+        buy1, sell1, unknown1, count1 = sums[end - 1] if end else self._sums_before
+        buy, sell, unknown = buy1 - buy0, sell1 - sell0, unknown1 - unknown0
+        known = buy + sell
+        volume = known + unknown
+        prices = [trade[1] for trade in trades[first:end]]
+        return {"trades": end - first, "volume": float(volume), "delta": float(buy - sell),
+                "buy_share": float(buy / known) if known else None,
+                "unknown_volume": float(unknown), "unknown_trades": count1 - count0,
+                "side_evidence": {"schema": SIDE_SCHEMA, "known": _decimal_text(known), "unknown": _decimal_text(unknown)},
+                "high": max(prices) if prices else None, "low": min(prices) if prices else None,
+                "range": _round(max(prices) - min(prices), 2) if prices else 0.0}
+
+    def _minute_ranges(self, view: tuple[list, list, list], now: float, count: int) -> list[dict[str, Any]]:
+        """``_minutes`` from the running sums: trades are in time order, so each minute is one range of them."""
+        trades, times, _sums = view
+        start = now - 60 * count
+        first = bisect_left(times, start)
+        sizes = [0] * count
+        for position in range(first, len(trades)):
+            index = int((times[position] - start) // 60)  # the same expression as _minutes, so the same minute
+            if index < count:  # a trade exactly at ``now`` belongs to no minute, as in _minutes
+                sizes[index] += 1
+        edges = [first]
+        for size in sizes:
+            edges.append(edges[-1] + size)
+        return [self._window_range(view, edges[k], edges[k + 1]) for k in range(count)]
+
     def _perp(self, store: Mapping[str, Any] | None, now: datetime) -> dict[str, Any] | None:
         """Perp delta of the last 5/15 minutes as TIM could know it at ``now`` (see :class:`PerpAsOf`).
 
@@ -497,11 +537,14 @@ class LiveOrderflowTracker:
             raise ValueError("snapshot time went backwards; replay must move forward")
         self._last_snapshot = moment
         self._prune(moment)
-        visible = self._visible(moment)
-        last = visible[-1] if visible else None
-        future = len(self._trades) - len(visible)
-        windows = {name: self._window(self._since(moment - seconds, moment)) for name, seconds in WINDOWS.items()}
-        minutes = self._minutes(moment, BASELINE_MINUTES + 3)
+        # Visible is a prefix: trades are in time order and availability is monotone and never before the trade itself.
+        shown = bisect_right([state[0] for state in self._states], moment)
+        last = shown - 1 if shown else None
+        future = len(self._trades) - shown
+        trades = list(self._trades)[:shown]
+        view = (trades, [trade[0] for trade in trades], list(self._sums)[:shown])
+        windows = {name: self._window_range(view, bisect_left(view[1], moment - seconds), shown) for name, seconds in WINDOWS.items()}
+        minutes = self._minute_ranges(view, moment, BASELINE_MINUTES + 3)
         baseline = [m["volume"] for m in minutes[:BASELINE_MINUTES] if m["volume"] > 0]
         last_three = minutes[-3:]
         tempo = (last_three[-1]["volume"] / median(baseline)) if baseline and last_three else None
@@ -512,7 +555,7 @@ class LiveOrderflowTracker:
         own_levels = list(levels)
         if day["high"] is not None:
             own_levels += [{"name": "Tages-Hoch", "price": day["high"]}, {"name": "Tages-Tief", "price": day["low"]}]
-        level_rows = _levels(self._since(moment - WINDOWS["15m"], moment), own_levels, price, self.tick) if price else []
+        level_rows = _levels(trades[bisect_left(view[1], moment - WINDOWS["15m"]):], own_levels, price, self.tick) if price else []
         perp = self._perp(perp_store, now)
         stale = last_time is None or moment - _epoch(last_time) > 120
         state = {

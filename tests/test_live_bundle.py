@@ -227,6 +227,7 @@ def test_the_switch_is_off_when_not_set_and_capped() -> None:
     import main
 
     assert [main.live_bundle_size(v) for v in (None, "", "0", "1", "2", "500", "501", "-3")] == [0, 0, 0, 1, 2, 500, 500, 0]
+    assert [main.orderflow_interval(v) for v in (None, "", "1", "0.1", "30")] == [10.0, 10.0, 1.0, 0.5, 30.0]
 
 
 @pytest.mark.asyncio
