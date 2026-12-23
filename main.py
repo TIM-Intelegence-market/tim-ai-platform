@@ -5,6 +5,7 @@ import asyncio
 import copy
 import hashlib
 import logging
+import math
 import os
 import time
 import signal
@@ -68,8 +69,12 @@ def live_bundle_size(value: str | None) -> int:
 
 
 def orderflow_interval(value: str | None) -> float:
-    """Seconds between two live orderflow states: 10 as before when not set, never under 0.5 s."""
-    return max(0.5, float(value)) if value else float(ORDERFLOW_LIVE_INTERVAL_SECONDS)
+    """Seconds between two live orderflow states: 10 as before when not set or not a number, never under 0.5 s."""
+    try:
+        seconds = float(value or ORDERFLOW_LIVE_INTERVAL_SECONDS)
+    except ValueError:
+        return float(ORDERFLOW_LIVE_INTERVAL_SECONDS)
+    return max(0.5, seconds) if math.isfinite(seconds) else float(ORDERFLOW_LIVE_INTERVAL_SECONDS)
 
 VALIDATION_PROOF_MARGIN = timedelta(minutes=2)  # trades loaded past the 30-min validation target to prove the sequence reached it
 HERMES_NOTES_INTERVAL_SECONDS = 60  # plan second opinion and daily report (comment only)

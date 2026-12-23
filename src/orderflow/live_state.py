@@ -334,8 +334,8 @@ class LiveOrderflowTracker:
         self._states: deque[tuple[float, float, float, float, float, float]] = deque()
         # Parallel to _trades: exact running sums after the trade (buy, sell, unknown quantity, unknown trades). A window
         # is the difference of two entries: the same exact fractions as summing its trades, without touching them again.
-        self._sums: deque[tuple[Fraction, Fraction, Fraction, int]] = deque()
-        self._sums_before: tuple[Fraction, Fraction, Fraction, int] = (Fraction(0), Fraction(0), Fraction(0), 0)
+        self._sums: deque[tuple[Fraction, Fraction, Fraction, int, int]] = deque()
+        self._sums_before: tuple[Fraction, Fraction, Fraction, int, int] = (Fraction(0), Fraction(0), Fraction(0), 0, 0)
         self.late_dropped = 0  # trades older than the newest one, delivered late: never inserted back in time
         self.held_back = 0  # trades made visible later than their own availability, waiting for an earlier one
         self.held_back_max_seconds = 0.0  # longest such wait (head-of-line delay of the prefix rule)
@@ -397,10 +397,13 @@ class LiveOrderflowTracker:
             self.day_high = trade.price if self.day_high is None else max(self.day_high, trade.price)
             self.day_low = trade.price if self.day_low is None else min(self.day_low, trade.price)
             self._trades.append((moment, float(trade.price), float(trade.quantity), side))
-            buy, sell, unknown, unknown_count = self._sums[-1] if self._sums else self._sums_before
-            quantity = _exact(float(trade.quantity))
+            buy, sell, unknown, unknown_count, unusable = self._sums[-1] if self._sums else self._sums_before
+            if math.isfinite(trade.quantity):
+                quantity = _exact(float(trade.quantity))
+            else:  # no exact value: counted, so a window holding it is summed the direct way and fails as it always did
+                quantity, unusable = Fraction(0), unusable + 1
             self._sums.append((buy + quantity if side == BUY else buy, sell + quantity if side == SELL else sell,
-                               unknown + quantity if side == UNKNOWN else unknown, unknown_count + int(side == UNKNOWN)))
+                               unknown + quantity if side == UNKNOWN else unknown, unknown_count + int(side == UNKNOWN), unusable))
             own = max(moment, available)
             seen = own if self._last_available is None else max(own, self._last_available)
             if seen > own:
@@ -471,8 +474,10 @@ class LiveOrderflowTracker:
     def _window_range(self, view: tuple[list, list, list], first: int, end: int) -> dict[str, Any]:
         """``_window`` of the visible trades ``first .. end-1``, from the running sums (same exact values)."""
         trades, _times, sums = view
-        buy0, sell0, unknown0, count0 = sums[first - 1] if first else self._sums_before
-        buy1, sell1, unknown1, count1 = sums[end - 1] if end else self._sums_before
+        buy0, sell0, unknown0, count0, unusable0 = sums[first - 1] if first else self._sums_before
+        buy1, sell1, unknown1, count1, unusable1 = sums[end - 1] if end else self._sums_before
+        if unusable1 != unusable0:
+            return self._window(trades[first:end])
         buy, sell, unknown = buy1 - buy0, sell1 - sell0, unknown1 - unknown0
         known = buy + sell
         volume = known + unknown
