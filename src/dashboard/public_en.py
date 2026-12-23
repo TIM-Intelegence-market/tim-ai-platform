@@ -1121,7 +1121,7 @@ def desk_now(desk: Mapping[str, Any], t: Any) -> str:
                                 f"The move already ran (price {k(desk['price'])} past the target). Do not chase; entry only on a return to {k(tr['level'])}.")}[v["status"]]
         rows.append((t("Jetzt", "Now"), now))
     else:
-        rows.append((t("Der Trade", "The trade"), t("Gerade keiner: keine klare Marke in der Nähe.", "None right now: no clear level nearby.")))
+        rows.append((t("Der Trade", "The trade"), t("Gerade keiner: keine passende Marke in dieser Richtung.", "None right now: no fitting level in this direction.")))
     broke = md.break_text(desk, t("de", "en"))
     if broke:
         rows.append((t("Der Bruch", "The break"), broke))
@@ -1169,7 +1169,7 @@ def chart_key(t: Any) -> str:
                                                           "naked POC: an old fair price never revisited (magnet)")),
         ("trig", t("Weiße Linie", "White line"), t("Wenn-Dann-Marke aus den Karten oben", "if-then level from the cards above")),
         ("tgt", t("Rot / grün gestrichelt", "Red / green dashed"), t("Ziel Short / Ziel Long", "target short / target long")),
-        ("val", t("Blau gestrichelt", "Blue dashed"), t("Wertbereich gestern oben / unten", "yesterday's value high / low")),
+        ("val", t("Blau gestrichelt", "Blue dashed"), t("Wertbereich des letzten vollen Tages oben / unten", "value high / low of the last full day")),
         ("rng", t("Orange", "Orange"), t("Spanne mehrerer Tage (oben, POC, unten), nur wenn Tage überlappen",
                                          "range of several days (high, POC, low), only when days overlap")),
         ("mon", t("Grün / rot durchgezogen", "Green / red solid"), t("Montag-Hoch / Montag-Tief: die Marken der Woche",

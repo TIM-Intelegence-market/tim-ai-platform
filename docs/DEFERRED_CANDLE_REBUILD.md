@@ -104,6 +104,7 @@ Datenbank; nach `--apply` auf Tage in diesem Fenster die Runtime neu starten.
 
 Nachts läuft dieselbe Prüfung für die letzten drei fertigen Tage (`ops/launchd/com.tim.candle-audit.plist`, 05:30,
 `--days 3 --apply --restart com.tim.runtime`). Die Runtime startet dabei nur neu, wenn eine Kerze geschrieben wurde.
+Beim Einbau die Variablen `TIM_DATABASE_SECRET_*` wie beim Sicherungsdienst ergänzen, sonst scheitert die Anmeldung an der Datenbank.
 
 ## Index
 
