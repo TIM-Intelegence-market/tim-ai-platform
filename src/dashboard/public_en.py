@@ -119,8 +119,8 @@ TEXT_EN: tuple[tuple[str, str], ...] = (
      "above it dealer hedging tends to dampen moves, below it to amplify them (estimate)"),
     (r"^größtes Call-Gamma über dem Preis, wandert mit dem Preis$", "largest call gamma above the price, moves with the price (estimate)"),
     (r"^größtes Put-Gamma unter dem Preis, wandert mit dem Preis$", "largest put gamma below the price, moves with the price (estimate)"),
-    (r"^(Opt )?Call-OI-Wand$", r"\1Call OI wall"),
-    (r"^(Opt )?Put-OI-Wand$", r"\1Put OI wall"),
+    (r"^(Opt )?Call-OI-Wand$", r"\1Most open calls"),
+    (r"^(Opt )?Put-OI-Wand$", r"\1Most open puts"),
     (r"^größter offener (Call|Put)-Bestand über dem Preis \((\d+) (\w+)\)$", r"largest \1 open interest above the price (\2 \3)"),
     (r"^größter offener (Call|Put)-Bestand unter dem Preis \((\d+) (\w+)\)$", r"largest \1 open interest below the price (\2 \3)"),
     (r"^Hauptverfall (\S+) \((\d+) % des OI\)$", r"main expiry \1 (\2 % of open interest)"),
@@ -1063,8 +1063,8 @@ def desk_csp() -> str:
     return re.sub(r"style-src '[^']*'", f"style-src 'sha256-{style_hash}'", CHART_CSP, count=1)
 
 
-GAMMA_NAMES = {"call_wall": "Call wall", "put_wall": "Put wall", "max_pain": "Max pain", "oi_call": "Call OI wall",
-               "oi_put": "Put OI wall", "em_high": "Expected move high", "em_low": "Expected move low", "flip": "Gamma flip",
+GAMMA_NAMES = {"call_wall": "Call wall", "put_wall": "Put wall", "max_pain": "Max pain", "oi_call": "Most open calls",
+               "oi_put": "Most open puts", "em_high": "Expected move high", "em_low": "Expected move low", "flip": "Gamma flip",
                "gamma_flip": "Gamma flip"}
 
 
@@ -1121,7 +1121,7 @@ def desk_now(desk: Mapping[str, Any], t: Any) -> str:
                                 f"The move already ran (price {k(desk['price'])} past the target). Do not chase; entry only on a return to {k(tr['level'])}.")}[v["status"]]
         rows.append((t("Jetzt", "Now"), now))
     else:
-        rows.append((t("Der Trade", "The trade"), t("Gerade keiner: keine klare Marke in der Nähe.", "None right now: no clear level nearby.")))
+        rows.append((t("Der Trade", "The trade"), t("Gerade keiner: keine passende Marke in dieser Richtung.", "None right now: no fitting level in this direction.")))
     broke = md.break_text(desk, t("de", "en"))
     if broke:
         rows.append((t("Der Bruch", "The break"), broke))
@@ -1169,7 +1169,7 @@ def chart_key(t: Any) -> str:
                                                           "naked POC: an old fair price never revisited (magnet)")),
         ("trig", t("Weiße Linie", "White line"), t("Wenn-Dann-Marke aus den Karten oben", "if-then level from the cards above")),
         ("tgt", t("Rot / grün gestrichelt", "Red / green dashed"), t("Ziel Short / Ziel Long", "target short / target long")),
-        ("val", t("Blau gestrichelt", "Blue dashed"), t("Wertbereich gestern oben / unten", "yesterday's value high / low")),
+        ("val", t("Blau gestrichelt", "Blue dashed"), t("Wertbereich des letzten vollen Tages oben / unten", "value high / low of the last full day")),
         ("rng", t("Orange", "Orange"), t("Spanne mehrerer Tage (oben, POC, unten), nur wenn Tage überlappen",
                                          "range of several days (high, POC, low), only when days overlap")),
         ("mon", t("Grün / rot durchgezogen", "Green / red solid"), t("Montag-Hoch / Montag-Tief: die Marken der Woche",

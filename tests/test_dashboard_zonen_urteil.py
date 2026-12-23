@@ -184,7 +184,7 @@ def _update(tmp_path, monkeypatch, as_of, visits, fail=False):
     watch = tmp_path / "tim_level_watch.json"
     monkeypatch.setattr(lo, "build", lambda *a, **k: {"price": 47950.0, "as_of": as_of, "here": None, "pad": 10.0,
                                                       "bias": "gemischt"})
-    monkeypatch.setattr(lo, "track", lambda before, view, trades=None: {"visits": visits, "open": []})
+    monkeypatch.setattr(lo, "track", lambda before, view, trades=None, minutes=None: {"visits": visits, "open": []})
     if fail:
         monkeypatch.setattr(zu, "schritt", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("kaputt")))
     lo.update(watch, {"1m": [{"open_time": "2026-12-07T14:58:00Z", "high": 47960.0, "low": 47940.0, "close": 47950.0}]})
@@ -261,7 +261,7 @@ def test_level_watch_13_schreibt_band():
     out = lo.track(state, view, trades=store, perp=perp)
     v = out["visits"][0]
     assert v["orderflow_perp"]["kaeufe_gross_btc"] == 600.0 and v["orderflow_perp_band"]["verkaeufe_gross_btc"] == 40.0
-    t = zu.eroeffnen(zu.mit_band({**v, "exit_price": 47900.0, "outcome": "abgelehnt"}))
+    t = zu.eroeffnen(zu.mit_band({**v, "exit_price": 47900.0, "outcome": "abgelehnt", "geprueft": True}))  # track ran without minutes
     assert t["perp_btc"]["zone"] == {"kaeufe": 600.0, "verkaeufe": 0.0}
     assert "orderflow_perp" not in lo.track(state, view, trades=store)["visits"][0]
     assert v["band"] == 120.0

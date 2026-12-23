@@ -109,8 +109,8 @@ def _migration(days: Sequence[Mapping[str, Any]]) -> tuple[int, int]:
     """Days in a row the fair price moved the same way without overlapping."""
     count, sign = 0, 0
     for a, b in zip(reversed(days[:-1]), reversed(days)):
-        step = 1 if b["poc"] > a["poc"] else -1
-        if _overlap(a, b) >= OVERLAP or (sign and step != sign):
+        step = (b["poc"] > a["poc"]) - (b["poc"] < a["poc"])
+        if not step or _overlap(a, b) >= OVERLAP or (sign and step != sign):
             break
         sign, count = step, count + 1
     return count, sign
@@ -214,7 +214,11 @@ def _flow(candles: list[dict[str, Any]], model: Mapping[str, Any]) -> dict[str, 
     oi = model.get("oi") or {}
     points = oi.get("points") or []
     cvd = (model.get("cvd") or {}).get("perp") or []
-    o0, o1, c0, c1 = _at(points, t0), _at(points, t1), _at(cvd, t0), _at(cvd, t1)
+    o0, o1 = _at(points, t0), _at(points, t1)
+    # a CVD point carries its candle's open time but already holds that candle's flow: one candle back is the value at t.
+    # A missing hour is missing flow: without every hour of the move there is no sum.
+    held = [p[1] for p in cvd if t0 - 3600 <= p[0] <= t1 - 3600]
+    c0, c1 = (held[0], held[-1]) if len(held) == (t1 - t0) // 3600 + 1 else (None, None)
     move = (b[2] - a[2]) / a[2] * 100
     d_oi = (o1 - o0) / o0 * 100 if o0 and o1 and not oi.get("stale") else None
     d_cvd = c1 - c0 if c0 is not None and c1 is not None else None
@@ -299,7 +303,7 @@ def _week(candles: Sequence[Mapping[str, Any]], price: float, now: datetime) -> 
     """The last finished weekend as one range, this week's Monday, and what Monday and the week did with it."""
     monday0 = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     wk = [c for c in candles if monday0 - 2 * DAY <= c["time"] < monday0]
-    if len(wk) < 24:
+    if len(wk) < 48:  # a missing hour could hold the high or the low
         return None
     hi, lo = max(c["high"] for c in wk), min(c["low"] for c in wk)
     weekdays = [c for c in candles if monday0 - 7 * DAY <= c["time"] < monday0 - 2 * DAY]
@@ -521,8 +525,8 @@ def build(model: Mapping[str, Any], htf_4h: str | None = None, gamma: Mapping[st
     highs = [x for x in pivots if x[0] == "H"]
     lows = [x for x in pivots if x[0] == "L"]
     if len(highs) >= 2 and len(lows) >= 2:
-        hh, hl = highs[-1][2] > highs[-2][2], lows[-1][2] > lows[-2][2]
-        struct = "up" if hh and hl else "down" if not hh and not hl else "mixed"
+        (h0, h1), (l0, l1) = (x[2] for x in highs[-2:]), (x[2] for x in lows[-2:])
+        struct = "up" if h1 > h0 and l1 > l0 else "down" if h1 < h0 and l1 < l0 else "mixed"
     else:
         struct = "mixed"
     struct_tf = "1h"
@@ -554,8 +558,11 @@ def build(model: Mapping[str, Any], htf_4h: str | None = None, gamma: Mapping[st
     plans: list[dict[str, Any]] = []
     broke = None
     if balance:
-        plans = [{"side": "long", "kind": "fail_down", "level": ref["val"], "target": ref["poc"]},
-                 {"side": "short", "kind": "fail_up", "level": ref["vah"], "target": ref["poc"]}]
+        val, vah = ref["val"], ref["vah"]  # the middle, or the far edge when the middle is too close to the entry
+        plans = [{"side": "long", "kind": "fail_down", "level": val,
+                  "target": next((x for x in (ref["poc"], vah) if x > val * (1 + MIN_TARGET)), None)},
+                 {"side": "short", "kind": "fail_up", "level": vah,
+                  "target": next((x for x in (ref["poc"], val) if x < vah * (1 - MIN_TARGET)), None)}]
     elif struct == "down" or (struct == "mixed" and mig_s < 0):
         res = last_high if last_high and last_high > price * 1.002 else \
             next((x for x in sorted([yesterday["val"], yesterday["poc"]]) if x > price * 1.002), None)
@@ -602,6 +609,8 @@ def build(model: Mapping[str, Any], htf_4h: str | None = None, gamma: Mapping[st
                                   "pocs": [d["poc"] for d in done[-(mig_n + 1):]] if mig_n else []},
                     "today": today_vs, "today_poc": today["poc"] if today else None,
                     "yesterday": {"poc": yesterday["poc"], "val": yesterday["val"], "vah": yesterday["vah"]},
+                    # the last complete profile is an older day when yesterday's data has a hole
+                    "older_day": yesterday.get("label") if now.timestamp() - yesterday["t1"] >= 86400 else None,
                     "days": days, "thin": [list(z) for z in thin], "tpo": _tpo_sessions(model),
                     "naked": _naked(model, price),
                     "nodes": {"days": len(ref_days_all), **_nodes(n_step, n_vol, price)},
@@ -696,6 +705,12 @@ TEXT = {
 }
 
 
+def _dated(text: str, auction: Mapping[str, Any]) -> str:
+    """"yesterday" only when it is yesterday, otherwise the date of the profile used."""
+    older = auction.get("older_day")
+    return text.replace("yesterday", older).replace("gestern", older) if older else text
+
+
 def reading(desk: Mapping[str, Any], lang: str = "en") -> dict[str, Any]:
     """The live interpretation as plain sentences: auction, flow, price, IF-THEN."""
     w = TEXT["de" if lang == "de" else "en"]
@@ -709,7 +724,7 @@ def reading(desk: Mapping[str, Any], lang: str = "en") -> dict[str, Any]:
                                         chain=" › ".join(_k(x) for x in m["pocs"]))
     else:
         y = a["yesterday"]
-        auction = w["unchanged"].format(val=_k(y["val"]), vah=_k(y["vah"]), poc=_k(y["poc"]))
+        auction = _dated(w["unchanged"], a).format(val=_k(y["val"]), vah=_k(y["vah"]), poc=_k(y["poc"]))
     if a.get("today") == "inside":
         auction += w["today_inside"]
     elif a.get("today"):
@@ -828,8 +843,8 @@ def chart_lines(desk: Mapping[str, Any] | None, lang: str = "en") -> list[dict[s
                    (r["val"], names["r_low"], "#ff9f43", False, 1)]
     elif a.get("yesterday"):
         y = a["yesterday"]
-        wanted += [(y.get("poc"), names["poc_y"], "#f5c542", False, 1), (y.get("vah"), names["vah_y"], "#4c8dff", True, 1),
-                   (y.get("val"), names["val_y"], "#4c8dff", True, 1)]
+        wanted += [(y.get("poc"), _dated(names["poc_y"], desk["auction"]), "#f5c542", False, 1), (y.get("vah"), _dated(names["vah_y"], desk["auction"]), "#4c8dff", True, 1),
+                   (y.get("val"), _dated(names["val_y"], desk["auction"]), "#4c8dff", True, 1)]
     week = desk.get("week") or {}
     if week.get("monday"):
         wanted += [(week["monday"]["high"], names["mon_hi"], "#3ddc97", False, 1), (week["monday"]["low"], names["mon_lo"], "#ff6b6b", False, 1)]
@@ -926,7 +941,7 @@ def verdict(desk: Mapping[str, Any] | None, lang: str = "en") -> dict[str, Any] 
     if lean == "neutral" and plans:  # a range: the edge nearest the price
         trade = min(plans, key=lambda x: abs(x["level"] - price))
     else:
-        trade = next((x for x in plans if x["side"] == lean), plans[0] if plans else None)
+        trade = next((x for x in plans if x["side"] == lean), None)  # never a trade against the lean
     status, dist = None, None
     if trade:
         dist = (trade["level"] - price) / price * 100

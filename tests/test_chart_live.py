@@ -231,6 +231,17 @@ def test_tpo_profiles_count_periods_per_price_with_letters() -> None:
     assert profile["val"] <= profile["poc"] <= profile["vah"] <= 110.5  # VAH = top of the highest value row
 
 
+def test_tpo_keeps_a_price_on_a_row_edge_in_its_own_row() -> None:
+    from src.dashboard.chart_live import tpo_profiles
+
+    day = datetime(2026, 10, 25, tzinfo=timezone.utc)
+    rows = [{"symbol": "SOLUSDT", "timeframe": "30m", "open_time": (day + timedelta(minutes=30 * i)).isoformat(),
+             "close_time": (day + timedelta(minutes=30 * (i + 1))).isoformat(), "open": 59.4, "high": 62.0 if i else 59.4, "low": 59.4,
+             "close": 59.4, "volume": 1} for i in range(48)]
+    profile = tpo_profiles({"30m": rows}, datetime(2026, 10, 26, 3, tzinfo=timezone.utc))[0]
+    assert profile["step"] == 0.1 and profile["rows"][0]["price"] == 59.4 and profile["rows"][0]["count"] == 48
+
+
 def test_live_chart_carries_tpo_only_on_intraday_views() -> None:
     intraday = _model(tf="30m")
     assert intraday["tpo"] and intraday["tpo"][-1]["running"] and "tpo" in intraday["default_groups"]
@@ -394,7 +405,7 @@ def test_layers_are_sorted_in_named_layouts():
     assert "layout.groups ? (layout.clean ? layout.groups : BASE.concat(layout.groups)) : model.default_groups" in script
     layouts = script[script.index("const TIM_LAYOUTS = ["):script.index("function ownLayouts()")]
     assert re.findall(r"id: '(tim:[a-z]+)'", layouts) == ["tim:read", "tim:orderflow", "tim:footprint", "tim:tpo", "tim:vp", "tim:positioning",
-                                                          "tim:macro", "tim:trades", "tim:pro", "tim:exo", "tim:exovp", "tim:exotpo", "tim:usdtd", "tim:gammazones", "tim:desk", "tim:ai", "tim:tape", "tim:mine", "tim:nasdaq", "tim:standard"]
+                                                          "tim:macro", "tim:trades", "tim:pro", "tim:exo", "tim:exovp", "tim:exotpo", "tim:usdtd", "tim:gammazones", "tim:desk", "tim:ai", "tim:tape", "tim:mine", "tim:nasdaq", "tim:order", "tim:gex", "tim:standard"]
     used = set(re.findall(r"'([a-z_]+)'", "".join(re.findall(r"groups: \[([^\]]*)\]", layouts))))
     assert used <= set(chart_live.GROUP_NAMES)
     # The footprint layout follows Uzi's reference (MMT "Footprint Delta"): delta bars per price row, delta per candle, open interest.

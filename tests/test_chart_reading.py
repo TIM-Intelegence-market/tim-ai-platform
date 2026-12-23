@@ -6,7 +6,7 @@ import re
 from datetime import datetime, timezone
 
 from src.dashboard import chart_reading
-from src.dashboard.chart_reading import build_reading, render, svg
+from src.dashboard.chart_reading import TEXT, build_reading, render, svg
 
 NOW = datetime(2026, 11, 23, 16, 30, tzinfo=timezone.utc)
 START = int(datetime(2026, 11, 23, 4, 30, tzinfo=timezone.utc).timestamp())
@@ -157,3 +157,27 @@ def test_one_reading_for_every_timeframe():
     assert all(b["time"] is None or b["time"] in times_1h for b in one["en"]["boxes"])
     assert set(built) == {"30m", "4h"}
     assert unified_overlay(shown_1h, lambda tf: (_ for _ in ()).throw(RuntimeError("down")), NOW) is None
+
+
+def test_a_running_candle_and_missing_footprints_are_not_judged():
+    prices, deltas = _pump_then_sell()
+    model = _model(prices, deltas)
+    before = build_reading(model, NOW, "en")
+    last = model["candles"][-1]
+    model["candles"].append({**last, "time": last["time"] + 1800, "close": last["close"] - 2000, "low": last["low"] - 2000, "closed": False})
+    assert build_reading(model, NOW, "en")["sentences"] == before["sentences"]
+    model["footprint"]["bars"] = model["footprint"]["bars"][:-1]  # one of the last three is unknown
+    after = build_reading(model, NOW, "en")
+    gone = {s["title"] for s in before["sentences"]} - {s["title"] for s in after["sentences"]}
+    assert TEXT["en"]["t_control"] in gone
+    assert after["thin"] is None and all(level["group"] != "window" for level in after["levels"])  # no thin zone from half the volume
+
+
+def test_now_is_the_live_price_not_the_last_closed_candle():
+    prices, deltas = _pump_then_sell()
+    model = _model(prices, deltas)
+    closed = build_reading(model, NOW, "en")
+    model["last"] = closed["price"] - 1500.0
+    live = build_reading(model, NOW, "en")
+    assert live["price"] == closed["price"] - 1500.0 and live["now_text"] != closed["now_text"]
+    assert live["change_pct"] == closed["change_pct"]  # the move is still judged on closed candles

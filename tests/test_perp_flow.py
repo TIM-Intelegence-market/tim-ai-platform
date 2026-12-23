@@ -486,3 +486,13 @@ def test_perp_keeps_one_minute_rows_of_the_last_day_across_a_restart(tmp_path) -
     assert len(bars) == 120 and all(b["total"] > 0 for b in bars)
     assert sum(bar_deltas(store, times, 60).values()) == pytest.approx(
         sum(float(t["q"]) * (-1 if t["m"] else 1) for t in trades if times[0] <= t["T"] / 1000 < times[-1] + 60))
+
+
+def test_a_hole_in_the_trades_is_a_gap_in_the_cvd() -> None:
+    spot = _store("spot", 0.5, NOW - timedelta(hours=3), 3)
+    times = list(range(int((NOW - timedelta(hours=3)).timestamp()), int(NOW.timestamp()), 1800))
+    day = next(iter(spot["days"]))
+    spot["days"][day] = [r for r in spot["days"][day] if not times[2] <= r[0] < times[3]]
+    line = cvd_lines(spot, None, times, 1800)["spot"]
+    assert [t for t, _ in line] == times[:2] + times[3:]
+    assert line[2][1] - line[1][1] == pytest.approx(3.0)  # the next candle shows its own delta only

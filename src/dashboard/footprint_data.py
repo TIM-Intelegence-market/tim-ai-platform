@@ -235,11 +235,11 @@ def profile_from_rows(rows: Sequence[Sequence[float]], tick: float, bins: int = 
     low, high = min(r[1] for r in rows), max(r[1] for r in rows) + tick
     step = max(tick, _nice_step(max(high - low, tick), bins))
     step = math.ceil(step / tick) * tick  # a whole number of ticks, so levels fall on row edges
-    first = math.floor(low / step) * step
+    first = math.floor(low / step + 1e-6) * step  # 59.4 / 0.05 = 1187.999…: stays on 59.4
     bid: dict[int, float] = {}
     ask: dict[int, float] = {}
     for _, level, b, a in rows:
-        index = int((level - first) // step)
+        index = math.floor((level - first) / step + 1e-6)
         bid[index] = bid.get(index, 0.0) + b
         ask[index] = ask.get(index, 0.0) + a
     volumes = {i: bid.get(i, 0.0) + ask.get(i, 0.0) for i in set(bid) | set(ask)}
@@ -363,7 +363,7 @@ def footprint_bars(store: Mapping[str, Any] | None, times: Sequence[int], timefr
         ticks = by_bar[bar_time]
         grouped: dict[float, list[float]] = {}
         for level, (bid, ask) in ticks.items():
-            price = math.floor(level / step) * step
+            price = math.floor(level / step + 1e-6) * step
             cell = grouped.setdefault(round(price, 8), [0.0, 0.0])
             cell[0] += bid
             cell[1] += ask
@@ -444,9 +444,9 @@ def cvd_lines(spot: Mapping[str, Any] | None, perp: Mapping[str, Any] | None, ti
     for name, bars in (("spot", spot_bars), ("perp", perp_bars)):
         total, points = 0.0, []
         for bar in times:
-            if bar < start or (bar not in bars and not points):
+            if bar < start or bar not in bars:  # no trades stored: a gap, not a balanced candle
                 continue
-            total += bars.get(bar, 0.0)
+            total += bars[bar]
             points.append([bar, round(total, 3)])
         lines[name] = points
     note = None if both else ("CVD nur Spot: noch keine Perp-Trades im Fenster." if spot_bars else "CVD nur Perp: keine Spot-Trades im Fenster.")

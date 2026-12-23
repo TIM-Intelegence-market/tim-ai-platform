@@ -518,8 +518,9 @@ def level_drawings(series: Mapping[str, Sequence[Mapping[str, Any]]], now: datet
 TRADE_NOTE = "echte Trades"
 
 
-def _week_rows(store: Mapping[str, Any], monday: date, last: date) -> list[list[float]] | None:
-    """Stored rows of the days ``monday`` .. ``last``, or None when a day is missing or was not read in full."""
+def _week_rows(store: Mapping[str, Any], monday: date, last: date, running: bool = False) -> list[list[float]] | None:
+    """Stored rows of the days ``monday`` .. ``last``, or None when a day is missing or was not read in full
+    (only the last day of a ``running`` week may still be open)."""
     days, complete = store.get("days") or {}, store.get("complete") or {}
     rows: list[list[float]] = []
     day = monday
@@ -527,7 +528,7 @@ def _week_rows(store: Mapping[str, Any], monday: date, last: date) -> list[list[
         key = day.isoformat()
         if key not in days:
             return None
-        if key not in complete and day != last:
+        if key not in complete and not (running and day == last):
             return None
         rows.extend(days[key])
         day += timedelta(days=1)
@@ -581,7 +582,7 @@ def trade_levels(drawings: Sequence[Mapping[str, Any]], store: Mapping[str, Any]
     if running:
         add("running", "1D", "POC lfd.", running["poc_mid"], _day_start(today), f"laufendes Tagesprofil, {TRADE_NOTE}")
         replaced.add(("running_day", ""))
-        this_week_rows = _week_rows(store, monday, today)
+        this_week_rows = _week_rows(store, monday, today, running=True)
         this_week = profile_from_rows(this_week_rows, tick) if this_week_rows else None
         if this_week:
             add("running", "1W", "POC lfd.", this_week["poc_mid"], _day_start(monday), f"laufendes Wochenprofil, {TRADE_NOTE}")
@@ -953,7 +954,8 @@ def place_drawings(drawings: Sequence[Mapping[str, Any]], times: Sequence[int]) 
 
     Start = the candle containing the start moment, clamped to the first shown
     candle; end = the newest candle unless the drawing has its own end. A level
-    that starts at the newest candle keeps one candle of length so it stays visible.
+    that starts at the newest candle keeps one candle of length so it stays visible (a line needs two candle
+    times): its drawn start is then the candle before, the exact time stays in the drawing's ``start`` and note.
     """
     if len(times) < 2:
         return []
@@ -1032,11 +1034,11 @@ def tpo_profiles(series: Mapping[str, Sequence[Mapping[str, Any]]], now: datetim
             continue
         high, low = max(p["high"] for p in periods.values()), min(p["low"] for p in periods.values())
         step = _nice_step(max(high - low, high * 0.0005), TPO_BINS)
-        first = math.floor(low / step) * step
+        first = math.floor(low / step + 1e-6) * step  # 59.4 / 0.1 is 593.99...: without the margin a price on a row edge slips one row down
         letters: dict[int, str] = {}
         for slot in sorted(periods):
             p = periods[slot]
-            for index in range(int((p["low"] - first) // step), int((p["high"] - first) // step) + 1):
+            for index in range(math.floor((p["low"] - first) / step + 1e-6), math.floor((p["high"] - first) / step + 1e-6) + 1):
                 letters[index] = letters.get(index, "") + TPO_LETTERS[slot]
         if not letters:
             continue
@@ -1522,7 +1524,7 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
     if gamma_zones and gamma_zones.get(symbol):
         from src.dashboard.gamma_zones import chart_drawings as zone_drawings
 
-        zone_items, zone_notes = zone_drawings(gamma_zones[symbol], gamma_zone_watch, now)
+        zone_items, zone_notes = zone_drawings(gamma_zones[symbol], gamma_zone_watch, now, gamma_zone_history, symbol)
         drawings += zone_items
         model["notes"].extend(zone_notes)
     if liquidation and liquidation.get(symbol):

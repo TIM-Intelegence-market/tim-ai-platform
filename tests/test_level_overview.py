@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 
 from src.dashboard import level_overview as lo
+from src.dashboard import zonen_urteil
 from tests.test_analysis_summary import NOW, _trending_series
 
 
@@ -93,7 +94,7 @@ def test_track_opens_a_visit_and_closes_it_as_rejected_or_accepted():
     assert rejected["visits"][-1]["outcome"] == "abgelehnt" and rejected["open"] == []
     accepted = lo.track(state, view(40.0))  # went through
     assert accepted["visits"][-1]["outcome"] == "akzeptiert"
-    assert lo.summary(accepted) == {"open": 0, "closed": 1, "rejected": 0, "accepted": 1}
+    assert lo.summary(accepted) == {"open": 0, "closed": 1, "rejected": 0, "accepted": 1, "unreached": 0, "unchecked": 0}
 
 
 def test_track_needs_to_know_the_side_the_price_came_from():
@@ -196,3 +197,44 @@ def test_trend_vermerk_aus_geschlossenen_kerzen():
     t = lo._trend(series, v)
     assert set(t) == {"tag", "h4", "m5"} and all(x["richtung"] in ("AUF", "AB", "UNBEKANNT") for x in t.values())
     assert lo._trend({}, {"as_of": "kaputt"}) is None  # ein Fehler kostet nur den Vermerk
+
+
+def test_a_visit_that_never_touched_the_zone_is_not_a_rejection():
+    zone = {"low": 100.0, "high": 101.0, "labels": ["1D VAL"], "weight": 3, "strength": "mittel", "absorption": False}
+    state = lo.track(lo.track(None, view(160.0)), view(101.5, zone))  # near the zone, not in it
+    start = lo._time(state["open"][0]["opened_at"])
+
+    def minutes(low: float, present=range(5)) -> list[dict]:
+        return [{"open_time": (start + lo.timedelta(minutes=i)).isoformat(), "close_time": (start + lo.timedelta(minutes=i + 1)).isoformat(),
+                 "open": 101.6, "high": 102.0, "low": low, "close": 101.8, "closed": True} for i in present]
+
+    left = {**view(160.0), "as_of": (start + lo.timedelta(minutes=5)).isoformat()}
+    assert lo.track(state, left, minutes=minutes(101.2))["visits"][-1]["outcome"] == "nicht erreicht"
+    assert lo.summary(lo.track(state, left, minutes=minutes(101.2)))["unreached"] == 1
+    assert lo.track(state, left, minutes=minutes(100.9))["visits"][-1]["outcome"] == "abgelehnt"  # a wick is enough
+    assert lo.track(state, left, minutes=minutes(100.9))["visits"][-1]["geprueft"] is True
+    known = {**left, "price_as_of": (start + lo.timedelta(minutes=3)).isoformat()}  # the close that showed the price outside
+    assert lo.track(state, known, minutes=minutes(101.2, range(3)))["visits"][-1]["outcome"] == "nicht erreicht"
+    for unproven in ([], minutes(101.2, [0, 2, 3, 4]), minutes(101.2, range(4))):  # a hole: the touch may be in it
+        done = lo.track(state, left, minutes=unproven)
+        assert done["visits"][-1]["outcome"] == "ungeprüft" and done["visits"][-1]["geprueft"] is False
+        assert lo.summary(done)["rejected"] == 0 and lo.summary(done)["unchecked"] == 1
+        assert zonen_urteil.urteil(done["visits"][-1]) is None  # no paper verdict from it either
+    blind = lo.track(state, left)["visits"][-1]  # a caller without minutes: old outcome, not counted, no verdict
+    assert blind["geprueft"] is False and zonen_urteil.urteil({**blind, "orderflow": {"verkaeufe_gross_btc": 9}}) is None
+
+
+def test_a_wick_in_the_first_or_last_minute_proves_nothing():
+    opened = lo._time("2026-12-22T10:00:30+00:00")
+    visit = {"low": 100.0, "high": 101.0, "entry_price": 101.5, "opened_at": opened.isoformat(), "closed_at": (opened + timedelta(minutes=3)).isoformat()}
+    left = opened + timedelta(minutes=3)
+
+    def minutes(touch: int) -> list[dict]:
+        first = opened.replace(second=0)
+        return [{"open_time": (first + timedelta(minutes=i)).isoformat(), "close_time": (first + timedelta(minutes=i + 1)).isoformat(),
+                 "open": 101.6, "high": 102.0, "low": 100.9 if i == touch else 101.2, "close": 101.8, "closed": True} for i in range(4)]
+
+    assert lo._reached(visit, minutes(1), left) is True     # a minute wholly inside the visit
+    assert lo._reached(visit, minutes(0), left) is None     # may be from the 30 s before the visit
+    assert lo._reached(visit, minutes(3), left) is None     # may be from the 30 s after it
+    assert lo._reached(visit, minutes(9), left) is False
