@@ -606,6 +606,7 @@ class DurableIngestionStore:
             if timing is not None:  # the commit itself, before anything else is read
                 timing["committed"] = time.monotonic()
                 timing["committed_wall"] = time.time()
+                timing["duplicate"] = float(not raw_inserted)
             current = await self._cursor_row(connection, trade.symbol)
             assert current is not None
             return IngestResult(

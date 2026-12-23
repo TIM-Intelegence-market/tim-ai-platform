@@ -178,22 +178,23 @@ class TIMApplication:
 
     async def _ingest_measured(self, trades: list[Trade], received: list[tuple[float, float]], single: bool) -> bool:
         timing = {"start": time.monotonic()}
-        result = None
+        result, raised = None, True
         try:
             if single:
                 result = await self.durable_ingress(trades[0], timing)
             else:
                 result = await self.durable_ingress.ingest_bundle(trades, timing)
-                if result is None:
-                    return False
+            raised = False
         finally:
-            if "committed" not in timing:
-                if result is None:
-                    self.ingest_latency.failed(len(trades))
-            elif result is not None and result.duplicate:
-                self.ingest_latency.duplicate(len(trades))  # was stored before: no new latency
-            else:  # committed, also when the read after the commit failed
-                self.ingest_latency.add([t.event_time.timestamp() for t in trades], received, timing, single_path=single)
+            if "committed" in timing:  # committed, also when the read after the commit failed
+                if timing.get("duplicate"):
+                    self.ingest_latency.duplicate(len(trades))  # was stored before: no new latency
+                else:
+                    self.ingest_latency.add([t.event_time.timestamp() for t in trades], received, timing, single_path=single)
+            elif raised:
+                self.ingest_latency.failed(len(trades))
+        if result is None:
+            return False  # not a plain bundle, nothing stored and nothing counted: the stream sends one by one
         self._publish_ingest(result)
         return True
 

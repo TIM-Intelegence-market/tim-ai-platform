@@ -100,18 +100,24 @@ async def test_counters_and_the_cursor_time_match_the_single_path(database) -> N
     before = await counters()
     timing: dict = {}
     await store.ingest_live_bundle([trade("BUNDLEF", 11 + i, i) for i in range(4)], timing=timing)
+    cursor_after_bundle = (await store.get_cursor("BUNDLEF")).last_persisted_at
     after = await counters()
     assert after["received_total"] - before["received_total"] == 4
     assert after["raw_persisted_total"] - before["raw_persisted_total"] == 4
     assert after.get("outbox_deferred_total", 0) == before.get("outbox_deferred_total", 0)
+    depth = (await store.ingest_live_bundle([trade("BUNDLEF", 15)])).queue_depth
+    tight = DurableIngestionStore(database, queue_capacity=depth + 1)
+    await tight.ingest_live_bundle([trade("BUNDLEF", 16 + i, i) for i in range(3)])  # one place left: 1 live, 2 deferred
+    assert (await counters())["outbox_deferred_total"] - after.get("outbox_deferred_total", 0) == 2
     assert timing["connection"] <= timing["locked"] <= timing["committed"]
     async with database.acquire() as con:
         stored = await con.fetchval("SELECT ingest_timestamp FROM agg_trades WHERE symbol='BUNDLEF' AND aggregate_trade_id=14")
-    assert (await store.get_cursor("BUNDLEF")).last_persisted_at == stored
+    assert cursor_after_bundle == stored
     single: dict = {}
-    result = await DurableIngress(store)(trade("BUNDLEF", 15), single)  # the single path carries the same stamps
-    assert not result.duplicate and single["connection"] <= single["locked"] <= single["committed"]
-    assert (await DurableIngress(store)(trade("BUNDLEF", 15), {})).duplicate
+    result = await DurableIngress(store)(trade("BUNDLEF", 19), single)  # the single path carries the same stamps
+    assert not result.duplicate and single["connection"] <= single["locked"] <= single["committed"] and single["duplicate"] == 0.0
+    again: dict = {}
+    assert (await DurableIngress(store)(trade("BUNDLEF", 19), again)).duplicate and again["duplicate"] == 1.0
 
 
 @needs_database
@@ -243,8 +249,9 @@ async def test_one_by_one_keeps_the_timeout_per_trade() -> None:
 
 
 def test_the_latency_log_measures_the_same_trades_end_to_end(tmp_path) -> None:
-    log = LatencyLog(tmp_path / "latency.jsonl")
     base = 1_800_000_000.0
+    clock = [base + 1]
+    log = LatencyLog(tmp_path / "latency.jsonl", clock=lambda: clock[0])
     log.add([base, base + 0.1], [(base + 0.2, 9.7), (base + 0.25, 9.75)],
             {"start": 10.0, "connection": 10.01, "locked": 10.03, "committed": 10.05, "committed_wall": base + 0.5})
     log.add([base - 3.0], [(base + 0.4, 10.9)], {"start": 11.0, "committed": 11.2, "committed_wall": base + 0.9}, single_path=True)
@@ -258,8 +265,12 @@ def test_the_latency_log_measures_the_same_trades_end_to_end(tmp_path) -> None:
     log.add([base] * 3, [(base, 1.0)] * 3, {"start": 1.0, "connection": 1.1, "locked": 1.2, "committed": 1.3, "committed_wall": base + 61})
     log.add([base], [(base, 2.0)], {"start": 2.0, "connection": 2.5, "locked": 2.6, "committed": 2.7, "committed_wall": base + 61})
     assert log.snapshot()["start_to_connection"]["p50"] == 0.1  # weighted per trade: 3 of 4 trades waited 0.1 s
-    quiet = LatencyLog(None)
+    quiet = LatencyLog(tmp_path / "quiet.jsonl", clock=lambda: clock[0])
     quiet.failed(2)
     quiet.duplicate(1)
-    line = quiet.flush()
-    assert line["minute"] is not None and (line["trades"], line["failed_trades"], line["duplicate_trades"]) == (0, 2, 1)
+    clock[0] = base + 130  # two minutes later: the old minute is written, the failure belongs to the new one
+    quiet.failed(5)
+    first = json.loads((tmp_path / "quiet.jsonl").read_text())
+    assert (first["minute"], first["trades"], first["failed_trades"], first["duplicate_trades"]) == (base // 60 * 60, 0, 2, 1)
+    second = quiet.flush()
+    assert (second["minute"], second["failed_trades"]) == ((base + 130) // 60 * 60, 5)

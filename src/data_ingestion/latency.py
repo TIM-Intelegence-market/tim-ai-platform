@@ -11,7 +11,7 @@ import json
 import logging
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 log = logging.getLogger(__name__)
 DEFAULT_PATH = Path("data/operational/ingest_latency.jsonl")
@@ -28,8 +28,9 @@ def _quantiles(values: list[float]) -> dict[str, float] | None:
 
 
 class LatencyLog:
-    def __init__(self, path: Path | None = DEFAULT_PATH) -> None:
+    def __init__(self, path: Path | None = DEFAULT_PATH, clock: Callable[[], float] = time.time) -> None:
         self.path = path
+        self.clock = clock  # wall seconds, for trades that reach no commit
         self._minute: int | None = None
         self._reset()
 
@@ -64,18 +65,14 @@ class LatencyLog:
             self.flush()
         self._minute = minute
 
-    def _open(self) -> None:
-        if self._minute is None:  # a minute with nothing stored still gets its time; the next stored bundle closes it
-            self._minute = int(time.time() // 60)
-
     def failed(self, trades: int) -> None:
         """Trades whose storage raised: they are missing from the percentiles and must not vanish from the count."""
-        self._open()
+        self._at(self.clock())
         self._failed += trades
 
     def duplicate(self, trades: int) -> None:
         """Trades that were stored before (redelivery): no new latency, but counted."""
-        self._open()
+        self._at(self.clock())
         self._duplicates += trades
 
     def snapshot(self) -> dict[str, Any]:
