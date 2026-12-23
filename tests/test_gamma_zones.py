@@ -168,7 +168,7 @@ def test_chart_drawing_is_a_band_with_a_plain_note() -> None:
     assert "Kaufmauer" in drawing["note"] and "zurückgezogen" in drawing["note"]
     stood_since = _view(now)["zones"][0]["wall_since_ms"] / 1000
     assert datetime.fromisoformat(drawing["start"]).timestamp() == stood_since + 1800  # drawn from when it could be known
-    assert notes == ["Gamma-Level mit Orderbuch-Mauer: 1, Berührungen 2 (1 gehalten, 1 gebrochen), Urteil ab 30."]
+    assert notes == ["Gamma-Level mit Orderbuch-Mauer: 1, Berührungen 2 (1 gehalten, 1 gebrochen), Urteil ab 30; Zählung ohne Vergleichsgruppe, kein Beleg für Halt."]
     assert gamma_zones.chart_drawings(_view(now), None, now + timedelta(minutes=11)) == (
             [], ["Gamma-Zonen: Zonen-Stand ist veraltet, der Zonen-Leser läuft nicht."])
 
@@ -189,7 +189,7 @@ def test_shadow_log_counts_held_broken_and_pulled() -> None:
     state = step(state, 99_400.0, 3)                      # out on the side it came from
     assert state["visits"][-1]["outcome"] == "gehalten" and state["open"] == []
     state = step(state, 99_100.0, 4)
-    pulled = {**view, "zones": []}
+    pulled = {**view, "zones": [], "wall_keys": []}
     state = step(state, 99_050.0, 5, pulled)              # wall gone while the visit runs
     assert state["open"][0]["wall_pulled"] is True
     state = step(state, 98_800.0, 6, pulled)              # through
@@ -218,7 +218,7 @@ def test_refresh_and_update_write_only_state_and_their_own_file(tmp_path: Path) 
     saved = gamma_zones.update(path, view, view["mid"], now)
     assert saved["ruleset"] == gamma_zones.RULESET and gamma_zones.load(path)["last_price"] == view["mid"]
     assert gamma_zones.update(path, None, 1.0) is None
-    assert sorted(p.name for p in (tmp_path / "journal").iterdir()) == ["watch.gamma-orderbuch-1.2.json"]
+    assert sorted(p.name for p in (tmp_path / "journal").iterdir()) == ["watch.gamma-orderbuch-1.3.json"]
 
 
 def test_chart_model_carries_the_group_and_the_script_draws_the_band() -> None:
@@ -261,7 +261,7 @@ def test_zone_uses_every_standing_wall_not_only_the_five_largest() -> None:
     assert any(w["low"] == 99_000.0 for w in every) and len(every) == 6
     now = datetime(2027, 1, 15, 12, tzinfo=timezone.utc)
     view = _view(now, walls=shown, walls_all=every)
-    assert view["ruleset"] == "gamma-orderbuch/1.2" and len(view["walls"]) == 5
+    assert view["ruleset"] == "gamma-orderbuch/1.3" and len(view["walls"]) == 5
     (zone,) = view["zones"]
     assert zone["wall_low"] == 99_000.0 and "Put Wall" in zone["name"]
     assert _view(now, walls=shown)["zones"] == []               # an old reader without walls_all keeps the old answer
@@ -340,7 +340,7 @@ def test_public_page_gets_the_zones_in_english() -> None:
     (drawing,) = model["drawings"]
     assert drawing["label"].startswith("Gamma zone ") and drawing["band"] == [99_000.0, 99_200.0]
     assert drawing["note"].startswith("Gamma level ") and "buy wall" in drawing["note"] and "pulled at any time" in drawing["note"]
-    assert model["notes"] == ["Gamma levels with an order book wall nearby: 1, touches 2 (1 held, 1 broken), verdict from 30. Display only, not a signal."]
+    assert model["notes"] == ["Gamma levels with an order book wall nearby: 1, touches 2 (1 held, 1 broken), verdict from 30; counted without a comparison group, no evidence of holding. Display only, not a signal."]
     script = (Path(__file__).resolve().parents[1] / "src/dashboard/public_server.py").read_text(encoding="utf-8")
     assert "gamma_zones=gamma_zones" in script
 
@@ -477,7 +477,7 @@ def test_rollback_1_1_to_1_2_to_1_1_mixes_nothing_and_loses_nothing(tmp_path: Pa
     again = gamma_zones.update(path, ok, 99_500.0, NOW + timedelta(minutes=3))   # back on 1.2: its file goes on
     assert len(again["visits"]) == 1 and again["started_at"] == NOW.isoformat()
     _, notes = gamma_zones.chart_drawings(ok, gamma_zones.load(path), NOW)
-    assert notes == ["Gamma-Level mit Orderbuch-Mauer: 1, Berührungen 1 (1 gehalten, 0 gebrochen), Urteil ab 30."]
+    assert notes == ["Gamma-Level mit Orderbuch-Mauer: 1, Berührungen 1 (1 gehalten, 0 gebrochen), Urteil ab 30; Zählung ohne Vergleichsgruppe, kein Beleg für Halt."]
 
 
 def test_retention_archives_visits_beyond_the_cap(tmp_path: Path, monkeypatch) -> None:
@@ -704,10 +704,10 @@ def _resync_rows(at_ms: int, last_id: int, bad_row: dict) -> list[dict]:
 
 @pytest.mark.parametrize(("kind", "standing", "invalid"), [
     ("invalid_quantity", False, 1),   # rule 0b: the wall starts again
-    ("chain_break", True, 0),         # pu does not fit: unchanged, re-synced within 180 s, the wall keeps its age
-    ("gap", True, 0),                 # gap row: unchanged as well
+    ("chain_break", False, 0),        # walls rule 1.2: the book was unknown in between, the wall starts again
+    ("gap", False, 0),                # gap row: the same
 ])
-def test_only_an_invalid_quantity_break_restarts_the_standing_time(tmp_path: Path, kind, standing, invalid) -> None:
+def test_every_unobserved_stretch_restarts_the_standing_time(tmp_path: Path, kind, standing, invalid) -> None:
     folder = tmp_path / "BTCUSDT"
     folder.mkdir()
     rows = [_snapshot_row(T0)] + _rows(T0, 35, "9")

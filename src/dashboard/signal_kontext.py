@@ -98,7 +98,7 @@ def gamma(richtung: str, ziel_1: float, at: datetime, snapshot: Mapping[str, Any
         stand = _zeit(inp.get("as_of") or (snapshot or {})["as_of"])
     except (KeyError, TypeError, ValueError):
         return _fehlt("kein Gamma-Stand")
-    if at - stand > GAMMA_ALT or stand - at > GAMMA_ALT:
+    if stand > at or at - stand > GAMMA_ALT:  # a snapshot from after the entry would be look-ahead
         return _fehlt("Gamma-Stand nicht aus der Zeit des Einstiegs")
     short = richtung == "SHORT"
     wand_preis = inp.get("put_wall" if short else "call_wall")

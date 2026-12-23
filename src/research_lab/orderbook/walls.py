@@ -24,7 +24,7 @@ from typing import Any
 
 from src.research_lab.orderbook.book import Book
 
-RULESET = "orderbuch-mauern/1.1"  # 1.1 (P21-B9): parameters unchanged; exact Decimal sums and invalid quantity = chain break
+RULESET = "orderbuch-mauern/1.2"  # 1.2 (Gamma V2): every unobserved stretch (gap row, new run, chain break, damaged file) ends each wall's standing time; 1.1: exact Decimal sums
 BUCKET_USD = {"BTCUSDT": 50.0}  # price bucket per symbol; only recorded symbols are listed
 REACH_PCT = 0.05                # buckets within 5 % of the mid price are looked at
 ENTER_FACTOR = 5.0              # a bucket becomes a wall at this multiple of the median bucket of its side ...
@@ -172,8 +172,9 @@ class Tail:
 
     def _open(self, path: Path) -> None:
         same_run = self.path is not None and self.path.name.split(".")[1] == path.name.split(".")[1]
-        if not same_run:        # another run starts with a gap row; do not carry a book across it
+        if not same_run:        # another run starts with a gap row; do not carry a book or a standing time across it
             self.book.reset()
+            self.tracker.reset()
         self.path, self.offset, self._rest = path, 0, b""
         self.error = None       # a fault belongs to the file it was found in
         self._inflate = zlib.decompressobj(16 + zlib.MAX_WBITS)
@@ -182,15 +183,15 @@ class Tail:
         kind = row.get("kind")
         if kind == "gap":
             self.book.reset()
+            self.tracker.reset()  # nothing was seen in between: no wall "stood" through it
         elif kind == "snapshot":
             if not self.book.synced:
                 self.book.load_snapshot(row["msg"])
         elif kind == "depth":
-            refused = self.book.invalid
             result = self.book.apply(row["msg"])
-            if result == "break" and self.book.invalid > refused:
-                # P21-B9 rule 0b: a break for an invalid quantity also ends every wall's standing time. Other
-                # breaks and gaps keep the tracker's own hole rule (3 x SCAN_SECONDS in Tracker.scan).
+            if result == "break":
+                # A break in the chain leaves the book unknown until the next snapshot, so it ends every wall's
+                # standing time (ruleset 1.2; 1.1 did so only for an invalid quantity, P21-B9 rule 0b).
                 self.tracker.reset()
             if result != "applied":
                 return
@@ -209,6 +210,7 @@ class Tail:
                 # damaged member: give this file up, the next one starts clean
                 self._rest, self.offset = b"", self.path.stat().st_size if self.path else 0
                 self.book.reset()
+                self.tracker.reset()
                 self.error = "ARCHIVE_DAMAGED"
                 return
             lines = (self._rest + text).split(b"\n")

@@ -44,7 +44,10 @@ from src.research_lab.orderbook import walls as wall_rules
 # Rollback-safe: 1.2 writes its own file (``log_path``), the 1.1 log stays byte for byte as it was, so a revert to 1.1
 # sees only 1.1 visits and a return to 1.2 continues its own file. Visits beyond ``MAX_VISITS`` go to an archive
 # file next to it (append only), never lost.
-RULESET = "gamma-orderbuch/1.2"
+# 1.3 (23.12.2026, Gamma V2): a zone takes only a wall on the level's own side of the mid (asks above, bids below);
+# "wall pulled" is read from the standing walls, not from the zone list (a zone also ends when the gamma level moves);
+# walls rule 1.2 ends every standing time at an unobserved stretch. Open visits of 1.2 end as censored.
+RULESET = "gamma-orderbuch/1.3"
 SCHEMA = "tim_gamma_zone_watch/1"
 LEVEL_KEYS = ("flip", "call_wall", "put_wall", "oi_call", "oi_put")  # expected move and max pain are no gamma levels
 TOLERANCE_PCT = 0.003   # wall within 0.3 % of the gamma level
@@ -78,15 +81,18 @@ def archive_root() -> Path:
     return Path(os.environ.get(ROOT_ENV) or DEFAULT_ROOT).expanduser()
 
 
-def confirm(levels: Sequence[Mapping[str, Any]], walls: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Gamma levels with a standing wall close by. One zone per level, with the largest wall in tolerance."""
+def confirm(levels: Sequence[Mapping[str, Any]], walls: Sequence[Mapping[str, Any]],
+            mid: float | None = None) -> list[dict[str, Any]]:
+    """Gamma levels with a standing wall close by. One zone per level, with the largest wall in tolerance on the
+    level's own side of ``mid`` (sell orders at a level above the price, buy orders at one below)."""
     zones = []
     for level in levels:
         if level.get("key") not in LEVEL_KEYS:
             continue
         price = float(level["price"])
         tolerance = price * TOLERANCE_PCT
-        near = [w for w in walls if w["low"] - tolerance <= price <= w["high"] + tolerance]
+        near = [w for w in walls if w["low"] - tolerance <= price <= w["high"] + tolerance
+                and (mid is None or w["side"] == ("ask" if price >= mid else "bid"))]
         if not near:
             continue
         wall = max(near, key=lambda w: w["qty"])
@@ -220,12 +226,14 @@ def build(gamma: Mapping[str, Any] | None, walls_view: Mapping[str, Any] | None,
     if not walls_view.get("synced"):
         return blocked("UNSYNCED")
     out["walls"] = [dict(w) for w in walls_view.get("walls") or []]   # the largest per side, for the display
+    standing = walls_view.get("walls_all")
+    out["wall_keys"] = [[w["side"], w["low"]] for w in (standing if standing is not None else out["walls"])]
     if gamma_status != "OK":
         return {**out, "status": gamma_status, "note": gamma_note}
     # Offline check 22.11.2026 (5 h real book): with only the 5 largest walls per side a smaller wall right at the
     # put wall dropped out, zones were missing in 130 of 319 minutes and flickered. Zones look at every standing wall.
     every = walls_view.get("walls_all")
-    out["zones"] = confirm(gamma["levels"], [dict(w) for w in (every if every is not None else out["walls"])])
+    out["zones"] = confirm(gamma["levels"], [dict(w) for w in (every if every is not None else out["walls"])], out["mid"])
     return out
 
 
@@ -413,7 +421,8 @@ def chart_drawings(view: Mapping[str, Any] | None, watch: Mapping[str, Any] | No
     if view.get("status") == "OK":
         text = f"Gamma-Level mit Orderbuch-Mauer: {len(drawings)}"
         if counts and counts["closed"]:
-            text += f", Berührungen {counts['closed']} ({counts['held']} gehalten, {counts['broken']} gebrochen), Urteil ab {VERDICT_FROM}"
+            text += (f", Berührungen {counts['closed']} ({counts['held']} gehalten, {counts['broken']} gebrochen), Urteil ab {VERDICT_FROM}"
+                     "; Zählung ohne Vergleichsgruppe, kein Beleg für Halt")
             if counts.get("censored"):
                 text += f", {counts['censored']} wegen Beobachtungslücke ohne Ergebnis"
         notes.append(text + ".")
@@ -514,7 +523,8 @@ def track(state: Mapping[str, Any] | None, view: Mapping[str, Any], price: float
                                   "observed_until": previous.get("updated_at")})
             continue
         pad = visit["pad"]
-        if zones is not None and not any(z["wall_low"] == visit["wall_low"] and z["side"] == visit["side"] for z in zones):
+        standing = view.get("wall_keys")  # None: nothing known about the book now
+        if standing is not None and [visit["side"], visit["wall_low"]] not in [list(key) for key in standing]:
             visit = {**visit, "wall_pulled": True}
         if price < visit["low"] - pad or price > visit["high"] + pad:
             left = "unten" if price < visit["low"] else "oben"

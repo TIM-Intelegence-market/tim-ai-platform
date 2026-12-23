@@ -143,8 +143,8 @@ TEXT_EN: tuple[tuple[str, str], ...] = (
     (r"^stärkste geschätzte Long-Liquidationen unter dem Preis$", "strongest estimated long liquidations below the price"),
 )
 NOTES_EN: tuple[tuple[str, str], ...] = (
-    (r"^Gamma-Level mit Orderbuch-Mauer: (\d+), Berührungen (\d+) \((\d+) gehalten, (\d+) gebrochen\), Urteil ab (\d+)\.$",
-     r"Gamma levels with an order book wall nearby: \1, touches \2 (\3 held, \4 broken), verdict from \5. Display only, not a signal."),
+    (r"^Gamma-Level mit Orderbuch-Mauer: (\d+), Berührungen (\d+) \((\d+) gehalten, (\d+) gebrochen\), Urteil ab (\d+); Zählung ohne Vergleichsgruppe, kein Beleg für Halt\.$",
+     r"Gamma levels with an order book wall nearby: \1, touches \2 (\3 held, \4 broken), verdict from \5; counted without a comparison group, no evidence of holding. Display only, not a signal."),
     (r"^Gamma-Level mit Orderbuch-Mauer: (\d+)\.$", r"Gamma levels with an order book wall nearby: \1. Display only, not a signal."),
     (r"^Gamma-Zonen: kein Gamma-Stand\.$", "Gamma zones: no gamma snapshot, zones hidden."),
     (r"^Gamma-Zonen: Gamma-Stand ohne gültige Zeit", "Gamma zones: gamma snapshot without a valid time, zones hidden."),

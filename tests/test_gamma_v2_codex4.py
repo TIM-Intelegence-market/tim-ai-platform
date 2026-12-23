@@ -119,3 +119,69 @@ def test_an_expired_row_does_not_blur_the_stated_contract_size() -> None:
     specs = {"BTC-30DEC26-100000-C": {"contract_size": 0.25, "instrument_type": "reversed"},
              "BTC-01DEC26-100000-C": {"contract_size": 1.0, "instrument_type": "reversed"}}
     assert build_gamma_snapshot(rows, 100_000, NOW, specs=specs)["contract_spec"]["contract_size"] == 0.25
+
+
+# --- findings outside G-1 to G-4, released by Uzi on 23.12. ("alle Befunde") ---------------------------------------
+
+
+def test_move_analysis_never_reads_a_gamma_snapshot_from_after_the_move() -> None:
+    from src.dashboard.move_context import FEHLT, OK, _gamma
+    end = datetime(2026, 12, 23, 10, tzinfo=timezone.utc)
+    event = {"end": end, "close": 100_000.0}
+
+    def snap(minutes: int, wall: float) -> dict:
+        return {"analysis_input": {"as_of": (end + timedelta(minutes=minutes)).isoformat(), "call_wall": wall}}
+
+    assert _gamma(event, snap(3, 1.0))["status"] == FEHLT
+    picked = _gamma(event, snap(3, 1.0), [snap(-70, 2.0), snap(-12, 3.0), snap(-2, 4.0)])
+    assert picked["status"] == OK and picked["call_wall"] == 4.0
+
+
+def test_the_state_keeps_the_snapshots_a_later_move_analysis_needs() -> None:
+    from tests import test_gamma_snapshot as base
+    from src.dashboard.state import DashboardState
+    state = DashboardState(gamma_log_path=None)
+    for minutes in (0, 5, 500):
+        gamma_data.refresh(state, "BTCUSDT", fetch=base._fake_deribit(), now=base.AS_OF + timedelta(minutes=minutes))
+    assert [item["as_of"] for item in state.gamma_recent["BTCUSDT"]] == [(base.AS_OF + timedelta(minutes=500)).isoformat()]
+
+
+def test_entry_context_never_reads_a_gamma_snapshot_from_after_the_entry() -> None:
+    from src.dashboard import signal_kontext
+    at = datetime(2026, 12, 23, 10, tzinfo=timezone.utc)
+    later = {"analysis_input": {"as_of": (at + timedelta(minutes=1)).isoformat(), "call_wall": 101_000.0}}
+    earlier = {"analysis_input": {"as_of": (at - timedelta(minutes=1)).isoformat(), "call_wall": 101_000.0}}
+    assert signal_kontext.gamma("LONG", 102_000.0, at, later)["status"] != "GEMESSEN"
+    assert signal_kontext.gamma("LONG", 102_000.0, at, earlier)["status"] == "GEMESSEN"
+
+
+def test_s41_cannot_report_a_pass_from_the_command_line_either(tmp_path) -> None:
+    import subprocess
+    import sys
+    log = tmp_path / "empty.jsonl"
+    log.write_text("")
+    out = subprocess.run([sys.executable, "-m", "src.research_lab.forward.gamma_callwall", "--log", str(log)],
+                         capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0 and '"verdict": "NICHT_VALIDIERT"' in out.stdout and "BESTANDEN\"" not in out.stdout.replace("NICHT_BESTANDEN", "")
+
+
+def test_a_zone_takes_only_a_wall_on_the_levels_own_side_of_the_price() -> None:
+    level = [{"key": "call_wall", "name": "Call Gamma Wall", "price": 100_100.0}]
+    wall = {"low": 100_050.0, "high": 100_100.0, "qty": 500.0, "ratio": 8.0, "notional_usd": 5e7, "since_ms": 0}
+    assert gamma_zones.confirm(level, [{**wall, "side": "bid"}], mid=100_000.0) == []
+    assert gamma_zones.confirm(level, [{**wall, "side": "ask"}], mid=100_000.0)[0]["side"] == "ask"
+
+
+def test_a_zone_that_ends_because_the_gamma_level_moved_is_not_a_pulled_wall() -> None:
+    now = datetime(2027, 1, 15, 12, tzinfo=timezone.utc)
+    zone = {"key": "put_wall", "name": "Put Gamma Wall", "level": 99_100.0, "side": "bid", "low": 99_050.0, "high": 99_150.0,
+            "wall_low": 99_050.0, "wall_high": 99_100.0, "wall_qty": 300.0, "wall_usd": 3e7, "wall_ratio": 7.0, "wall_since_ms": 0}
+    view = {"status": "OK", "zones": [zone], "wall_keys": [["bid", 99_050.0]]}
+    state = gamma_zones.track(None, view, 99_500.0, now.isoformat())
+    state = gamma_zones.track(state, view, 99_120.0, (now + timedelta(minutes=1)).isoformat())
+    moved = {"status": "OK", "zones": [], "wall_keys": [["bid", 99_050.0]]}   # level gone, wall still standing
+    state = gamma_zones.track(state, moved, 99_110.0, (now + timedelta(minutes=2)).isoformat())
+    assert state["open"][0]["wall_pulled"] is False
+    gone = {"status": "OK", "zones": [], "wall_keys": []}
+    state = gamma_zones.track(state, gone, 99_110.0, (now + timedelta(minutes=3)).isoformat())
+    assert state["open"][0]["wall_pulled"] is True

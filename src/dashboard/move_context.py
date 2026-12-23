@@ -30,15 +30,15 @@ and fired 388 times a year):
 - flagged candles closer than ``MERGE_GAP`` are one move; its window is the span of its 1h candles, or of its
   4h candles when no 1h candle was flagged.
 
-Every context value is taken only with a time stamp at or before the end of the move (no look-ahead), except the gamma snapshot (see below):
+Every context value is taken only with a time stamp at or before the end of the move (no look-ahead):
 
 - liquidations (S12 collector, Binance forceOrder + Bybit allLiquidation) from one hour before the move to its end,
 - open interest (Binance, hourly) before and after, funding rate in force at the start,
 - Coinbase premium before and after (an hour's value counts from the end of that hour),
 - taker delta of the perp (TIM's perp record) and of spot (TIM's footprint store) inside the move,
 - CPI/FOMC releases from two hours before the move to its end (``data/macro/calendar.json``),
-- gamma levels only from a snapshot within one hour of the move's end (Deribit keeps no history); levels move slowly,
-  so a snapshot shortly after the end is used, and the finding is only ever a VERMUTUNG,
+- gamma levels only from the newest snapshot TIM received in the hour before the move's end (Deribit keeps no
+  history; TIM keeps its own snapshots of the last hours), and the finding is only ever a VERMUTUNG,
 - volume of the move against the normal hourly volume.
 
 A missing source is "fehlt", never zero. Nothing here is a signal, a filter or advice; it changes no plan,
@@ -327,16 +327,24 @@ def _macro(event: Mapping[str, Any], calendar: Sequence[Mapping[str, Any]] | Non
     return {"status": OK, "events": hits, "source": "data/macro/calendar.json (CPI/FOMC)"}
 
 
-def _gamma(event: Mapping[str, Any], gamma: Mapping[str, Any] | None) -> dict[str, Any]:
-    inp = (gamma or {}).get("analysis_input") or {}
-    try:
-        as_of = datetime.fromisoformat(str(inp.get("as_of") or (gamma or {}).get("as_of")))
-    except ValueError:
-        return {"status": FEHLT, "note": "kein Gamma-Stand innerhalb 1 h um das Ende der Bewegung (Deribit hat keine Historie)"}
-    if as_of.tzinfo is None:
-        as_of = as_of.replace(tzinfo=timezone.utc)
-    if not (event["end"] - GAMMA_FRESH <= as_of <= event["end"] + GAMMA_FRESH):
-        return {"status": FEHLT, "note": "kein Gamma-Stand innerhalb 1 h um das Ende der Bewegung (Deribit hat keine Historie)"}
+def _gamma(event: Mapping[str, Any], gamma: Mapping[str, Any] | None,
+           recent: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
+    """Gamma context from the newest snapshot received in the hour before the move ended, never from a later one."""
+    missing = {"status": FEHLT, "note": "kein Gamma-Stand aus der Stunde vor dem Ende der Bewegung (Deribit hat keine Historie)"}
+    usable = []
+    for snapshot in (*recent, gamma or {}):
+        inp = snapshot.get("analysis_input") or {}
+        try:
+            as_of = datetime.fromisoformat(str(inp.get("as_of") or snapshot.get("as_of")))
+        except ValueError:
+            continue
+        if as_of.tzinfo is None:
+            as_of = as_of.replace(tzinfo=timezone.utc)
+        if event["end"] - GAMMA_FRESH <= as_of <= event["end"]:  # a snapshot from after the move would be look-ahead
+            usable.append((as_of, inp))
+    if not usable:
+        return missing
+    as_of, inp = max(usable, key=lambda item: item[0])
     flip = inp.get("gamma_flip")
     sign = sign_at(float(event["close"]), inp.get("gamma_flips") or [], inp.get("net_gex"),
                    inp.get("flip_search_low"), inp.get("flip_search_high"))
@@ -454,7 +462,7 @@ def context(event: Mapping[str, Any], sources: Mapping[str, Any]) -> dict[str, A
         "perp_delta": _delta(event, sources.get("perp"), "Perp"),
         "spot_delta": _delta(event, sources.get("spot"), "Spot"),
         "macro": _macro(event, sources.get("calendar")),
-        "gamma": _gamma(event, sources.get("gamma")),
+        "gamma": _gamma(event, sources.get("gamma"), sources.get("gamma_recent") or ()),
         "stocks": _stocks(event, sources.get("stocks")),
         "news": _news(event, sources.get("headlines")),
     }
@@ -742,7 +750,8 @@ def sources_from_state(state: Any) -> dict[str, Any]:
         store, oi = perp_flow.chart_inputs(state, "BTCUSDT")
         spot = getattr(state, "footprint", None)
         gamma = (getattr(state, "gamma", None) or {}).get("BTCUSDT")
-    sources.update(perp=store or None, open_interest=oi or None, gamma=gamma,
+        gamma_recent = list((getattr(state, "gamma_recent", None) or {}).get("BTCUSDT") or ())
+    sources.update(perp=store or None, open_interest=oi or None, gamma=gamma, gamma_recent=gamma_recent,
                    spot=spot if spot and spot.get("symbol") in (None, "BTCUSDT") else None)
     if os.environ.get("TIM_RUNTIME_ENV") != "test":
         from src.dashboard.market_context import CACHE

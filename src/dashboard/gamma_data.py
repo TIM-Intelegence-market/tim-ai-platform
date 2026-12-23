@@ -38,6 +38,7 @@ DERIBIT_PUBLIC = "https://www.deribit.com/api/v2/public"
 CURRENCY_BY_SYMBOL = {"BTCUSDT": "BTC", "ETHUSDT": "ETH"}
 REFRESH_SECONDS = 300
 STALE_AFTER = timedelta(minutes=20)  # four missed refreshes
+RECENT_KEPT = timedelta(hours=7)   # move analysis records moves up to six hours later and needs the snapshot of their time
 SAME_LEVEL = 0.0025  # a level within 0.25 % of its anchor counts as unchanged (strikes lie further apart)
 LOG_TAIL_BYTES = 200_000  # roughly the last day of the level log
 TIMEOUT_SECONDS = 15
@@ -123,8 +124,12 @@ def refresh(state: Any, symbol: str, fetch: Fetch | None = None, now: datetime |
     if previous is None and log_path is not None:
         previous = {"level_since": since_from_log(snapshot, symbol, Path(log_path))}
     snapshot["level_since"] = level_since(snapshot, previous)
+    kept = {"as_of": snapshot["as_of"], "analysis_input": snapshot["analysis_input"]}
     with state.lock:
         state.gamma = {**state.gamma, symbol: snapshot}
+        recent = [item for item in getattr(state, "gamma_recent", {}).get(symbol, ())
+                  if datetime.fromisoformat(snapshot["as_of"]) - datetime.fromisoformat(item["as_of"]) <= RECENT_KEPT]
+        state.gamma_recent = {**getattr(state, "gamma_recent", {}), symbol: [*recent, kept]}
     if log_path is not None:
         append_level_log(snapshot, symbol, Path(log_path))
     return snapshot
