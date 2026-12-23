@@ -134,7 +134,8 @@ mit Wiederanlauf gibt bisher nur Lagen aus, keine Kerzen. Der Rechenkern ist mit
 Binance-Spot-Trades (feste Adressen, kein Schlüssel, kein Konto), hält sie im Arbeitsspeicher und schreibt einen Mitschnitt in
 einen neuen Ordner. TIM ruft es nicht auf, eine Datenbank gibt es dort noch nicht.
 
-- Aufruf: `tim-receiver symbol=BTCUSDT seconds=600 out=<neuer Ordner>`.
+- Aufruf: `tim-receiver symbol=BTCUSDT seconds=600 out=<neuer Ordner>`. Für lange Läufe `keep=10`: gerechnet wird jede Sekunde,
+  aufgeschrieben jede zehnte Lage. Prüfen: `python tools/rust/receiver/pruefen.py <Ordner> every=60` (Börse und Python).
 - Der Leser stempelt nur die Ankunft; gerechnet wird in einem zweiten Thread. Mehr als 100.000 unverarbeitete Nachrichten,
   60 s Stille oder ein Fehler beenden die Verbindung; neu verbunden wird nach 2 bis 32 s.
 - Fehlende Trades werden alle 5 s über REST nachgeholt (`429`/`418` mit `Retry-After`). Eine unlesbare Nachricht wird gezählt

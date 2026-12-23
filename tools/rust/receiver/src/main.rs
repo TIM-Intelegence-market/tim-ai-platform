@@ -3,8 +3,8 @@
 //!   tim-receiver symbol=BTCUSDT seconds=600 out=/some/new/folder
 //!
 //! Public market data only: no key, no account, no order. Trades are kept in memory, there is no database yet. Written to
-//! `out`: `stream.txt` (what the core was given, readable by `tim-engine`), `states.jsonl` (one state per second),
-//! `trades.jsonl` (every stored trade) and `summary.json`.
+//! `out`: `stream.txt` (what the core was given, readable by `tim-engine`), `states.jsonl` (one state per second, or every
+//! `keep`-th of them), `trades.jsonl` (every stored trade) and `summary.json`. The last two come at the end.
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::collections::BTreeMap;
@@ -35,6 +35,8 @@ struct Config {
     symbol: String,
     level: i64,
     seconds: u64,
+    /// Seconds between two states that are written down.
+    keep: u64,
     out: String,
     ws: String,
     http: String,
@@ -46,7 +48,7 @@ struct Config {
 impl Config {
     fn read(args: impl Iterator<Item = String>) -> Result<Self, String> {
         let mut c = Self {
-            symbol: "BTCUSDT".into(), level: units("5")?, seconds: 60, out: String::new(), ws: WS.into(), http: HTTP.into(),
+            symbol: "BTCUSDT".into(), level: units("5")?, seconds: 60, keep: 1, out: String::new(), ws: WS.into(), http: HTTP.into(),
             stale: Duration::from_secs(60), backoff: Duration::from_secs(2),
         };
         for arg in args {
@@ -56,6 +58,7 @@ impl Config {
                 "symbol" => c.symbol = value.to_uppercase(),
                 "level" => c.level = units(value)?,
                 "seconds" => c.seconds = number()?,
+                "keep" => c.keep = number()?.max(1),
                 "out" => c.out = value.into(),
                 "ws" => c.ws = value.into(),
                 "http" => c.http = value.into(),
@@ -148,6 +151,8 @@ struct Rest {
     symbol: String,
     /// Told by the exchange to wait.
     not_before: Option<Instant>,
+    /// Time of the newest state. What is fetched after it was not available for it, even within the same millisecond.
+    last_state: i64,
     asked: u32,
     failed: u32,
 }
@@ -172,7 +177,7 @@ impl Rest {
 
     fn page(&mut self, first: i64, limit: usize) -> Result<Vec<Trade>, String> {
         let body = self.get(&format!("/api/v3/aggTrades?symbol={}&fromId={first}&limit={limit}", self.symbol))?;
-        let at = now_ms();
+        let at = now_ms().max(self.last_state + 1);
         let rows: Vec<&RawValue> = serde_json::from_str(&body).map_err(|e| e.to_string())?;
         let trades = rows.iter().map(|r| agg_trade(at, r.get())).collect::<Result<Vec<_>, _>>()?;
         if trades.iter().any(|t| t.id < first || t.side == Side::Unknown) || trades.windows(2).any(|w| w[1].id <= w[0].id) {
@@ -199,40 +204,57 @@ impl Source for Rest {
     fn fetch(&mut self, first: i64, limit: usize) -> Result<Vec<Trade>, String> {
         self.page(first, limit).inspect_err(|e| {
             self.failed += 1;
-            eprintln!("tim-receiver: older trades from {first}: {e}");
+            eprintln!("{} tim-receiver: older trades from {first}: {e}", now_ms());
         })
     }
 }
 
 /// Stand-in for the database: same contract, but gone with the process.
 #[derive(Default)]
-struct Memory(BTreeMap<i64, Trade>);
+struct Memory {
+    trades: BTreeMap<i64, Trade>,
+    /// Id ranges missing between the first and the last trade, in order.
+    gaps: Vec<(i64, i64)>,
+}
+
+impl Memory {
+    fn insert(&mut self, t: &Trade) {
+        let ends = self.trades.keys().next().copied().zip(self.trades.keys().next_back().copied());
+        if self.trades.contains_key(&t.id) {
+            return;
+        }
+        self.trades.insert(t.id, *t);
+        let Some((first, last)) = ends else { return };
+        if t.id > last + 1 {
+            self.gaps.push((last + 1, t.id - 1));
+        } else if t.id < first - 1 {
+            self.gaps.insert(0, (t.id + 1, first - 1));
+        } else if let Some(at) = self.gaps.iter().position(|g| g.0 <= t.id && t.id <= g.1) {
+            let (from, to) = self.gaps[at];
+            self.gaps.splice(at..=at, [(from, t.id - 1), (t.id + 1, to)].into_iter().filter(|g| g.0 <= g.1));
+        }
+    }
+}
 
 impl Store for Memory {
     fn commit(&mut self, batch: &[Trade]) -> Result<(), StoreError> {
         for t in batch {
-            if self.0.get(&t.id).is_some_and(|old| Trade { available_ms: t.available_ms, ..*old } != *t) {
+            if self.trades.get(&t.id).is_some_and(|old| Trade { available_ms: t.available_ms, ..*old } != *t) {
                 return Err(StoreError::Conflict(t.id));
             }
         }
         for t in batch {
-            self.0.entry(t.id).or_insert(*t);
+            self.insert(t);
         }
         Ok(())
     }
     fn progress(&self) -> Result<Progress, StoreError> {
-        let (first_id, last_id) = (self.0.keys().next().copied(), self.0.keys().next_back().copied());
-        let mut gaps = vec![];
-        if let (Some(first), Some(last)) = (first_id, last_id) {
-            if (last - first + 1) as usize != self.0.len() {
-                gaps = self.0.keys().zip(self.0.keys().skip(1)).filter(|(a, b)| **b > **a + 1).map(|(a, b)| (a + 1, b - 1)).collect();
-            }
-        }
-        Ok(Progress { first_id, last_id, gaps })
+        let (first_id, last_id) = (self.trades.keys().next().copied(), self.trades.keys().next_back().copied());
+        Ok(Progress { first_id, last_id, gaps: self.gaps.clone() })
     }
     fn load(&self, since_ms: i64) -> Result<Vec<Trade>, StoreError> {
-        let first = self.0.values().position(|t| t.time_ms >= since_ms).unwrap_or(self.0.len());
-        Ok(self.0.values().skip(first.saturating_sub(1)).copied().collect())
+        let first = self.trades.values().position(|t| t.time_ms >= since_ms).unwrap_or(self.trades.len());
+        Ok(self.trades.values().skip(first.saturating_sub(1)).copied().collect())
     }
 }
 
@@ -272,6 +294,8 @@ struct Run {
     notes: Notes,
     symbol: String,
     last_state: i64,
+    keep: u64,
+    states_made: u64,
 }
 
 impl Run {
@@ -305,12 +329,21 @@ impl Run {
 
     fn state(&mut self) -> Result<tim_engine::pipeline::State, Failure> {
         self.last_state = now_ms().max(self.last_state);
+        self.pipeline.source.last_state = self.last_state;
         let begun = Instant::now();
         let state = self.pipeline.state(self.last_state)?;
-        writeln!(self.stream, "S {}", self.last_state)?;
-        serde_json::to_writer(&mut self.states, &state)?;
-        self.states.write_all(b"\n")?;
         self.notes.state.push(begun.elapsed().as_secs_f64() * 1e6);
+        if self.states_made.is_multiple_of(self.keep) {
+            writeln!(self.stream, "S {}", self.last_state)?;
+            serde_json::to_writer(&mut self.states, &state)?;
+            self.states.write_all(b"\n")?;
+        }
+        self.states_made += 1;
+        if self.states_made.is_multiple_of(60) {
+            // A long run that ends unexpectedly still leaves what it was given.
+            self.stream.flush()?;
+            self.states.flush()?;
+        }
         Ok(state)
     }
 
@@ -324,10 +357,10 @@ fn run(c: Config) -> Result<(), Failure> {
     std::fs::create_dir(&c.out).map_err(|e| format!("{}: {e}", c.out))?; // never writes into an existing folder
     let file = |name: &str| File::create(format!("{}/{name}", c.out)).map(BufWriter::new);
     let config = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).http_status_as_error(false).build();
-    let mut rest = Rest { agent: config.into(), base: c.http.clone(), symbol: c.symbol.clone(), not_before: None, asked: 0, failed: 0 };
+    let mut rest = Rest { agent: config.into(), base: c.http.clone(), symbol: c.symbol.clone(), not_before: None, last_state: 0, asked: 0, failed: 0 };
     let clock = rest.clock();
     let pipeline = Pipeline::start(Memory::default(), rest, c.level, BUFFER, now_ms())?;
-    let mut run = Run { pipeline, stream: file("stream.txt")?, states: file("states.jsonl")?, notes: Notes::default(), symbol: c.symbol.clone(), last_state: 0 };
+    let mut run = Run { pipeline, stream: file("stream.txt")?, states: file("states.jsonl")?, notes: Notes::default(), symbol: c.symbol.clone(), last_state: 0, keep: c.keep, states_made: 0 };
     let (mut summary, mut trades) = (file("summary.json")?, file("trades.jsonl")?);
     let (seconds, out) = (c.seconds, c.out.clone());
     let (sender, news): (_, Receiver<News>) = sync_channel(BUFFER);
@@ -341,7 +374,7 @@ fn run(c: Config) -> Result<(), Failure> {
             Ok(News::Text(at, clock, text)) => run.message(at, clock, &text)?,
             Ok(News::Connected) => run.notes.connected += 1,
             Ok(News::Lost(why)) => {
-                eprintln!("tim-receiver: connection lost: {why}");
+                eprintln!("{} tim-receiver: connection lost: {why}", now_ms());
                 run.notes.lost.push(why);
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -356,7 +389,8 @@ fn run(c: Config) -> Result<(), Failure> {
             }
         }
     }
-    // Close what is still open, then a last state.
+    // Close what is still open, then a last state, which is always written down.
+    run.keep = 1;
     let mut last = run.state()?;
     for _ in 0..20 {
         if !last.repair_pending && last.open_gaps.is_empty() && last.queued == 0 {
@@ -367,7 +401,7 @@ fn run(c: Config) -> Result<(), Failure> {
         std::thread::sleep(Duration::from_millis(200));
         last = run.state()?;
     }
-    for t in run.pipeline.store.0.values() {
+    for t in run.pipeline.store.trades.values() {
         writeln!(trades, "[{},{},{},{},{},{}]", t.id, t.time_ms, t.available_ms, t.price, t.qty, t.side == Side::Sell)?;
     }
     trades.flush()?;
@@ -375,8 +409,8 @@ fn run(c: Config) -> Result<(), Failure> {
     run.states.flush()?;
     let (n, rest) = (run.notes, &run.pipeline.source);
     let report = serde_json::json!({
-        "seconds": begun.elapsed().as_secs_f64(), "trades": run.pipeline.store.0.len(),
-        "first_id": run.pipeline.store.0.keys().next(), "last_id": run.pipeline.store.0.keys().next_back(),
+        "seconds": begun.elapsed().as_secs_f64(), "trades": run.pipeline.store.trades.len(),
+        "first_id": run.pipeline.store.trades.keys().next(), "last_id": run.pipeline.store.trades.keys().next_back(),
         "open_gaps": last.open_gaps, "status": last.live.status, "connected": n.connected, "lost": n.lost, "unreadable": n.unreadable,
         "announced_shutdowns": n.announced_shutdowns, "rest_requests": rest.asked, "rest_failed": rest.failed,
         "exchange_clock_ahead_ms": clock.map(|x| x.0), "clock_uncertain_ms": clock.map(|x| x.1),

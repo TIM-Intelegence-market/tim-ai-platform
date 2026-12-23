@@ -1,7 +1,7 @@
 """The Rust receiver (tools/rust/receiver) against a simulated exchange that loses, repeats, garbles and disconnects.
 
 Whatever happens, every trade between the first and the last one is stored once and unchanged, and the states it showed are
-those of the Python tracker fed with the same stream. Skipped where the binary is not built.
+those of the Python tracker (tools/rust/receiver/pruefen.py). Skipped where the binary is not built.
 """
 from __future__ import annotations
 
@@ -16,10 +16,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
-from src.orderflow.live_state import LiveOrderflowTracker
 from src.research_lab.depth.book import to_units
-from tests.test_engine_rust import _time, _trade
-from tools.rust.engine.lage import RustLage
+from tools.rust.receiver import pruefen
 
 BINARY = Path(__file__).resolve().parents[1] / "tools" / "rust" / "receiver" / "target" / "release" / "tim-receiver"
 pytestmark = pytest.mark.skipif(not BINARY.exists() and not os.environ.get("TIM_ENGINE_REQUIRED"), reason="Rust receiver not built")
@@ -111,7 +109,7 @@ class Exchange:
         writer.close()
 
 
-async def _record(exchange: Exchange, out: Path, seconds: int) -> subprocess.CompletedProcess:
+async def _record(exchange: Exchange, out: Path, seconds: int, *more: str) -> subprocess.CompletedProcess:
     from websockets.asyncio.server import serve
 
     async with serve(exchange.socket, "127.0.0.1", 0) as sockets, await asyncio.start_server(exchange.http, "127.0.0.1", 0) as pages:
@@ -119,7 +117,7 @@ async def _record(exchange: Exchange, out: Path, seconds: int) -> subprocess.Com
         market = asyncio.create_task(exchange.trade())
         process = await asyncio.create_subprocess_exec(
             str(BINARY), f"out={out}", f"seconds={seconds}", f"ws=ws://127.0.0.1:{ws}", f"http=http://127.0.0.1:{http}", "stale_ms=800",
-            "backoff_ms=50", stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            "backoff_ms=50", *more, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         output = await asyncio.wait_for(process.communicate(), seconds + 30)
         market.cancel()
         return subprocess.CompletedProcess([], process.returncode, *(x.decode() for x in output))
@@ -141,40 +139,11 @@ def test_nothing_is_lost_or_counted_twice(seed: int, faults: bool, tmp_path: Pat
     else:
         assert summary["connected"] == 1 and summary["lost"] == [] and summary["unreadable"] == 0
         assert summary["rest_requests"] == 1  # only the clock
-    _compare_states(out, stored)
-    print(json.dumps(exchange.seen))
-
-
-def _compare_states(out: Path, stored: list[list]) -> None:
-    """Every state up to the first rebuild equals the Python tracker fed with the same stream; the last one is made of what is stored."""
-    states = [json.loads(line) for line in (out / "states.jsonl").read_text().splitlines()]
-    tracker, lage, shown = LiveOrderflowTracker("BTCUSDT", 5.0), RustLage("BTCUSDT", 5), 0
-
-    def same(state: dict) -> None:
-        mine = lage.state(state["live"])
-        assert mine["snapshot_hash"] == tracker.snapshot(_time(state["live"]["as_of_ms"]))["snapshot_hash"]
-        if not state["repair_pending"] and not state["queued"]:
-            assert {**state["live"], "reader": 0, "counts": 0} == {**state["durable"], "reader": 0, "counts": 0}
-
-    for line in (out / "stream.txt").read_text().splitlines():
-        if line[0] == "#":
-            break
-        if line[0] == "T":
-            _, available, text = line.split(" ", 2)
-            t = json.loads(text)
-            tracker.ingest([_trade((t["a"], t["T"], t["p"], t["q"], t["m"]))], available_at=_time(int(available)))
-        else:
-            assert states[shown]["live"]["as_of_ms"] == int(line[2:])
-            same(states[shown])
-            shown += 1
-    assert shown > 0
-    if shown < len(states):  # rebuilt from the store
-        tracker, lage = LiveOrderflowTracker("BTCUSDT", 5.0), RustLage("BTCUSDT", 5)
-        for i, ms, available, price, qty, maker in stored:
-            tracker.ingest([_trade((i, ms, price / 1e8, qty / 1e8, maker))], available_at=_time(available))
-        last = states[-1]
-        mine, want = lage.state(last["live"]), tracker.snapshot(_time(last["live"]["as_of_ms"]))
-        assert {**mine["windows"], "p": mine["price"], "l": mine["levels"], "d": mine["day"]} == {**want["windows"], "p": want["price"], "l": want["levels"], "d": want["day"]}
+    assert pruefen.states_of_stream(out) > 0
+    compared, incomplete = pruefen.states_of_store(out)
+    assert compared > incomplete  # the last state is always complete
+    if not faults:
+        assert incomplete == 0 and compared == len((out / "states.jsonl").read_text().splitlines())
 
 
 @pytest.mark.parametrize("args", [
@@ -183,3 +152,21 @@ def _compare_states(out: Path, stored: list[list]) -> None:
 def test_wrong_settings_are_refused(args: list[str], tmp_path: Path) -> None:
     done = subprocess.run([str(BINARY), *args], capture_output=True, text=True, timeout=20, cwd=tmp_path)
     assert done.returncode == 2 and done.stderr.startswith("tim-receiver: ")
+
+
+def test_the_check_finds_a_changed_trade(tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    assert asyncio.run(_record(Exchange(0, False), out, 6)).returncode == 0
+    assert pruefen.states_of_store(out)[0] > 0
+    lines = (out / "trades.jsonl").read_text().splitlines()
+    (out / "trades.jsonl").write_text("\n".join(lines[:50] + lines[51:]) + "\n")
+    with pytest.raises(AssertionError):
+        pruefen.states_of_store(out)
+
+
+def test_only_every_nth_state_is_kept_and_the_last(tmp_path: Path) -> None:
+    exchange, out = Exchange(0, False), tmp_path / "run"
+    assert asyncio.run(_record(exchange, out, 9, "keep=4")).returncode == 0
+    moments = [json.loads(line)["live"]["as_of_ms"] for line in (out / "states.jsonl").read_text().splitlines()]
+    assert len(moments) in (3, 4) and moments[1] - moments[0] > 3500
+    assert pruefen.states_of_stream(out) == len(moments)
