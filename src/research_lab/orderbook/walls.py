@@ -175,6 +175,7 @@ class Tail:
         if not same_run:        # another run starts with a gap row; do not carry a book across it
             self.book.reset()
         self.path, self.offset, self._rest = path, 0, b""
+        self.error = None       # a fault belongs to the file it was found in
         self._inflate = zlib.decompressobj(16 + zlib.MAX_WBITS)
 
     def _row(self, row: dict) -> None:

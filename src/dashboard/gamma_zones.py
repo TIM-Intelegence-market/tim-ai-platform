@@ -160,7 +160,7 @@ BOOK_NOTES = {
 READER_STOPPED_NOTE = "Zonen-Stand ist veraltet, der Zonen-Leser läuft nicht"
 
 
-def archive_status(root: Path, symbol: str) -> str | None:
+def archive_status(root: Path, symbol: str, _retry: bool = True) -> str | None:
     """Why the recording of ``symbol`` cannot be read at all, or None when there is something to read."""
     folder = Path(root) / symbol
     try:
@@ -174,8 +174,13 @@ def archive_status(root: Path, symbol: str) -> str | None:
         with files[-1].open("rb"):
             pass
     except FileNotFoundError:
-        # a segment rotated away between listing and opening leaves the folder in place
-        return None if folder.is_dir() else "NO_ARCHIVE_FOLDER"
+        # a segment rotated away between listing and opening: judge the folder as it is now
+        if _retry:
+            return archive_status(root, symbol, False)
+        try:
+            return None if folder.is_dir() else "NO_ARCHIVE_FOLDER"
+        except OSError:
+            return "ARCHIVE_UNREADABLE"
     except OSError:
         return "ARCHIVE_UNREADABLE"
     return None

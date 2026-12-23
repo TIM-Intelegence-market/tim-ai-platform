@@ -27,7 +27,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping, Sequence
 
 from src.options_gamma import levels as level_register
-from src.options_gamma.gex import (FLIP_STEPS, FLIP_WINDOW, NEG_TO_POS, OptionQuote, chain_input_hash, compute_gex_profile,
+from src.options_gamma.gex import (FLIP_STEPS, FLIP_WINDOW, NEG_TO_POS, FlipSearchIncomplete, OptionQuote, chain_input_hash, compute_gex_profile,
                                    nearest_flip, search_flips)
 
 SOURCE = "DERIBIT_PUBLIC_OPTIONS_BOOK_SUMMARY"
@@ -201,10 +201,26 @@ def _oi_walls(quotes: Sequence[OptionQuote], spot: float, count: int = 3) -> dic
     return {"calls": [[k, round(v, 1)] for k, v in top_calls], "puts": [[k, round(v, 1)] for k, v in top_puts]}
 
 
+def _rounded_flips(flips: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Flips at cent precision. Two sign changes on the same cent cancel: the stretch between them is below any
+    price step, and keeping one of them would turn the sign around for every price beyond."""
+    out: list[dict[str, Any]] = []
+    for item in flips:
+        price = round(item["price"], 2)
+        if out and out[-1]["price"] == price:
+            out.pop()
+        else:
+            out.append({"price": price, "direction": item["direction"]})
+    return out
+
+
 def _summary(quotes: Sequence[OptionQuote], positions: Sequence[Position], spot: float, as_of: datetime) -> dict[str, Any]:
     walls = _walls(quotes, spot, as_of)
     profile = walls["profile"]
-    flips = flips_in_window(quotes, spot, as_of)
+    try:
+        flips, searched = _rounded_flips(flips_in_window(quotes, spot, as_of)), True
+    except FlipSearchIncomplete:  # unknown, never "no sign change"
+        flips, searched = [], False
     flip = min((item["price"] for item in flips), key=lambda price: (abs(price - spot), price)) if flips else None
     top = sorted(profile.strikes, key=lambda s: (-abs(s.net_gex), s.strike))[:8]
     return {
@@ -212,9 +228,9 @@ def _summary(quotes: Sequence[OptionQuote], positions: Sequence[Position], spot:
         "open_interest": round(sum(q.open_interest for q in positions), 1),
         "net_gex_usd_per_1pct": round(profile.net_gex, 2) if quotes else None,  # no IV at all: unknown, not zero
         "regime": profile.regime if quotes else "UNKNOWN_GAMMA",
-        "gamma_flip": None if flip is None else round(flip, 2),
-        "flips": [{"price": round(item["price"], 2), "direction": item["direction"]} for item in flips],
-        "flip_search": [round(spot * (1 - FLIP_WINDOW), 2), round(spot * (1 + FLIP_WINDOW), 2)],
+        "gamma_flip": flip,
+        "flips": flips,
+        "flip_search": [round(spot * (1 - FLIP_WINDOW), 2), round(spot * (1 + FLIP_WINDOW), 2)] if searched else None,
         "price_vs_flip": None if flip is None else ("ABOVE_FLIP" if spot > flip else "BELOW_FLIP" if spot < flip else "AT_FLIP"),
         "call_wall": walls["call_wall"],
         "put_wall": walls["put_wall"],
@@ -268,7 +284,17 @@ def _gex_profile(quotes: Sequence[OptionQuote], positions: Sequence[Position], s
 def _contract_sizes(positions: Sequence[Position], rows: Sequence[Mapping[str, Any]], currency: str,
                     specs: Mapping[str, Mapping[str, Any]] | None) -> dict[str, Any]:
     """The contract sizes actually read for the instruments used; None when they differ."""
-    sizes = {contract_size(str(row.get("instrument_name", "")), currency, specs) for row in rows} - {None}
+    used = {(q.strike, q.expiry, q.is_call) for q in positions}
+    sizes = set()
+    for row in rows:
+        name = str(row.get("instrument_name", ""))
+        try:
+            cur, expiry, strike, is_call = parse_instrument(name)
+        except ValueError:
+            continue
+        if cur == currency and (strike, expiry, is_call) in used:
+            sizes.add(contract_size(name, currency, specs))
+    sizes.discard(None)
     size = sizes.pop() if len(sizes) == 1 else None
     return {"contract_size": size, "unit": f"1 contract = {'varying' if size is None else f'{size:g}'} {currency}, inverse option"}
 
@@ -334,7 +360,7 @@ def build_gamma_snapshot(rows: Sequence[Mapping[str, Any]], spot: float, as_of: 
     analysis_input = {
         "as_of": as_of.isoformat(), "source": SOURCE, "spot": spot,
         "gamma_flip": overall["gamma_flip"], "call_wall": overall["call_wall"], "put_wall": overall["put_wall"],
-        "gamma_flips": overall["flips"], "flip_search_low": overall["flip_search"][0], "flip_search_high": overall["flip_search"][1],
+        "gamma_flips": overall["flips"], "flip_search_low": (overall["flip_search"] or [None, None])[0], "flip_search_high": (overall["flip_search"] or [None, None])[1],
         "assumption": level_register.ASSUMPTION,
         "net_gex": overall["net_gex_usd_per_1pct"], "max_pain": main["max_pain"],
         "expected_move_low": None if move is None else move["low"], "expected_move_high": None if move is None else move["high"],

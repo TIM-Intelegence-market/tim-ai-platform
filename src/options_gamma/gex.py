@@ -14,7 +14,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Mapping, Sequence
@@ -167,74 +166,91 @@ def sign_at(price: float, flips: Sequence[Mapping[str, Any]], net_gex: float | N
     return "NEGATIVE" if ordered[0]["direction"] == NEG_TO_POS else "POSITIVE"
 
 
-def _search_grid(live: Sequence[tuple[OptionQuote, float]], spot: float, window: float, steps: int) -> list[float]:
-    """Even grid over ±window of spot, refined around every quote whose gamma peak is narrower than a few steps.
-
-    Gamma of one option is concentrated within about strike * iv * sqrt(years) of its strike. Close to expiry that
-    is far less than one grid step, so there the grid gets points a quarter of that width apart, six widths out.
-    Where several options overlap, points closer together than the finest of them asks for are dropped."""
-    low, high = spot * (1 - window), spot * (1 + window)
-    step = (high - low) / steps
-    wanted: list[tuple[float, float]] = []
-    for strike, width in {(q.strike, q.implied_vol * math.sqrt(years)) for q, years in live}:
-        if strike * width < 5 * step:
-            wanted.extend((p, strike * width / 4) for p in (strike * math.exp(k / 4 * width) for k in range(-24, 25))
-                          if low <= p <= high)
-    grid = [low + step * i for i in range(steps + 1)]
-    last, last_gap = -math.inf, math.inf
-    for price, gap in sorted(wanted):
-        if price - last >= 0.99 * min(gap, last_gap):
-            grid.append(price)
-            last, last_gap = price, gap
-    return sorted(set(grid))
+FLIP_RESOLUTION = 1e-7  # a crossing is pinned down to this fraction of spot (one cent at 100,000)
+FLIP_BUDGET = 10_000    # points one search may evaluate (a real chain minutes before an expiry needs about 2,500)
+NEGLIGIBLE_GEX = 1e-9   # USD per 1 %: below this the curve is zero for every purpose
+_SQRT_2PI = math.sqrt(2.0 * math.pi)
 
 
-def _hidden_points(prices: Sequence[float], values: Sequence[float], at) -> list[tuple[float, float]]:
-    """Points of the other sign between grid points: where the curve dips towards zero and may cross it twice."""
-    found = []
-    for i in range(1, len(prices) - 1):
-        left, mid, right = values[i - 1], values[i], values[i + 1]
-        if mid == 0 or (left < 0) != (mid < 0) or (right < 0) != (mid < 0):
-            continue
-        sign = 1 if mid > 0 else -1
-        if not (sign * mid <= sign * left and sign * mid <= sign * right) or abs(mid) > 2 * max(abs(left - mid), abs(right - mid)):
-            continue
-        a, b = prices[i - 1], prices[i + 1]
-        for _ in range(60):  # ternary search for the lowest point towards zero
-            x, y = a + (b - a) / 3, b - (b - a) / 3
-            vx, vy = at(x), at(y)
-            if sign * vx < 0 or sign * vy < 0:
-                found.append((x, vx) if sign * vx < 0 else (y, vy))
-                break
-            a, b = (a, y) if sign * vx < sign * vy else (x, b)
-    return found
+class FlipSearchIncomplete(ValueError):
+    """The search ran out of its budget before every stretch of the window was settled: the sign is unknown."""
+
+
+def _terms(live: Sequence[tuple[OptionQuote, float]], rate: float) -> list[tuple[float, float, float, float]]:
+    """Per quote (ln strike, width, shift, amount) so that GEX(S) = S * sum(amount * exp(-d*d/2)),
+    d = (ln S - ln strike) / width + shift. The same formula as ``_quote_gex``, written out for speed."""
+    out = []
+    for q, years in live:
+        width = q.implied_vol * math.sqrt(years)
+        amount = q.open_interest * q.multiplier * 0.01 / (width * _SQRT_2PI)
+        if amount:
+            out.append((math.log(q.strike), width, (rate + 0.5 * q.implied_vol * q.implied_vol) * years / width,
+                        amount if q.is_call else -amount))
+    return out
+
+
+def _value(terms: Sequence[tuple[float, float, float, float]], price: float) -> float:
+    log_price, total = math.log(price), 0.0
+    for log_strike, width, shift, amount in terms:
+        d = (log_price - log_strike) / width + shift
+        total += amount * math.exp(-0.5 * d * d)
+    return _finite(total * price, "total GEX")
+
+
+def _slope_bound(terms: Sequence[tuple[float, float, float, float]], low: float, high: float) -> float:
+    """Upper bound of |dGEX/dS| on [low, high]. One term has the slope amount * exp(-d*d/2) * (1 - d / width) and d
+    rises with the price, so both factors are bounded from the two ends of the stretch."""
+    log_low, log_high, total = math.log(low), math.log(high), 0.0
+    for log_strike, width, shift, amount in terms:
+        d_low, d_high = (log_low - log_strike) / width + shift, (log_high - log_strike) / width + shift
+        nearest = 0.0 if d_low <= 0.0 <= d_high else min(abs(d_low), abs(d_high))
+        total += abs(amount) * math.exp(-0.5 * nearest * nearest) * max(abs(1.0 - d_low / width), abs(1.0 - d_high / width))
+    return total
 
 
 def search_flips(chain: Sequence[OptionQuote], spot: float, as_of: datetime, rate: float = 0.0,
                  window: float = FLIP_WINDOW, steps: int = FLIP_STEPS) -> list[dict[str, Any]]:
-    """Every sign change of model GEX within ±window of ``spot``, lowest price first, each with its direction."""
+    """Every sign change of model GEX within ±window of ``spot``, lowest price first, each with its direction.
+
+    Not a sampling guess: a stretch between two points is left alone only when the curve provably cannot reach zero
+    there (both ends on one side and further from zero than the steepest possible slope could cover) or when it is
+    narrower than ``FLIP_RESOLUTION``. Every other stretch is halved. Raises ``FlipSearchIncomplete`` when that takes
+    more than ``FLIP_BUDGET`` evaluations; the caller then reports the sign as unknown."""
     live = [(q, years) for q, years in ((q, _years(as_of, q.expiry)) for q in chain) if years > 0]
-    if not live:
+    terms = _terms(live, rate)
+    if not terms:
         return []
+    low, high = spot * (1 - window), spot * (1 + window)
+    resolution = spot * FLIP_RESOLUTION
+    prices = [low + (high - low) * i / steps for i in range(steps)] + [high]
+    points = {price: _value(terms, price) for price in prices}
+    spent = len(points)
+    open_stretches = list(zip(prices, prices[1:]))
+    while open_stretches:
+        a, b = open_stretches.pop()
+        fa, fb = points[a], points[b]
+        if b - a <= resolution:
+            continue
+        reach = _slope_bound(terms, a, b) * (b - a)
+        if (fa > 0) == (fb > 0) and fa != 0 and fb != 0 and abs(fa) + abs(fb) > reach:
+            continue  # the curve cannot get to zero between a and b
+        if max(abs(fa), abs(fb)) + reach / 2 < NEGLIGIBLE_GEX:
+            continue
+        spent += 1
+        if spent > FLIP_BUDGET:
+            raise FlipSearchIncomplete("flip search not settled within its budget")
+        middle = (a + b) / 2
+        points[middle] = _value(terms, middle)
+        open_stretches += [(a, middle), (middle, b)]
+    ordered = sorted(points)
+    return zero_crossings(ordered, [points[price] for price in ordered])
 
-    def at(price: float) -> float:
-        return _total_gex(live, price, rate)
 
-    grid = _search_grid(live, spot, window, steps)
-    points = {price: at(price) for price in grid}
-    points.update(_hidden_points(grid, [points[price] for price in grid], at))
-    prices = sorted(points)
-    flips = zero_crossings(prices, [points[price] for price in prices])
-    for flip in flips:  # pin each crossing down on the curve itself, a straight line between grid points is not enough
-        i = bisect_left(prices, flip["price"])
-        a, b = prices[max(i - 1, 0)], prices[min(i, len(prices) - 1)]
-        if a < b and points[a] * points[b] < 0:
-            negative_below = points[a] < 0
-            for _ in range(40):
-                m = (a + b) / 2
-                a, b = (m, b) if (at(m) < 0) == negative_below else (a, m)
-            flip["price"] = (a + b) / 2
-    return flips
+def _flip_or_none(chain: Sequence[OptionQuote], spot: float, as_of: datetime, rate: float) -> float | None:
+    try:
+        return nearest_flip(search_flips(chain, spot, as_of, rate), spot)
+    except FlipSearchIncomplete:
+        return None
 
 
 def nearest_flip(flips: Sequence[Mapping[str, Any]], spot: float) -> float | None:
@@ -275,7 +291,7 @@ def compute_gex_profile(
         net_gex=_finite(sum(s.net_gex for s in strikes), "net GEX"),
         call_wall=call_wall,
         put_wall=put_wall,
-        gamma_flip=nearest_flip(search_flips(chain, spot, as_of, rate), spot) if with_flip else None,
+        gamma_flip=_flip_or_none(chain, spot, as_of, rate) if with_flip else None,
         skipped_expired=skipped,
         input_hash=chain_input_hash(symbol, spot, as_of, chain, rate),
     )

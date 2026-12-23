@@ -38,7 +38,6 @@ DERIBIT_PUBLIC = "https://www.deribit.com/api/v2/public"
 CURRENCY_BY_SYMBOL = {"BTCUSDT": "BTC", "ETHUSDT": "ETH"}
 REFRESH_SECONDS = 300
 STALE_AFTER = timedelta(minutes=20)  # four missed refreshes
-CLOCK_SKEW = timedelta(minutes=2)  # the exchange's clock and ours never agree exactly
 SAME_LEVEL = 0.0025  # a level within 0.25 % of its anchor counts as unchanged (strikes lie further apart)
 LOG_TAIL_BYTES = 200_000  # roughly the last day of the level log
 TIMEOUT_SECONDS = 15
@@ -414,11 +413,13 @@ def with_age(snapshot: Mapping[str, Any] | None, now: datetime | None = None) ->
     source_problem = None
     if "source_as_of" in snapshot:
         try:
-            source_age = now - datetime.fromisoformat(str(snapshot["source_as_of"]))
+            source = datetime.fromisoformat(str(snapshot["source_as_of"]))
+            source_age = now - source
+            impossible = source_age < timedelta(0) or source > datetime.fromisoformat(str(snapshot["as_of"]))
         except (TypeError, ValueError):
             source_problem = "unknown"
-        else:
-            source_problem = "unknown" if source_age < -CLOCK_SKEW else "old" if source_age > STALE_AFTER else None
+        else:  # the same rule as gamma_zones.gamma_check: a source time after the receipt or after now cannot be
+            source_problem = "unknown" if impossible else "old" if source_age > STALE_AFTER else None
     return {**snapshot, "age_seconds": int(age.total_seconds()), "future": future, "source_problem": source_problem,
             "stale": future or age > STALE_AFTER or source_problem is not None}
 

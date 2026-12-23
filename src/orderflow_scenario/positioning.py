@@ -238,8 +238,14 @@ def _parse_gamma(raw: Any, rejected: list[str]) -> GammaContext | None:
     else:
         try:
             values["gamma_flips"] = tuple((float(item["price"]), str(item["direction"])) for item in flips)
-            if any(direction not in (NEG_TO_POS, POS_TO_NEG) or not math.isfinite(price) for price, direction in values["gamma_flips"]):
+            low, high = values.get("flip_search_low"), values.get("flip_search_high")
+            prices = [price for price, _ in values["gamma_flips"]]
+            if any(direction not in (NEG_TO_POS, POS_TO_NEG) or not math.isfinite(price) or price <= 0 for price, direction in values["gamma_flips"]):
                 raise ValueError("unknown direction or price")
+            if prices and (low is None or high is None or not all(float(low) <= price <= float(high) for price in prices)):
+                raise ValueError("flip outside the searched window")
+            if prices != sorted(set(prices)) or any(a[1] == b[1] for a, b in zip(values["gamma_flips"], values["gamma_flips"][1:])):
+                raise ValueError("flips not rising or directions not alternating")
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             values.pop("gamma_flips", None)
             values.pop("flip_search_low", None)  # without the crossings the window says nothing about the sign
