@@ -15,6 +15,7 @@ import logging
 import threading
 import time
 import urllib.request
+import zlib
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
@@ -45,14 +46,22 @@ def fetch_json(url: str) -> Any:
 
 
 def poll_once(fetch: Fetch = fetch_json, now_ms: int | None = None) -> list[dict[str, Any]]:
-    now_ms = int(time.time() * 1000) if now_ms is None else now_ms
+    """One row per source. ``recv_ms`` is taken right after each answer (or failure), so a round that crosses UTC
+    midnight puts each row into the file of the day it really arrived. ``now_ms`` only fixes the clock for tests."""
+    start_ms = int(time.time() * 1000) if now_ms is None else now_ms
     rows = []
-    for name, url in sources(now_ms).items():
+    for name, url in sources(start_ms).items():
         try:
-            rows.append({"source": name, "recv_ms": now_ms, "ok": True, "data": fetch(url)})
+            data = fetch(url)
+            rows.append({"source": name, "recv_ms": _now(now_ms), "ok": True, "data": data})
         except Exception as exc:  # one broken source must not stop the others
-            rows.append({"source": name, "recv_ms": now_ms, "ok": False, "error": f"{type(exc).__name__}: {exc}"[:200]})
+            rows.append({"source": name, "recv_ms": _now(now_ms), "ok": False,
+                         "error": f"{type(exc).__name__}: {exc}"[:200]})
     return rows
+
+
+def _now(fixed_ms: int | None) -> int:
+    return int(time.time() * 1000) if fixed_ms is None else fixed_ms
 
 
 def day_file(root: Path, recv_ms: int) -> Path:
@@ -73,13 +82,36 @@ def read_day(root: Path, recv_ms: int) -> list[dict[str, Any]]:
     path = day_file(root, recv_ms)
     if not path.exists():
         return []
-    with gzip.open(path, "rb") as handle:
-        return [json.loads(line) for line in handle.read().decode().splitlines() if line.strip()]
+    return _read_members(path.read_bytes())
+
+
+def _read_members(raw: bytes) -> list[dict[str, Any]]:
+    """Rows of a file made of one gzip member per line. A cut-off last member (killed write) is dropped, the rows
+    before it stay readable."""
+    rows: list[dict[str, Any]] = []
+    while raw:
+        decoder = zlib.decompressobj(wbits=31)
+        try:
+            text = decoder.decompress(raw)
+        except zlib.error:
+            break
+        if not decoder.eof:
+            break
+        try:
+            rows.extend(json.loads(line) for line in text.decode().splitlines() if line.strip())
+        except ValueError:
+            break
+        raw = decoder.unused_data
+    return rows
+
+
+MIN_INTERVAL = 30.0
 
 
 def run(root: Path, stop: threading.Event, interval: float = INTERVAL, fetch: Fetch = fetch_json,
         seconds: float | None = None) -> int:
     """Poll until ``stop`` is set (or ``seconds`` passed); returns the number of rows written."""
+    interval = max(interval, MIN_INTERVAL) if interval else 0.0  # 0 only for tests; real runs never poll faster than 30 s
     started, written = time.monotonic(), 0
     while not stop.is_set():
         rows = poll_once(fetch)

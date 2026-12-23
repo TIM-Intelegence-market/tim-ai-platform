@@ -11,7 +11,7 @@ reason in ``gaps``, never a guess.
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +19,8 @@ from src.options_gamma import recorder as options_recorder
 from src.options_gamma.snapshot import build_gamma_snapshot
 from src.research_lab.kontext import quellen
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
+MAX_GAMMA_AGE = timedelta(hours=2)
 
 
 def session(hour_utc: int) -> str:
@@ -32,12 +33,16 @@ def session(hour_utc: int) -> str:
     return "LATE"
 
 
-def _num(value: Any) -> float | None:
+def _num(value: Any, positive: bool = False) -> float | None:
+    if isinstance(value, bool):
+        return None
     try:
         number = float(value)
     except (TypeError, ValueError):
         return None
-    return number if number == number and abs(number) != float("inf") else None
+    if number != number or abs(number) == float("inf") or (positive and number <= 0):
+        return None
+    return number
 
 
 def _latest(rows: list[dict[str, Any]], name: str) -> dict[str, Any] | None:
@@ -50,20 +55,22 @@ def _bybit(data: Any) -> dict[str, Any]:
         item = data["result"]["list"][0]
     except (TypeError, KeyError, IndexError):
         return {}
-    return {"funding": _num(item.get("fundingRate")), "oi_usd": _num(item.get("openInterestValue")),
-            "index": _num(item.get("indexPrice"))}
+    if not isinstance(item, dict):
+        return {}
+    return {"funding": _num(item.get("fundingRate")), "oi_usd": _num(item.get("openInterestValue"), True),
+            "index": _num(item.get("indexPrice"), True)}
 
 
 def _okx_oi(data: Any) -> float | None:
     try:
-        return _num(data["data"][0]["oiUsd"])
+        return _num(data["data"][0]["oiUsd"], True)
     except (TypeError, KeyError, IndexError):
         return None
 
 
 def _dvol(data: Any) -> float | None:
     try:
-        return _num(data["result"]["data"][-1][4])
+        return _num(data["result"]["data"][-1][4], True)
     except (TypeError, KeyError, IndexError):
         return None
 
@@ -81,8 +88,9 @@ def _gamma(snapshot: dict[str, Any] | None, now: datetime) -> dict[str, Any] | N
 def build_row(now: datetime, rows_today: list[dict[str, Any]], options_snapshot: dict[str, Any] | None) -> dict[str, Any]:
     gaps: list[str] = []
     coinbase = _latest(rows_today, "coinbase_ticker")
-    price = _num((coinbase or {}).get("price"))
-    prices = [p for p in (_num(((r.get("data") or {}).get("price"))) for r in rows_today
+    price = _num((coinbase or {}).get("price") if isinstance(coinbase, dict) else None, True)
+    prices = [p for p in (_num((r.get("data") or {}).get("price") if isinstance(r.get("data"), dict) else None, True)
+                          for r in rows_today
                           if r.get("source") == "coinbase_ticker" and r.get("ok")) if p]
     bybit = _bybit(_latest(rows_today, "bybit_ticker"))
     okx_funding = None
@@ -96,8 +104,13 @@ def build_row(now: datetime, rows_today: list[dict[str, Any]], options_snapshot:
     gamma = None
     try:
         gamma = _gamma(options_snapshot, now)
-    except ValueError as exc:
-        gaps.append(f"gamma: {exc}")
+    except (ValueError, KeyError, TypeError) as exc:
+        gaps.append(f"gamma: {type(exc).__name__} {exc}")
+    if gamma is not None:
+        age = now - datetime.fromisoformat(gamma["as_of"])
+        if age > MAX_GAMMA_AGE:
+            gaps.append(f"gamma: stale ({int(age.total_seconds() // 60)} min old), dropped")
+            gamma = None
     row = {
         "version": VERSION, "hour_utc": now.replace(minute=0, second=0, microsecond=0).isoformat(),
         "session": session(now.hour), "price": price,
