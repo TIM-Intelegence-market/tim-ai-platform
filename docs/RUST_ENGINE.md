@@ -58,7 +58,7 @@ ihn wie sonst als verspätet, so wie es der Kerzen-Teil von TIM verlangt.
 `tests/test_engine_rust.py` vergleicht ohne Toleranz mit Python: 100 Zufallsmärkte über gut zwei Stunden mit Lücken, Wiederholungen,
 Nachlieferungen, späten Trades, Trades ohne Seite, langen Pausen und Tageswechsel, mit Lagen genau vor, auf und nach den Fenstergrenzen.
 Verglichen wird die ganze Lage samt `snapshot_hash`. Welche Trades zählen, entscheidet der Python-Tracker selbst. `complete` wird gegen den vollen Zufallsmarkt geprüft. 20 weitere Märkte
-zeigen, dass spätere Lieferungen keine frühere Lage ändern. Jeder Fund der drei Prüfrunden hat einen eigenen Test.
+zeigen, dass spätere Lieferungen keine frühere Lage ändern. Jeder Codefund der vier Prüfrunden hat einen eigenen Test.
 
 **Ohne gebautes Programm werden die Tests übersprungen, auch in der CI.** Mit `TIM_ENGINE_REQUIRED=1` schlagen sie dann fehl.
 
@@ -74,16 +74,20 @@ Vertrag für einen späteren Dienst. Speicher und Börse sind Schnittstellen, bi
   einmal hin. Gleicher Inhalt ändert nichts, anderer Inhalt unter derselben Nummer hält den Dienst an.
 - **Lücke im Strom:** erst nachfragen, dann weiterrechnen. Gelingt das nicht, zeigen beide Zustände die Lücke. Wird sie später
   gefüllt, werden beide Zustände aus dem Speicher neu aufgebaut, nichts wird in einen laufenden Zustand eingefügt.
-- **Verspätet aus dem Strom:** Kommt ein Trade nach neueren an, gilt dasselbe. Bis zum Neuaufbau (`heal`) bleibt seine Nummer in `open_gaps`,
-  auch wenn der Speicher ihn schon hat: `durable_through` verspricht nie mehr, als `durable` enthält. `repair_pending` ist wahr, solange
-  einem der beiden Zustände ein Trade fehlt, den der andere oder der Speicher schon hat.
+- **Verspätet aus dem Strom:** Kommt ein Trade nach neueren an, gilt dasselbe. `repair_pending` ist wahr, bis `heal` beide Zustände neu aufgebaut
+  hat. Fehlt der Trade in `durable`, bleibt seine Nummer so lange auch in `open_gaps`, selbst wenn der Speicher ihn schon hat. Fehlt er nur in
+  `live`, meldet das allein `repair_pending`. `durable_through` verspricht nie mehr, als `durable` enthält.
 - **Volle Warteschlange:** Neue Trades werden nicht mehr angenommen, `overloaded` steht auf wahr, der Speicherbedarf bleibt begrenzt.
   Sobald Platz ist, holt der Dienst sie lückenlos von der Börse nach.
 - **Absturz:** Was nur im Arbeitsspeicher lag, ist weg und wird von der Börse nachgeholt, beginnend hinter dem letzten gespeicherten
-  Trade. Ist noch nichts gespeichert, beginnt der Dienst neu: Trades vor dem ersten gespeicherten holt niemand nach. Dazu lädt der Dienst alle Trades seit Tagesbeginn, mindestens 30 Minuten, und den letzten davor.
+  Trade. Dazu lädt der Dienst alle Trades seit Tagesbeginn, mindestens 30 Minuten, und den letzten davor. Ist noch nichts gespeichert,
+  beginnt der Dienst neu: Trades vor dem ersten gespeicherten holt niemand nach.
 - **Ursprüngliche Verfügbarkeit** muss je Trade mitgespeichert werden, sonst lässt sich eine frühere Lage nicht nachrechnen. Die heutigen
   Tabellen speichern nur die Ankunft in der Datenbank. Nachgeholte Trades tragen den Zeitpunkt des Nachholens.
-  Kommt derselbe Trade auf zwei Wegen, zählt die erste Ankunft.
+  Kommt derselbe Trade auf zwei Wegen, zählt die erste Ankunft. **Angekommen** ist ein Trade, sobald er in der Warteschlange oder im Speicher
+  steht. Ein Abruf, den der Speicher abgelehnt hat, oder ein Trade, der mit einem Absturz verloren ging, zählt erst beim nächsten Mal: Vorher
+  hat ihn kein gültiger Zustand mehr, und eine Rückdatierung ließe die Vergangenheit etwas wissen, das sie nicht wusste. Eine `live`-Lage von
+  kurz vor einem Absturz lässt sich deshalb nicht immer nachrechnen, eine `durable`-Lage enthält nur Gespeichertes.
 - **Voraussetzungen:** fortlaufende Nummern und eine Börse, die alte Trades nach Nummer liefert. Für Hyperliquid gilt dieser Teil nicht.
 - **Rückweg:** Der Dienst schreibt nur in seine eigene Datenbank. Abschalten genügt, Python läuft unverändert weiter.
 

@@ -453,3 +453,32 @@ fn a_refetched_trade_keeps_its_first_arrival() {
     let early = start(&world).unwrap().state(arrived).unwrap().durable; // the past, calculated again from the store
     assert_eq!((early.computed_through, early.counts.missing_ids), (Some(1002), 0));
 }
+
+/// A refetched trade the store refused was in no state yet, so only the later fetch that got through counts. Dated back to
+/// the first fetch, the past calculated again would know a trade that no state showed then. (Review round 4, R2)
+#[test]
+fn a_refused_refill_is_not_dated_back() {
+    let world = world(4, 3);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    let (first, second) = (trades[2].time_ms + 1000, trades[2].time_ms + 61_000);
+    (world.borrow_mut().happened, world.borrow_mut().now, world.borrow_mut().source_down) = (3, first, true);
+    let mut p = start(&world).unwrap();
+    p.receive(&trades[0]).unwrap();
+    p.receive(&trades[2]).unwrap();
+    flush(&mut p, &world);
+    (world.borrow_mut().source_down, world.borrow_mut().store_down) = (false, true);
+    p.heal(first).unwrap();
+    let shown = p.state(first).unwrap();
+    assert!(shown.repair_pending && shown.open_gaps == vec![(1001, 1001)]);
+    assert_eq!((shown.live.counts.missing_ids, shown.durable.counts.missing_ids), (1, 1));
+    (world.borrow_mut().now, world.borrow_mut().store_down) = (second, false);
+    p.heal(second).unwrap();
+    check(&mut p, &world);
+    assert_eq!(world.borrow().rows[&1001].available_ms, second);
+    let state = p.state(second).unwrap();
+    assert_eq!((state.durable_through, state.repair_pending), (Some(1002), false));
+    // Calculated again from the store, the past does not contain the refill either.
+    let again = start(&world).unwrap().state(first).unwrap().durable;
+    assert!(again.computed_through < Some(1001), "{:?}", again.computed_through);
+}
