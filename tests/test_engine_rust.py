@@ -159,6 +159,9 @@ def test_random_markets_match_python(seed: int) -> None:
             assert (mine["known_text"], mine["unknown_text"]) == (window["side_evidence"]["known"], window["side_evidence"]["unknown"])
         assert [(m["volume"], m["delta"]) for m in got["minutes"]] == [(m["volume"], m["delta"]) for m in minutes]
         mine = lage.state(got, *_context(now))
+        quality = mine.pop("quality")
+        assert quality["status"] == got["status"] and quality["minutes"] == [m["complete"] for m in got["minutes"]]
+        assert quality["windows"] == {name: w["complete"] for name, w in got["windows"].items()}
         assert {**mine, "late_dropped": None} == {**want, "late_dropped": None}  # Python counts a repeated late trade twice
         levels += sum(row["tested_15m"] for row in want["levels"])
         today = [t for t in seen if t[1] >= now - now % 86_400_000]
@@ -181,6 +184,14 @@ def test_random_markets_match_python(seed: int) -> None:
         if got["day"]:
             assert not (got["day"]["complete"] and any(got["day"]["start_ms"] <= ms <= now for ms in lost))
     assert levels > 20  # there was something to judge
+    # A candle says what was known when it closed: no later hole marks it, no earlier one is left out.
+    opened = {t: next(c["open_ms"] for c in candles if c["timeframe"] == t) for t in TIMEFRAMES}
+    for candle in candles:
+        end = candle["open_ms"] + TIMEFRAME_SECONDS[candle["timeframe"]] * 1000
+        known = [h["known_ms"] for h in holes if h["from_ms"] < end and h["until_ms"] >= candle["open_ms"]]
+        if candle["open_ms"] != opened[candle["timeframe"]]:
+            assert not candle["complete"] or not any(ms < candle["known_ms"] for ms in known)
+            assert candle["complete"] or any(ms <= candle["known_ms"] for ms in known)
     # A complete candle no hole row reaches into has exactly the trades of the real market.
     for candle in candles:
         width = TIMEFRAME_SECONDS[candle["timeframe"]] * 1000
@@ -274,7 +285,35 @@ def test_a_late_trade_still_on_its_way_is_a_gap() -> None:
     _, holes, states = _rows([*stream, *(f"S {now + ms}" for ms in (999, 1000, 3999, 4000))])
     assert [(s["counts"], s["windows"]["5m"]["complete"]) for s in states] == [
         (_counts(), True), (_counts(missing_ids=1), False), (_counts(missing_ids=1), False), (_counts(late=1), False)]
-    assert [h["hole"] for h in holes] == ["late"]
+    assert [(h["hole"], h["known_ms"] - now) for h in holes] == [("late", 4000), ("missing", 1000)]
+
+
+def test_a_first_trade_still_on_its_way_proves_nothing() -> None:  # review round 2, P2
+    first = _t(1, START, START + 2_000_000)
+    early = f"S {START + 1_500_000}"
+    alone, known = _rows([early])[2][0], _rows([first, early])[2][0]
+    assert alone.pop("reader")["not_yet_visible"] == 0 and known.pop("reader")["not_yet_visible"] == 1
+    assert alone == known and not any(w["complete"] for w in known["windows"].values()) and not any(m["complete"] for m in known["minutes"])
+
+
+@pytest.mark.parametrize(("available", "complete"), [(70_000, False), (120_000, False), (120_001, True), (500_000, True)])
+def test_a_candle_does_not_know_a_later_late_trade(available: int, complete: bool) -> None:  # P3
+    # Id 3 is missing since 12:01, but it happened in 12:02. Before it is there, nobody can know that.
+    noon = START - 45 * 60_000 - 11 * 3_600_000
+    steady = [_t(i, noon + ms) for i, ms in ((1, 0), (2, 60_000), (4, 70_000), (5, 120_000), (6, 150_000))]
+    candles, holes, _ = _rows([*steady, _t(3, noon + 140_000, noon + 60_000 + available), _t(7, noon + 180_000)])
+    minute = [c for c in candles if c["timeframe"] == "1m"]
+    assert [c["complete"] for c in minute] == [False, False, complete]
+    assert [(h["hole"], h["known_ms"] - noon) for h in holes] == [("missing", 70_000), ("late", max(150_000, 60_000 + available))]
+
+
+def test_the_last_trade_again_after_it_was_forgotten() -> None:  # P4
+    late = START + 1_900_000
+    first = [_t(7, START - 1000), _t(8, START, qty="2"), f"S {late}"]
+    for again in (_t(8, START, qty="2"), _t(8, START, late, qty="2")):
+        states = _rows([*first, again, f"S {late}", _t(9, late), f"S {late}"])[2]
+        assert [s["counts"] for s in states] == [_counts(), _counts(unchecked=1), _counts(unchecked=1)]
+        assert states[0]["day"] == states[1]["day"]
 
 
 def test_ok_needs_all_23_minutes() -> None:  # F4

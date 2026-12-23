@@ -55,4 +55,9 @@ class RustLage:
         }
         state["text"] = ls.describe(state)
         state["snapshot_hash"] = ls.snapshot_hash(state)
+        # Python has no such field and its hash does not cover it: the same values can rest on an incomplete stream.
+        state["quality"] = {
+            "status": rust["status"], "windows": {name: w["complete"] for name, w in rust["windows"].items()},
+            "minutes": [m["complete"] for m in rust["minutes"]], "day": None if own is None else own["complete"],
+            "missing_ids": rust["counts"]["missing_ids"]}
         return state

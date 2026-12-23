@@ -20,15 +20,34 @@ pub enum StoreError {
     Conflict(i64),
 }
 
+/// Id ranges in order, overlapping and touching ones joined.
+fn joined(mut ranges: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
+    ranges.sort_unstable();
+    let mut out: Vec<(i64, i64)> = vec![];
+    for (first, last) in ranges {
+        match out.last_mut() {
+            Some(open) if first <= open.1 + 1 => open.1 = open.1.max(last),
+            _ => out.push((first, last)),
+        }
+    }
+    out
+}
+
 /// How far the store reaches. `gaps` are the id ranges missing between its first and its last trade. The first one is the
 /// anchor: about trades before it nothing is claimed.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct Progress {
+    pub first_id: Option<i64>,
     pub last_id: Option<i64>,
     pub gaps: Vec<(i64, i64)>,
 }
 
 impl Progress {
+    /// A trade the store did not have yet although it holds newer ones.
+    fn lacks(&self, id: i64) -> bool {
+        self.first_id.is_some_and(|first| id < first) || self.gaps.iter().any(|g| g.0 <= id && id <= g.1)
+    }
+
     /// Newest id with nothing missing before it.
     pub fn durable_through(&self) -> Option<i64> {
         self.gaps.first().map(|g| g.0 - 1).or(self.last_id)
@@ -72,7 +91,7 @@ pub struct Pipeline<S, X> {
     /// Newest id in the live state.
     last_id: Option<i64>,
     overloaded: bool,
-    /// Refills were sent to the store that the two states do not contain yet.
+    /// A trade came after newer ones, or a refill went straight to the store: a state lacks it until both are rebuilt.
     stale: bool,
 }
 
@@ -100,10 +119,13 @@ impl<S: Store, X: Source> Pipeline<S, X> {
         let Ok(trades) = self.store.load(since) else { return Ok(false) };
         let (mut live, mut durable) = (Engine::new(self.level)?, Engine::new(self.level)?);
         for t in &trades {
-            live.trade(t)?;
             durable.trade(t)?;
         }
-        for t in &self.queue {
+        // Waiting trades may be older than stored ones, so both go in together by id.
+        let mut all = trades;
+        all.extend(&self.queue);
+        all.sort_by_key(|t| t.id);
+        for t in &all {
             live.trade(t)?;
         }
         self.last_id = self.queue.iter().map(|t| t.id).chain(progress.last_id).max();
@@ -138,6 +160,7 @@ impl<S: Store, X: Source> Pipeline<S, X> {
     }
 
     fn accept(&mut self, t: &Trade) -> Result<(), String> {
+        self.stale |= self.live.misses(t.id);
         self.live.trade(t)?;
         self.queue.push_back(*t);
         self.last_id = self.last_id.max(Some(t.id));
@@ -146,23 +169,29 @@ impl<S: Store, X: Source> Pipeline<S, X> {
 
     /// Store the oldest waiting trades; true when they are confirmed. Only then the durable state learns them.
     pub fn flush(&mut self) -> Result<bool, String> {
-        let batch: Vec<Trade> = self.queue.iter().take(BATCH).copied().collect();
+        let mut batch: Vec<Trade> = self.queue.iter().take(BATCH).copied().collect();
         if batch.is_empty() {
             self.catch_up()?;
             return Ok(true);
         }
+        batch.sort_by_key(|t| t.id); // one transaction, so the order inside is free
         match self.commit(&batch)? {
             None => Ok(false),
             Some(progress) => {
+                let mut missed = vec![];
                 for t in &batch {
+                    if self.progress.lacks(t.id) {
+                        missed.push((t.id, t.id));
+                    }
                     self.durable.trade(t)?;
                 }
+                self.stale |= !missed.is_empty();
                 self.queue.drain(..batch.len());
                 if self.stale {
                     // A gap the store has filled is still a gap in both states until they are rebuilt.
-                    let old = self.progress.last_id;
-                    self.progress.gaps.extend(progress.gaps.iter().filter(|g| Some(g.0) > old));
-                    self.progress.last_id = progress.last_id;
+                    let known = std::mem::take(&mut self.progress.gaps);
+                    let gaps = joined([known, progress.gaps.clone(), missed].concat());
+                    self.progress = Progress { gaps, ..progress };
                 } else {
                     self.progress = progress;
                 }
@@ -181,15 +210,17 @@ impl<S: Store, X: Source> Pipeline<S, X> {
         }
     }
 
-    /// Fetch gaps of the store again. A filled gap rebuilds both states, trades are never inserted into a running one.
+    /// Fetch gaps of the store again and rebuild if a state lacks something. A filled gap rebuilds both states, trades are never inserted into a running one.
     pub fn heal(&mut self, now_ms: i64) -> Result<(), String> {
         for (first, last) in self.progress.gaps.clone() {
             let limit = ((last - first + 1) as usize).min(PAGE);
             let mut found = self.source.fetch(first, limit).unwrap_or_default();
             found.retain(|t| t.id <= last);
-            if !found.is_empty() {
+            for part in found.chunks(BATCH) {
                 self.stale = true; // also without an answer: the store may have taken them
-                self.commit(&found)?;
+                if self.commit(part)?.is_none() {
+                    break;
+                }
             }
         }
         if self.stale {

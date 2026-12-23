@@ -156,6 +156,9 @@ pub struct Candle {
     pub complete: bool,
     /// When the trade that closed this candle was visible.
     pub known_ms: i64,
+    /// When the first late trade of this bucket is known; it counts against `complete` only from then on.
+    #[serde(skip)]
+    late_ms: Option<i64>,
     /// 1m only: price level (lower edge, 1e-8 units) to traded quantity per aggressor side.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub footprint: BTreeMap<i64, Cell>,
@@ -337,7 +340,8 @@ pub struct Engine {
     last_time: i64,
     last_seen: i64,
     last_snapshot: i64,
-    first_time: Option<i64>,
+    /// The first accepted trade: when it happened and when it was visible.
+    first: Option<(i64, i64)>,
     /// Late trades that were not used, by id, and when they were known.
     dropped: BTreeMap<i64, (Trade, i64)>,
     /// Findings no snapshot has seen yet, by (known_ms, order of arrival).
@@ -368,7 +372,7 @@ impl Engine {
             last_time: i64::MIN,
             last_seen: i64::MIN,
             last_snapshot: i64::MIN,
-            first_time: None,
+            first: None,
             dropped: BTreeMap::new(),
             findings: BTreeMap::new(),
             found: 0,
@@ -396,14 +400,14 @@ impl Engine {
             self.find(known_ms, Counts { duplicates: 1, ..Default::default() }, None);
             return Ok(vec![]);
         }
-        let refill = self.last_id.is_some_and(|last| t.id < last);
+        let refill = self.last_id.is_some_and(|last| t.id <= last);
         if refill && self.entries.front().is_none_or(|e| t.id < e.trade.id) {
             self.find(known_ms, Counts { unchecked: 1, ..Default::default() }, None);
             return Ok(vec![]);
         }
         if refill || t.time_ms < self.last_time {
             for candle in self.active.iter_mut().flatten().filter(|c| c.open_ms <= t.time_ms) {
-                candle.complete = false;
+                candle.late_ms = Some(candle.late_ms.map_or(known_ms, |ms| ms.min(known_ms)));
             }
             let hole = Hole { hole: "late", first_id: t.id, last_id: t.id, from_ms: t.time_ms, until_ms: t.time_ms, known_ms };
             self.find(known_ms, Counts { late: 1, missing_ids: -i64::from(refill), ..Default::default() }, Some(hole));
@@ -413,13 +417,11 @@ impl Engine {
         let mut rows = vec![];
         let late: Vec<i64> = self.last_id.map_or(vec![], |last| self.dropped.range(last + 1..t.id).map(|x| x.1.1).collect());
         // A late trade that becomes known after this one is a gap until then.
-        for until in late.iter().filter(|x| **x > known_ms) {
-            let (last, from_ms) = (self.last_id.expect("a gap has a start"), self.last_time);
-            let hole = Hole { hole: "missing", first_id: last + 1, last_id: t.id - 1, from_ms, until_ms: t.time_ms, known_ms };
-            self.find(known_ms, Counts { missing_ids: 1, ..Default::default() }, Some(hole));
-            self.find(*until, Counts { missing_ids: -1, ..Default::default() }, None);
+        let mut missing = self.last_id.map_or(0, |last| t.id - last - 1 - late.len() as i64);
+        for until in late.into_iter().filter(|x| *x > known_ms) {
+            missing += 1;
+            self.find(until, Counts { missing_ids: -1, ..Default::default() }, None);
         }
-        let missing = self.last_id.map_or(0, |last| t.id - last - 1 - late.len() as i64);
         if missing > 0 {
             let (last, from_ms) = (self.last_id.expect("a gap has a start"), self.last_time);
             let hole = Hole { hole: "missing", first_id: last + 1, last_id: t.id - 1, from_ms, until_ms: t.time_ms, known_ms };
@@ -431,14 +433,17 @@ impl Engine {
         for (slot, (name, seconds)) in self.active.iter_mut().zip(TIMEFRAMES) {
             let open_ms = (second - second % seconds) * 1000;
             if slot.as_ref().is_some_and(|c| c.open_ms != open_ms) {
-                rows.extend(slot.take().map(|c| Row::Candle(Candle { known_ms, ..c })));
+                rows.extend(slot.take().map(|c| {
+                    let complete = c.complete && c.late_ms.is_none_or(|ms| ms > known_ms);
+                    Row::Candle(Candle { known_ms, complete, ..c })
+                }));
             }
             let candle = slot.get_or_insert_with(|| Candle {
                 timeframe: name, open_ms, open: t.price_f, high: t.price_f, low: t.price_f, close: t.price_f,
                 volume: 0.0, volume_units: 0, trade_count: 0,
                 // The first bucket may have started before the engine; a gap just before this trade may reach into it.
-                complete: self.first_time.is_some() && missing == 0,
-                known_ms, footprint: BTreeMap::new(),
+                complete: self.first.is_some() && missing == 0,
+                known_ms, late_ms: None, footprint: BTreeMap::new(),
             });
             candle.high = candle.high.max(t.price_f);
             candle.low = candle.low.min(t.price_f);
@@ -451,9 +456,15 @@ impl Engine {
             }
         }
         self.keep(t, known_ms)?;
-        self.first_time.get_or_insert(t.time_ms);
+        self.first.get_or_insert((t.time_ms, known_ms));
         (self.last_id, self.last_time, self.last_seen) = (Some(t.id), t.time_ms, known_ms);
         Ok(rows)
+    }
+
+    /// True when `trade` would leave this one out although it was never delivered before: it comes after newer ones. Also
+    /// true for a repeat older than the kept trades, because nobody can tell the two apart.
+    pub fn misses(&self, id: i64) -> bool {
+        self.last_id.is_some_and(|last| id < last) && self.accepted(id).is_none() && !self.dropped.contains_key(&id)
     }
 
     /// The accepted trade with this id, as long as it is kept.
@@ -536,7 +547,8 @@ impl Engine {
         let after = |count: usize| if count == 0 { base } else { entries[count - 1].total };
         // How many visible trades happened before `start_ms`.
         let before = |start_ms: i64| entries.partition_point(|e| e.trade.time_ms < start_ms).min(end);
-        let (first_time, hole_until) = (self.first_time, self.hole_until);
+        let first_time = self.first.filter(|f| f.1 <= now_ms).map(|f| f.0);
+        let hole_until = self.hole_until;
         let whole_since = |start_ms: i64| first_time.is_some_and(|f| f < start_ms) && hole_until < start_ms;
         let scale = i128::from(SCALE);
         let mut windows = BTreeMap::new();

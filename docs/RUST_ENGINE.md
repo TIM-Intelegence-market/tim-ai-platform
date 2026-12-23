@@ -30,7 +30,7 @@ Eingabe: `T <verfügbar_ms> <aggTrade-JSON>` für einen Trade, `S <jetzt_ms>` f�
 - **Späte Trades** werden gezählt, nie rückwirkend eingefügt, und verschieben die Nummerngrenze nicht.
 - **Lücken sind nie still:** `status` ist `OK` (alle 23 Minuten belegt), `LÜCKE`, `VERZUG` (letzter Trade älter als 120 s) oder
   `UNBEKANNT`. Kerzen, Fenster, einzelne Minuten und der Tag tragen `complete`. Eine Lücken-Zeile kann eine schon ausgegebene Kerze
-  zurücknehmen: Wer Kerzen liest, muss sie anwenden. Annahme: Ein nie gelieferter Trade geschah zwischen seinen Nachbarn.
+  zurücknehmen, denn eine Kerze sagt nur, was bei ihrem Schluss bekannt war: Wer Kerzen liest, muss sie anwenden. Annahme: Ein nie gelieferter Trade geschah zwischen seinen Nachbarn.
   Erkannt wird das an fortlaufenden Nummern, also bei Binance. Hyperliquid braucht eine eigene Regel.
 - **Wiederholung, Nachlieferung, Widerspruch** werden unterschieden, solange die Nummern noch im Speicher sind (30 Minuten). Danach
   zählt die Lieferung als `unchecked`.
@@ -40,6 +40,7 @@ Eingabe: `T <verfügbar_ms> <aggTrade-JSON>` für einen Trade, `S <jetzt_ms>` f�
 Rust liefert die Summen, auch je Preisstufe der letzten 15 Minuten. Tempo, Welle, Urteil an den Leveln, Perp-Delta und Text rechnen die
 unveränderten Funktionen aus `src/orderflow/live_state.py`. Das Ergebnis ist dieselbe Lage mit demselben `snapshot_hash`. Einziger Unterschied
 außerhalb des Hashs: Einen zweimal gelieferten späten Trade zählt Python doppelt.
+Zusätzlich steht in `quality`, ob die Werte auf lückenlosen Daten beruhen. Der Hash deckt das nicht ab, Python kennt es nicht.
 
 Die Preisstufen addiert Python als Kommazahlen ab Fensterbeginn. Damit das bitgleich bleibt, summiert Rust sie als Einziges bei jeder Lage neu.
 
@@ -57,7 +58,7 @@ ihn wie sonst als verspätet, so wie es der Kerzen-Teil von TIM verlangt.
 `tests/test_engine_rust.py` vergleicht ohne Toleranz mit Python: 100 Zufallsmärkte über gut zwei Stunden mit Lücken, Wiederholungen,
 Nachlieferungen, späten Trades, Trades ohne Seite, langen Pausen und Tageswechsel, mit Lagen genau vor, auf und nach den Fenstergrenzen.
 Verglichen wird die ganze Lage samt `snapshot_hash`. Welche Trades zählen, entscheidet der Python-Tracker selbst. `complete` wird gegen den vollen Zufallsmarkt geprüft. 20 weitere Märkte
-zeigen, dass spätere Lieferungen keine frühere Lage ändern. Jeder Fund der ersten Prüfrunde hat einen eigenen Test.
+zeigen, dass spätere Lieferungen keine frühere Lage ändern. Jeder Fund der beiden Prüfrunden hat einen eigenen Test.
 
 **Ohne gebautes Programm werden die Tests übersprungen, auch in der CI.** Mit `TIM_ENGINE_REQUIRED=1` schlagen sie dann fehl.
 
@@ -73,6 +74,8 @@ Vertrag für einen späteren Dienst. Speicher und Börse sind Schnittstellen, bi
   einmal hin. Gleicher Inhalt ändert nichts, anderer Inhalt unter derselben Nummer hält den Dienst an.
 - **Lücke im Strom:** erst nachfragen, dann weiterrechnen. Gelingt das nicht, zeigen beide Zustände die Lücke. Wird sie später
   gefüllt, werden beide Zustände aus dem Speicher neu aufgebaut, nichts wird in einen laufenden Zustand eingefügt.
+- **Verspätet aus dem Strom:** Kommt ein Trade nach neueren an, gilt dasselbe. Bis zum Neuaufbau (`heal`) bleibt seine Nummer in `open_gaps`,
+  auch wenn der Speicher ihn schon hat: `durable_through` verspricht nie mehr, als `durable` enthält.
 - **Volle Warteschlange:** Neue Trades werden nicht mehr angenommen, `overloaded` steht auf wahr, der Speicherbedarf bleibt begrenzt.
   Sobald Platz ist, holt der Dienst sie lückenlos von der Börse nach.
 - **Absturz:** Was nur im Arbeitsspeicher lag, ist weg und wird von der Börse nachgeholt, beginnend hinter dem letzten gespeicherten
@@ -83,8 +86,9 @@ Vertrag für einen späteren Dienst. Speicher und Börse sind Schnittstellen, bi
 - **Rückweg:** Der Dienst schreibt nur in seine eigene Datenbank. Abschalten genügt, Python läuft unverändert weiter.
 
 `tests/recovery.rs` (`cargo test --release --locked`) spielt 200 Zufallsmärkte mit zusammen über 1.000 Abstürzen durch: vor und nach dem
-Speichern, bei verlorener Bestätigung, bei nicht erreichbarem Speicher oder nicht erreichbarer Börse und bei voller Warteschlange. Unterwegs wird `durable` gegen eine
-einfache Nachzählung der bestätigten Trades geprüft, am Ende müssen beide Zustände dem ungestörten Lauf gleichen.
+Speichern, bei verlorener Bestätigung, bei verspäteten Trades, bei nicht erreichbarem Speicher oder nicht erreichbarer Börse und bei voller Warteschlange. Die Hälfte beginnt mit leerem Speicher.
+Unterwegs und am Ende werden Fenster, Minuten und Tag gegen eine Nachzählung ohne Rechenkern geprüft, am Ende zusätzlich gegen den
+ungestörten Lauf. Nicht bewiesen sind damit echte Datenbank-Transaktionen, echte Prozessabbrüche und Netzausfälle.
 
 ## Orderbuch (`src/book.rs`)
 
