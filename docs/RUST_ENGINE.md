@@ -143,3 +143,12 @@ einen neuen Ordner. TIM ruft es nicht auf, eine Datenbank gibt es dort noch nich
 - Prüfung: `tests/test_receiver_rust.py` stellt eine Börse nach (verlorene, doppelte, kaputte und fremde Nachrichten, Stille,
   Abbrüche, abgelehnte Abrufe). Jeder Trade zwischen dem ersten und dem letzten muss genau einmal und unverändert gespeichert sein.
   In der CI wird kein Rust gebaut, dort wird der Test übersprungen.
+
+Lauf mit der echten Börse (Mac, 23.12.2026, 10 Minuten, BTCUSDT Spot, ruhiger Markt mit 9,5 Trades/s, Commit 6bffe4e):
+
+- 5.729 Trades empfangen, Verbindung nie getrennt, nichts nachgeholt. Danach dieselben Nummern über REST abgefragt: 0 Abweichungen.
+- 601 gezeigte Lagen, eine je Sekunde: `snapshot_hash` gleich wie im Python-Tracker auf demselben Mitschnitt.
+- Vom Handel bis zur Ankunft p50 116 ms, p95 124 ms (Uhren nur auf ±150 ms verglichen). Ankunft bis gerechnet p50 0,06 ms,
+  p95 0,31 ms. Lage p50 0,43 ms, p95 0,87 ms. 0,6 s Rechenzeit in 10 Minuten, 19 MB Arbeitsspeicher.
+- Status immer `LÜCKE`, weil 10 Minuten die 23 für `OK` nötigen Minuten nicht belegen.
+- Nicht belegt: hohe Last, ein echter Abbruch, mehr als 24 Stunden, Speichern in einer Datenbank.
