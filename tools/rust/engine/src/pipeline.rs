@@ -1,8 +1,8 @@
 //! Received trades on their way into the store, and the two states Python may read: computed and durable.
 //!
 //! The durable state is a second engine that is only fed with trades whose commit was confirmed. No mark on the live
-//! state could give that, because the live state already contains later trades. Store and source are traits: so far there
-//! are only simulated ones (tests/recovery.rs).
+//! state could give that, because the live state already contains later trades. Store and source are traits: simulated ones
+//! are in tests/recovery.rs, real ones in tools/rust/receiver.
 use crate::core::{Engine, Snapshot, Trade};
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -48,6 +48,23 @@ impl Progress {
         self.first_id.is_some_and(|first| id < first) || self.gaps.iter().any(|g| g.0 <= id && id <= g.1)
     }
 
+    /// The store has this id now.
+    pub fn add(&mut self, id: i64) {
+        let (Some(first), Some(last)) = (self.first_id, self.last_id) else {
+            (self.first_id, self.last_id) = (Some(id), Some(id));
+            return;
+        };
+        (self.first_id, self.last_id) = (Some(first.min(id)), Some(last.max(id)));
+        if id > last + 1 {
+            self.gaps.push((last + 1, id - 1));
+        } else if id < first - 1 {
+            self.gaps.insert(0, (id + 1, first - 1));
+        } else if let Some(at) = self.gaps.iter().position(|g| g.0 <= id && id <= g.1) {
+            let (from, to) = self.gaps[at];
+            self.gaps.splice(at..=at, [(from, id - 1), (id + 1, to)].into_iter().filter(|g| g.0 <= g.1));
+        }
+    }
+
     /// Newest id with nothing missing before it.
     pub fn durable_through(&self) -> Option<i64> {
         self.gaps.first().map(|g| g.0 - 1).or(self.last_id)
@@ -60,6 +77,18 @@ pub trait Store {
     fn progress(&self) -> Result<Progress, StoreError>;
     /// Trades from `since_ms` on by id with their original availability, and the last one before.
     fn load(&self, since_ms: i64) -> Result<Vec<Trade>, StoreError>;
+}
+
+impl<S: Store + ?Sized> Store for Box<S> {
+    fn commit(&mut self, batch: &[Trade]) -> Result<(), StoreError> {
+        (**self).commit(batch)
+    }
+    fn progress(&self) -> Result<Progress, StoreError> {
+        (**self).progress()
+    }
+    fn load(&self, since_ms: i64) -> Result<Vec<Trade>, StoreError> {
+        (**self).load(since_ms)
+    }
 }
 
 pub trait Source {

@@ -1,6 +1,6 @@
 # Rust-Engine (Mission B): Prototyp des Rechenkerns
 
-Stand 23.12.2026. **Isolierter Prototyp:** kein Netz, keine Datenbank, kein Dienst, von keinem TIM-Programm aufgerufen.
+Stand 23.12.2026. **Isolierter Prototyp:** der Rechenkern hat kein Netz und keine Datenbank, es gibt keinen Dienst, von keinem TIM-Programm aufgerufen.
 Er ersetzt nichts. Python bleibt die Referenz (`src/data_ingestion/aggregator.py`, `src/orderflow/live_state.py`).
 
 ## Was er tut
@@ -85,7 +85,7 @@ gemessen: Mac, laufender Börsenempfang, Datenbank.
 
 ## Gesichert, Absturz und Wiederanlauf (`src/pipeline.rs`)
 
-Vertrag für einen späteren Dienst. Speicher und Börse sind Schnittstellen, bisher gibt es nur simulierte.
+Vertrag für einen späteren Dienst. Speicher und Börse sind Schnittstellen, simuliert im Kern, echt in den beiden letzten Abschnitten.
 
 - **Zwei Zustände statt zweier Marken.** `live` enthält jeden angenommenen Trade. `durable` ist ein zweiter Rechenkern, der einen
   Trade erst bekommt, wenn dessen Speichern bestätigt ist. Eine Auswertung, die nur Gesichertes nutzen darf, liest nur `durable`.
@@ -115,7 +115,7 @@ Vertrag für einen späteren Dienst. Speicher und Börse sind Schnittstellen, bi
 `tests/recovery.rs` (`cargo test --release --locked`) spielt 200 Zufallsmärkte mit zusammen über 1.000 Abstürzen durch: vor und nach dem
 Speichern, bei verlorener Bestätigung, bei verspäteten Trades, bei nicht erreichbarem Speicher oder nicht erreichbarer Börse und bei voller Warteschlange. Die Hälfte beginnt mit leerem Speicher.
 Unterwegs und am Ende werden Fenster, Minuten und Tag gegen eine Nachzählung ohne Rechenkern geprüft, am Ende zusätzlich gegen den
-ungestörten Lauf. Nicht bewiesen sind damit echte Datenbank-Transaktionen, echte Prozessabbrüche und Netzausfälle.
+ungestörten Lauf. Echte Transaktionen und Prozessabbrüche prüft der Abschnitt „Speicher“.
 
 ## Orderbuch (`src/book.rs`)
 
@@ -125,14 +125,14 @@ simulierten echten Buch überein. Der Spot-Strom hat andere Anschlussregeln und 
 
 ## Noch nicht enthalten
 
-Börsenempfang, echter Datenbank-Schreiber, laufender Austausch mit Python. Der Ablauf
+Laufender Austausch mit Python, Arbeiter nach dem Speichern (Kerzen in der Datenbank). Der Ablauf
 mit Wiederanlauf gibt bisher nur Lagen aus, keine Kerzen. Der Rechenkern ist mit echten Börsentagen geprüft, der Wiederanlauf und das Orderbuch nicht.
 
 ## Live-Empfang (getrennter Test)
 
 `tools/rust/receiver` ist ein eigenes Programm, damit der Rechenkern ohne Netz bleibt. Es liest nur öffentliche
-Binance-Spot-Trades (feste Adressen, kein Schlüssel, kein Konto), hält sie im Arbeitsspeicher und schreibt einen Mitschnitt in
-einen neuen Ordner. TIM ruft es nicht auf, eine Datenbank gibt es dort noch nicht.
+Binance-Spot-Trades (feste Adressen, kein Schlüssel, kein Konto), hält sie im Arbeitsspeicher oder in einer Testdatenbank
+(nächster Abschnitt) und schreibt einen Mitschnitt in einen neuen Ordner. TIM ruft es nicht auf.
 
 - Aufruf: `tim-receiver symbol=BTCUSDT seconds=600 out=<neuer Ordner>`. Für lange Läufe `keep=10`: gerechnet wird jede Sekunde,
   aufgeschrieben jede zehnte Lage. Prüfen: `python tools/rust/receiver/pruefen.py <Ordner> every=60` (Börse und Python).
@@ -152,4 +152,27 @@ Lauf mit der echten Börse (Mac, 23.12.2026, 10 Minuten, BTCUSDT Spot, ruhiger M
 - Vom Handel bis zur Ankunft p50 116 ms, p95 124 ms (Uhren nur auf ±150 ms verglichen). Ankunft bis gerechnet p50 0,06 ms,
   p95 0,31 ms. Lage p50 0,43 ms, p95 0,87 ms. 0,6 s Rechenzeit in 10 Minuten, 19 MB Arbeitsspeicher.
 - Status immer `LÜCKE`, weil 10 Minuten die 23 für `OK` nötigen Minuten nicht belegen.
-- Nicht belegt: hohe Last, ein echter Abbruch, mehr als 24 Stunden, Speichern in einer Datenbank.
+- Nicht belegt: hohe Last, ein echter Abbruch, mehr als 24 Stunden.
+
+## Speicher (getrennter Test)
+
+`tools/rust/receiver/src/db.rs` speichert in PostgreSQL, in TIMs unveränderten Tabellen und nach den Regeln von
+`DurableIngestionStore`. Einschalten: `store=postgres` und `TIM_ENGINE_TEST_DATABASE_URL`. Ein Bündel (höchstens 200 Trades) ist
+eine Transaktion und hinterlässt, was `ingest_trade` für dieselben Trades nacheinander hinterlässt: Rohdaten, Arbeitszeilen mit
+Prüfsummen, Cursor, Lücken, Zähler.
+
+- **Schutz:** nur eine Datenbank auf demselben Rechner, deren Name mit `tim_engine_test` beginnt. Alles andere wird abgelehnt.
+- **Zusätzlich zu Python:** gefüllte Lücken werden in derselben Transaktion geschlossen. Die erste Ankunft jedes Trades steht in
+  einer eigenen Tabelle `engine_trade_availability`, weil TIMs Tabellen dafür keinen Platz haben und ein Neustart sie braucht.
+- **Ausfall:** ohne Antwort der Datenbank wird weiter gerechnet, die Trades warten, jede Sekunde ein neuer Versuch. Ist offen, ob
+  ein Bündel noch gespeichert wurde, wird es wiederholt und als doppelt erkannt. Anderer Inhalt unter bekannter Nummer beendet das Programm.
+- Prüfung: `tests/test_store_rust.py` (`TIM_DURABLE_TEST_DATABASE_URL` auf eine leere Datenbank `tim_engine_test…`; die Tests leeren
+  deren Tabellen). 24 zufällige Folgen mit Lücken, Doppelten, Verspäteten und vollen Warteschlangen ergeben dieselben Zeilen wie
+  Python. Dazu 6 Läufe mit je bis zu drei `SIGKILL` und getrennten Verbindungen, drei Ausfälle mit verschluckten Antworten und
+  ein Neustart, bei dem die Börse zuerst ablehnt. In der CI wird auch dieser Test übersprungen.
+- Tempo (Cloud, leere Testdatenbank, je zwei Läufe mit 20.000 Trades, Bündel 200): Rust 12.200 bis 13.100 Trades/s, Python
+  `ingest_live_bundle` 11.100 bis 11.500. Einzeln gespeichert ist Rust langsamer (rund 400 gegen 490 Trades/s), auch wegen der
+  zusätzlichen Tabelle. Das Speichern ist also kein Grund für Rust.
+- Ankunft bis bestätigt gespeichert mit nachgestellter Börse (Cloud, 5.897 Trades in 20 s): p50 4,6 ms, p95 8,2 ms, höchstens 30 ms.
+- Nicht belegt: am Mac, große gefüllte Tabellen, mehrere Schreiber gleichzeitig, volle Platte, Stromausfall. Beim Verbinden
+  werden alle Nummern des Symbols einmal gelesen; das reicht für Tests, nicht für Jahre an Daten.
