@@ -1791,8 +1791,10 @@
   // Closed trades keep a faint box without text (their result sits at the exit dot). The stop TIM moved
   // stays the orange step line drawn above the box, unchanged.
   const PT = EN
-    ? { target: 'Target', stop: 'Stop', open: 'Open P&L', rr: 'Reward/Risk', wait: 'Waiting for entry' }
-    : { target: 'Ziel', stop: 'Stop', open: 'Offener G&V', rr: 'Chance/Risiko', wait: 'Wartet auf Einstieg' };
+    ? { target: 'Target', stop: 'Stop', open: 'Open P&L', rr: 'Reward/Risk', wait: 'Waiting for entry',
+        now: 'Market picture now', untested: 'untested', sides: { LONG: 'Long', SHORT: 'Short', NEUTRAL: 'Neutral' } }
+    : { target: 'Ziel', stop: 'Stop', open: 'Offener G&V', rr: 'Chance/Risiko', wait: 'Wartet auf Einstieg',
+        now: 'Lagebild jetzt', untested: 'ungetestet', sides: { LONG: 'Long', SHORT: 'Short', NEUTRAL: 'Neutral' } };
   const num = (v, digits) => EN ? v.toFixed(digits) : v.toFixed(digits).replace('.', ',');
   const signed = (v, digits) => (v > 0 ? '+' : v < 0 ? '−' : '') + num(Math.abs(v), digits);
   function positionGeometry(plan) {
@@ -1913,9 +1915,14 @@
       renderer() {
         return {
           draw(target) {
-            if (!positions.chart || !model || !model.plans || !model.plans.length) return;
+            const picture = model && model.market_picture;
+            if (!positions.chart || !model || !model.plans || !(model.plans.length || picture)) return;
             target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
               const placed = [];
+              // Paper pause: no open trade is drawn, the current verdict stands in its place (Uzi 24.12.2026).
+              if (picture && positions.groups.has('plans_lagebild')) {
+                label(ctx, `${PT.now}: ${PT.sides[picture.side]} (${PT.untested})`, 0, mediaSize.height - 20, 'rgba(70,80,98,0.95)', mediaSize, placed);
+              }
               // Newest trade first: its labels get the free spots.
               for (const plan of [...model.plans].reverse()) {
                 if (plan.status === 'CLOSED') continue;
