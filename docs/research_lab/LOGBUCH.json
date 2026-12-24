@@ -4,6 +4,16 @@
   "updated": "2026-12-24",
   "entries": [
     {
+      "id": "S58",
+      "title": "Fibonacci-Rücksetzer 0,618 und 0,786 nach großen Schwüngen, BTC/ETH/SOL",
+      "started": "2026-12-24",
+      "status": "failed",
+      "result": "Nicht bestanden auf 4h: im Schnitt −0,21 R (116 Trades) und −0,43 R (92 Trades), schon vor Kosten negativ. Marken direkt daneben liefen gleich. Auf 1d zu wenige Trades für ein Urteil.",
+      "lesson": "Fibonacci-Marken waren nicht besser als beliebige Marken daneben.",
+      "doc": "docs/research_lab/studien/S58_BERICHT.md",
+      "verdict_en": "Fibonacci retracements (0.618, 0.786): lost money on 4h and were no better than nearby levels; too few daily cases."
+    },
+    {
       "id": "S57",
       "title": "Kurs rund um den täglichen Options-Verfall, BTC",
       "started": "2026-12-24",
