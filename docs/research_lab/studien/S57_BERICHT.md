@@ -1,7 +1,10 @@
 # S57 Bericht: Kurs rund um den Options-Verfall, nicht bestanden
 
 Stand 24.12.2026. Regeln: `S57_OPTIONS_VERFALL_PRAEREGISTRIERUNG.md`, Version 1.0, Commit 18ad306, vor dem Lauf gepusht.
-Code: `src/research_lab/studies/s57.py`. Genau ein Trainingslauf, 29.07.2020 bis 31.12.2022.
+Code: `src/research_lab/studies/s57.py`. Ein Trainingslauf am Mac direkt nach dem
+Einfrieren, 29.07.2020 bis 31.12.2022. Das Laufprotokoll liegt nicht im Repo.
+
+„Brutto“ heißt hier: vor Gebühr und Schlupf, aber schon nach gezahltem Funding.
 
 ## Urteil
 
@@ -20,10 +23,10 @@ Code: `src/research_lab/studies/s57.py`. Genau ein Trainingslauf, 29.07.2020 bis
 
 ## Einordnung
 
-- **H1:** Vor dem Verfall fiel der Kurs an großen Tagen praktisch nicht. Schon vor Kosten ist nichts da.
+- **H1:** Vor dem Verfall fiel der Kurs an großen Tagen praktisch nicht. Schon vor Gebühren ist fast nichts da.
 - **H2:** Im Schnitt positiv, aber der Gewinn kommt nur aus 2021. 2020 und 2022 sind brutto null oder negativ, weniger als
   die Hälfte der Fälle ist netto im Plus. Mit 53 Fällen ist das von Zufall nicht zu unterscheiden.
 - Der Befund der Veröffentlichung ist damit nicht widerlegt: Größe des Verfalls hier aus gehandelten Kontrakten geschätzt,
-  anderer Zeitraum, Volltext nicht gelesen. Als Handelsregel in dieser Form ist er verworfen.
+  der Zeitraum überlappt nur 2021–2022, Volltext nicht gelesen. Als Handelsregel in dieser Form ist er verworfen.
 
 Keine weiteren Uhrzeiten, Schwellen oder Strike-Abstände auf denselben Jahren.
