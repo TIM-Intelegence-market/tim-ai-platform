@@ -33,16 +33,15 @@ from typing import Callable
 
 AUTH_FILE_ENV = "TIM_PUBLIC_AUTH_FILE"
 AUTH_FILE = Path.home() / "Library/Application Support/TIM/public-auth.json"
-# Uzi 16.12.2026 11:33: every page asks for the login first; once logged in a member sees everything except the live
-# account and the login list. Uzi 24.12.2026: only the chart and its data feeds are open again (market data, no plans;
-# TIM's plans and the reading stay behind the login, see PLAN_PATHS in public_server.py).
-PROTECTED = frozenset({"/bitcoin", "/desk", "/guide", "/journal", "/journal/trade", "/live", "/reading", "/analyses", "/group", "/logins",
-                       "/name", "/api/plan-journal"})
+# Uzi 16.12.2026 11:33: every page asks for the login first, the chart too; once logged in a member sees everything
+# except the live account and the login list.
+PROTECTED = frozenset({"/chart", "/bitcoin", "/desk", "/guide", "/journal", "/journal/trade", "/live", "/reading", "/analyses", "/group", "/logins",
+                       "/name", "/api/plan-journal", "/api/chart/live", "/api/chart/depth", "/api/chart/tick"})
 MEMBERS_FILE_ENV = "TIM_PUBLIC_MEMBERS_FILE"
 MEMBERS_FILE_NAME = "public-auth-members.json"
 # What a member login opens: everything but the live account and the login list (Uzi 16.12.2026).
 OWNER_ONLY = frozenset({"/live", "/logins"})
-MEMBER_PAGES = (PROTECTED | {"/chart", "/api/chart/live"}) - OWNER_ONLY  # the open chart gives members their plans
+MEMBER_PAGES = PROTECTED - OWNER_ONLY
 MAX_MEMBERS, MAX_MEMBERS_FILE_BYTES = 50, 65_536
 MEMBER_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 KEYCHAIN_SERVICE = "tim-online-member"
