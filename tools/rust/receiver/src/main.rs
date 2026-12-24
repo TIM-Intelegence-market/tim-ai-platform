@@ -11,11 +11,11 @@ use serde_json::value::RawValue;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tim_engine::core::{units, Side, Trade};
-use tim_engine::pipeline::{Pipeline, Progress, Source, Store, StoreError};
+use tim_engine::pipeline::{Pipeline, Progress, Source, State, Store, StoreError};
 use tim_engine::wire::agg_trade;
 use tim_receiver::db::Postgres;
 use tungstenite::stream::MaybeTlsStream;
@@ -121,8 +121,27 @@ fn timeout(socket: &WebSocket<MaybeTlsStream<TcpStream>>, wait: Duration) -> std
     }
 }
 
+/// Connected by hand: `tungstenite::connect` waits without end for a server that takes the connection and then says nothing.
+fn open(c: &Config, url: &str) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, Failure> {
+    let wait = c.stale.min(Duration::from_secs(10));
+    let host = c.ws.split_once("://").ok_or("no address")?.1;
+    let mut failed: Failure = "no address".into();
+    for address in host.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&address, wait) {
+            Ok(stream) => {
+                stream.set_nodelay(true)?;
+                stream.set_read_timeout(Some(wait))?;
+                stream.set_write_timeout(Some(wait))?;
+                return Ok(tungstenite::client_tls(url, stream).map_err(|e| e.to_string())?.0);
+            }
+            Err(e) => failed = e.into(),
+        }
+    }
+    Err(failed)
+}
+
 fn session(c: &Config, url: &str, news: &SyncSender<News>, healthy: &mut bool) -> Result<(), Failure> {
-    let (mut socket, _) = tungstenite::connect(url)?;
+    let mut socket = open(c, url)?;
     timeout(&socket, (c.stale / 4).min(Duration::from_secs(5)))?;
     if news.send(News::Connected).is_err() {
         return Ok(());
@@ -306,16 +325,30 @@ impl Run {
         };
         let before = self.pipeline.waiting().count();
         self.pipeline.receive(&trade)?;
-        for t in self.pipeline.waiting().skip(before) {
-            let decimal = |v: i64| format!("{}.{:08}", v / 100_000_000, v % 100_000_000);
-            let maker = t.side == Side::Sell;
-            writeln!(self.stream, r#"T {} {{"a":{},"p":"{}","q":"{}","T":{},"m":{maker}}}"#, t.available_ms, t.id, decimal(t.price), decimal(t.qty), t.time_ms)?;
-        }
+        self.write(before)?;
         self.notes.trade_to_arrival.push((at - trade.time_ms) as f64);
         self.notes.sent_to_arrival.push((at - sent) as f64);
         self.notes.arrival_to_state.push(clock.elapsed().as_secs_f64() * 1e6);
         self.arrived.resize(self.pipeline.waiting().count(), clock);
         Ok(())
+    }
+
+    /// The trades the core was given since `before` were waiting.
+    fn write(&mut self, before: usize) -> Result<(), Failure> {
+        for t in self.pipeline.waiting().skip(before) {
+            let decimal = |v: i64| format!("{}.{:08}", v / 100_000_000, v % 100_000_000);
+            let maker = t.side == Side::Sell;
+            writeln!(self.stream, r#"T {} {{"a":{},"p":"{}","q":"{}","T":{},"m":{maker}}}"#, t.available_ms, t.id, decimal(t.price), decimal(t.qty), t.time_ms)?;
+        }
+        Ok(())
+    }
+
+    /// Whether everything up to now is known. Asked at the end if the stream may have lost its last trades.
+    fn refresh(&mut self) -> Result<bool, Failure> {
+        let before = self.pipeline.waiting().count();
+        let known = self.pipeline.refresh()?;
+        self.write(before)?;
+        Ok(known)
     }
 
     /// Store what waits, as far as the store answers.
@@ -355,7 +388,7 @@ impl Run {
         Ok(())
     }
 
-    fn state(&mut self) -> Result<tim_engine::pipeline::State, Failure> {
+    fn state(&mut self) -> Result<State, Failure> {
         self.last_state = now_ms().max(self.last_state);
         self.pipeline.source.last_state = self.last_state;
         let begun = Instant::now();
@@ -407,6 +440,7 @@ fn run(c: Config) -> Result<(), Failure> {
     let begun = Instant::now();
     let end = begun + Duration::from_secs(seconds);
     let (mut next_state, mut next_heal) = (begun + Duration::from_secs(1), begun + HEAL_EVERY);
+    let mut overloaded = false;
     while Instant::now() < end {
         match news.recv_timeout(next_state.min(end).saturating_duration_since(Instant::now())) {
             Ok(first) => {
@@ -424,6 +458,7 @@ fn run(c: Config) -> Result<(), Failure> {
         if Instant::now() >= next_state {
             next_state += Duration::from_secs(1);
             let state = run.state()?;
+            overloaded |= state.overloaded;
             run.store()?; // also when no trade comes in while the store is back
             if (state.repair_pending || state.overloaded || !state.open_gaps.is_empty()) && Instant::now() >= next_heal {
                 run.heal()?;
@@ -432,12 +467,32 @@ fn run(c: Config) -> Result<(), Failure> {
             }
         }
     }
-    // Close what is still open, then a last state, which is always written down.
+    // What had arrived by now still belongs to the run, for example during a slow last commit. Then the connection is closed.
+    for _ in 0..BUFFER {
+        let Ok(next) = news.try_recv() else { break };
+        run.news(next)?;
+        if run.arrived.len() >= BUNDLE {
+            run.store()?;
+        }
+    }
+    drop(news);
+    run.store()?;
+    // Close what is still open, then a last state, which is always written down. No later trade shows any more that the last ones
+    // are missing, so after a fault the exchange is asked.
+    let mut known = run.notes.lost.is_empty() && run.notes.unreadable == 0 && !overloaded && run.notes.connected > 0;
+    if !known {
+        known = run.refresh()?;
+        run.store()?;
+    }
     run.keep = 1;
     let mut last = run.state()?;
+    let complete = |s: &State, known: bool| known && !s.repair_pending && !s.overloaded && s.open_gaps.is_empty() && s.queued == 0;
     for _ in 0..20 {
-        if !last.repair_pending && !last.overloaded && last.open_gaps.is_empty() && last.queued == 0 {
+        if complete(&last, known) {
             break;
+        }
+        if !known {
+            known = run.refresh()?;
         }
         run.heal()?;
         run.catch_up()?;
@@ -456,6 +511,7 @@ fn run(c: Config) -> Result<(), Failure> {
     let report = serde_json::json!({
         "seconds": begun.elapsed().as_secs_f64(), "trades": stored.len(),
         "first_id": stored.first().map(|t| t.id), "last_id": stored.last().map(|t| t.id), "waiting": last.queued,
+        "complete": complete(&last, known), "overloaded": last.overloaded, "repair_pending": last.repair_pending,
         "open_gaps": last.open_gaps, "status": last.live.status, "connected": n.connected, "lost": n.lost, "unreadable": n.unreadable,
         "announced_shutdowns": n.announced_shutdowns, "rest_requests": rest.asked, "rest_failed": rest.failed,
         "exchange_clock_ahead_ms": clock.map(|x| x.0), "clock_uncertain_ms": clock.map(|x| x.1),
@@ -465,6 +521,9 @@ fn run(c: Config) -> Result<(), Failure> {
     serde_json::to_writer_pretty(&mut summary, &report)?;
     summary.flush()?;
     println!("{out}/summary.json");
+    if !complete(&last, known) {
+        return Err("incomplete: trades are missing or not stored, see summary.json".into());
+    }
     Ok(())
 }
 

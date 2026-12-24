@@ -5,7 +5,7 @@
 //! the time a trade became available is kept in a table of its own, because TIM's tables have no place for it.
 //!
 //! Only for a local test database: `Postgres::open` refuses any other.
-use postgres::{Client, Config, NoTls, Transaction};
+use postgres::{Client, Config, GenericClient, IsolationLevel, NoTls, Transaction};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -19,7 +19,6 @@ const WORKER: &str = "CANDLE_V1";
 const RAW_SOURCE: &str = "BINANCE_SPOT_AGGTRADE";
 const RETRY_AFTER: Duration = Duration::from_secs(1);
 const REACH_MS: i64 = 2 * 86_400_000;
-const COUNT_AGAIN: Duration = Duration::from_secs(1);
 const DATABASE_PREFIX: &str = "tim_engine_test";
 const LOCAL: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 /// Exact, unlike `to_timestamp`, which goes through a float.
@@ -76,8 +75,6 @@ struct Connection {
     progress: Progress,
     /// The progress does not begin with the first stored trade.
     older: bool,
-    /// When the open work of the queue was last counted, and how much it is since then with our own rows.
-    depth: Option<(Instant, i64)>,
 }
 
 enum Failure {
@@ -129,7 +126,7 @@ impl Postgres {
         let mut client = self.config.connect(NoTls)?;
         client.batch_execute(AVAILABILITY)?;
         let (progress, older) = progress(&mut client, &self.symbol)?;
-        *self.connection.borrow_mut() = Some(Connection { client, progress, older, depth: None });
+        *self.connection.borrow_mut() = Some(Connection { client, progress, older });
         Ok(())
     }
 
@@ -168,7 +165,7 @@ fn explain(error: &postgres::Error) -> String {
 
 /// The first id among the trades from `since_ms` on. Asked in the obvious way PostgreSQL walks through all older trades, so: the
 /// earliest of these trades by time, then the smallest id within ten minutes of it. Ids and times never run apart that far.
-fn first_since(client: &mut Client, symbol: &str, since_ms: i64) -> Result<Option<i64>, postgres::Error> {
+fn first_since(client: &mut impl GenericClient, symbol: &str, since_ms: i64) -> Result<Option<i64>, postgres::Error> {
     Ok(client.query_one(&format!(
         "WITH near AS MATERIALIZED (
              SELECT aggregate_trade_id AS id FROM agg_trades WHERE symbol=$2 AND trade_time>={FROM_MS} AND trade_time<interval '10 minutes'+(
@@ -177,21 +174,22 @@ fn first_since(client: &mut Client, symbol: &str, since_ms: i64) -> Result<Optio
 }
 
 /// The progress over the last two days before the newest trade, and whether there are older ones. A state never needs more, and
-/// reading the ids of years would take minutes at every start.
+/// reading the ids of years would take minutes at every start. All from one moment, whatever others write meanwhile.
 fn progress(client: &mut Client, symbol: &str) -> Result<(Progress, bool), postgres::Error> {
-    let newest = client.query_opt(
-        "SELECT (extract(epoch FROM trade_time)*1000)::bigint FROM agg_trades WHERE symbol=$1 ORDER BY aggregate_trade_id DESC LIMIT 1", &[&symbol])?;
+    let mut tx = client.build_transaction().isolation_level(IsolationLevel::RepeatableRead).read_only(true).start()?;
+    let newest = tx.query_opt(
+        "SELECT floor(extract(epoch FROM trade_time)*1000)::bigint FROM agg_trades WHERE symbol=$1 ORDER BY aggregate_trade_id DESC LIMIT 1", &[&symbol])?;
     let first = match newest {
-        Some(row) => first_since(client, symbol, row.get::<_, i64>(0) - REACH_MS)?,
+        Some(row) => first_since(&mut tx, symbol, row.get::<_, i64>(0) - REACH_MS)?,
         None => None,
     };
-    client.batch_execute("SET statement_timeout=60000")?;
-    let ends = client.query_one(
+    tx.batch_execute("SET LOCAL statement_timeout=60000")?;
+    let ends = tx.query_one(
         "SELECT max(aggregate_trade_id),coalesce(min(aggregate_trade_id)<$2,false) FROM agg_trades WHERE symbol=$1", &[&symbol, &first])?;
-    let gaps = client.query(
+    let gaps = tx.query(
         "SELECT before+1,id-1 FROM (SELECT aggregate_trade_id AS id,lag(aggregate_trade_id) OVER (ORDER BY aggregate_trade_id) AS before
          FROM agg_trades WHERE symbol=$1 AND aggregate_trade_id>=$2) AS t WHERE before<id-1 ORDER BY id", &[&symbol, &first])?;
-    client.batch_execute("SET statement_timeout=5000")?;
+    tx.commit()?;
     Ok((Progress { first_id: first, last_id: ends.get(0), gaps: gaps.iter().map(|r| (r.get(0), r.get(1))).collect() }, ends.get(1)))
 }
 
@@ -257,14 +255,20 @@ fn gap_incident(tx: &mut Transaction, symbol: &str, (first, last): (i64, i64), f
     Ok(())
 }
 
-/// Close the incidents that `gaps` no longer touches. True when none is open any more.
-fn resolve(tx: &mut Transaction, symbol: &str, gaps: &[(i64, i64)]) -> Result<bool, postgres::Error> {
+/// Close the incidents that the `late` trades have filled, by what is known the last ones missing. True when none is open any more.
+fn resolve(tx: &mut Transaction, symbol: &str, gaps: &[(i64, i64)], late: &[i64]) -> Result<bool, Failure> {
     let open = tx.query(
         "SELECT gap_id,missing_from_id,missing_to_id FROM ingestion_gap_incidents WHERE symbol=$1 AND status IN ('OPEN','CATCHING_UP')", &[&symbol])?;
-    let filled: Vec<String> = open.iter().filter(|r| match (r.get::<_, Option<i64>>(1), r.get::<_, Option<i64>>(2)) {
-        (Some(first), Some(last)) => !gaps.iter().any(|g| g.0 <= last && first <= g.1),
-        _ => false,
-    }).map(|r| r.get(0)).collect();
+    let touched: Vec<(String, i64, i64)> = open.iter().filter_map(|r| Some((r.get(0), r.get::<_, Option<i64>>(1)?, r.get::<_, Option<i64>>(2)?)))
+        .filter(|t| late.iter().any(|id| t.1 <= *id && *id <= t.2)).collect();
+    let overlap = |t: &(String, i64, i64), g: &(i64, i64)| g.0 <= t.2 && t.1 <= g.1;
+    let (from, to): (Vec<i64>, Vec<i64>) = gaps.iter().filter(|g| touched.iter().any(|t| overlap(t, g))).copied().unzip();
+    if tx.query_one(
+        "SELECT EXISTS(SELECT 1 FROM unnest($2::bigint[],$3::bigint[]) AS g(a,b) WHERE EXISTS(
+             SELECT 1 FROM agg_trades WHERE symbol=$1 AND aggregate_trade_id BETWEEN g.a AND g.b))", &[&symbol, &from, &to])?.get(0) {
+        return Err(Failure::Moved); // another writer fills the same gap
+    }
+    let filled: Vec<String> = touched.iter().filter(|t| !gaps.iter().any(|g| overlap(t, g))).map(|t| t.0.clone()).collect();
     // The count is TIM's own condition and keeps an incident before the first stored trade open.
     let closed = if filled.is_empty() { 0 } else {
         tx.execute(
@@ -315,24 +319,20 @@ impl Postgres {
             let rows = tx.query("SELECT aggregate_trade_id FROM ingestion_outbox WHERE worker_name=$1 AND symbol=$2 AND aggregate_trade_id=ANY($3)", &[&WORKER, &symbol, &ids])?;
             worked = rows.iter().map(|r| r.get::<_, i64>(0)).collect();
         }
+        // Only for new rows: one that Python stored was available then, not now.
+        let (arrived, available): (Vec<i64>, Vec<i64>) = batch.iter().filter(|t| new.contains_key(&t.id)).map(|t| (t.id, t.available_ms)).unzip();
         tx.execute(
             "INSERT INTO engine_trade_availability(symbol,aggregate_trade_id,available_ms)
              SELECT $1,t.id,t.ms FROM unnest($2::bigint[],$3::bigint[]) AS t(id,ms) ON CONFLICT DO NOTHING",
-            &[&symbol, &ids, &batch.iter().map(|t| t.available_ms).collect::<Vec<_>>()])?;
+            &[&symbol, &arrived, &available])?;
 
         // From here on trade by trade what `ingest_trade` decides, written at the end.
-        // Counting takes longer the more work waits, so for a second the last count is good enough. Not where it decides about DEFERRED:
-        // for trades behind the cursor, and close to the capacity.
-        let late = !ids.is_sorted() || cursor.as_ref().is_some_and(|c| ids.iter().any(|id| *id <= c.id));
-        let near = |depth: i64| depth + batch.len() as i64 >= self.queue_capacity - self.queue_capacity / 10;
-        let (counted, mut depth) = match connection.depth.filter(|(at, depth)| at.elapsed() < COUNT_AGAIN && !late && !near(*depth)) {
-            Some(recent) => recent,
-            None => (Instant::now(), tx.query_one("SELECT count(*) FROM ingestion_outbox WHERE status IN ('PENDING','RETRY','PROCESSING','QUARANTINED')", &[])?.get(0)),
-        };
+        // Counted anew each time, as in Python: a worker and the writers of other symbols change it, too.
+        let mut depth: i64 = tx.query_one("SELECT count(*) FROM ingestion_outbox WHERE status IN ('PENDING','RETRY','PROCESSING','QUARANTINED')", &[])?.get(0);
         let mut counts: Vec<(&str, f64)> = ["received_total", "raw_persisted_total", "duplicate_total", "out_of_order_total", "late_total",
             "gap_total", "outbox_deferred_total", "outbox_historical_deferred_total"].map(|n| (n, 0.0)).to_vec();
         let mut count = |name: &str| counts.iter_mut().filter(|c| c.0 == name).for_each(|c| c.1 += 1.0);
-        let (mut work, mut gap_found, mut filled) = (vec![], false, false);
+        let (mut work, mut gap_found, mut late) = (vec![], false, vec![]);
         for t in batch {
             count("received_total");
             let raw = new.remove(&t.id);
@@ -341,7 +341,7 @@ impl Postgres {
             let event_us = t.time_ms * 1000;
             let behind = cursor.as_ref().is_some_and(|c| t.id <= c.id);
             if behind && raw.is_some() {
-                filled = true;
+                late.push(t.id);
                 count("out_of_order_total");
                 if cursor.as_ref().is_some_and(|c| event_us < c.event_us) {
                     count("late_total");
@@ -372,7 +372,7 @@ impl Postgres {
             }
         }
         self.outbox(&mut tx, &work)?;
-        if filled && resolve(&mut tx, symbol, &known.gaps)? {
+        if !late.is_empty() && resolve(&mut tx, symbol, &known.gaps, &late)? {
             if let Some(c) = &mut cursor {
                 c.recovery = "NORMAL".into();
             }
@@ -381,19 +381,23 @@ impl Postgres {
             write_cursor(&mut tx, symbol, c)?;
         }
         counts.retain(|c| c.1 > 0.0);
-        let oldest = times.iter().min().copied().unwrap_or(0);
+        let details: Vec<String> = counts.iter().map(|c| match c.0 {
+            "outbox_deferred_total" => format!(r#"{{"worker":"{WORKER}","capacity":{}}}"#, self.queue_capacity),
+            "outbox_historical_deferred_total" => format!(r#"{{"worker":"{WORKER}","capacity":{}}}"#, self.historical_capacity),
+            _ => "{}".into(),
+        }).collect();
+        let last_ms = times.last().copied().unwrap_or(0);
         tx.execute(&format!(
-            "INSERT INTO ingestion_metrics(metric_name,metric_kind,numeric_value)
-             SELECT t.name,'COUNTER',t.value FROM unnest($2::text[],$3::float8[]) AS t(name,value)
-             UNION ALL VALUES('queue_depth','GAUGE',$4::float8),('queue_high_water','MAX',$4::float8),
-                 ('source_to_store_latency','GAUGE',greatest(0,extract(epoch FROM clock_timestamp()-({FROM_MS}))::float8))
-             ON CONFLICT(metric_name) DO UPDATE SET updated_at=clock_timestamp(),numeric_value=CASE EXCLUDED.metric_kind
+            "INSERT INTO ingestion_metrics(metric_name,metric_kind,numeric_value,metadata)
+             SELECT t.name,'COUNTER',t.value,t.details::jsonb FROM unnest($2::text[],$3::float8[],$5::text[]) AS t(name,value,details)
+             UNION ALL VALUES('queue_depth','GAUGE',$4::float8,'{{}}'::jsonb),('queue_high_water','MAX',$4::float8,'{{}}'::jsonb),
+                 ('source_to_store_latency','GAUGE',greatest(0,extract(epoch FROM clock_timestamp()-({FROM_MS}))::float8),'{{}}'::jsonb)
+             ON CONFLICT(metric_name) DO UPDATE SET updated_at=clock_timestamp(),metadata=EXCLUDED.metadata,numeric_value=CASE EXCLUDED.metric_kind
                  WHEN 'COUNTER' THEN ingestion_metrics.numeric_value+EXCLUDED.numeric_value
                  WHEN 'MAX' THEN greatest(ingestion_metrics.numeric_value,EXCLUDED.numeric_value) ELSE EXCLUDED.numeric_value END"),
-            &[&(oldest as f64), &counts.iter().map(|c| c.0).collect::<Vec<_>>(), &counts.iter().map(|c| c.1).collect::<Vec<_>>(), &(depth as f64)])?;
+            &[&(last_ms as f64), &counts.iter().map(|c| c.0).collect::<Vec<_>>(), &counts.iter().map(|c| c.1).collect::<Vec<_>>(), &(depth as f64), &details])?;
         tx.commit()?;
         connection.progress = known;
-        connection.depth = Some((counted, depth));
         Ok(())
     }
 
@@ -431,7 +435,7 @@ impl Store for Postgres {
             let first = first_since(&mut c.client, &self.symbol, since_ms)?;
             c.client.batch_execute("SET statement_timeout=60000")?; // up to a day of trades
             let rows = c.client.query(
-                "SELECT r.aggregate_trade_id,(extract(epoch FROM trade_time)*1000)::bigint,price,quantity,buyer_is_maker,
+                "SELECT r.aggregate_trade_id,floor(extract(epoch FROM trade_time)*1000)::bigint,price,quantity,buyer_is_maker,
                      coalesce(a.available_ms,ceil(extract(epoch FROM ingest_timestamp)*1000)::bigint)
                  FROM agg_trades r LEFT JOIN engine_trade_availability a USING(symbol,aggregate_trade_id)
                  WHERE symbol=$1 AND aggregate_trade_id>=coalesce((SELECT max(aggregate_trade_id) FROM agg_trades WHERE symbol=$1

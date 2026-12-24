@@ -214,14 +214,16 @@ impl<S: Store, X: Source> Pipeline<S, X> {
         match self.commit(&batch)? {
             None => Ok(false),
             Some(progress) => {
-                let mut missed = vec![];
+                let (mut missed, mut expected) = (vec![], self.progress.clone());
                 for t in &batch {
+                    expected.add(t.id);
                     if self.progress.lacks(t.id) {
                         missed.push((t.id, t.id));
                     }
                     self.durable.trade(t)?;
                 }
-                self.stale |= !missed.is_empty();
+                // More than we stored: another writer's trades, which neither state has seen.
+                self.stale |= !missed.is_empty() || (expected.last_id, &expected.gaps) != (progress.last_id, &progress.gaps);
                 self.queue.drain(..batch.len());
                 if self.stale {
                     // A gap the store has filled is still a gap in both states until they are rebuilt.
@@ -286,6 +288,17 @@ impl<S: Store, X: Source> Pipeline<S, X> {
             self.overloaded = found.len() == wanted;
         }
         Ok(())
+    }
+
+    /// Ask once for what is newer than the last known trade; nothing else would find a gap at the end. False without an answer.
+    pub fn refresh(&mut self) -> Result<bool, String> {
+        let (Some(last), wanted) = (self.last_id, self.room().min(PAGE)) else { return Ok(false) };
+        let Ok(found) = self.source.fetch(last + 1, wanted) else { return Ok(false) };
+        for t in &found {
+            self.accept(t)?;
+        }
+        self.overloaded |= found.len() == wanted;
+        Ok(true)
     }
 
     pub fn state(&mut self, now_ms: i64) -> Result<State, String> {
