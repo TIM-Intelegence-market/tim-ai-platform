@@ -264,11 +264,44 @@ impl Store for Memory {
     }
 }
 
-/// p50, p95, p99 and the maximum.
-fn spread(mut values: Vec<f64>) -> serde_json::Value {
-    values.sort_by(f64::total_cmp);
-    let at = |share: f64| values.get(((values.len() as f64 * share) as usize).min(values.len().saturating_sub(1)));
-    serde_json::json!({"n": values.len(), "p50": at(0.5), "p95": at(0.95), "p99": at(0.99), "max": values.last()})
+/// Measured values for p50, p95, p99 and the maximum. All of them up to `SAMPLE`; from there on every second one is kept,
+/// then every fourth and so on, so that a run of months needs no more memory than one of a day.
+#[derive(Default)]
+struct Series {
+    kept: Vec<f64>,
+    /// One of so many values is kept: 2^step.
+    step: u32,
+    n: u64,
+    max: Option<f64>,
+}
+
+const SAMPLE: usize = 1 << 20;
+
+impl Series {
+    fn push(&mut self, value: f64) {
+        if self.n.trailing_zeros() >= self.step {
+            if self.kept.len() == SAMPLE {
+                // Every second one goes, and from now on only half as many come.
+                let mut index = 0;
+                self.kept.retain(|_| {
+                    index += 1;
+                    index % 2 == 1
+                });
+                self.step += 1;
+            }
+            if self.n.trailing_zeros() >= self.step {
+                self.kept.push(value);
+            }
+        }
+        self.n += 1;
+        self.max = Some(self.max.map_or(value, |max| max.max(value)));
+    }
+
+    fn spread(mut self) -> serde_json::Value {
+        self.kept.sort_by(f64::total_cmp);
+        let at = |share: f64| self.kept.get(((self.kept.len() as f64 * share) as usize).min(self.kept.len().saturating_sub(1)));
+        serde_json::json!({"n": self.n, "p50": at(0.5), "p95": at(0.95), "p99": at(0.99), "max": self.max})
+    }
 }
 
 #[derive(Default)]
@@ -278,12 +311,12 @@ struct Notes {
     unreadable: u32,
     announced_shutdowns: u32,
     /// Exchange trade time to arrival, exchange send time to arrival (ms, by our clock), arrival to computed (µs).
-    trade_to_arrival: Vec<f64>,
-    sent_to_arrival: Vec<f64>,
-    arrival_to_state: Vec<f64>,
+    trade_to_arrival: Series,
+    sent_to_arrival: Series,
+    arrival_to_state: Series,
     /// Arrival to the confirmed commit (ms).
-    arrival_to_stored: Vec<f64>,
-    state: Vec<f64>,
+    arrival_to_stored: Series,
+    state: Series,
 }
 
 #[derive(Deserialize)]
@@ -324,25 +357,30 @@ impl Run {
             return Ok(());
         };
         let before = self.pipeline.waiting().count();
-        self.pipeline.receive(&trade)?;
+        let computed = self.pipeline.receive(&trade)?;
         self.write(before)?;
         self.notes.trade_to_arrival.push((at - trade.time_ms) as f64);
         self.notes.sent_to_arrival.push((at - sent) as f64);
-        if self.pipeline.waiting().count() > before {
-            // A trade left out while overloaded was not computed.
+        if computed {
+            // A trade left out while overloaded was not computed, also when a fetched one before it made the queue longer.
             self.notes.arrival_to_state.push(clock.elapsed().as_secs_f64() * 1e6);
+            // It went in last, and it arrived when it was read. What was fetched or let in on the way keeps its own moment.
+            if let Some(own) = self.arrived.back_mut() {
+                *own = clock;
+            }
         }
-        self.arrived.resize(self.pipeline.waiting().count(), clock);
         Ok(())
     }
 
-    /// The trades the core was given since `before` were waiting.
+    /// The trades the core was given since `before` were waiting. They are written down, and they arrived now: that holds
+    /// for all the program fetched itself and for those it had left out while overloaded.
     fn write(&mut self, before: usize) -> Result<(), Failure> {
         for t in self.pipeline.waiting().skip(before) {
             let decimal = |v: i64| format!("{}.{:08}", v / 100_000_000, v % 100_000_000);
             let maker = t.side == Side::Sell;
             writeln!(self.stream, r#"T {} {{"a":{},"p":"{}","q":"{}","T":{},"m":{maker}}}"#, t.available_ms, t.id, decimal(t.price), decimal(t.qty), t.time_ms)?;
         }
+        self.arrived.resize(self.pipeline.waiting().count(), Instant::now());
         Ok(())
     }
 
@@ -354,22 +392,25 @@ impl Run {
         Ok(known)
     }
 
-    /// Store what waits, as far as the store answers.
-    fn store(&mut self) -> Result<(), Failure> {
+    /// Store what waits: one bundle, or with `all` as much as the store takes. True when a bundle was stored and more wait. A
+    /// long backlog is stored bundle by bundle, so that the news and the state of each second in between are not kept waiting.
+    fn store(&mut self, all: bool) -> Result<bool, Failure> {
         while let waiting @ 1.. = self.pipeline.waiting().count() {
-            // What `start` or an overload fetched itself has no arrival yet: that is now.
+            // What `start` fetched itself has no arrival yet: that is now.
             self.arrived.resize(waiting, Instant::now());
-            let stored = self.pipeline.flush()?;
-            if stored {
-                let batch = waiting.min(BUNDLE);
-                self.notes.arrival_to_stored.extend(self.arrived.drain(..batch).map(|t| t.elapsed().as_secs_f64() * 1e3));
-                self.write(waiting - batch)?; // what was fetched after an overload went into the states as well
-            }
-            if !stored {
+            if !self.pipeline.flush()? {
                 break;
             }
+            let batch = waiting.min(BUNDLE);
+            for arrival in self.arrived.drain(..batch) {
+                self.notes.arrival_to_stored.push(arrival.elapsed().as_secs_f64() * 1e3);
+            }
+            self.write(waiting - batch)?; // what was fetched after an overload went into the states as well
+            if !all {
+                return Ok(self.pipeline.waiting().next().is_some());
+            }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Continue where fetching failed before; without this nothing would try again once nothing waits.
@@ -415,7 +456,10 @@ impl Run {
 
     fn heal(&mut self) -> Result<(), Failure> {
         writeln!(self.stream, "# rebuilt")?; // from here on the stream alone no longer explains the states
-        Ok(self.pipeline.heal(now_ms())?)
+        let before = self.pipeline.waiting().count();
+        // Trades it lets in were not available for the newest state, even within the same millisecond.
+        self.pipeline.heal(now_ms().max(self.last_state + 1))?;
+        self.write(before)
     }
 }
 
@@ -447,26 +491,27 @@ fn run(c: Config) -> Result<(), Failure> {
     let begun = Instant::now();
     let end = begun + Duration::from_secs(seconds);
     let (mut next_state, mut next_heal) = (begun + Duration::from_secs(1), begun + HEAL_EVERY);
-    let mut overloaded = false;
+    // A backlog waits and the store takes it: then no time is spent waiting for news.
+    let mut backlog = false;
     while Instant::now() < end {
-        match news.recv_timeout(next_state.min(end).saturating_duration_since(Instant::now())) {
+        let wait = if backlog { Duration::ZERO } else { next_state.min(end).saturating_duration_since(Instant::now()) };
+        match news.recv_timeout(wait) {
             Ok(first) => {
                 run.news(first)?;
                 // Whatever arrived during the last commit goes into the next one together.
-                while run.arrived.len() < BUNDLE {
+                for _ in 1..BUNDLE {
                     let Ok(next) = news.try_recv() else { break };
                     run.news(next)?;
                 }
-                run.store()?;
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Err("the network thread ended".into()),
         }
+        // One bundle, then the news again: also when no trade comes in while the store is back.
+        backlog = run.store(false)?;
         if Instant::now() >= next_state {
             next_state += Duration::from_secs(1);
             let state = run.state()?;
-            overloaded |= state.overloaded;
-            run.store()?; // also when no trade comes in while the store is back
             if (state.repair_pending || state.overloaded || !state.open_gaps.is_empty()) && Instant::now() >= next_heal {
                 run.heal()?;
                 run.catch_up()?;
@@ -479,16 +524,16 @@ fn run(c: Config) -> Result<(), Failure> {
         let Ok(next) = news.try_recv() else { break };
         run.news(next)?;
         if run.arrived.len() >= BUNDLE {
-            run.store()?;
+            run.store(true)?;
         }
     }
     drop(news);
-    run.store()?;
+    run.store(true)?;
     // Close what is still open, then a last state, which is always written down. No later trade shows any more that the last ones
-    // are missing, so the exchange is asked: a connection can be quiet for a while without being called lost. After a fault the
-    // answer is needed, otherwise the run counts as whole without it.
-    let mut known = run.refresh()? || (run.notes.lost.is_empty() && run.notes.unreadable == 0 && !overloaded && run.notes.connected > 0);
-    run.store()?;
+    // are missing, so the exchange is asked: a connection can be quiet for a while without being called lost. Without an
+    // answer that reaches the end of what it shows the run is not called whole, whatever went well before.
+    let mut known = run.refresh()?;
+    run.store(true)?;
     run.keep = 1;
     let mut last = run.state()?;
     let complete = |s: &State, known: bool| known && !s.repair_pending && !s.overloaded && s.open_gaps.is_empty() && s.queued == 0;
@@ -496,12 +541,12 @@ fn run(c: Config) -> Result<(), Failure> {
         if complete(&last, known) {
             break;
         }
-        if !known {
-            known = run.refresh()?;
-        }
         run.heal()?;
         run.catch_up()?;
-        run.store()?;
+        run.store(true)?;
+        // Asked anew every time: an earlier answer says nothing about what follows the trades that came in after it.
+        known = run.refresh()?;
+        run.store(true)?;
         std::thread::sleep(Duration::from_millis(200));
         last = run.state()?;
     }
@@ -520,8 +565,8 @@ fn run(c: Config) -> Result<(), Failure> {
         "open_gaps": last.open_gaps, "status": last.live.status, "connected": n.connected, "lost": n.lost, "unreadable": n.unreadable,
         "announced_shutdowns": n.announced_shutdowns, "rest_requests": rest.asked, "rest_failed": rest.failed,
         "exchange_clock_ahead_ms": clock.map(|x| x.0), "clock_uncertain_ms": clock.map(|x| x.1),
-        "trade_to_arrival_ms": spread(n.trade_to_arrival), "sent_to_arrival_ms": spread(n.sent_to_arrival),
-        "arrival_to_computed_us": spread(n.arrival_to_state), "arrival_to_stored_ms": spread(n.arrival_to_stored), "state_us": spread(n.state),
+        "trade_to_arrival_ms": n.trade_to_arrival.spread(), "sent_to_arrival_ms": n.sent_to_arrival.spread(),
+        "arrival_to_computed_us": n.arrival_to_state.spread(), "arrival_to_stored_ms": n.arrival_to_stored.spread(), "state_us": n.state.spread(),
     });
     serde_json::to_writer_pretty(&mut summary, &report)?;
     summary.flush()?;
@@ -539,5 +584,84 @@ fn main() {
     if let Err(message) = Config::read(std::env::args().skip(1)).map_err(Failure::from).and_then(run) {
         eprintln!("tim-receiver: {message}");
         std::process::exit(2);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    /// An exchange that has every older trade it is asked for.
+    fn exchange() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                let mut asked = [0; 1024];
+                let length = socket.read(&mut asked).unwrap_or(0);
+                let asked = String::from_utf8_lossy(&asked[..length]).into_owned();
+                let number = |name: &str| -> i64 { asked.split(name).nth(1).map_or(0, |rest| rest.split(|c: char| !c.is_ascii_digit()).next().unwrap_or("").parse().unwrap_or(0)) };
+                let rows: Vec<String> = (0..number("limit=")).map(|i| trade(number("fromId=") + i)).collect();
+                let body = format!("[{}]", rows.join(","));
+                let _ = write!(socket, "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        base
+    }
+
+    fn trade(id: i64) -> String {
+        format!(r#"{{"e":"aggTrade","E":{0},"s":"BTCUSDT","a":{id},"p":"100.0","q":"1.0","T":{0},"m":true}}"#, now_ms())
+    }
+
+    /// A run without a network thread, with room for `capacity` waiting trades.
+    fn run(capacity: usize) -> Run {
+        let out = std::env::temp_dir().join(format!("tim-receiver-test-{}-{capacity}", std::process::id()));
+        std::fs::create_dir_all(&out).unwrap();
+        let file = |name: &str| BufWriter::new(File::create(out.join(name)).unwrap());
+        let rest = Rest { agent: ureq::Agent::config_builder().http_status_as_error(false).build().into(), base: exchange(), symbol: "BTCUSDT".into(), not_before: None, last_state: 0, asked: 0, failed: 0 };
+        let pipeline = Pipeline::start(Box::new(Memory::default()) as Box<dyn Store>, rest, 500_000_000, capacity, now_ms()).unwrap();
+        Run { pipeline, arrived: VecDeque::new(), stream: file("stream.txt"), states: file("states.jsonl"), notes: Notes::default(), symbol: "BTCUSDT".into(), last_state: 0, keep: 1, states_made: 0 }
+    }
+
+    /// A trade the program fetched itself arrived when it was fetched. It must not take the arrival of whatever message is
+    /// read next: that one may have waited to be read for seconds. (Review of the store, round 4, second reading)
+    #[test]
+    fn every_waiting_trade_has_an_arrival_of_its_own() {
+        let long_ago = Instant::now() - Duration::from_secs(5);
+        let recent = |arrival: &Instant| arrival.duration_since(long_ago) > Duration::from_secs(4);
+        // Fetched after an overload, while a bundle was stored.
+        let mut after_overload = run(2);
+        for id in 1..=3 {
+            after_overload.message(now_ms(), long_ago, &trade(id)).unwrap(); // the third finds no room
+        }
+        assert!(after_overload.store(false).unwrap()); // 1 and 2 are stored, 3 and 4 fetched
+        after_overload.message(now_ms(), long_ago, &trade(5)).unwrap();
+        assert_eq!(after_overload.pipeline.waiting().map(|t| t.id).collect::<Vec<_>>(), [3, 4]);
+        assert!(after_overload.arrived.iter().all(recent), "{:?}", after_overload.arrived);
+        // Fetched because the stream left a gap: only the trade of the message itself arrived with it.
+        let mut after_gap = run(10);
+        after_gap.message(now_ms(), long_ago, &trade(1)).unwrap();
+        after_gap.message(now_ms(), long_ago, &trade(4)).unwrap();
+        assert_eq!(after_gap.pipeline.waiting().map(|t| t.id).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        assert_eq!(after_gap.arrived.iter().map(recent).collect::<Vec<_>>(), [false, true, true, false]);
+    }
+
+    /// (Review of the store, round 4)
+    #[test]
+    fn a_long_series_stays_small_and_keeps_its_shape() {
+        let mut series = Series::default();
+        let count = 5 * SAMPLE + 12_345;
+        for value in 0..count {
+            series.push(value as f64);
+        }
+        assert!(series.kept.len() <= SAMPLE && series.kept.len() > SAMPLE / 2);
+        let spread = series.spread();
+        assert_eq!((spread["n"].as_u64(), spread["max"].as_f64()), (Some(count as u64), Some((count - 1) as f64)));
+        for (name, share) in [("p50", 0.5), ("p95", 0.95), ("p99", 0.99)] {
+            let (got, exact) = (spread[name].as_f64().unwrap(), count as f64 * share);
+            assert!((got - exact).abs() < count as f64 * 1e-5, "{name}: {got} instead of {exact}");
+        }
     }
 }

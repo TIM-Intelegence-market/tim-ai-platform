@@ -18,6 +18,9 @@ pub enum StoreError {
     Unavailable,
     /// The store holds the same id with different content. Never retried, never overwritten.
     Conflict(i64),
+    /// The store cannot go on, and trying again would not help: a rule of a table is against these trades, or its connections
+    /// hang for good. Never retried.
+    Broken(String),
 }
 
 /// Id ranges in order, overlapping and touching ones joined.
@@ -94,6 +97,16 @@ impl<S: Store + ?Sized> Store for Box<S> {
     }
 }
 
+/// None while the store does not answer: that may pass. Anything else it says ends the run, whatever was asked.
+fn answered<T>(answer: Result<T, StoreError>) -> Result<Option<T>, String> {
+    match answer {
+        Ok(answer) => Ok(Some(answer)),
+        Err(StoreError::Unavailable) => Ok(None),
+        Err(StoreError::Conflict(id)) => Err(format!("trade {id} is stored with different content")),
+        Err(StoreError::Broken(why)) => Err(format!("the store cannot go on: {why}")),
+    }
+}
+
 pub trait Source {
     /// Up to `limit` trades with ids from `first` on, complete and in order; empty when there are none yet.
     fn fetch(&mut self, first: i64, limit: usize) -> Result<Vec<Trade>, String>;
@@ -124,8 +137,12 @@ pub struct Pipeline<S, X> {
     progress: Progress,
     /// Newest id in the live state.
     last_id: Option<i64>,
-    /// Newest id the stream showed, also of trades left out while overloaded. The overload is over only when it is fetched.
+    /// Newest id the stream showed, also of trades left out while overloaded. The overload is over only when it is in.
     seen: Option<i64>,
+    /// The newest trades the stream brought while overloaded, without a break. Where the fetched ones reach them, or where
+    /// they follow the last known trade by themselves, the stream takes over again, also while the exchange's history stays
+    /// behind its stream.
+    ahead: VecDeque<Trade>,
     overloaded: bool,
     /// A trade came after newer ones, or a refill went straight to the store: a state lacks it until both are rebuilt.
     stale: bool,
@@ -136,7 +153,8 @@ impl<S: Store, X: Source> Pipeline<S, X> {
     pub fn start(store: S, source: X, level: i64, capacity: usize, now_ms: i64) -> Result<Self, String> {
         let mut p = Self {
             store, source, level, capacity: capacity.max(1), live: Engine::new(level)?, durable: Engine::new(level)?,
-            queue: VecDeque::new(), progress: Progress::default(), last_id: None, seen: None, overloaded: false, stale: false,
+            queue: VecDeque::new(), progress: Progress::default(), last_id: None, seen: None, ahead: VecDeque::new(), overloaded: false,
+            stale: false,
         };
         if !p.rebuild(now_ms)? {
             return Err("store not readable".into());
@@ -151,8 +169,8 @@ impl<S: Store, X: Source> Pipeline<S, X> {
     /// Both states anew from the store. False when it does not answer; then the old states stay as they are.
     fn rebuild(&mut self, now_ms: i64) -> Result<bool, String> {
         let since = (now_ms - now_ms % DAY_MS).min(now_ms - WINDOW_MS);
-        let Ok(progress) = self.store.progress() else { return Ok(false) };
-        let Ok(trades) = self.store.load(since) else { return Ok(false) };
+        let Some(progress) = answered(self.store.progress())? else { return Ok(false) };
+        let Some(trades) = answered(self.store.load(since))? else { return Ok(false) };
         let (mut live, mut durable) = (Engine::new(self.level)?, Engine::new(self.level)?);
         for t in &trades {
             durable.trade(t)?;
@@ -169,27 +187,62 @@ impl<S: Store, X: Source> Pipeline<S, X> {
         Ok(true)
     }
 
-    /// One trade from the stream. An error means contradictory data: stop and let a person decide.
-    pub fn receive(&mut self, t: &Trade) -> Result<(), String> {
+    /// One trade from the stream; true when it went into the live state. An error means contradictory data: stop and let a
+    /// person decide.
+    pub fn receive(&mut self, t: &Trade) -> Result<bool, String> {
         self.seen = self.seen.max(Some(t.id));
-        if self.overloaded {
-            return Ok(()); // fetched later, in order
-        }
-        if let Some(last) = self.last_id.filter(|last| t.id > last + 1) {
-            // Fill the gap before the trade goes in. If that fails the engines show it and `heal` tries again.
-            let wanted = (t.id - last - 1) as usize;
-            if wanted <= PAGE && wanted <= self.room() {
-                let found = self.source.fetch(last + 1, wanted).unwrap_or_default();
-                for x in found.iter().filter(|x| x.id < t.id) {
-                    self.accept(x)?;
+        if !self.overloaded {
+            if let Some(last) = self.last_id.filter(|last| t.id > last + 1) {
+                // Fill the gap before the trade goes in. If that fails the engines show it and `heal` tries again.
+                let wanted = (t.id - last - 1) as usize;
+                if wanted <= PAGE && wanted <= self.room() {
+                    let found = self.source.fetch(last + 1, wanted).unwrap_or_default();
+                    for x in found.iter().filter(|x| x.id < t.id) {
+                        self.accept(x)?;
+                    }
                 }
             }
-        }
-        if self.room() == 0 {
+            if self.room() > 0 {
+                return self.accept(t).map(|()| true);
+            }
             self.overloaded = true;
-            return Ok(());
         }
-        self.accept(t)
+        // Left out and fetched later, in order. Only the newest ones are kept, for the moment the fetched trades reach them.
+        let kept = Some(t.id) > self.last_id;
+        if kept {
+            if self.ahead.back().is_some_and(|newest| t.id != newest.id + 1) {
+                self.ahead.clear();
+            }
+            if self.ahead.len() == PAGE {
+                self.ahead.pop_front();
+            }
+            self.ahead.push_back(*t);
+        }
+        // Where they follow right behind the last known trade there is nothing to fetch, whatever the exchange shows.
+        self.join(t.available_ms)?;
+        Ok(kept && Some(t.id) <= self.last_id)
+    }
+
+    /// The kept trades of the stream go on right behind the last known one, as far as there is room. They go in as of `at`,
+    /// a moment after every state so far: none of those had them. True when one went in; then the overload is over as soon
+    /// as the newest trade the stream showed is in.
+    fn join(&mut self, at: i64) -> Result<bool, String> {
+        let mut joined = false;
+        while let Some(next) = self.ahead.front().copied() {
+            let known = Some(next.id) <= self.last_id; // it came in another way meanwhile
+            if !known && (self.room() == 0 || Some(next.id - 1) != self.last_id) {
+                break;
+            }
+            self.ahead.pop_front();
+            if !known {
+                self.accept(&Trade { available_ms: at, ..next })?;
+                joined = true;
+            }
+        }
+        if joined {
+            self.overloaded = self.last_id < self.seen;
+        }
+        Ok(joined)
     }
 
     /// Accepted trades whose storage is not confirmed yet, in order of arrival.
@@ -222,14 +275,18 @@ impl<S: Store, X: Source> Pipeline<S, X> {
             Some(progress) => {
                 let (mut missed, mut expected) = (vec![], self.progress.clone());
                 for t in &batch {
-                    expected.add(t.id);
+                    // About trades before its anchor only the store knows.
+                    if self.progress.first_id.is_none_or(|first| t.id >= first) {
+                        expected.add(t.id);
+                    }
                     if self.progress.lacks(t.id) {
                         missed.push((t.id, t.id));
                     }
                     self.durable.trade(t)?;
                 }
-                // More than we stored: another writer's trades, which neither state has seen.
-                self.stale |= !missed.is_empty() || (expected.last_id, &expected.gaps) != (progress.last_id, &progress.gaps);
+                // More than we stored: another writer's trades, which neither state has seen. Also before our first one.
+                self.stale |= !missed.is_empty() || (expected.last_id, &expected.gaps) != (progress.last_id, &progress.gaps)
+                    || progress.first_id < expected.first_id;
                 self.queue.drain(..batch.len());
                 if self.stale {
                     // A gap the store has filled is still a gap in both states until they are rebuilt.
@@ -247,14 +304,11 @@ impl<S: Store, X: Source> Pipeline<S, X> {
 
     /// Confirmed only when the progress after it is known as well.
     fn commit(&mut self, batch: &[Trade]) -> Result<Option<Progress>, String> {
-        match self.store.commit(batch).and_then(|()| self.store.progress()) {
-            Ok(progress) => Ok(Some(progress)),
-            Err(StoreError::Unavailable) => Ok(None),
-            Err(StoreError::Conflict(id)) => Err(format!("trade {id} is stored with different content")),
-        }
+        answered(self.store.commit(batch).and_then(|()| self.store.progress()))
     }
 
     /// Fetch gaps of the store again and rebuild if a state lacks something. A filled gap rebuilds both states, trades are never inserted into a running one.
+    /// Kept trades of the stream that follow the last known one go in as of `now_ms`, so that has to be later than every state so far.
     pub fn heal(&mut self, now_ms: i64) -> Result<(), String> {
         for (first, last) in self.progress.gaps.clone() {
             let limit = ((last - first + 1) as usize).min(PAGE);
@@ -262,6 +316,7 @@ impl<S: Store, X: Source> Pipeline<S, X> {
             found.retain(|t| t.id <= last);
             // What already waits here arrived first, and that arrival is the one to store.
             for t in &mut found {
+                t.check()?; // these go to the store without passing a state first
                 if let Some(first) = self.queue.iter().find(|x| x.id == t.id) {
                     if !first.same(t) {
                         return Err(format!("trade {} delivered twice with different content", t.id));
@@ -279,42 +334,58 @@ impl<S: Store, X: Source> Pipeline<S, X> {
         if self.stale {
             self.stale = !self.rebuild(now_ms)?;
         }
+        // Without a new trade and without an answer of the exchange nothing else would let the kept trades go on.
+        self.join(now_ms)?;
         Ok(())
     }
 
     /// After an overload or a restart: continue right behind the last known trade, as far as there is room.
     fn catch_up(&mut self) -> Result<(), String> {
         while self.overloaded && self.room() > 0 {
-            let first = self.last_id.map_or(0, |last| last + 1);
-            let wanted = self.room().min(PAGE);
-            let Ok(found) = self.source.fetch(first, wanted) else { return Ok(()) };
-            for t in &found {
-                self.accept(t)?;
-            }
-            self.overloaded = found.len() == wanted || self.last_id < self.seen;
-            if found.is_empty() {
-                break; // the exchange does not show yet what the stream did
+            if !self.page()?.is_some_and(|(found, _)| found > 0) {
+                break; // no answer, or the exchange does not show yet what the stream did
             }
         }
         Ok(())
     }
 
-    /// Ask once for what is newer than the last known trade; nothing else would find a gap at the end. False without an answer.
-    pub fn refresh(&mut self) -> Result<bool, String> {
-        let (Some(last), wanted @ 1..) = (self.last_id, self.room().min(PAGE)) else { return Ok(false) };
-        let Ok(found) = self.source.fetch(last + 1, wanted) else { return Ok(false) };
+    /// Fetch what comes right behind the last known trade, then let the kept trades of the stream go on from there. None
+    /// without an answer. Otherwise how many trades were fetched, and whether that was all the exchange has: fewer than asked
+    /// for, and none of the stream behind them, because about what follows those nobody has asked.
+    fn page(&mut self) -> Result<Option<(usize, bool)>, String> {
+        let wanted = self.room().min(PAGE);
+        let Ok(found) = self.source.fetch(self.last_id.map_or(0, |last| last + 1), wanted) else { return Ok(None) };
         for t in &found {
             self.accept(t)?;
         }
-        self.overloaded |= found.len() == wanted || self.last_id < self.seen;
-        Ok(true)
+        // They go in together with what was fetched, as of the same moment: no earlier state had them.
+        let joined = match found.last() {
+            Some(newest) => self.join(newest.available_ms)?,
+            None => false,
+        };
+        let full = found.len() == wanted;
+        // A full page says that there is more, unless the stream has taken over.
+        self.overloaded = (full && !joined) || self.last_id < self.seen;
+        Ok(Some((found.len(), !full && !joined)))
+    }
+
+    /// Ask once for what is newer than the last known trade; nothing else would find a gap at the end. True when the answer
+    /// was all the exchange has and nothing the stream showed is owed. Then nothing more comes in until the next trade.
+    /// False without an answer, and when more may follow what came in: then the next question tells.
+    pub fn refresh(&mut self) -> Result<bool, String> {
+        if self.last_id.is_none() || self.room() == 0 {
+            return Ok(false);
+        }
+        Ok(self.page()?.is_some_and(|(_, all)| all) && !self.overloaded)
     }
 
     pub fn state(&mut self, now_ms: i64) -> Result<State, String> {
+        let durable = self.durable.snapshot(now_ms)?;
         Ok(State {
             live: self.live.snapshot(now_ms)?,
-            durable: self.durable.snapshot(now_ms)?,
-            durable_through: self.progress.durable_through(),
+            // A stored trade from a moment our clock has not reached is not in the durable state yet.
+            durable_through: self.progress.durable_through().min(durable.computed_through),
+            durable,
             open_gaps: self.progress.gaps.clone(),
             queued: self.queue.len(),
             overloaded: self.overloaded,

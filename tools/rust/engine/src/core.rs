@@ -43,6 +43,17 @@ impl Trade {
     pub(crate) fn same(&self, other: &Trade) -> bool {
         Trade { available_ms: 0, ..*self } == Trade { available_ms: 0, ..*other }
     }
+
+    /// What no state takes. Asked before anything is computed or stored.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if self.price <= 0 || self.qty <= 0 || self.id < 0 {
+            return Err("price and quantity must be positive, id not negative".into());
+        }
+        if !(0..=LAST_MS).contains(&self.time_ms) || !(0..=LAST_MS).contains(&self.available_ms) {
+            return Err("time out of range".into());
+        }
+        Ok(())
+    }
 }
 
 /// Text to exact units and float. Refuses the rare long number whose float reads back as another decimal, because the
@@ -391,12 +402,7 @@ impl Engine {
 
     /// Take one trade in delivery order; returns the candles it closed and the hole it revealed.
     pub fn trade(&mut self, t: &Trade) -> Result<Vec<Row>, String> {
-        if t.price <= 0 || t.qty <= 0 || t.id < 0 {
-            return Err("price and quantity must be positive, id not negative".into());
-        }
-        if !(0..=LAST_MS).contains(&t.time_ms) || !(0..=LAST_MS).contains(&t.available_ms) {
-            return Err("time out of range".into());
-        }
+        t.check()?;
         // Visible only once every earlier accepted trade is: a snapshot always sees a prefix of the stream.
         let known_ms = t.time_ms.max(t.available_ms).max(self.last_seen);
         if let Some(known) = self.dropped.get(&t.id).map(|x| &x.0).or_else(|| self.accepted(t.id)) {

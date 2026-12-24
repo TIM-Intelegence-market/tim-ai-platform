@@ -45,6 +45,8 @@ class Exchange:
                 await self.send(self.trades[-1])
 
     async def send(self, trade: dict) -> None:
+        from websockets.exceptions import ConnectionClosed
+
         if not self.sockets or time.monotonic() < self.silent_until:
             return
         message = json.dumps({"e": "aggTrade", "E": trade["T"] + 1, "s": "BTCUSDT", **trade, "M": True})
@@ -66,8 +68,12 @@ class Exchange:
         for socket in list(self.sockets):
             if fate >= 10.7 and fate < 11.4:
                 continue
-            for text in out:
-                await socket.send(text)
+            try:
+                for text in out:
+                    await socket.send(text)
+            except ConnectionClosed:  # the receiver died meanwhile: the trades of the exchange go on
+                self.sockets.discard(socket)
+                continue
             if fate > 999 and self.faults:
                 self.sockets.discard(socket)
                 if self.rng.random() < 0.3:
@@ -83,6 +89,10 @@ class Exchange:
     def note(self, what: str, result):
         self.seen[what] += 1
         return result
+
+    def history(self) -> list[dict]:
+        """What the HTTP side shows of the trades."""
+        return self.trades
 
     async def socket(self, socket) -> None:
         if time.monotonic() < self.down_until:
@@ -100,7 +110,7 @@ class Exchange:
             query = parse_qs(target.query)
             assert query["symbol"] == ["BTCUSDT"] and 1 <= int(query["limit"][0]) <= 1000
             first = max(0, int(query["fromId"][0]) - 1000)
-            body = json.dumps([{**t, "M": True} for t in self.trades[first : first + int(query["limit"][0])]])
+            body = json.dumps([{**t, "M": True} for t in self.history()[first : first + int(query["limit"][0])]])
             if self.faults and self.rng.random() < 0.15:
                 self.note("refused", None)
                 status, extra = self.rng.choice((("429 Too Many Requests", "Retry-After: 1\r\n"), ("500 Internal Server Error", ""), ("200 OK", "")))
@@ -224,6 +234,29 @@ class _Gone(Exchange):
         await super().http(reader, writer)
 
 
+def test_a_receiver_that_dies_does_not_end_the_simulated_exchange() -> None:
+    """Killed while the exchange sends to it. Its trades must go on: every later run of a test would see none."""
+    from websockets.asyncio.client import connect
+    from websockets.asyncio.server import serve
+    from websockets.protocol import State
+
+    exchange = Exchange(0, False)
+
+    async def run() -> bool:
+        async with serve(exchange.socket, "127.0.0.1", 0) as server:
+            client = await connect(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+            while not exchange.sockets:
+                await asyncio.sleep(0)
+            client.transport.abort()  # no closing handshake, as after SIGKILL
+            while any(socket.state is State.OPEN for socket in exchange.sockets):
+                await asyncio.sleep(0)
+            known_as_dead = bool(exchange.sockets)  # the exchange has not taken it out yet
+            await exchange.send({"a": 1000, "p": "60000.00", "q": "1.00000", "f": 1, "l": 1, "T": 1, "m": False})
+            return known_as_dead
+
+    assert asyncio.run(run()) and not exchange.sockets
+
+
 @pytest.mark.parametrize("reachable", [True, False])
 def test_what_a_lost_connection_leaves_open_is_fetched_or_told(reachable: bool, tmp_path: Path) -> None:
     exchange, out = _Gone(reachable), tmp_path / "run"
@@ -244,29 +277,43 @@ def test_what_a_lost_connection_leaves_open_is_fetched_or_told(reachable: bool, 
 class _Hushed(Exchange):
     """Shortly before the end nothing arrives any more, but the connection stays open and is not yet called stale."""
 
-    def __init__(self) -> None:
+    def __init__(self, deaf: bool = False) -> None:
         super().__init__(0, False)
-        self.begun = time.monotonic()
+        self.connected, self.deaf, self.first_held = 0.0, deaf, 0
+
+    def hushed(self) -> bool:
+        return bool(self.connected) and time.monotonic() - self.connected >= 3.6  # the run ends 4 s after it connected
+
+    async def socket(self, socket) -> None:
+        self.connected = self.connected or time.monotonic()
+        await super().socket(socket)
 
     async def send(self, trade: dict) -> None:
-        if time.monotonic() - self.begun < 3.4:
+        if not self.hushed():
             await super().send(trade)
+        self.first_held = self.first_held or (trade["a"] if self.hushed() else 0)
+
+    async def http(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if self.deaf and self.hushed():
+            writer.close()
+            return
+        await super().http(reader, writer)
 
 
 def test_what_a_quiet_connection_held_back_is_asked_for_at_the_end(tmp_path: Path) -> None:
     """(Review of the store, round 3)"""
     exchange, out = _Hushed(), tmp_path / "run"
-
-    async def run() -> tuple[subprocess.CompletedProcess, int]:
-        async def note() -> int:
-            await asyncio.sleep(3.8)
-            return exchange.trades[-1]["a"]
-
-        return await asyncio.gather(_record(exchange, out, 4), note())
-
-    done, made = asyncio.run(run())
+    done = asyncio.run(_record(exchange, out, 4))
     summary = json.loads((out / "summary.json").read_text())
-    assert done.returncode == 0 and summary["lost"] == [] and summary["last_id"] >= made, done.stderr
+    assert done.returncode == 0 and summary["lost"] == [] and summary["last_id"] >= exchange.first_held > 0, done.stderr
+
+
+def test_without_an_answer_at_the_end_the_run_is_not_called_whole(tmp_path: Path) -> None:
+    """Nothing was reported lost, but nobody says what the quiet connection held back. (Review of the store, round 4)"""
+    exchange, out = _Hushed(deaf=True), tmp_path / "run"
+    done = asyncio.run(_record(exchange, out, 4))
+    summary = json.loads((out / "summary.json").read_text())
+    assert done.returncode == 2 and summary["complete"] is False and summary["lost"] == [], done.stderr
 
 
 def test_the_stream_file_holds_what_was_fetched_at_the_end(tmp_path: Path) -> None:
