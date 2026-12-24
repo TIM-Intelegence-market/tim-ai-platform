@@ -343,3 +343,83 @@ def test_a_server_that_never_answers_is_given_up(tmp_path: Path) -> None:
     done = asyncio.run(run())
     summary = json.loads((tmp_path / "run" / "summary.json").read_text())
     assert len(summary["lost"]) >= 2 and summary["complete"] is False and done.returncode == 2
+
+
+class _Flood(Exchange):
+    """One trade is left out of the stream. While the receiver asks for it, the answer waits and more trades come than the
+    receiver keeps unprocessed, so the last of them finds no room: the receiver reads it and hands it to nobody. After it the
+    stream stays quiet, and the HTTP side shows that trade or never does."""
+
+    def __init__(self, shown: bool) -> None:
+        super().__init__(0, False)
+        self.shown, self.asked, self.flooded = shown, asyncio.Event(), asyncio.Event()
+
+    async def trade(self) -> None:
+        now = int(time.time() * 1000)
+        self.trades = [{"a": 1000 + i, "p": "60000.00", "q": "0.01000", "f": 1, "l": 1, "T": now - 120_000 + i, "m": i % 2 == 0}
+                       for i in range(100_005)]
+        while not self.sockets:
+            await asyncio.sleep(0.01)
+        for i in (0, 1, 3):
+            await self.send(self.trades[i])
+        await self.asked.wait()
+        for trade in self.trades[4:]:  # 100,001 trades for a room of 100,000
+            await self.send(trade)
+        while self.sockets:  # the receiver gives the connection up when a message finds no room
+            await asyncio.sleep(0.01)
+        self.flooded.set()
+
+    def history(self) -> list[dict]:
+        return self.trades if self.shown else self.trades[:-1]
+
+    async def http(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        head = await reader.readuntil(b"\r\n\r\n")
+        if b"aggTrades" in head and not self.asked.is_set():
+            self.asked.set()
+            await self.flooded.wait()
+        again = asyncio.StreamReader()
+        again.feed_data(head)
+        await super().http(again, writer)
+
+
+@pytest.mark.parametrize("shown", [False, True])
+def test_a_trade_that_was_read_and_found_no_room_belongs_to_the_run(shown: bool, tmp_path: Path) -> None:
+    """The receiver read a trade and could not hand it on. No later trade shows that it is missing. Where the exchange shows
+    it at the end it is fetched; where it does not, the run is not called whole. Before, the run ended as whole without it.
+    (Review of the store, round 4, third reading)"""
+    exchange, out = _Flood(shown), tmp_path / "run"
+    done = asyncio.run(_record(exchange, out, 6))
+    summary = json.loads((out / "summary.json").read_text())
+    newest = exchange.trades[-1]["a"]
+    assert summary["lost"][0] == "too many unprocessed messages" and summary["left_out"] == [newest, newest], summary
+    assert summary["complete"] is shown and done.returncode == (0 if shown else 2), done.stderr
+    assert summary["last_id"] == (newest if shown else newest - 1) and summary["open_gaps"] == []
+
+
+class _LateLast(Exchange):
+    """The last trade of the stream has a higher id than the one before it and an earlier trade time. Nothing comes after it."""
+
+    def __init__(self) -> None:
+        super().__init__(0, False)
+
+    async def trade(self) -> None:
+        now = int(time.time() * 1000)
+        self.trades = [{"a": 1000 + i, "p": "60000.00", "q": "0.01000", "f": 1, "l": 1, "T": now - 1000 + i, "m": i % 2 == 0}
+                       for i in range(50)]
+        self.trades[-1]["T"] = now - 61_000
+        while not self.sockets:
+            await asyncio.sleep(0.01)
+        for trade in self.trades:
+            await self.send(trade)
+
+
+def test_a_run_whose_last_trade_came_too_late_for_the_states_is_whole(tmp_path: Path) -> None:
+    """That trade is stored, but no state ever shows it, so the states end before it. Nothing is missing, and the run says so.
+    Before, it compared what it had read with how far the states reach and ended as incomplete. (Review of the store, round 4,
+    fourth reading)"""
+    exchange, out = _LateLast(), tmp_path / "run"
+    done = asyncio.run(_record(exchange, out, 3))
+    summary = json.loads((out / "summary.json").read_text())
+    stored = [json.loads(line)[0] for line in (out / "trades.jsonl").read_text().splitlines()]
+    assert done.returncode == 0 and summary["complete"] is True and summary["left_out"] is None, (done.stderr, summary)
+    assert stored == [t["a"] for t in exchange.trades] and summary["last_id"] == exchange.trades[-1]["a"]

@@ -11,6 +11,7 @@ import random
 import signal
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -472,6 +473,39 @@ def test_a_restart_continues_although_the_exchange_refuses_at_first(url: str, tm
     _complete(exchange, tmp_path / "1", url)
 
 
+class _OlderFirst(_Refusing):
+    """Keeps its first trade back. Once `late` is set, whoever is connected gets that one before the next trade."""
+
+    late = False
+
+    async def send(self, trade: dict) -> None:
+        if trade["a"] == 1000:
+            return
+        if self.late and self.sockets:
+            self.late = False
+            await super().send(self.trades[0])
+        await super().send(trade)
+
+
+def test_an_older_trade_is_stored_while_a_restart_still_catches_up(url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The store holds trades, but not the first one of the exchange. After a restart the exchange refuses the first question,
+    so the receiver still waits to catch up, and now the stream brings that first trade. Nothing would ever fetch it: it has
+    to be stored like at any other time. Before, it was dropped without a note and the run ended as whole. (Review of the
+    store, round 4, fifth reading)"""
+    monkeypatch.setenv("TIM_ENGINE_TEST_DATABASE_URL", url)
+    exchange = _OlderFirst(2, False)
+    for number, seconds in enumerate((2, 7)):
+        exchange.refused, exchange.late = number == 0, number == 1
+        done = asyncio.run(_record(exchange, tmp_path / str(number), seconds, "store=postgres"))
+        assert done.returncode == 0, done.stderr
+    assert exchange.refused and not exchange.late
+    summary = json.loads((tmp_path / "1" / "summary.json").read_text())
+    assert summary["complete"] is True, summary
+    assert _query(url, "SELECT min(aggregate_trade_id) FROM agg_trades") == [(1000,)]
+    assert summary["left_out"] is None
+    _complete(exchange, tmp_path / "1", url)
+
+
 def test_what_arrived_before_the_end_is_stored(url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The last commit takes until after the end; meanwhile trades arrive that nobody has looked at yet."""
     monkeypatch.setenv("TIM_ENGINE_TEST_DATABASE_URL", url)
@@ -538,7 +572,11 @@ def test_a_database_that_never_answers_again_ends_the_run_in_time(url: str, tmp_
 
     done = asyncio.run(run())
     assert done.returncode == 2 and done.stderr.count("database: no answer") >= 3, done.stderr
-    assert not (tmp_path / "run" / "summary.json").read_text()  # the store could not be read at the end
+    # The store could not be read at the end. The report is written all the same and says so; before, the run ended without
+    # one, also where the store was away only for that moment. (Found by Opus, 24.12.)
+    summary = json.loads((tmp_path / "run" / "summary.json").read_text())
+    assert summary["complete"] is False and summary["trades"] is None and summary["error"].startswith("store not readable at the end"), summary
+    assert "store not readable at the end" in done.stderr
 
 
 def test_a_writer_that_was_given_up_stores_nothing_later(url: str) -> None:
@@ -590,6 +628,37 @@ def test_reading_where_the_store_stands_may_take_longer_than_reaching_it(url: st
 
     asyncio.run(run())
     assert _query(url, "SELECT count(*) FROM agg_trades") == [(1,)]
+
+
+def test_the_first_questions_about_a_busy_table_may_wait_as_long_as_the_others(url: str) -> None:
+    """Reading where the store stands and loading its trades have a long limit, because they read much. Their first questions
+    had the short one of five seconds: while the table was locked for longer, as by maintenance, such a store did not come up
+    and could not load. (Found by DeepSeek, 24.12.)"""
+    first = _Store(url)
+    first.store(f"T {NOW} {json.dumps(_raw(random.Random(1), 100))}")  # its own table is there from now on
+    first.close()
+
+    async def run() -> tuple[str, str]:
+        async def locked(ask: Callable[[], str]) -> str:
+            busy = await asyncpg.connect(url)
+            await busy.execute("BEGIN; LOCK TABLE agg_trades IN ACCESS EXCLUSIVE MODE")
+            asking = asyncio.create_task(asyncio.to_thread(ask))
+            await asyncio.sleep(7)
+            given_up = asking.done()
+            await busy.execute("ROLLBACK")
+            await busy.close()
+            assert not given_up
+            return await asking
+
+        store: list[_Store] = []
+        progress = await locked(lambda: store.append(_Store(url)) or store[0].ask("P"))
+        loaded = await locked(lambda: store[0].ask(f"L {NOW - 86_400_000}"))
+        await asyncio.to_thread(store[0].close)
+        return progress, loaded
+
+    progress, loaded = asyncio.run(run())
+    assert json.loads(progress) == {"first_id": 100, "last_id": 100, "gaps": []}, progress
+    assert [row[0] for row in json.loads(loaded)] == [100], loaded
 
 
 def test_a_new_connection_that_is_refused_for_good_is_told_as_such(url: str) -> None:

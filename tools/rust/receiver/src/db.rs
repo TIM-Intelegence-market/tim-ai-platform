@@ -181,10 +181,11 @@ impl Direct {
     }
 }
 
-/// Wrong data, a broken rule of a table, a table that is not there or may not be read: the same again whenever it is tried.
-/// Anything else may pass: a timeout, a full disk, a trade from the future on a slow clock.
+/// Wrong data, a broken rule of a table, a table that is not there or may not be read, a wrong password, a role, a database
+/// or a schema that is not there: the same again whenever it is tried. Anything else may pass: a timeout, a full disk, a
+/// server that is starting, a trade from the future on a slow clock.
 fn lasting(error: &postgres::Error) -> bool {
-    error.code().is_some_and(|c| ["22", "23", "42"].iter().any(|class| c.code().starts_with(class)))
+    error.code().is_some_and(|c| ["22", "23", "28", "3D", "3F", "42"].iter().any(|class| c.code().starts_with(class)))
 }
 
 /// What the server said, never the address.
@@ -207,13 +208,13 @@ fn first_since(client: &mut impl GenericClient, symbol: &str, since_ms: i64) -> 
 /// reading the ids of years would take minutes at every start. All from one moment, whatever others write meanwhile.
 fn progress(client: &mut Client, symbol: &str) -> Result<(Progress, bool, Option<i64>), postgres::Error> {
     let mut tx = client.build_transaction().isolation_level(IsolationLevel::RepeatableRead).read_only(true).start()?;
+    tx.batch_execute("SET LOCAL statement_timeout=60000")?; // from the first question on: a busy table makes that one wait as well
     let newest = tx.query_opt(
         "SELECT floor(extract(epoch FROM trade_time)*1000)::bigint FROM agg_trades WHERE symbol=$1 ORDER BY aggregate_trade_id DESC LIMIT 1", &[&symbol])?;
     let first = match newest {
         Some(row) => first_since(&mut tx, symbol, row.get::<_, i64>(0) - REACH_MS)?,
         None => None,
     };
-    tx.batch_execute("SET LOCAL statement_timeout=60000")?;
     let ends = tx.query_one(
         "SELECT max(aggregate_trade_id),coalesce(min(aggregate_trade_id)<$2,false) FROM agg_trades WHERE symbol=$1", &[&symbol, &first])?;
     let gaps = tx.query(
@@ -494,9 +495,9 @@ impl Store for Direct {
     }
     fn load(&self, since_ms: i64) -> Result<Vec<Trade>, StoreError> {
         self.with(|c| {
+            c.client.batch_execute("SET statement_timeout=60000")?; // up to a day of trades, and a first question that may wait
             // The time index is not in id order, so: the first id of that time, then everything from the id before it on.
             let first = first_since(&mut c.client, &self.symbol, since_ms)?;
-            c.client.batch_execute("SET statement_timeout=60000")?; // up to a day of trades
             let rows = c.client.query(
                 "SELECT r.aggregate_trade_id,floor(extract(epoch FROM trade_time)*1000)::bigint,price,quantity,buyer_is_maker,
                      coalesce(a.available_ms,ceil(extract(epoch FROM ingest_timestamp)*1000)::bigint)
@@ -676,6 +677,7 @@ impl Store for Postgres {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::Mutex;
 
@@ -735,6 +737,36 @@ mod tests {
         }
         std::thread::sleep(store.long + Duration::from_millis(50));
         assert!(matches!(ask(&store), Err(StoreError::Broken(why)) if why.starts_with("4 connections to the database hang")));
+    }
+
+    /// A database that refuses every connection for this reason, a SQLSTATE.
+    fn refusing(state: &'static str) -> Postgres {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("postgresql://tim@127.0.0.1:{}/tim_engine_test_refusing", listener.local_addr().unwrap().port());
+        std::thread::spawn(move || {
+            for mut socket in listener.incoming().flatten() {
+                let _ = socket.read(&mut [0; 1024]); // whoever comes says who it is and what it wants
+                let said = format!("SFATAL\0VFATAL\0C{state}\0Mrefused\0\0");
+                let _ = socket.write_all(&[b"E".as_slice(), &(said.len() as u32 + 4).to_be_bytes(), said.as_bytes()].concat());
+            }
+        });
+        Postgres {
+            url, symbol: "BTCUSDT".into(), capacities: (1, 1), worker: RefCell::new(None), not_before: RefCell::new(None), threads: Arc::default(),
+            wait: Duration::from_secs(5), long: Duration::from_secs(5), full_since: RefCell::new(None),
+        }
+    }
+
+    /// A wrong password, a role or a database that is gone: no new try brings them back, so the store says so at the first
+    /// one. Before, it asked again every second for ever. A server that is starting or full is waited for as before.
+    /// (Review of the store, round 4, third reading)
+    #[test]
+    fn what_refuses_a_connection_for_good_is_told_apart_from_what_passes() {
+        for state in ["28P01", "28000", "3D000", "3F000", "42501"] {
+            assert!(matches!(ask(&refusing(state)), Err(StoreError::Broken(why)) if why.ends_with(&format!("refused ({state})"))), "{state}");
+        }
+        for state in ["57P03", "53300", "53100", "08006"] {
+            assert_eq!(ask(&refusing(state)), Err(StoreError::Unavailable), "{state}");
+        }
     }
 
     #[test]
