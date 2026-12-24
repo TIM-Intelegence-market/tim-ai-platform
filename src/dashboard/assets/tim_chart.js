@@ -2569,6 +2569,7 @@
     flipTrail = [];
     const groups = shownGroups();
     for (const d of model.drawings) {
+      if (d.past && d.key === 'flip') continue;  // drawn as one pale line, see drawFlipTrail
       const series = chart.addLineSeries({
         color: d.color, lineWidth: ['trend', 'week', 'month', 'quarter', 'year', 'vwap'].includes(d.group) ? 2 : 1,
         // Finished segments (BOS/MSS, broken trend lines) get no label on the price axis: they are history, not a live level.
@@ -2601,9 +2602,9 @@
     planMarkers(groups);
   }
 
-  // Uzi 24.12.2026: the short earlier gamma-flip stretches carry no name and were mistaken for unfinished auctions.
-  // They join into one pale line (a step from one stretch to the next); a recording gap breaks the line, it is not
-  // bridged. One name, "Gamma Flip (past)", sits on the newest stretch.
+  // Uzi 24.12.2026: the short earlier gamma-flip stretches carry no name and were mistaken for unfinished auctions,
+  // and the chart looked too full. They are not drawn one by one any more: they join into one pale line (a step from one stretch to the next); a recording gap breaks the line, it is not
+  // bridged. One name, "Gamma Flip (past)", sits under the middle of the newest line, away from the current flip's name.
   function drawFlipTrail(groups) {
     const step = model.interval_seconds || 0;
     const past = model.drawings.filter(d => d.past && d.key === 'flip' && d.t2 > d.t1).sort((a, b) => a.t1 - b.t1);
@@ -2615,7 +2616,7 @@
     }
     chains.forEach((chain, index) => {
       const series = chart.addLineSeries({
-        color: 'rgba(255,176,32,0.35)', lineWidth: 1, lineStyle: LWC.LineStyle.Solid, lastValueVisible: false,
+        color: 'rgba(255,176,32,0.45)', lineWidth: 1, lineStyle: LWC.LineStyle.Solid, lastValueVisible: false,
         priceLineVisible: false, crosshairMarkerVisible: false, title: '', visible: groups.has('gamma'),
         autoscaleInfoProvider: () => null,
       });
@@ -2628,8 +2629,8 @@
       }
       series.setData(points);
       if (index === chains.length - 1) {
-        const last = chain[chain.length - 1];
-        series.setMarkers([{ time: local(last.t1), position: last.p1 >= model.last ? 'aboveBar' : 'belowBar',
+        const mid = chain[Math.floor(chain.length / 2)];
+        series.setMarkers([{ time: local(mid.t1), position: 'belowBar',
           color: 'rgba(255,176,32,0.6)', shape: 'circle', size: 0.3, text: EN ? 'Gamma Flip (past)' : 'Gamma Flip (früher)' }]);
       }
       flipTrail.push(series);
