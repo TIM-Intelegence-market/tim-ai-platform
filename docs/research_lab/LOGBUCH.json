@@ -4,6 +4,16 @@
   "updated": "2026-12-24",
   "entries": [
     {
+      "id": "S59",
+      "title": "Schwankung verkaufen: BTC-Optionen mit einem Tag Laufzeit gegen TIMs GARCH-Prognose",
+      "started": "2026-12-24",
+      "status": "failed",
+      "result": "Nicht bestanden: Jeden Tag verkaufen brachte nach Kosten −0,02 % je Tag (1.044 Tage), nur an teuren Tagen −0,04 % (288 Tage). Schlechtester Tag −39 %.",
+      "lesson": "TIMs Prognose erkennt starke und ruhige Tage, aber der Optionspreis enthält das schon. Die Richtung sagt sie nicht belegbar voraus.",
+      "doc": "docs/research_lab/studien/S59_BERICHT.md",
+      "verdict_en": "Selling one-day BTC option volatility: no profit after costs, and the forecast did not pick better days."
+    },
+    {
       "id": "S58",
       "title": "Fibonacci-Rücksetzer 0,618 und 0,786 nach großen Schwüngen, BTC/ETH/SOL",
       "started": "2026-12-24",
