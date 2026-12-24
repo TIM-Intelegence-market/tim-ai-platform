@@ -483,7 +483,7 @@ def nur_bild(path: Path | str, view: Mapping[str, Any], trend: Mapping[str, Any]
     if not view.get("as_of"):
         return False
     stand = laden(path)
-    sicher = bekannt(trend)
+    sicher = bekannt(trend) and not view.get("price_stale")  # steht der Kursfeed, ist die Lage alt, nicht der Stand von jetzt
     vorher = len(stand["bilder"]), stand["bilder"][-1:], bool(stand.get("lage_unbekannt"))
     stand["lage_unbekannt"] = not sicher  # das letzte Bild ist dann alt, nicht der Stand von jetzt
     if sicher:

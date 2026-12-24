@@ -1239,7 +1239,7 @@ def market_picture(paths: Mapping[str, Any], now: datetime | None = None) -> dic
         state = json.loads(Path(path).read_text(encoding="utf-8"))
         latest = state["bilder"][-1]
         age = (now or datetime.now(timezone.utc)).timestamp() - _epoch(latest["zeit"])
-        if state.get("lage_unbekannt") or latest["lage"] not in ("LONG", "SHORT", "NEUTRAL") or age > MARKET_PICTURE_MAX_AGE_S:
+        if state.get("lage_unbekannt") or latest["lage"] not in ("LONG", "SHORT", "NEUTRAL") or not -60 <= age <= MARKET_PICTURE_MAX_AGE_S:
             return None
         return {"side": latest["lage"], "as_of": latest["zeit"]}
     except Exception:  # noqa: BLE001 - a journal must never break the chart

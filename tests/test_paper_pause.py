@@ -106,6 +106,9 @@ def test_market_picture_goes_on_without_touching_trades(tmp_path):
     lagebild.nur_bild(path, view, None)  # trend lost again: the old picture is not "now"
     assert ai_trades._now(lagebild.laden(path)) is None and len(lagebild.laden(path)["bilder"]) == 1
     assert lagebild.nur_bild(path, view, trend) is True and ai_trades._now(lagebild.laden(path)) == "SHORT"
+    lagebild.nur_bild(path, {**view, "price_stale": True}, trend)  # the price feed stands still: old candles are no verdict of now
+    assert ai_trades._now(lagebild.laden(path)) is None and len(lagebild.laden(path)["bilder"]) == 1
+    assert lagebild.nur_bild(path, view, trend) is True
     assert lagebild.nur_bild(path, view, trend) is False  # unchanged picture is not written again
     stand = lagebild.laden(path)
     assert stand["trades"] == trades and len(stand["bilder"]) == 1
@@ -148,6 +151,7 @@ def test_chart_hides_unfollowed_trades_and_shows_the_current_picture(tmp_path, p
     assert [e["id"] for e in chart_live.load_plan_journals(paths)["lagebild"]] == ["done"]
     assert chart_live.market_picture(paths, now) == {"side": "NEUTRAL", "as_of": "2026-12-24T15:00:00Z"}
     assert chart_live.market_picture(paths, now + timedelta(hours=3)) is None  # an old picture is not "now"
+    assert chart_live.market_picture(paths, now - timedelta(hours=1)) is None  # nor is one from the future
     assert path.read_bytes() == before
     path.write_text(json.dumps({**state, "lage_unbekannt": True}), encoding="utf-8")
     assert chart_live.market_picture(paths, now) is None
