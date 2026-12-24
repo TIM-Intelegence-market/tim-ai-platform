@@ -98,6 +98,10 @@ caption{text-align:left;padding:11px 13px;color:var(--muted);font-size:11px;back
 .tc-live__chart{height:min(72vh,720px);min-height:420px;width:100%;touch-action:none;-webkit-user-select:none;user-select:none}
 .tc-live__legend{margin:0;min-height:1.4em;font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;color:#c3cad6;padding:6px 10px;border-bottom:1px solid rgba(120,134,156,.18)}
 .tc-live__status{min-height:1.2em}
+/* Calm/restless day: blue and amber, never the green and red of up and down */
+.tc-day{display:flex;flex-wrap:wrap;gap:2px 10px;align-items:baseline;margin:0;padding:7px 10px;font-size:.88rem;color:#c3cad6;border-bottom:1px solid rgba(120,134,156,.18)}
+.tc-day[hidden]{display:none}.tc-day b{white-space:nowrap}.tc-day b::before{content:"";display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:7px;background:currentColor}
+.tc-day--restless b{color:#ffb020}.tc-day--calm b{color:#7fb2ff}
 .tc-plan-view>summary{cursor:pointer;font-weight:600;margin:4px 0 10px}
 @media (max-width:640px){.tc-live__chart{height:62vh;min-height:340px}.tc-live__actions .tc-tab{padding:6px 9px}}
 .archive-list{display:grid;gap:10px;margin-top:14px}.archive-list a{display:block;padding:14px 16px;border:1px solid var(--line);border-radius:8px;background:#0b1119}.archive-list a b{display:block;color:var(--text)}.archive-list a span{color:var(--muted);font-size:13px}

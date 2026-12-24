@@ -520,6 +520,7 @@ def _live_section(symbol: str, view: str) -> str:
             "<button type='button' class='tc-tab' data-action='market' data-market='perp' title='Volume Profile, Footprint, Delta aus Perp-Trades (Binance Futures)'>Perp</button></span>"
             f"<button type='button' class='tc-tab' data-action='plans'>Nur TIMs Trades</button><button type='button' class='tc-tab' data-action='none'>Alle Haken weg</button><button type='button' class='tc-tab' data-action='reset'>Linien zurücksetzen</button>{split}</div></div>"
             f"<div class='tc-live__frame'><p id='tc-live-legend{suffix}' class='tc-live__legend'></p>"
+            f"<p id='tc-live-day{suffix}' class='tc-day' hidden></p>"
             f"<div id='tc-live-chart{suffix}' class='tc-live__chart' role='img' aria-label='Interaktiver Kerzenchart'></div></div>"
             f"<p id='tc-live-status{suffix}' class='cc-note tc-live__status'>Chart lädt… (braucht JavaScript)</p></div>"
         )
