@@ -46,6 +46,10 @@ BASICS: list[Mark] = [
     (("bar", "rgba(38,166,154,0.5)"), "Balken unten: Volumen der Kerze (Farbe wie die Kerze)", "Bars at the bottom: candle volume (colour of the candle)"),
     (("text", "#c3cad6", "1D"), "Linienname = Zeitrahmen + Name, z. B. 1D VAH, 1W POC; ← = Beginn links außerhalb", "Line label = timeframe + name, e.g. 1D VAH, 1W POC; ← = starts left of the loaded candles"),
     (("text", "#c3cad6", "↔"), "Zeilen oben: Werte unter dem Fadenkreuz; Zeiten in deutscher Ortszeit", "Top row: values under the crosshair; times in Central European time"),
+    (("text", "#ffb020", "●"), "Tages-Ampel (nur BTC): gelb = eher unruhig, blau = eher ruhig. Die Zahl ist der mittlere Abstand vom Morgen bis zum nächsten Morgen an solchen Tagen 2021–2022; "
+     "zwischendurch kann es weiter laufen, und jeder fünfte Tag ging über 5,0 % (unruhig) oder 3,4 % (ruhig). Sagt nichts über die Richtung, kein Signal",
+     "Day light (BTC only): amber = rather restless, blue = rather calm. The number is the average distance from one morning to the next on such days in 2021–2022; "
+     "price can run further in between, and one day in five went beyond 5.0 % (restless) or 3.4 % (calm). Says nothing about direction, no signal"),
 ]
 
 # Je Ebene (Haken über dem Chart) die Zeichen, die sie malt. Schlüssel = chart_live.GROUP_NAMES.

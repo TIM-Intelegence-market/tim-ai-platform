@@ -54,6 +54,7 @@
   const box = document.getElementById('tc-live-chart' + PANE);
   const legend = document.getElementById('tc-live-legend' + PANE);
   const status = document.getElementById('tc-live-status' + PANE);
+  const dayBox = document.getElementById('tc-live-day' + PANE);  // only on /chart
   const layers = document.getElementById('tc-live-layers' + PANE);
   const STORE = 'tim-chart-layers-v1' + PANE + SPACE;
   const NAME_SHIFT = 20;  // candles a level's name sits inside its line (not centred on the line start)
@@ -2723,6 +2724,27 @@
     legend.textContent = `${head} · O ${fmt(bar.open)} H ${fmt(bar.high)} L ${fmt(bar.low)} C ${fmt(bar.close)} (${change >= 0 ? '+' : ''}${(EN ? change.toFixed(2) : change.toFixed(2).replace('.', ','))} %)`;
   }
 
+  // Calm or restless BTC day (day_light.py, Uzi 24.12.2026 "ampel"): how far, never which way; hidden when unknown or over.
+  function showDayLight() {
+    if (!dayBox) return;
+    const d = model && model.day_light;
+    dayBox.hidden = !d || Date.now() >= Date.parse(d.until);
+    if (dayBox.hidden) return;
+    const restless = d.state === 'restless';
+    const pct = v => v.toFixed(1).replace('.', EN ? '.' : ',');
+    const usd = new Intl.NumberFormat(LOCALE, { maximumFractionDigits: 0 }).format(d.move_usd);
+    const until = new Date(d.until);
+    const end = `${DAY_FMT.format(until)} ${TIME_FMT.format(until)}`;
+    dayBox.className = 'tc-day tc-day--' + (restless ? 'restless' : 'calm');
+    const name = document.createElement('b');
+    name.textContent = EN ? `Today: rather ${restless ? 'restless' : 'calm'}` : `Heute eher ${restless ? 'unruhig' : 'ruhig'}`;
+    const text = document.createElement('span');
+    text.textContent = EN
+      ? `BTC usually moves about ${pct(d.move_pct)} % on such days (≈ ${usd} $), up or down · until ${end}`
+      : `Bitcoin bewegt sich an solchen Tagen im Schnitt ${pct(d.move_pct)} % (≈ ${usd} $), nach oben oder unten · gilt bis ${end}`;
+    dayBox.replaceChildren(name, text);
+  }
+
   let hovering = false;  // the legend shows the bar under the mouse: the live price must not overwrite it
   chart.subscribeCrosshairMove(param => {
     const bar = param && param.time ? param.seriesData.get(candles) : null;
@@ -2795,6 +2817,7 @@
         chart.timeScale().setVisibleLogicalRange(keep);
       }
       setLegend(null);
+      showDayLight();
       const notes = (model.notes || []).concat(model.footprint && model.footprint.note ? [model.footprint.note] : []).join(' · ');
       const trades = model.trades_updated_at ? ` · Trades: ${model.trade_source} (${T.asOf} ${new Date(model.trades_updated_at).toLocaleTimeString(LOCALE)})` : '';
       const h = model.perp_health;

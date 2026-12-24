@@ -1438,6 +1438,7 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
                              "gamma_as_of": None,  # time of the gamma snapshot behind the "gamma" lines; None = no snapshot
                              "markets": {"names": MARKETS, "active": DEFAULT_MARKET, "available": []}, "cvd": None, "oi": None,
                              "funding": None, "premium": None, "dominance": None, "macro": [], "macro_ahead": [], "liquidations": None,
+                             "day_light": None,  # calm or restless BTC day (day_light.py), None = unknown or not BTC
                              "interval_seconds": INTERVAL_SECONDS.get(timeframe)}
     if symbol == "USDTD":
         return _usdt_dominance_model(model, timeframe, context, now)
@@ -1637,6 +1638,10 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
     for plan in model["plans"]:  # a plan priced on the other market says so
         if plan["market"] != chart_market:
             plan["label"] = f"{plan['label']} ({'Spot' if plan['market'] == 'spot' else 'Perp'})"
+    if symbol == "BTCUSDT":
+        from src.dashboard.day_light import day_light
+
+        model["day_light"] = day_light(cache.get(symbol, "4h", VIEW_LIMIT)[0], now)
     from src.dashboard.macro_calendar import chart_markers, load_calendar, upcoming_markers
 
     calendar = load_calendar() if macro is None else macro

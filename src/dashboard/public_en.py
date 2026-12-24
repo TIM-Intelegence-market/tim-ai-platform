@@ -366,6 +366,7 @@ def chart_page(symbol: str | None, timeframe: str | None, summary: str = "") -> 
             "<button type='button' class='tc-tab' data-action='market' data-market='perp' title='Volume profile, footprint, delta from perp trades (Binance futures)'>Perp</button></span>"
             f"<button type='button' class='tc-tab' data-action='plans'>Only TIM's trades</button><button type='button' class='tc-tab' data-action='none'>Untick all</button><button type='button' class='tc-tab' data-action='reset'>Reset lines</button>{split}</div></div>"
             f"<div class='tc-live__frame'><p id='tc-live-legend{suffix}' class='tc-live__legend'></p>"
+            f"<p id='tc-live-day{suffix}' class='tc-day' hidden></p>"
             f"<div id='tc-live-chart{suffix}' class='tc-live__chart' role='img' aria-label='Interactive candlestick chart'></div></div>"
             f"<p id='tc-live-status{suffix}' class='cc-note tc-live__status'>Chart loading… (needs JavaScript)</p></div>"
         )
