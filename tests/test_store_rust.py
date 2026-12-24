@@ -147,39 +147,35 @@ def test_the_same_rows_as_python(seed: int, url: str) -> None:
     asyncio.run(compare())
 
 
-def test_the_open_work_is_counted_once_a_second_and_whenever_it_decides(url: str) -> None:
-    """In between somebody else finishes all work. Python counts for every trade, so it would always see that at once."""
-    done = "UPDATE ingestion_outbox SET status='COMPLETED',completed_at=clock_timestamp(),output_hash=input_hash WHERE status='PENDING'"
+def test_what_others_do_with_the_open_work_counts_at_once(url: str) -> None:
+    """Another writer fills the shared queue and a worker empties it: capacity, depth and high water are never from memory."""
 
-    async def run(queue: int, historical: int) -> tuple[list[float], list[tuple]]:
-        connection = await asyncpg.connect(url)
-        await connection.execute(f"TRUNCATE {TABLES} CASCADE")
-        store = await asyncio.create_subprocess_exec(str(STORE), "BTCUSDT", str(queue), str(historical), stdin=-1, stdout=-1,
-                                                     env={"TIM_ENGINE_TEST_DATABASE_URL": url})
-        rng, depths = random.Random(1), []
+    async def run() -> None:
+        connection, rng = await asyncpg.connect(url), random.Random(1)
+        store = await asyncio.create_subprocess_exec(str(STORE), "BTCUSDT", "55", "20", stdin=-1, stdout=-1, env={"TIM_ENGINE_TEST_DATABASE_URL": url})
 
-        async def commit(numbers: range) -> None:
+        async def commit(numbers: range) -> tuple[float, float, int]:
             lines = [f"T {NOW + 60_000_000} {json.dumps(_raw(rng, n))}\n" for n in numbers] + ["C\n"]
             store.stdin.write("".join(lines).encode())
             assert await asyncio.wait_for(store.stdout.readline(), 10) == b"Ok(())\n"
-            depths.append(await connection.fetchval("SELECT numeric_value FROM ingestion_metrics WHERE metric_name='queue_depth'"))
+            depth, high = [await connection.fetchval("SELECT numeric_value FROM ingestion_metrics WHERE metric_name=$1", name)
+                           for name in ("queue_depth", "queue_high_water")]
+            return depth, high, await connection.fetchval("SELECT count(*) FROM ingestion_outbox WHERE status='DEFERRED'")
 
-        await commit(range(100, 140))
-        await connection.execute(done)
-        await commit(range(150, 160))
-        await commit(range(140, 145))  # behind the cursor
-        await asyncio.sleep(1.1)
-        await connection.execute(done)
-        await commit(range(160, 162))
+        assert await commit(range(100, 140)) == (40, 40, 0)
+        await connection.execute("UPDATE ingestion_outbox SET status='COMPLETED',completed_at=clock_timestamp(),output_hash=input_hash")
+        assert await commit(range(150, 160)) == (10, 40, 0)
+        await connection.execute("INSERT INTO agg_trades(symbol,aggregate_trade_id,trade_time,price,quantity,buyer_is_maker,source) "
+                                 "SELECT 'ETHUSDT',i,now(),1,1,true,'BINANCE_SPOT_AGGTRADE' FROM generate_series(1,45) i")
+        await connection.execute(
+            "INSERT INTO ingestion_outbox(outbox_id,worker_name,idempotency_key,source,market,symbol,data_type,aggregate_trade_id,input_hash,worker_version) "
+            "SELECT lpad(i::text,64,'0'),'CANDLE_V1',lpad(i::text,64,'0'),'BINANCE','SPOT','ETHUSDT','AGG_TRADE',i,repeat('0',64),'1.0.0' FROM generate_series(1,45) i")
+        assert await commit(range(160, 162)) == (55, 55, 2)  # full: both wait
         store.stdin.close()
         await store.wait()
-        status = [tuple(r) for r in await connection.fetch("SELECT status,count(*) FROM ingestion_outbox GROUP BY 1 ORDER BY 1")]
         await connection.close()
-        return depths, status
 
-    assert asyncio.run(run(50_000, 1_000)) == ([40, 50, 15, 2], [("COMPLETED", 55), ("PENDING", 2)])
-    # 40 + 10 is close to 55, so it counts at once. With the old 50 the late ones would have been put off (historical 20).
-    assert asyncio.run(run(55, 20)) == ([40, 10, 15, 2], [("COMPLETED", 55), ("PENDING", 2)])
+    asyncio.run(run())
 
 
 def test_the_progress_begins_two_days_before_the_newest_trade(url: str) -> None:
@@ -375,3 +371,30 @@ def test_a_restart_continues_although_the_exchange_refuses_at_first(url: str, tm
         assert done.returncode == 0, done.stderr
     assert exchange.refused
     _complete(exchange, tmp_path / "1", url)
+
+
+def test_what_arrived_before_the_end_is_stored(url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The last commit takes until after the end; meanwhile trades arrive that nobody has looked at yet."""
+    monkeypatch.setenv("TIM_ENGINE_TEST_DATABASE_URL", url)
+    exchange = Exchange(4, False)
+
+    async def run() -> tuple[subprocess.CompletedProcess, int]:
+        connection = await asyncpg.connect(url)
+
+        async def block() -> int:
+            await asyncio.sleep(3)
+            async with connection.transaction():
+                await connection.execute("SELECT pg_advisory_xact_lock($1)", DurableIngestionStore._QUEUE_LOCK_KEY)
+                await asyncio.sleep(2.2)
+                sent = exchange.trades[-1]["a"]
+                await asyncio.sleep(0.3)
+            return sent
+
+        done, sent = await asyncio.gather(_record(exchange, tmp_path / "run", 4, "store=postgres"), block())
+        await connection.close()
+        return done, sent
+
+    done, sent = asyncio.run(run())
+    assert done.returncode == 0, done.stderr
+    assert json.loads((tmp_path / "run" / "summary.json").read_text())["last_id"] >= sent
+    _complete(exchange, tmp_path / "run", url)

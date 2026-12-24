@@ -432,6 +432,16 @@ fn run(c: Config) -> Result<(), Failure> {
             }
         }
     }
+    // What had arrived by now still belongs to the run, for example during a slow last commit. Then the connection is closed.
+    for _ in 0..BUFFER {
+        let Ok(next) = news.try_recv() else { break };
+        run.news(next)?;
+        if run.arrived.len() >= BUNDLE {
+            run.store()?;
+        }
+    }
+    drop(news);
+    run.store()?;
     // Close what is still open, then a last state, which is always written down.
     run.keep = 1;
     let mut last = run.state()?;
