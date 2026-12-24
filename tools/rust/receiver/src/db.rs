@@ -5,11 +5,12 @@
 //! the time a trade became available is kept in a table of its own, because TIM's tables have no place for it.
 //!
 //! Only for a local test database: `Postgres::open` refuses any other.
+use postgres::error::SqlState;
 use postgres::{Client, Config, GenericClient, IsolationLevel, NoTls, Transaction};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,6 +27,11 @@ const ANSWER: Duration = Duration::from_secs(10);
 const LONG_ANSWER: Duration = Duration::from_secs(90);
 /// Threads that may still wait for a database that says nothing. With more, no new one is started until one has ended.
 const MAX_WAITING: usize = 4;
+/// Who has the last word on a commit: the caller still waits for the answer, the worker has begun the commit, or the caller
+/// has given up. Changed in one step, so that no commit begins after the caller has left.
+const WAITED_FOR: u8 = 0;
+const COMMITTING: u8 = 1;
+const LEFT: u8 = 2;
 const REACH_MS: i64 = 2 * 86_400_000;
 const DATABASE_PREFIX: &str = "tim_engine_test";
 const LOCAL: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
@@ -107,12 +113,13 @@ struct Direct {
     historical_capacity: i64,
     connection: RefCell<Option<Connection>>,
     not_before: RefCell<Option<Instant>>,
-    /// Nobody waits for the answer any more: nothing further is committed.
-    left: Arc<AtomicBool>,
+    /// `LEFT` once nobody waits for the answer any more: then no further commit begins.
+    left: Arc<AtomicU8>,
 }
 
 impl Direct {
-    fn open(url: &str, symbol: &str, queue_capacity: i64, historical_capacity: i64, left: Arc<AtomicBool>) -> Result<Self, String> {
+    /// Checks the address only; the database is reached with the first question or by `reach` and `read`.
+    fn open(url: &str, symbol: &str, queue_capacity: i64, historical_capacity: i64, left: Arc<AtomicU8>) -> Result<Self, String> {
         let mut config: Config = url.parse().map_err(|_| "not a PostgreSQL address")?;
         let local = config.get_hosts().iter().all(|h| match h {
             postgres::config::Host::Tcp(name) => LOCAL.contains(&name.as_str()),
@@ -127,15 +134,16 @@ impl Direct {
         config.connect_timeout(Duration::from_secs(3)).tcp_user_timeout(Duration::from_secs(5));
         // Whoever stops in the middle of a transaction holds TIM's lock; the server ends that after 10 s.
         config.options("-c statement_timeout=5000 -c idle_in_transaction_session_timeout=10000 -c timezone=UTC").application_name("tim-receiver");
-        let store = Self {
-            config, symbol: symbol.into(), queue_capacity, historical_capacity, connection: RefCell::new(None), not_before: RefCell::new(None), left,
-        };
-        store.connect().map_err(|e| format!("database: {}", explain(&e)))?;
-        Ok(store)
+        Ok(Self { config, symbol: symbol.into(), queue_capacity, historical_capacity, connection: RefCell::new(None), not_before: RefCell::new(None), left })
     }
 
-    fn connect(&self) -> Result<(), postgres::Error> {
-        let mut client = self.config.connect(NoTls)?;
+    /// Reaches the database. No trade is read for that.
+    fn reach(&self) -> Result<Client, postgres::Error> {
+        self.config.connect(NoTls)
+    }
+
+    /// Reads where the store stands: on a large table the slow part of connecting.
+    fn read(&self, mut client: Client) -> Result<(), postgres::Error> {
         client.batch_execute(AVAILABILITY)?;
         let (progress, older, cursor) = progress(&mut client, &self.symbol)?;
         *self.connection.borrow_mut() = Some(Connection { client, progress, older, cursor });
@@ -149,7 +157,7 @@ impl Direct {
         }
         let mut result = Ok(());
         if self.connection.borrow().is_none() {
-            result = self.connect().map_err(Failure::from);
+            result = self.reach().and_then(|client| self.read(client)).map_err(Failure::from);
         }
         let result = result.and_then(|()| match self.connection.borrow_mut().as_mut() {
             Some(connection) => work(connection),
@@ -162,6 +170,11 @@ impl Direct {
                 Failure::Moved => StoreError::Unavailable, // the next try reads everything again
                 Failure::Database(error) => {
                     eprintln!("tim-receiver: database: {}", explain(&error));
+                    // Wrong data, a broken rule of a table, a table that is not there: the same again whenever it is tried.
+                    // Anything else may pass: a timeout, a full disk, a trade from the future on a slow clock.
+                    if error.code().is_some_and(|c| ["22", "23", "42"].iter().any(|class| c.code().starts_with(class))) {
+                        return StoreError::Broken(explain(&error));
+                    }
                     *self.not_before.borrow_mut() = Some(Instant::now() + RETRY_AFTER);
                     StoreError::Unavailable
                 }
@@ -203,27 +216,35 @@ fn progress(client: &mut Client, symbol: &str) -> Result<(Progress, bool, Option
         "SELECT before+1,id-1 FROM (SELECT aggregate_trade_id AS id,lag(aggregate_trade_id) OVER (ORDER BY aggregate_trade_id) AS before
          FROM agg_trades WHERE symbol=$1 AND aggregate_trade_id>=coalesce((SELECT max(aggregate_trade_id) FROM agg_trades
              WHERE symbol=$1 AND aggregate_trade_id<$2),$2)) AS t WHERE before<id-1 ORDER BY id", &[&symbol, &first])?;
+    // As `read_cursor` sees it: a cursor row counts also without a number.
     let cursor = tx.query_one(
-        "SELECT coalesce((SELECT last_aggregate_trade_id FROM ingestion_cursors WHERE source='BINANCE' AND market='SPOT' AND symbol=$1
-             AND data_type='AGG_TRADE'),(SELECT max(aggregate_trade_id) FROM agg_trades WHERE symbol=$1))", &[&symbol])?.get(0);
+        "WITH c AS (SELECT last_aggregate_trade_id AS id FROM ingestion_cursors WHERE source='BINANCE' AND market='SPOT' AND symbol=$1
+             AND data_type='AGG_TRADE')
+         SELECT CASE WHEN EXISTS(SELECT 1 FROM c) THEN (SELECT id FROM c) ELSE (SELECT max(aggregate_trade_id) FROM agg_trades WHERE symbol=$1) END",
+        &[&symbol])?.get(0);
     tx.commit()?;
     Ok((Progress { first_id: first, last_id: ends.get(0), gaps: gaps.iter().map(|r| (r.get(0), r.get(1))).collect() }, ends.get(1), cursor))
 }
 
 const US: &str = "(extract(epoch FROM last_event_time)*1000000)::bigint,(extract(epoch FROM last_persisted_at)*1000000)::bigint";
 
-fn read_cursor(tx: &mut Transaction, symbol: &str) -> Result<Option<Cursor>, postgres::Error> {
+/// The cursor, and the recovery state to go on with where it names no trade yet.
+fn read_cursor(tx: &mut Transaction, symbol: &str) -> Result<(Option<Cursor>, String), postgres::Error> {
     let row = tx.query_opt(&format!(
         "SELECT last_aggregate_trade_id,{US},recovery_state FROM ingestion_cursors
          WHERE source='BINANCE' AND market='SPOT' AND symbol=$1 AND data_type='AGG_TRADE' FOR UPDATE"), &[&symbol])?;
-    if let Some(cursor) = row.filter(|r| r.get::<_, Option<i64>>(0).is_some()) {
-        return Ok(Some(Cursor { id: cursor.get(0), event_us: cursor.get(1), persisted_us: cursor.get(2), recovery: cursor.get(3) }));
+    if let Some(row) = row {
+        // TIM writes a cursor without a number for a symbol without trades. As in Python it then counts as it is, whatever
+        // came into the table past it: the next trade is the first one for the cursor.
+        let recovery: String = row.get(3);
+        let id: Option<i64> = row.get(0);
+        return Ok((id.map(|id| Cursor { id, event_us: row.get(1), persisted_us: row.get(2), recovery: recovery.clone() }), recovery));
     }
     // Trades from before there was a cursor.
     let newest = tx.query_opt(
         "SELECT aggregate_trade_id,(extract(epoch FROM trade_time)*1000000)::bigint,(extract(epoch FROM ingest_timestamp)*1000000)::bigint
          FROM agg_trades WHERE symbol=$1 ORDER BY aggregate_trade_id DESC LIMIT 1", &[&symbol])?;
-    Ok(newest.map(|r| Cursor { id: r.get(0), event_us: r.get(1), persisted_us: r.get(2), recovery: "NORMAL".into() }))
+    Ok((newest.map(|r| Cursor { id: r.get(0), event_us: r.get(1), persisted_us: r.get(2), recovery: "NORMAL".into() }), "NORMAL".into()))
 }
 
 fn write_cursor(tx: &mut Transaction, symbol: &str, c: &Cursor) -> Result<(), postgres::Error> {
@@ -286,11 +307,12 @@ fn resolve(tx: &mut Transaction, symbol: &str, gaps: &[(i64, i64)], late: &[i64]
         return Err(Failure::Moved); // another writer fills the same gap
     }
     let filled: Vec<String> = touched.iter().filter(|t| !gaps.iter().any(|g| overlap(t, g))).map(|t| t.0.clone()).collect();
-    // The count is TIM's own condition and keeps an incident before the first stored trade open.
+    // The count is TIM's own condition and keeps an incident before the first stored trade open. So is the status: what
+    // somebody declared beyond repair meanwhile stays that.
     let closed = if filled.is_empty() { 0 } else {
         tx.execute(
             "UPDATE ingestion_gap_incidents g SET status='RESOLVED',resolved_at=clock_timestamp(),updated_at=clock_timestamp(),last_error=NULL
-             WHERE gap_id=ANY($1) AND (SELECT count(*) FROM agg_trades r WHERE r.symbol=g.symbol
+             WHERE gap_id=ANY($1) AND status IN ('OPEN','CATCHING_UP') AND (SELECT count(*) FROM agg_trades r WHERE r.symbol=g.symbol
                  AND r.aggregate_trade_id BETWEEN g.missing_from_id AND g.missing_to_id)=missing_to_id-missing_from_id+1", &[&filled])?
     };
     Ok(closed > 0 && closed as usize == open.len())
@@ -305,7 +327,7 @@ impl Direct {
         let mut known = connection.progress.clone();
         let mut tx = connection.client.transaction()?;
         tx.execute("SELECT pg_advisory_xact_lock($1)", &[&QUEUE_LOCK])?;
-        let mut cursor = read_cursor(&mut tx, symbol)?;
+        let (mut cursor, blank) = read_cursor(&mut tx, symbol)?;
         if cursor.as_ref().map(|c| c.id) != connection.cursor {
             return Err(Failure::Moved);
         }
@@ -381,7 +403,7 @@ impl Direct {
                 work.push((t, if full || historical { "DEFERRED" } else { "PENDING" }));
             }
             if !behind {
-                let recovery = if gap_found { "GAP_DETECTED".into() } else { cursor.map_or_else(|| "NORMAL".into(), |c| c.recovery) };
+                let recovery = if gap_found { "GAP_DETECTED".into() } else { cursor.map_or_else(|| blank.clone(), |c| c.recovery) };
                 cursor = Some(Cursor { id: t.id, event_us, persisted_us, recovery });
             }
             if !connection.older || known.first_id.is_none_or(|first| t.id > first) || known.gaps.iter().any(|g| g.0 <= t.id && t.id <= g.1) {
@@ -389,10 +411,25 @@ impl Direct {
             }
         }
         self.outbox(&mut tx, &work)?;
-        if !late.is_empty() && resolve(&mut tx, symbol, &known.gaps, &late)? {
-            if let Some(c) = &mut cursor {
-                c.recovery = "NORMAL".into();
+        if !late.is_empty() {
+            // Closing incidents counts trades, which takes long for an old, wide gap. It gets a short limit of its own and is
+            // left undone when that is not enough: the trades of this bundle are stored either way.
+            let mut part = tx.savepoint("incidents")?;
+            part.batch_execute("SET LOCAL statement_timeout=2000")?;
+            match resolve(&mut part, symbol, &known.gaps, &late) {
+                Ok(all_closed) => {
+                    part.commit()?;
+                    if let Some(c) = cursor.as_mut().filter(|_| all_closed) {
+                        c.recovery = "NORMAL".into();
+                    }
+                }
+                Err(Failure::Database(slow)) if slow.code() == Some(&SqlState::QUERY_CANCELED) => {
+                    eprintln!("tim-receiver: database: incidents stay open: {}", explain(&slow));
+                    part.rollback()?;
+                }
+                Err(other) => return Err(other),
             }
+            tx.batch_execute("SET LOCAL statement_timeout TO DEFAULT")?;
         }
         if let Some(c) = &cursor {
             write_cursor(&mut tx, symbol, c)?;
@@ -413,10 +450,12 @@ impl Direct {
                  WHEN 'COUNTER' THEN ingestion_metrics.numeric_value+EXCLUDED.numeric_value
                  WHEN 'MAX' THEN greatest(ingestion_metrics.numeric_value,EXCLUDED.numeric_value) ELSE EXCLUDED.numeric_value END"),
             &[&(last_ms as f64), &counts.iter().map(|c| c.0).collect::<Vec<_>>(), &counts.iter().map(|c| c.1).collect::<Vec<_>>(), &(depth as f64), &details])?;
-        if self.left.load(Ordering::Relaxed) {
+        if self.left.compare_exchange(WAITED_FOR, COMMITTING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return Err(Failure::Moved); // given up meanwhile: the same trades are on their way through a new connection
         }
-        tx.commit()?;
+        let committed = tx.commit();
+        let _ = self.left.compare_exchange(COMMITTING, WAITED_FOR, Ordering::SeqCst, Ordering::SeqCst);
+        committed?;
         (connection.progress, connection.cursor) = (known, cursor.map(|c| c.id));
         Ok(())
     }
@@ -486,7 +525,7 @@ enum Answer {
 struct Worker {
     jobs: Sender<Job>,
     answers: Receiver<Answer>,
-    left: Arc<AtomicBool>,
+    left: Arc<AtomicU8>,
 }
 
 /// Counts a thread for as long as it lives.
@@ -500,8 +539,9 @@ impl Drop for Alive {
 
 /// The store, asked through a thread of its own: a database that keeps the connection open and says nothing would hold the
 /// caller for ever, and the library knows no time limit for an answer. After the limit the thread is left alone and a new one
-/// connects anew. The old one commits nothing once it is left; a commit already on its way is one of the same trades, which
-/// changes nothing. Left threads end with their connection, and only a few may wait at a time.
+/// connects anew. In the old one no commit begins once it is left. One that had begun by then may still count: its trades go
+/// once more through the new connection, which changes nothing. Left threads end with their connection, and only a few
+/// may wait at a time. If those never end, the store gives up for good: nothing but a new start gets rid of them.
 pub struct Postgres {
     url: String,
     symbol: String,
@@ -509,6 +549,11 @@ pub struct Postgres {
     worker: RefCell<Option<Worker>>,
     not_before: RefCell<Option<Instant>>,
     threads: Arc<AtomicUsize>,
+    /// How long an answer may take, and one that reads many trades.
+    wait: Duration,
+    long: Duration,
+    /// Since when no new thread may start.
+    full_since: RefCell<Option<Instant>>,
 }
 
 impl Postgres {
@@ -516,29 +561,31 @@ impl Postgres {
     pub fn open(url: &str, symbol: &str, queue_capacity: i64, historical_capacity: i64) -> Result<Self, String> {
         let store = Self {
             url: url.into(), symbol: symbol.into(), capacities: (queue_capacity, historical_capacity), worker: RefCell::new(None),
-            not_before: RefCell::new(None), threads: Arc::default(),
+            not_before: RefCell::new(None), threads: Arc::default(), wait: ANSWER, long: LONG_ANSWER, full_since: RefCell::new(None),
         };
         *store.worker.borrow_mut() = Some(store.start()?);
         Ok(store)
     }
 
     fn start(&self) -> Result<Worker, String> {
-        let ((jobs, todo), (done, answers), (tell, opened)) = (channel(), channel(), channel());
+        let ((jobs, todo), (done, answers), (tell, told)) = (channel(), channel(), channel());
         let (url, symbol, (queue, historical)) = (self.url.clone(), self.symbol.clone(), self.capacities);
-        let waiting = self.threads.load(Ordering::Relaxed);
-        if waiting >= MAX_WAITING {
-            return Err(format!("database: {waiting} connections still without an answer"));
-        }
-        let (left, alive) = (Arc::new(AtomicBool::new(false)), Alive(self.threads.clone()));
+        let (left, alive) = (Arc::new(AtomicU8::new(WAITED_FOR)), Alive(self.threads.clone()));
         self.threads.fetch_add(1, Ordering::Relaxed);
         let gone = left.clone();
         std::thread::spawn(move || {
             let _alive = alive;
-            let mut store = match Direct::open(&url, &symbol, queue, historical, gone) {
-                Ok(store) => store,
+            let said = |e: postgres::Error| format!("database: {}", explain(&e));
+            let reached = Direct::open(&url, &symbol, queue, historical, gone).and_then(|store| store.reach().map(|client| (store, client)).map_err(said));
+            let (mut store, client) = match reached {
+                Ok(both) => both,
                 Err(why) => return drop(tell.send(Err(why))),
             };
             drop(tell.send(Ok(())));
+            let read = store.read(client).map_err(said);
+            if read.is_err() | tell.send(read).is_err() {
+                return;
+            }
             for job in todo {
                 let answer = match job {
                     Job::Commit(batch) => Answer::Done(store.commit(&batch)),
@@ -550,8 +597,26 @@ impl Postgres {
                 }
             }
         });
-        // Connecting reads no trades, so it gets the short limit: meanwhile nothing is computed.
-        opened.recv_timeout(ANSWER).unwrap_or_else(|_| Err("database: no answer".into())).map(|()| Worker { jobs, answers, left })
+        // Reaching the database reads no trades, so it gets the short limit: meanwhile nothing is computed. Reading where the
+        // store stands goes through two days of trades and gets the long one.
+        let answer = |wait: Duration| told.recv_timeout(wait).unwrap_or_else(|_| Err("database: no answer".into()));
+        answer(self.wait).and_then(|()| answer(self.long)).map(|()| Worker { jobs, answers, left })
+    }
+
+    /// A new worker, unless too many old ones still wait. Those cannot be ended from here. Every statement and every idle
+    /// transaction has its limit on the server, so whoever still waits after the long limit waits for good.
+    fn again(&self) -> Result<Option<Worker>, StoreError> {
+        let waiting = self.threads.load(Ordering::Relaxed);
+        let mut full_since = self.full_since.borrow_mut();
+        if waiting < MAX_WAITING {
+            *full_since = None;
+            return Ok(self.start().inspect_err(|why| eprintln!("tim-receiver: {why}")).ok());
+        }
+        if full_since.get_or_insert_with(Instant::now).elapsed() > self.long {
+            return Err(StoreError::Broken(format!("{waiting} connections to the database hang without an end, only a new start gets rid of them")));
+        }
+        eprintln!("tim-receiver: database: {waiting} connections still without an answer");
+        Ok(None)
     }
 
     fn ask(&self, job: Job, wait: Duration) -> Result<Answer, StoreError> {
@@ -560,12 +625,12 @@ impl Postgres {
         }
         let mut worker = self.worker.borrow_mut();
         if worker.is_none() {
-            *worker = self.start().inspect_err(|why| eprintln!("tim-receiver: {why}")).ok();
+            *worker = self.again()?;
         }
         let answer = worker.as_ref().and_then(|w| w.jobs.send(job).ok().and_then(|()| w.answers.recv_timeout(wait).ok()));
         if answer.is_none() {
             if let Some(old) = worker.take() {
-                old.left.store(true, Ordering::Relaxed);
+                old.left.store(LEFT, Ordering::SeqCst);
                 eprintln!("tim-receiver: database: no answer within {} s", wait.as_secs());
             }
             *self.not_before.borrow_mut() = Some(Instant::now() + RETRY_AFTER);
@@ -576,19 +641,19 @@ impl Postgres {
 
 impl Store for Postgres {
     fn commit(&mut self, batch: &[Trade]) -> Result<(), StoreError> {
-        match self.ask(Job::Commit(batch.to_vec()), ANSWER)? {
+        match self.ask(Job::Commit(batch.to_vec()), self.wait)? {
             Answer::Done(result) => result,
             _ => Err(StoreError::Unavailable),
         }
     }
     fn progress(&self) -> Result<Progress, StoreError> {
-        match self.ask(Job::Progress, ANSWER)? {
+        match self.ask(Job::Progress, self.wait)? {
             Answer::Progress(result) => result,
             _ => Err(StoreError::Unavailable),
         }
     }
     fn load(&self, since_ms: i64) -> Result<Vec<Trade>, StoreError> {
-        match self.ask(Job::Load(since_ms), LONG_ANSWER)? {
+        match self.ask(Job::Load(since_ms), self.long)? {
             Answer::Trades(result) => result,
             _ => Err(StoreError::Unavailable),
         }
@@ -598,6 +663,8 @@ impl Store for Postgres {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Mutex;
 
     #[test]
     fn text_like_python() {
@@ -609,6 +676,52 @@ mod tests {
             (1_709_164_800_000_001, "2024-02-29T00:00:00.000001+00:00"), (1_735_689_599_000_000, "2024-12-31T23:59:59+00:00")] {
             assert_eq!(iso(us), text);
         }
+    }
+
+    /// A database that takes every connection and never says a word, as behind a broken proxy. They hang until the sockets
+    /// that are kept here are dropped.
+    fn mute() -> (Postgres, Arc<Mutex<Vec<TcpStream>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("postgresql://tim@127.0.0.1:{}/tim_engine_test_mute", listener.local_addr().unwrap().port());
+        let kept = Arc::new(Mutex::new(vec![]));
+        let keep = kept.clone();
+        std::thread::spawn(move || listener.incoming().flatten().for_each(|socket| keep.lock().unwrap().push(socket)));
+        let store = Postgres {
+            url, symbol: "BTCUSDT".into(), capacities: (1, 1), worker: RefCell::new(None), not_before: RefCell::new(None), threads: Arc::default(),
+            wait: Duration::from_millis(100), long: Duration::from_millis(700), full_since: RefCell::new(None),
+        };
+        (store, kept)
+    }
+
+    /// Asked at once, without the pause between two tries.
+    fn ask(store: &Postgres) -> Result<Progress, StoreError> {
+        *store.not_before.borrow_mut() = None;
+        store.progress()
+    }
+
+    /// (Review of the store, round 4)
+    #[test]
+    fn hanging_connections_stay_few_and_end_the_store_when_they_never_end() {
+        let (store, kept) = mute();
+        let hanging = || store.threads.load(Ordering::Relaxed);
+        for _ in 0..10 {
+            assert_eq!(ask(&store), Err(StoreError::Unavailable));
+            assert!(hanging() <= MAX_WAITING);
+        }
+        assert_eq!((hanging(), kept.lock().unwrap().len()), (MAX_WAITING, MAX_WAITING));
+        // They end with their connections, and then a new try is made.
+        kept.lock().unwrap().clear();
+        let until = Instant::now() + Duration::from_secs(5);
+        while hanging() > 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!((hanging(), ask(&store), hanging()), (0, Err(StoreError::Unavailable), 1));
+        // These never end: after the long limit nothing but a new start helps, and the store says so.
+        for _ in 0..5 {
+            assert_eq!(ask(&store), Err(StoreError::Unavailable));
+        }
+        std::thread::sleep(store.long + Duration::from_millis(50));
+        assert!(matches!(ask(&store), Err(StoreError::Broken(why)) if why.starts_with("4 connections to the database hang")));
     }
 
     #[test]

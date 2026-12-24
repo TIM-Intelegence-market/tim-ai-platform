@@ -84,6 +84,10 @@ class Exchange:
         self.seen[what] += 1
         return result
 
+    def history(self) -> list[dict]:
+        """What the HTTP side shows of the trades."""
+        return self.trades
+
     async def socket(self, socket) -> None:
         if time.monotonic() < self.down_until:
             return
@@ -100,7 +104,7 @@ class Exchange:
             query = parse_qs(target.query)
             assert query["symbol"] == ["BTCUSDT"] and 1 <= int(query["limit"][0]) <= 1000
             first = max(0, int(query["fromId"][0]) - 1000)
-            body = json.dumps([{**t, "M": True} for t in self.trades[first : first + int(query["limit"][0])]])
+            body = json.dumps([{**t, "M": True} for t in self.history()[first : first + int(query["limit"][0])]])
             if self.faults and self.rng.random() < 0.15:
                 self.note("refused", None)
                 status, extra = self.rng.choice((("429 Too Many Requests", "Retry-After: 1\r\n"), ("500 Internal Server Error", ""), ("200 OK", "")))
@@ -244,29 +248,43 @@ def test_what_a_lost_connection_leaves_open_is_fetched_or_told(reachable: bool, 
 class _Hushed(Exchange):
     """Shortly before the end nothing arrives any more, but the connection stays open and is not yet called stale."""
 
-    def __init__(self) -> None:
+    def __init__(self, deaf: bool = False) -> None:
         super().__init__(0, False)
-        self.begun = time.monotonic()
+        self.connected, self.deaf, self.first_held = 0.0, deaf, 0
+
+    def hushed(self) -> bool:
+        return bool(self.connected) and time.monotonic() - self.connected >= 3.6  # the run ends 4 s after it connected
+
+    async def socket(self, socket) -> None:
+        self.connected = self.connected or time.monotonic()
+        await super().socket(socket)
 
     async def send(self, trade: dict) -> None:
-        if time.monotonic() - self.begun < 3.4:
+        if not self.hushed():
             await super().send(trade)
+        self.first_held = self.first_held or (trade["a"] if self.hushed() else 0)
+
+    async def http(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if self.deaf and self.hushed():
+            writer.close()
+            return
+        await super().http(reader, writer)
 
 
 def test_what_a_quiet_connection_held_back_is_asked_for_at_the_end(tmp_path: Path) -> None:
     """(Review of the store, round 3)"""
     exchange, out = _Hushed(), tmp_path / "run"
-
-    async def run() -> tuple[subprocess.CompletedProcess, int]:
-        async def note() -> int:
-            await asyncio.sleep(3.8)
-            return exchange.trades[-1]["a"]
-
-        return await asyncio.gather(_record(exchange, out, 4), note())
-
-    done, made = asyncio.run(run())
+    done = asyncio.run(_record(exchange, out, 4))
     summary = json.loads((out / "summary.json").read_text())
-    assert done.returncode == 0 and summary["lost"] == [] and summary["last_id"] >= made, done.stderr
+    assert done.returncode == 0 and summary["lost"] == [] and summary["last_id"] >= exchange.first_held > 0, done.stderr
+
+
+def test_without_an_answer_at_the_end_the_run_is_not_called_whole(tmp_path: Path) -> None:
+    """Nothing was reported lost, but nobody says what the quiet connection held back. (Review of the store, round 4)"""
+    exchange, out = _Hushed(deaf=True), tmp_path / "run"
+    done = asyncio.run(_record(exchange, out, 4))
+    summary = json.loads((out / "summary.json").read_text())
+    assert done.returncode == 2 and summary["complete"] is False and summary["lost"] == [], done.stderr
 
 
 def test_the_stream_file_holds_what_was_fetched_at_the_end(tmp_path: Path) -> None:

@@ -373,6 +373,12 @@ class _Line:
 
     def __init__(self, port: int) -> None:
         self.port, self.mute, self.down, self.swallowed, self.writers, self.silent = port, False, False, 0, set(), set()
+        # Once set, the next writing transaction and whatever its connection asks after it wait until the event is set.
+        self.hold: asyncio.Event | None = None
+        self.held: asyncio.StreamWriter | None = None
+        self.hold_at = lambda data: b"START TRANSACTION" in data and b"REPEATABLE" not in data
+        # The next commit of a writing transaction reaches the database, but neither its answer nor a later one comes back.
+        self.lose_commit = False
 
     async def connect(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         if self.down:
@@ -381,11 +387,24 @@ class _Line:
         from_database, to_database = await asyncio.open_connection("127.0.0.1", self.port)
         self.writers |= {writer, to_database}
 
+        writing = False
+
         async def pump(source: asyncio.StreamReader, target: asyncio.StreamWriter, answers: bool) -> None:
+            nonlocal writing
             while data := await source.read(65536):
                 if answers and (self.mute or target in self.silent):
                     self.swallowed += 1
                     continue
+                if not answers and self.hold and (target is self.held or (self.held is None and self.hold_at(data))):
+                    self.held = target
+                    await self.hold.wait()
+                if not answers:
+                    writing = (writing or (b"START TRANSACTION" in data and b"REPEATABLE" not in data)) and b"ROLLBACK\0" not in data
+                    if writing and b"COMMIT\0" in data:
+                        writing = False
+                        if self.lose_commit:
+                            self.lose_commit = False
+                            self.silent.add(writer)
                 target.write(data)
             target.close()
 
@@ -520,6 +539,232 @@ def test_a_database_that_never_answers_again_ends_the_run_in_time(url: str, tmp_
     done = asyncio.run(run())
     assert done.returncode == 2 and done.stderr.count("database: no answer") >= 3, done.stderr
     assert not (tmp_path / "run" / "summary.json").read_text()  # the store could not be read at the end
+
+
+def test_a_writer_that_was_given_up_stores_nothing_later(url: str) -> None:
+    """What it asked reaches the database only after the program has turned to a new connection. The cursor has not moved,
+    because the trade fills a gap, so nothing else would stop it. (Review of the store, round 3)"""
+    line = _Line(urlsplit(url).port)
+    trade = {n: f"T {NOW} {json.dumps(_raw(random.Random(n), n))}" for n in (100, 101, 103)}
+
+    async def run() -> None:
+        line.hold = asyncio.Event()
+        async with await asyncio.start_server(line.connect, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            store = _Store(url.replace(f":{line.port}/", f":{port}/"))
+            line.hold.set()
+            assert await asyncio.to_thread(store.ask, trade[100], trade[103], "C") == "Ok(())"
+            line.hold.clear()
+            assert await asyncio.to_thread(store.ask, trade[101], "C") == "Err(Unavailable)"  # after ten seconds without an answer
+            await asyncio.sleep(1.2)
+            assert await asyncio.to_thread(store.ask, trade[101], "C") == "Ok(())"  # through a new connection
+            line.hold.set()
+            await asyncio.sleep(1.5)  # now the old one hears from the database again
+            await asyncio.to_thread(store.close)
+
+    asyncio.run(run())
+    assert line.held is not None
+    counted = dict(_query(url, "SELECT metric_name,numeric_value FROM ingestion_metrics WHERE metric_kind='COUNTER'"))
+    assert (counted["received_total"], counted.get("duplicate_total", 0)) == (3, 0)  # 101 came in once
+
+
+def test_reading_where_the_store_stands_may_take_longer_than_reaching_it(url: str) -> None:
+    """On a large table reading the progress is the slow part of connecting. It has the long limit of its own; under the
+    short one for reaching the database such a store never came up. (Review of the store, round 4)"""
+    line = _Line(urlsplit(url).port)
+    line.hold_at = lambda data: b"CREATE TABLE IF NOT EXISTS engine_trade_availability" in data
+    trade = f"T {NOW} {json.dumps(_raw(random.Random(1), 100))}"
+
+    async def run() -> None:
+        line.hold = asyncio.Event()
+        async with await asyncio.start_server(line.connect, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            store = _Store(url.replace(f":{line.port}/", f":{port}/"))
+            asking = asyncio.create_task(asyncio.to_thread(store.ask, trade, "C"))
+            await asyncio.sleep(12)  # reached at once, but the first answer about its tables takes longer than ten seconds
+            given_up = asking.done()
+            line.hold.set()
+            assert line.held is not None and not given_up
+            assert await asking == "Ok(())"
+            await asyncio.to_thread(store.close)
+
+    asyncio.run(run())
+    assert _query(url, "SELECT count(*) FROM agg_trades") == [(1,)]
+
+
+def test_a_commit_whose_answer_never_comes_counts_once(url: str) -> None:
+    """The database has stored the bundle, but the program never hears of it and gives the connection up. The same trade goes
+    once more through a new connection: one row, counted as a repeat, as when Python gets a trade twice. (Review of the
+    store, round 4)"""
+    line = _Line(urlsplit(url).port)
+    trade = {n: f"T {NOW + n} {json.dumps(_raw(random.Random(n), n))}" for n in (100, 101)}
+
+    async def run() -> None:
+        async with await asyncio.start_server(line.connect, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            store = _Store(url.replace(f":{line.port}/", f":{port}/"))
+            assert await asyncio.to_thread(store.ask, trade[100], "C") == "Ok(())"
+            line.lose_commit = True
+            assert await asyncio.to_thread(store.ask, trade[101], "C") == "Err(Unavailable)"  # after ten seconds without an answer
+            assert await asyncio.to_thread(_query, url, "SELECT count(*) FROM agg_trades") == [(2,)]  # and yet it is stored
+            await asyncio.sleep(1.2)
+            assert await asyncio.to_thread(store.ask, trade[101].replace(f"T {NOW + 101} ", f"T {NOW + 999} "), "C") == "Ok(())"
+            assert json.loads(await asyncio.to_thread(store.ask, "P")) == {"first_id": 100, "last_id": 101, "gaps": []}
+            await asyncio.to_thread(store.close)
+
+    asyncio.run(run())
+    assert line.swallowed > 0 and not line.lose_commit
+    assert _query(url, "SELECT aggregate_trade_id,count(*) FROM agg_trades GROUP BY 1 ORDER BY 1") == [(100, 1), (101, 1)]
+    assert _query(url, "SELECT aggregate_trade_id FROM ingestion_outbox ORDER BY 1") == [(100,), (101,)]
+    assert _query(url, "SELECT available_ms FROM engine_trade_availability ORDER BY aggregate_trade_id") == [(NOW + 100,), (NOW + 101,)]
+    counted = dict(_query(url, "SELECT metric_name,numeric_value FROM ingestion_metrics WHERE metric_kind='COUNTER'"))
+    assert (counted["received_total"], counted["raw_persisted_total"], counted["duplicate_total"]) == (3, 2, 1)
+
+
+def test_an_incident_that_was_given_up_meanwhile_stays_as_it_is(url: str) -> None:
+    """Between reading the open incidents and closing one, somebody declares it beyond repair. That decision stands, as with
+    Python's own `resolve_gap`. (Review of the store, round 4)"""
+    line = _Line(urlsplit(url).port)
+    line.hold_at = lambda data: b"UPDATE ingestion_gap_incidents" in data
+    trade = {n: f"T {NOW} {json.dumps(_raw(random.Random(n), n))}" for n in (100, 101, 102)}
+
+    async def run() -> None:
+        line.hold = asyncio.Event()
+        async with await asyncio.start_server(line.connect, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            store = _Store(url.replace(f":{line.port}/", f":{port}/"))
+            assert await asyncio.to_thread(store.ask, trade[100], trade[102], "C") == "Ok(())"
+            filling = asyncio.create_task(asyncio.to_thread(store.ask, trade[101], "C"))
+            for _ in range(80):
+                if line.held is None:
+                    await asyncio.sleep(0.05)
+            assert line.held is not None
+            connection = await asyncpg.connect(url)
+            await connection.execute("UPDATE ingestion_gap_incidents SET status='IRREPARABLE',last_error='decided by a person'")
+            await connection.close()
+            line.hold.set()
+            assert await filling == "Ok(())"
+            await asyncio.to_thread(store.close)
+
+    asyncio.run(run())
+    assert _query(url, "SELECT status,last_error FROM ingestion_gap_incidents") == [("IRREPARABLE", "decided by a person")]
+    assert _query(url, "SELECT count(*) FROM agg_trades") == [(3,)]
+
+
+def test_closing_an_incident_too_slowly_does_not_hold_the_trades_back(url: str) -> None:
+    """Counting the trades of a wide old gap can take longer than a statement may. Then the incident stays open for a
+    later time, but the bundle that filled it is stored; before, it was refused again and again. (Review of the store, round 3)"""
+    trade = {n: f"T {NOW} {json.dumps(_raw(random.Random(n), n))}" for n in (100, 101, 102)}
+    _query(url, "CREATE OR REPLACE FUNCTION probe_slow() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(7); RETURN NEW; END $$")
+    _query(url, "CREATE TRIGGER probe_slow BEFORE UPDATE ON ingestion_gap_incidents FOR EACH ROW EXECUTE FUNCTION probe_slow()")
+    try:
+        done = subprocess.run([str(STORE), "BTCUSDT", "50", "50"], input="\n".join([trade[100], trade[102], "C", trade[101], "C", "P"]) + "\n",
+                              capture_output=True, text=True, timeout=40, env={"TIM_ENGINE_TEST_DATABASE_URL": url})
+    finally:
+        _query(url, "DROP TRIGGER probe_slow ON ingestion_gap_incidents")
+        _query(url, "DROP FUNCTION probe_slow()")
+    out = done.stdout.splitlines()
+    assert out[:2] == ["Ok(())", "Ok(())"] and json.loads(out[2]) == {"first_id": 100, "last_id": 102, "gaps": []}, (out, done.stderr)
+    assert "incidents stay open" in done.stderr
+    assert _query(url, "SELECT status FROM ingestion_gap_incidents") == [("OPEN",)]
+    assert _query(url, "SELECT recovery_state FROM ingestion_cursors") == [("GAP_DETECTED",)]
+
+
+class _Lagging(Exchange):
+    """Its HTTP side is always some trades behind its stream."""
+
+    def history(self) -> list[dict]:
+        return self.trades[: max(0, len(self.trades) - 40)]
+
+
+def test_the_stream_takes_over_again_while_the_history_lags(url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """After a long break more trades wait at the exchange than the queue holds, so new ones are left out and fetched in
+    order. The fetched trades never reach the newest of the stream, and still the stream takes over. (Review of the store,
+    round 4)"""
+    exchange, now = _Lagging(5, False), int(time.time() * 1000)
+    exchange.trades = [{"a": 1000 + i, "p": f"{60000 + i % 50}.00", "q": "0.01000", "f": 1, "l": 1, "T": now - 150_000 + i, "m": i % 2 == 0}
+                       for i in range(110_000)]
+    before = _Store(url)
+    before.store(f"T {now} {json.dumps(exchange.trades[0])}")
+    before.close()
+    monkeypatch.setenv("TIM_ENGINE_TEST_DATABASE_URL", url)
+    done = asyncio.run(_record(exchange, tmp_path / "run", 16, "store=postgres", patience=90))
+    assert done.returncode == 0, done.stderr
+    states = [json.loads(line) for line in (tmp_path / "run" / "states.jsonl").read_text().splitlines()]
+    assert states[0]["overloaded"] and not any(s["overloaded"] for s in states[-4:]), [s["overloaded"] for s in states]
+    # Counted only for trades that went from the stream straight into the state.
+    assert json.loads((tmp_path / "run" / "summary.json").read_text())["arrival_to_computed_us"]["n"] > 300
+    _complete(exchange, tmp_path / "run", url)
+
+
+def test_what_the_database_will_never_take_is_told_as_such(url: str) -> None:
+    """A rule of the table refuses one trade for good; that is not the same as a database that is away. What only has to
+    wait, like a trade from the future on a slow clock, stays a matter of trying again. (Review of the store, round 3)"""
+    trade = {"a": 7, "p": "100.5", "q": "2", "T": NOW, "m": True}
+    lines = [f"T 1 {json.dumps(trade)}", "C", f"T 1 {json.dumps({**trade, 'a': 8})}", "C", "P",
+             f"T 1 {json.dumps({**trade, 'a': 9, 'T': int(time.time() * 1000) + 3_600_000})}", "C"]
+    _query(url, "ALTER TABLE agg_trades ADD CONSTRAINT probe CHECK (aggregate_trade_id<>8)")
+    try:
+        done = subprocess.run([str(STORE), "BTCUSDT", "50", "50"], input="\n".join(lines) + "\n", capture_output=True, text=True, timeout=30,
+                              env={"TIM_ENGINE_TEST_DATABASE_URL": url})
+    finally:
+        _query(url, "ALTER TABLE agg_trades DROP CONSTRAINT probe")
+    out = done.stdout.splitlines()
+    assert out[0] == "Ok(())" and out[1].startswith("Err(Broken(") and "23514" in out[1], out
+    assert json.loads(out[2]) == {"first_id": 7, "last_id": 7, "gaps": []} and out[3] == "Err(Unavailable)"
+
+
+def test_a_cursor_without_a_number_counts_as_in_python(url: str) -> None:
+    """TIM writes such a cursor for a symbol without trades. Trades that come into the table past it leave it that way, and
+    the next live trade is the first one the cursor sees: no gap is told. (Review of the store, round 3)"""
+    rng = random.Random(5)
+    older, newer = [_raw(rng, n) for n in range(100, 106)], [_raw(rng, n) for n in (110, 111, 103, 112)]
+    newer[2] = older[3]  # 103 once more, unchanged
+
+    async def run() -> None:
+        database = Database(url, min_size=1, max_size=2)
+        await database.connect()
+        store, pictures = DurableIngestionStore(database), []
+        async with database.acquire() as connection:
+            for rust in (False, True):
+                await connection.execute(f"TRUNCATE {TABLES} CASCADE")
+                assert (await store.bootstrap_cursor("BTCUSDT")).last_aggregate_trade_id is None
+                await connection.executemany(
+                    "INSERT INTO agg_trades(symbol,aggregate_trade_id,trade_time,price,quantity,buyer_is_maker,source) "
+                    "VALUES('BTCUSDT',$1,$2,$3,$4,$5,'BINANCE_SPOT_AGGTRADE')",
+                    [(t["a"], _time(t["T"]), float(t["p"]), float(t["q"]), t["m"]) for t in older])
+                if rust:
+                    lines = [x for t in newer for x in (f"T {NOW + 60_000_000} {json.dumps(t)}", "C")]
+                    done = subprocess.run([str(STORE), "BTCUSDT", "50000", "1000"], input="\n".join(lines) + "\n", capture_output=True,
+                                          text=True, timeout=30, env={"TIM_ENGINE_TEST_DATABASE_URL": url})
+                    assert done.stdout.splitlines() == ["Ok(())"] * len(newer), done.stdout + done.stderr
+                else:
+                    for t in newer:
+                        await store.ingest_trade(Trade("BTCUSDT", float(t["p"]), float(t["q"]), _time(t["T"]), t["a"], t["m"]))
+                pictures.append(await _picture(connection))
+        await database.close()
+        assert pictures[0]["gaps"] == [] and pictures[0]["cursor"][0] == 112
+        for part in pictures[0]:
+            assert pictures[1][part] == pictures[0][part], part
+
+    asyncio.run(run())
+
+
+def test_the_state_of_each_second_is_made_while_a_backlog_is_stored(url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """After a long break tens of thousands of trades wait for the store. Storing them all first would leave seconds without
+    a state. (Review of the store, round 3)"""
+    exchange, now = Exchange(4, False), int(time.time() * 1000)
+    exchange.trades = [{"a": 1000 + i, "p": f"{60000 + i % 50}.00", "q": "0.01000", "f": 1, "l": 1, "T": now - 90_000 + i, "m": i % 2 == 0}
+                       for i in range(80_000)]
+    before = _Store(url)
+    before.store(f"T {now} {json.dumps(exchange.trades[0])}")
+    before.close()
+    monkeypatch.setenv("TIM_ENGINE_TEST_DATABASE_URL", url)
+    done = asyncio.run(_record(exchange, tmp_path / "run", 8, "store=postgres", patience=60))
+    assert done.returncode == 0, done.stderr
+    seconds = {json.loads(line)["live"]["as_of_ms"] // 1000 for line in (tmp_path / "run" / "states.jsonl").read_text().splitlines()}
+    assert len(seconds) >= 7, sorted(seconds)
+    _complete(exchange, tmp_path / "run", url)
 
 
 def test_the_run_writes_down_its_own_days_only(url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -40,6 +40,10 @@ struct World {
     lose_answer: bool,
     /// How many of the newest trades the exchange's REST side does not show yet.
     behind: usize,
+    /// The store will never take a commit, for this reason.
+    refuse: Option<String>,
+    /// The store's progress begins here although it holds older trades.
+    anchor: Option<i64>,
     seen: BTreeMap<&'static str, u32>,
 }
 
@@ -63,6 +67,9 @@ impl Store for Db {
     fn commit(&mut self, batch: &[Trade]) -> Result<(), StoreError> {
         let w = &mut *self.0.borrow_mut();
         assert!((1..=200).contains(&batch.len()), "a commit of {} trades", batch.len());
+        if let Some(why) = &w.refuse {
+            return Err(StoreError::Broken(why.clone()));
+        }
         let fault = if w.faults { w.rng.next(100) } else { 99 };
         if w.store_down || fault < 4 {
             w.crash |= fault < 2;
@@ -97,7 +104,8 @@ impl Store for Db {
             w.note("progress unanswered");
             return Err(StoreError::Unavailable);
         }
-        Ok(Progress { first_id: w.rows.keys().next().copied(), last_id: w.rows.keys().last().copied(), gaps: w.gaps() })
+        let first_id = w.anchor.or(w.rows.keys().next().copied());
+        Ok(Progress { first_id, last_id: w.rows.keys().last().copied(), gaps: w.gaps().into_iter().filter(|g| Some(g.0) > first_id).collect() })
     }
     fn load(&self, since_ms: i64) -> Result<Vec<Trade>, StoreError> {
         let w = &mut *self.0.borrow_mut();
@@ -230,7 +238,7 @@ fn check(p: &mut Pipeline<Db, Exchange>, world: &Rc<RefCell<World>>) {
 fn world(seed: u64, count: usize) -> Rc<RefCell<World>> {
     Rc::new(RefCell::new(World {
         history: history(&mut Rng(seed), count), happened: 0, now: START, rows: BTreeMap::new(), confirmed: BTreeSet::new(),
-        answered: vec![], rng: Rng(seed ^ 0x5eed), store_down: false, source_down: false, faults: true, crash: false, lose_answer: false, behind: 0, seen: BTreeMap::new(),
+        answered: vec![], rng: Rng(seed ^ 0x5eed), store_down: false, source_down: false, faults: true, crash: false, lose_answer: false, behind: 0, refuse: None, anchor: None, seen: BTreeMap::new(),
     }))
 }
 
@@ -403,35 +411,211 @@ fn what_another_writer_stored_reaches_both_states() {
     assert_eq!((state.live.counts.missing_ids, state.durable.counts.missing_ids, state.durable_through), (0, 0, Some(1003)));
 }
 
-/// The stream showed a trade that was left out because the queue was full. Until it is fetched the overload is not over,
-/// even while the exchange's history does not show it yet. (Review of the store, round 3)
+/// The stream showed trades that were left out because the queue was full, more of them than are kept for the moment
+/// the stream takes over. Until they are fetched the overload is not over, even while the exchange's history does not
+/// show them yet. (Review of the store, round 3)
 #[test]
 fn a_trade_seen_while_overloaded_is_still_owed() {
-    let world = world(6, 400);
+    let world = world(6, 1700);
     world.borrow_mut().faults = false;
     let trades = world.borrow().history.clone();
-    let now = trades[399].time_ms + 1000;
-    (world.borrow_mut().happened, world.borrow_mut().now) = (400, now);
+    let now = trades[1699].time_ms + 1000;
+    (world.borrow_mut().happened, world.borrow_mut().now) = (1700, now);
+    let mut p = start(&world).unwrap();
+    world.borrow_mut().store_down = true;
+    for t in &trades {
+        p.receive(t).unwrap(); // room for 300 only, and the newest 1000 of the others are kept
+    }
+    assert!(p.state(now).unwrap().overloaded);
+    (world.borrow_mut().store_down, world.borrow_mut().behind) = (false, 1050);
+    for _ in 0..5 {
+        flush(&mut p, &world);
+    }
+    let state = p.state(now).unwrap();
+    assert_eq!((state.queued, state.overloaded, state.durable_through), (0, true, Some(1649)));
+    assert!(p.refresh().unwrap());
+    assert!(p.state(now).unwrap().overloaded);
+    world.borrow_mut().behind = 0;
+    for _ in 0..12 {
+        flush(&mut p, &world);
+    }
+    let state = p.state(now).unwrap();
+    assert_eq!((state.queued, state.overloaded, state.durable_through), (0, false, Some(2699)));
+    assert!(world.borrow().rows.keys().copied().eq(1000..2700));
+}
+
+/// Whether a trade of the stream went into the live state is told by `receive` itself. The queue also grows when only the
+/// trade before it was fetched into the last free place. (Review of the store, round 4)
+#[test]
+fn a_trade_left_out_at_the_last_free_place_is_told_as_such() {
+    let world = world(11, 301);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    let now = trades[300].time_ms;
+    (world.borrow_mut().happened, world.borrow_mut().now) = (301, now);
+    let mut p = start(&world).unwrap();
+    world.borrow_mut().store_down = true;
+    for t in &trades[..299] {
+        assert!(p.receive(t).unwrap());
+    }
+    assert!(!p.receive(&trades[300]).unwrap()); // 1299 is fetched into the last place, 1300 has to wait
+    assert_eq!((p.waiting().count(), p.state(now).unwrap().overloaded), (300, true));
+}
+
+/// The store was away and the queue full. Afterwards the exchange's history stays a few trades behind its stream for good,
+/// and the stream goes on. The fetched trades still reach the ones the stream brought meanwhile, and the stream takes over
+/// again: otherwise every new trade would be left out and fetched late for as long as that lasts. (Review of the store, round 4)
+#[test]
+fn the_stream_takes_over_again_while_the_exchange_lags() {
+    let world = world(9, 2000);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    let happen = |i: usize| {
+        let w = &mut *world.borrow_mut();
+        (w.happened, w.now) = (i + 1, w.history[i].time_ms);
+    };
+    let mut p = start(&world).unwrap();
+    world.borrow_mut().store_down = true;
+    for (i, t) in trades[..1500].iter().enumerate() {
+        happen(i);
+        p.receive(t).unwrap(); // room for 300 only
+    }
+    assert!(p.state(trades[1499].time_ms).unwrap().overloaded);
+    (world.borrow_mut().store_down, world.borrow_mut().behind) = (false, 5);
+    let mut direct = 0;
+    for (i, t) in trades.iter().enumerate().skip(1500) {
+        happen(i);
+        direct += usize::from(p.receive(t).unwrap());
+        flush(&mut p, &world);
+    }
+    assert_eq!(direct, 493); // after seven bundles the stream is back, and every later trade goes in as it comes
+    let now = trades[1999].time_ms;
+    let state = p.state(now).unwrap();
+    assert_eq!((state.overloaded, state.queued, state.durable_through, state.repair_pending), (false, 0, Some(2999), false));
+    assert!(world.borrow().rows.keys().copied().eq(1000..3000));
+    let all: Vec<&Trade> = trades.iter().collect();
+    assert_counted(&state.durable, &all, now);
+}
+
+/// The last question fetched everything the stream had shown. Then the overload is over, whatever fails afterwards.
+/// (Review of the store, round 4)
+#[test]
+fn what_the_last_question_fetched_ends_the_overload() {
+    let world = world(10, 320);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    let now = trades[319].time_ms;
+    (world.borrow_mut().happened, world.borrow_mut().now) = (320, now);
     let mut p = start(&world).unwrap();
     world.borrow_mut().store_down = true;
     for t in &trades {
         p.receive(t).unwrap(); // room for 300 only
     }
+    (world.borrow_mut().store_down, world.borrow_mut().source_down) = (false, true);
+    flush(&mut p, &world);
     assert!(p.state(now).unwrap().overloaded);
-    (world.borrow_mut().store_down, world.borrow_mut().behind) = (false, 50);
-    for _ in 0..5 {
-        flush(&mut p, &world);
-    }
-    let state = p.state(now).unwrap();
-    assert_eq!((state.queued, state.overloaded, state.durable_through), (0, true, Some(1349)));
+    world.borrow_mut().source_down = false;
     assert!(p.refresh().unwrap());
-    assert!(p.state(now).unwrap().overloaded);
-    world.borrow_mut().behind = 0;
-    for _ in 0..3 {
-        flush(&mut p, &world);
-    }
     let state = p.state(now).unwrap();
-    assert_eq!((state.queued, state.overloaded, state.durable_through), (0, false, Some(1399)));
+    assert_eq!((state.overloaded, state.queued), (false, 120));
+}
+
+/// A trade from a moment our clock has not reached yet is stored at once, but neither state shows it before that moment.
+/// Until then `durable_through` does not name it either. (Review of the store, round 4)
+#[test]
+fn durable_through_never_runs_ahead_of_the_durable_state() {
+    let world = world(12, 2);
+    world.borrow_mut().faults = false;
+    let now = world.borrow().history[1].time_ms;
+    let trades: Vec<Trade> = world.borrow().history.iter().zip([-1000, 300]).map(|(t, ms)| Trade { time_ms: now + ms, available_ms: now, ..*t }).collect();
+    {
+        let w = &mut *world.borrow_mut();
+        (w.history, w.happened, w.now) = (trades.clone(), 2, now);
+    }
+    let mut p = start(&world).unwrap();
+    for t in &trades {
+        p.receive(t).unwrap();
+    }
+    flush(&mut p, &world);
+    let state = p.state(now + 10).unwrap();
+    assert_eq!((state.queued, state.durable.computed_through, state.durable_through), (0, Some(1000), Some(1000)));
+    let state = p.state(now + 300).unwrap();
+    assert_eq!((state.durable.computed_through, state.durable_through), (Some(1001), Some(1001)));
+}
+
+/// Another writer stored trades before our first one. Both states get them as well. (Review of the store, round 4)
+#[test]
+fn what_another_writer_stored_before_our_first_trade_reaches_both_states() {
+    let world = world(13, 3);
+    (world.borrow_mut().faults, world.borrow_mut().source_down) = (false, true);
+    let trades = world.borrow().history.clone();
+    let now = trades[2].time_ms + 1000;
+    (world.borrow_mut().happened, world.borrow_mut().now) = (3, now);
+    let mut p = start(&world).unwrap();
+    for t in &trades[..2] {
+        world.borrow_mut().rows.insert(t.id, *t);
+    }
+    p.receive(&trades[2]).unwrap();
+    flush(&mut p, &world);
+    assert!(p.state(now).unwrap().repair_pending);
+    p.heal(now).unwrap();
+    let state = p.state(now).unwrap();
+    let all: Vec<&Trade> = trades.iter().collect();
+    assert_counted(&state.live, &all, now);
+    assert_counted(&state.durable, &all, now);
+    assert_eq!((state.repair_pending, state.durable_through), (false, Some(1002)));
+}
+
+/// A store that reaches back further than its progress tells. A repeat of one of those old trades opens no gap between
+/// it and the anchor: about trades before the anchor only the store knows. (Review of the store, round 4)
+#[test]
+fn an_old_repeat_opens_no_gap_before_the_anchor() {
+    let world = world(14, 10);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    let now = trades[9].time_ms + 1000;
+    {
+        let w = &mut *world.borrow_mut();
+        (w.happened, w.now, w.anchor) = (10, now, Some(1005));
+        w.rows = trades.iter().map(|t| (t.id, *t)).collect();
+    }
+    let mut p = start(&world).unwrap();
+    p.receive(&trades[0]).unwrap();
+    flush(&mut p, &world);
+    assert_eq!(p.state(now).unwrap().open_gaps, vec![(1000, 1000)]); // only what a state may lack, not 1001 to 1004
+    p.heal(now).unwrap();
+    let state = p.state(now).unwrap();
+    assert_eq!((state.open_gaps.len(), state.repair_pending, state.durable_through), (0, false, Some(1009)));
+}
+
+/// The exchange answers a refill with a trade that no state would take. It is refused before the store gets it: once
+/// stored it would be in the way at every later start. (Review of the store, round 4)
+#[test]
+fn an_impossible_refill_is_never_stored() {
+    let world = world(15, 3);
+    world.borrow_mut().faults = false;
+    world.borrow_mut().history[1].time_ms = -1;
+    let trades = world.borrow().history.clone();
+    {
+        let w = &mut *world.borrow_mut();
+        (w.happened, w.now) = (3, trades[2].time_ms);
+        w.rows = [trades[0], trades[2]].iter().map(|t| (t.id, *t)).collect();
+    }
+    assert_eq!(start(&world).err(), Some("time out of range".into()));
+    assert!(!world.borrow().rows.contains_key(&1001));
+}
+
+/// Without a first trade nothing says from where to ask, so the question at the end has no answer. (Review of the store, round 4)
+#[test]
+fn without_a_first_trade_the_last_question_has_no_answer() {
+    let world = world(11, 20);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    let mut p = start(&world).unwrap(); // nothing is stored, nothing has happened
+    assert!(!p.refresh().unwrap());
+    (world.borrow_mut().happened, world.borrow_mut().now) = (1, trades[0].time_ms);
+    p.receive(&trades[0]).unwrap();
+    assert!(p.refresh().unwrap());
 }
 
 /// With a full queue there is no room to ask for anything.
@@ -447,6 +631,20 @@ fn a_full_queue_asks_for_nothing_at_the_end() {
         p.receive(t).unwrap();
     }
     assert!(!p.refresh().unwrap());
+}
+
+/// A rule of the store refuses a trade. Trying again changes nothing, so the process stops and says why, instead of
+/// filling its queue behind that trade. (Review of the store, round 3)
+#[test]
+fn a_store_that_cannot_go_on_stops_the_process() {
+    let world = world(8, 3);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    (world.borrow_mut().happened, world.borrow_mut().now) = (3, trades[2].time_ms);
+    let mut p = start(&world).unwrap();
+    world.borrow_mut().refuse = Some("a rule of the table (23514)".into());
+    p.receive(&trades[0]).unwrap();
+    assert_eq!(p.flush(), Err("the store cannot go on: a rule of the table (23514)".into()));
 }
 
 #[test]

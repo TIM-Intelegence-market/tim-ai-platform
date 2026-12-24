@@ -97,9 +97,12 @@ Vertrag für einen späteren Dienst. Speicher und Börse sind Schnittstellen, si
   gefüllt, werden beide Zustände aus dem Speicher neu aufgebaut, nichts wird in einen laufenden Zustand eingefügt.
 - **Verspätet aus dem Strom:** Kommt ein Trade nach neueren an, gilt dasselbe. `repair_pending` ist wahr, bis `heal` beide Zustände neu aufgebaut
   hat. Fehlt der Trade in `durable`, bleibt seine Nummer so lange auch in `open_gaps`, selbst wenn der Speicher ihn schon hat. Fehlt er nur in
-  `live`, meldet das allein `repair_pending`. `durable_through` verspricht nie mehr, als `durable` enthält.
+  `live`, meldet das allein `repair_pending`. `durable_through` verspricht nie mehr, als `durable` enthält, und geht nie über den
+  letzten Trade hinaus, den `durable` zum Zeitpunkt der Lage schon zeigt.
 - **Volle Warteschlange:** Neue Trades werden nicht mehr angenommen, `overloaded` steht auf wahr, der Speicherbedarf bleibt begrenzt.
-  Sobald Platz ist, holt der Dienst sie lückenlos von der Börse nach.
+  Sobald Platz ist, holt der Dienst sie lückenlos von der Börse nach. Die neuesten lückenlosen Trades des Stroms (höchstens 1.000)
+  bleiben so lange liegen und schließen an, sobald das Nachgeholte bis zu ihnen reicht. So endet die Überlastung auch, wenn die
+  Abfrage der Börse dem Strom dauernd etwas hinterherläuft. Angekommen sind sie dann mit der Seite, an die sie anschließen.
 - **Absturz:** Was nur im Arbeitsspeicher lag, ist weg und wird von der Börse nachgeholt, beginnend hinter dem letzten gespeicherten
   Trade. Dazu lädt der Dienst alle Trades seit Tagesbeginn, mindestens 30 Minuten, und den letzten davor. Ist noch nichts gespeichert,
   beginnt der Dienst neu: Trades vor dem ersten gespeicherten holt niemand nach.
@@ -224,9 +227,25 @@ Prüfsummen, Cursor, Lücken, Zähler.
   Trades zählen nicht in die Rechenzeit. `durable_through` verspricht vor einem Neuaufbau nicht mehr, als der gesicherte Zustand
   hat. Ein verlassener Speicher-Thread schreibt nichts mehr fest; höchstens vier dürfen gleichzeitig warten, und ein neuer
   Verbindungsaufbau hält das Rechnen höchstens 10 s auf (vorher 90 s).
+- **Vierte Prüfung (24.12.) behoben:** Ohne Antwort der Börse auf die Frage am Ende, oder ohne ersten Trade, heißt ein Lauf nicht
+  mehr vollständig (Exit 2). Die Überlastung endet auch bei einer Abfrage, die dem Strom hinterherläuft (siehe „Volle Warteschlange").
+  Während ein Rückstand gespeichert wird, liest das Programm nach jedem Bündel wieder Nachrichten und schreibt jede Sekunde eine
+  Lage; vorher wartete beides, bis der ganze Rückstand gespeichert war. Rechenzeit zählt nur für Trades, die direkt aus dem Strom
+  in den Zustand gingen. Nachgeholte Trades werden vor dem Speichern geprüft wie die des Stroms. Trades eines anderen Schreibers vor dem eigenen ersten kommen über einen Neuaufbau in beide
+  Zustände; eine alte Wiederholung vor dem Anker öffnet keine Lücke.
+  Ein verlassener Speicher-Thread beginnt kein Festschreiben mehr (Prüfen und Beginnen sind ein Schritt). Ein Festschreiben, dessen
+  Antwort ausbleibt, wird wiederholt und zählt einmal. Hängen vier Verbindungen länger als 90 s, endet das Programm mit dieser
+  Meldung. Ein neuer Aufbau hat 10 s, um die Datenbank zu erreichen, und eigene 90 s, um den Fortschritt zu lesen. Das Schließen von
+  Vorfällen darf 2 s dauern; sonst bleiben sie offen, und das Bündel wird trotzdem gespeichert. Ein Vorfall, den inzwischen jemand
+  für nicht reparierbar erklärt hat, bleibt so. Was die Datenbank nie annimmt (verletzte Regel, falscher Wert), beendet das
+  Programm mit dem Grund. Ein Cursor ohne Nummer zählt wie in Python. Messreihen wachsen nicht mehr mit der Laufzeit: Ab rund einer
+  Million Werten zählt jeder zweite, dann jeder vierte; Anzahl und Höchstwert bleiben genau.
 - **Bleibt als Grenze:** „Vollständig" heißt: alles, was die Börse bis zur Frage am Ende gezeigt hat. Zeigt ihre Abfrage einen Trade
-  noch nicht und kam er auch nicht über den Stream, kann das Programm ihn nicht kennen. Ein Fehler, den die Datenbank bei jedem
-  Versuch wieder meldet, hält die Warteschlange an (sichtbar, Ende mit Exit 2). Dauernd mehr Trades, als gespeichert werden können,
-  halten das Rechnen auf. Mehrere Schreiber gleichzeitig sind nur für die geprüften Fälle belegt; ein Cursor ohne Nummer (alter
-  Bestand) wird anders als in Python behandelt.
+  noch nicht und kam er auch nicht über den Stream, kann das Programm ihn nicht kennen. Dauernd mehr Trades, als gespeichert werden
+  können, halten das Rechnen auf. Während einer Überlastung wird eine Wiederholung aus dem Strom nicht mit dem Bekannten verglichen;
+  ein Widerspruch darin bleibt unbemerkt. Solange die Datenbank nicht antwortet, steht das Rechnen: bis zu 10 s je Frage, bei einem
+  neuen Aufbau bis zu 10 s für das Erreichen und bis zu 90 s für das Lesen des Fortschritts. Hängende Verbindungen lassen sich nicht
+  beenden, nur zählen. Ein Vorfall, dessen Schließen zu lange dauerte, bleibt offen; das Programm versucht es nicht noch einmal.
+  Ein Festschreiben, das beim Verlassen schon begonnen hatte, kann noch ankommen; dann gilt der Fall der ausgebliebenen Antwort.
+  Mehrere Schreiber gleichzeitig sind nur für die geprüften Fälle belegt.
 - Nicht belegt: mehr als 12 Mio. Trades, volle Platte, Stromausfall.
