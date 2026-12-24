@@ -2,12 +2,13 @@
 import asyncio
 import json
 import threading
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 
 import main
-from src.dashboard import chart_history, gamma_zones, lagebild, level_overview, move_context, paper_pause
+from src.dashboard import chart_history, chart_live, gamma_zones, lagebild, level_overview, move_context, paper_pause
 
 
 class _Reached(Exception):
@@ -105,6 +106,9 @@ def test_market_picture_goes_on_without_touching_trades(tmp_path):
     lagebild.nur_bild(path, view, None)  # trend lost again: the old picture is not "now"
     assert ai_trades._now(lagebild.laden(path)) is None and len(lagebild.laden(path)["bilder"]) == 1
     assert lagebild.nur_bild(path, view, trend) is True and ai_trades._now(lagebild.laden(path)) == "SHORT"
+    lagebild.nur_bild(path, {**view, "price_stale": True}, trend)  # the price feed stands still: old candles are no verdict of now
+    assert ai_trades._now(lagebild.laden(path)) is None and len(lagebild.laden(path)["bilder"]) == 1
+    assert lagebild.nur_bild(path, view, trend) is True
     assert lagebild.nur_bild(path, view, trend) is False  # unchanged picture is not written again
     stand = lagebild.laden(path)
     assert stand["trades"] == trades and len(stand["bilder"]) == 1
@@ -124,3 +128,32 @@ def test_analysis_updates_moves_and_picture_and_survives_a_failure(monkeypatch):
     monkeypatch.setattr(lagebild, "nur_bild", lambda *args: calls.append(args[1]))
     paper_pause.keep_analysis(state)
     assert calls == [{"as_of": "x"}]
+
+
+def test_chart_hides_unfollowed_trades_and_shows_the_current_picture(tmp_path, pause_file) -> None:
+    """Uzi 24.12.2026: the short of 22.12. stayed on the chart although nobody followed it to its stop any more."""
+    def trade(name, status):
+        return {"id": name, "richtung": "SHORT", "einstieg": 45373.88, "stop": 45963.05, "eroeffnet": "2026-12-22T05:23:44Z",
+                "laeufer": {"status": status, "ziel_1_preis": 44490.13, "ziel_rest": 42525.0,
+                            "geschlossen": "2026-12-22T09:00:00Z" if status == "GESCHLOSSEN" else None}}
+
+    path = tmp_path / "tim_lagebild.json"
+    state = {"trades": [trade("open", "OFFEN"), trade("done", "GESCHLOSSEN")],
+             "bilder": [{"zeit": "2026-12-22T05:00:00Z", "lage": "SHORT"}, {"zeit": "2026-12-24T15:00:00Z", "lage": "NEUTRAL"}]}
+    path.write_text(json.dumps(state), encoding="utf-8")
+    before, paths = path.read_bytes(), {"lagebild": path}
+    now = datetime(2026, 12, 24, 15, 5, tzinfo=timezone.utc)
+
+    assert [e["id"] for e in chart_live.load_plan_journals(paths)["lagebild"]] == ["open", "done"]
+    assert chart_live.market_picture(paths, now) is None  # without a pause the open trade itself is on the chart
+
+    pause_file.touch()
+    assert [e["id"] for e in chart_live.load_plan_journals(paths)["lagebild"]] == ["done"]
+    assert chart_live.market_picture(paths, now) == {"side": "NEUTRAL", "as_of": "2026-12-24T15:00:00Z"}
+    assert chart_live.market_picture(paths, now + timedelta(hours=3)) is None  # an old picture is not "now"
+    assert chart_live.market_picture(paths, now - timedelta(minutes=5, seconds=30)) is None  # nor is one from the future
+    assert path.read_bytes() == before
+    path.write_text(json.dumps({**state, "lage_unbekannt": True}), encoding="utf-8")
+    assert chart_live.market_picture(paths, now) is None
+    path.write_text("{broken", encoding="utf-8")
+    assert chart_live.market_picture(paths, now) is None and chart_live.market_picture({}, now) is None

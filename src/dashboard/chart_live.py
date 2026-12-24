@@ -1201,11 +1201,16 @@ def gehirn_entries(state: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 PLAIN_JOURNALS = {"lagebild": lagebild_entries, "gehirn": gehirn_entries}  # plain JSON files, no event log
+MARKET_PICTURE_MAX_AGE_S = 2 * 3600  # the runtime writes a new picture at least every 30 minutes
 PLAN_MARKET = {"gehirn": "perp"}  # the KI-Gehirn trades BTCUSDT perp prices; every other journal prices on spot
 
 
 def load_plan_journals(paths: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
-    """Entries of TIM's paper journals by journal key (missing or locked journals: none)."""
+    """Entries of TIM's paper journals by journal key (missing or locked journals: none).
+
+    During the paper pause nobody follows an open trade to its stop or target, so only finished ones are returned
+    (Uzi 24.12.2026: a short from 22.12. still stood on the chart after its stop). The journal files stay as they are."""
+    from src.dashboard.paper_pause import paused
     from src.dashboard.plan_journal import load_view
 
     result = {}
@@ -1218,7 +1223,27 @@ def load_plan_journals(paths: Mapping[str, Any]) -> dict[str, list[dict[str, Any
                     result[key] = list(load_view(path).get("entries") or [])
             except Exception:  # noqa: BLE001 - a journal must never break the chart
                 result[key] = []
+    if paused():
+        result = {key: [e for e in entries if e.get("status") not in ("OPEN", "FILLED")] for key, entries in result.items()}
     return result
+
+
+def market_picture(paths: Mapping[str, Any], now: datetime | None = None) -> dict[str, Any] | None:
+    """The Lagebild's current verdict for the chart while the paper pause hides its open trades; None if unknown or old."""
+    from src.dashboard.paper_pause import paused
+
+    path = paths.get("lagebild")
+    if path is None or not paused():
+        return None
+    try:
+        state = json.loads(Path(path).read_text(encoding="utf-8"))
+        latest = state["bilder"][-1]
+        age = (now or datetime.now(timezone.utc)).timestamp() - _epoch(latest["zeit"])
+        if state.get("lage_unbekannt") or latest["lage"] not in ("LONG", "SHORT", "NEUTRAL") or not 0 <= age <= MARKET_PICTURE_MAX_AGE_S:
+            return None
+        return {"side": latest["lage"], "as_of": latest["zeit"]}
+    except Exception:  # noqa: BLE001 - a journal must never break the chart
+        return None
 
 
 def plan_overlays(journals: Mapping[str, Sequence[Mapping[str, Any]]], times: Sequence[int]) -> list[dict[str, Any]]:
@@ -1364,7 +1389,8 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
                      liquidation_root: Any = None, bybit: Mapping[str, Any] | None = None,
                      gamma_zones: Mapping[str, Any] | None = None,
                      gamma_zone_watch: Mapping[str, Any] | None = None,
-                     gamma_log: Any = None, gamma_zone_history: Any = None) -> dict[str, Any]:
+                     gamma_log: Any = None, gamma_zone_history: Any = None,
+                     market_picture: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Everything the interactive chart draws, as JSON-ready data.
 
     ``gamma_log`` (gamma_data's level log) and ``gamma_zone_history`` (gamma_zones' history) add the earlier
@@ -1605,6 +1631,7 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
     model["drawings"] = place_drawings(drawings, times)
     model["fib"] = fib_retracement(candles, timeframe)
     model["plans"] = plan_overlays(plan_journals, times) if plan_journals and symbol == "BTCUSDT" else []
+    model["market_picture"] = dict(market_picture) if market_picture and symbol == "BTCUSDT" else None
     model["plans_market"] = "spot"  # the paper journals price on Binance spot (KI-Gehirn: perp, its label says so on a spot chart)
     chart_market = "perp" if level_perp else "spot"
     for plan in model["plans"]:  # a plan priced on the other market says so

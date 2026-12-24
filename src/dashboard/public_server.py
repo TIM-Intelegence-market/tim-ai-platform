@@ -479,13 +479,14 @@ class PublicDashboardServer:
             liquidation = dict(self.state.liquidation)
             perp, open_interest = perp_chart_inputs(self.state, query.get("symbol"))
             bybit = dict(getattr(self.state, "bybit_flow", None) or {})
-        from src.dashboard.chart_live import load_plan_journals
+        from src.dashboard.chart_live import load_plan_journals, market_picture
         from src.dashboard.gamma_zones import load as load_zone_watch
 
         # Uzi 22.11.2026 "öffentlich": the yellow gamma zones (order book wall at a gamma level) on the public chart too.
         zone_watch_path = getattr(self.state, "gamma_zone_watch_path", None)
         model = build_live_chart(query.get("symbol"), query.get("tf"), self.state.chart_series(), footprint=footprint,
                                  plan_journals=load_plan_journals(self.journal_paths()) if member else None, gamma=gamma,
+                                 market_picture=market_picture(self.journal_paths()) if member else None,
                                  gamma_zones=gamma_zones, gamma_zone_watch=load_zone_watch(zone_watch_path) if zone_watch_path else None,
                                  gamma_log=getattr(self.state, "gamma_log_path", None),
                                  gamma_zone_history=getattr(self.state, "gamma_zone_history_path", None),
