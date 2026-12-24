@@ -196,6 +196,17 @@ Prüfsummen, Cursor, Lücken, Zähler.
 - Ankunft bis Schreiben der Arbeitszeile, kurz vor dem Bestätigen (Mac, 14.830 Trades nach dem Ausfall): p50 12,5 ms, p95 26 ms,
   höchstens 512 ms. Trades aus dem Ausfall warteten bis zu 60 s.
 - Der Median je Minute stieg im Lauf von 4 auf 13 bis 19 ms, während die unbearbeiteten Arbeitszeilen auf 34.169 wuchsen (im Test
-  bearbeitet sie niemand). Vermutliche Ursache: Beide Fassungen zählen bei jedem Speichern die offenen Zeilen. Nicht einzeln gemessen.
-- Nicht belegt: große gefüllte Tabellen, mehrere Schreiber gleichzeitig, volle Platte, Stromausfall. Beim Verbinden
-  werden alle Nummern des Symbols einmal gelesen; das reicht für Tests, nicht für Jahre an Daten.
+  bearbeitet sie niemand). Nachgemessen in der Cloud (Bündel von 5, bis 36.801 offene Zeilen): von 3,5 auf 7,8 ms, und das Zählen
+  der offenen Zeilen bei jedem Bündel wuchs dabei von unter 0,2 auf 4,7 ms, erklärt den Anstieg also ganz. Seither wird höchstens einmal je
+  Sekunde gezählt: 2,2 bis 2,6 ms bei jeder Tiefe. Genau gezählt wird weiter, wo die Zahl über `DEFERRED` entscheidet: bei Trades
+  hinter dem Cursor und ab 90 % der Warteschlange. Dazwischen kann `queue_depth` bis zu einer Sekunde alt sein; Python zählt bei jedem
+  Trade. Am Mac nicht nachgemessen.
+- **Volle Tabelle:** Beim Verbinden werden nur die Nummern der letzten zwei Tage vor dem neuesten Trade gelesen, mehr braucht keine
+  Lage. Der Anker (`first_id`) liegt dann dort; über ältere Trades sagt der Fortschritt nichts, und ältere Lücken bleiben TIMs
+  Nachlieferung überlassen. Der erste Trade eines Zeitpunkts wird über den Zeitindex gesucht, denn die einfache Abfrage las alle
+  älteren Trades. Mit 12 Mio. gleichmäßig verteilten Trades (Cloud): Verbinden 0,5 statt 4,3 s, Laden des Tages (564.192 Trades) 1,1
+  statt 3,1 s, beides vorher wachsend mit der Tabelle. Speichern (Bündel von 5) p50 2,8 ms, p95 4,0 ms.
+- **Mehrere Schreiber:** Bewegt ein anderer den Cursor, wird nichts gespeichert, neu gelesen und wiederholt. Zwei Rust-Schreiber mit
+  denselben 3.000 Trades, dann dieselben zwei neben Pythons `ingest_trade` (je ein Lauf, Cloud): jeder Trade und jede Arbeitszeile genau
+  einmal, keine Lücke offen, Zähler richtig. Dabei 26 und 367 Wiederholungen, gedacht ist also ein Schreiber.
+- Nicht belegt: mehr als 12 Mio. Trades, volle Platte, Stromausfall.

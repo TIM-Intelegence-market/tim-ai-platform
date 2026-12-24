@@ -114,7 +114,8 @@ def main() -> None:
     for name, check in (("same trades as the exchange", lambda: exchange(out)), ("states like Python, same stream", lambda: states_of_stream(out, every)),
                         ("states like Python, from the store (compared, incomplete)", lambda: states_of_store(out, every))):
         try:
-            print(f"OK      {name}: {check()}", flush=True)
+            result = check()
+            print(f"OK      {name}: {result}" if result else f"NOTHING {name}: nothing compared (a stream that begins with a rebuild has no states to check this way)", flush=True)
         except AssertionError as error:
             failed = True
             print(f"FAILED  {name}: {error}", flush=True)
