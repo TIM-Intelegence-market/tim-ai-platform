@@ -1406,7 +1406,7 @@ ARCHIVE_CSS = READING_CSS + (
     ".wb-more{align-self:flex-start;margin-top:auto;padding:6px 12px;border:1px solid var(--line);border-radius:8px;text-decoration:none}"
     ".wb-deep .wb-img{margin:0 0 12px}"
     ".wb-group h2{margin:0 0 10px;font-size:1.25rem}.wb-group{scroll-margin-top:80px}"
-    ".wb-group .wb-grid{grid-template-columns:repeat(auto-fill,minmax(min(460px,100%),1fr))}.wb-card .wb-more{width:100%;text-align:center;box-sizing:border-box}.wb-card .wb-paths{flex:1}"
+    ".wb-group .wb-grid{grid-template-columns:repeat(auto-fill,minmax(min(460px,100%),1fr))}.wb-card .wb-more{width:100%;text-align:center;box-sizing:border-box}"
     ".gv-mood{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:0 0 10px}"
     ".gv-sum{margin:0 0 10px;line-height:1.55;font-size:1.02rem}"
     ".gv-themes{margin:0;padding-left:20px;display:grid;gap:4px}"
