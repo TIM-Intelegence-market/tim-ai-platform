@@ -143,6 +143,8 @@ class PublicDashboardServer:
         self.known_logins = public_auth.KnownLogins()
         self.login_log = public_auth.LoginLog()
         self.check_slot = threading.Lock()  # one slow password check at a time
+        self.check_same = {}  # one lock per login header: parallel requests of one page wait for the first check
+        self.check_same_guard = threading.Lock()
         self.busy = threading.BoundedSemaphore(MAX_BUSY)
         from src.dashboard.reading_archive import ReadingArchive
 
@@ -329,6 +331,19 @@ class PublicDashboardServer:
         if role and self.known_logins.has(authorization, credentials):
             # checked a moment ago: an open chart asks every few seconds, the slow check runs once
             return None if public_auth.may_open(role, path) else 401
+        with self.check_same_guard:
+            same = self.check_same.setdefault(authorization, threading.Lock())
+        with same:  # Uzi 24.12.2026: a page with 7 pictures sent 7 checks at once and most got 429 (broken pictures)
+            if self.known_logins.has(authorization, credentials) and role:
+                return None if public_auth.may_open(role, path) else 401
+            try:
+                return self._slow_login(client, authorization, path, user_agent, cookie, credentials, role)
+            finally:
+                with self.check_same_guard:
+                    if len(self.check_same) > 64:
+                        self.check_same.clear()
+
+    def _slow_login(self, client, authorization, path, user_agent, cookie, credentials, role) -> int | None:
         if not self.login_failures.reserve(client):
             return 429
         if not self.check_slot.acquire(timeout=public_auth.CHECK_WAIT):
