@@ -18,6 +18,7 @@ const QUEUE_LOCK: i64 = 0x5449_4D4F_5554_4258;
 const WORKER: &str = "CANDLE_V1";
 const RAW_SOURCE: &str = "BINANCE_SPOT_AGGTRADE";
 const RETRY_AFTER: Duration = Duration::from_secs(1);
+const COUNT_AGAIN: Duration = Duration::from_secs(1);
 const DATABASE_PREFIX: &str = "tim_engine_test";
 const LOCAL: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 /// Exact, unlike `to_timestamp`, which goes through a float.
@@ -72,6 +73,8 @@ struct Cursor {
 struct Connection {
     client: Client,
     progress: Progress,
+    /// When the open work of the queue was last counted, and how much it is since then with our own rows.
+    depth: Option<(Instant, i64)>,
 }
 
 enum Failure {
@@ -123,7 +126,7 @@ impl Postgres {
         let mut client = self.config.connect(NoTls)?;
         client.batch_execute(AVAILABILITY)?;
         let progress = progress(&mut client, &self.symbol)?;
-        *self.connection.borrow_mut() = Some(Connection { client, progress });
+        *self.connection.borrow_mut() = Some(Connection { client, progress, depth: None });
         Ok(())
     }
 
@@ -297,7 +300,14 @@ impl Postgres {
             &[&symbol, &ids, &batch.iter().map(|t| t.available_ms).collect::<Vec<_>>()])?;
 
         // From here on trade by trade what `ingest_trade` decides, written at the end.
-        let mut depth: i64 = tx.query_one("SELECT count(*) FROM ingestion_outbox WHERE status IN ('PENDING','RETRY','PROCESSING','QUARANTINED')", &[])?.get(0);
+        // Counting takes longer the more work waits, so for a second the last count is good enough. Not where it decides about DEFERRED:
+        // for trades behind the cursor, and close to the capacity.
+        let late = !ids.is_sorted() || cursor.as_ref().is_some_and(|c| ids.iter().any(|id| *id <= c.id));
+        let near = |depth: i64| depth + batch.len() as i64 >= self.queue_capacity - self.queue_capacity / 10;
+        let (counted, mut depth) = match connection.depth.filter(|(at, depth)| at.elapsed() < COUNT_AGAIN && !late && !near(*depth)) {
+            Some(recent) => recent,
+            None => (Instant::now(), tx.query_one("SELECT count(*) FROM ingestion_outbox WHERE status IN ('PENDING','RETRY','PROCESSING','QUARANTINED')", &[])?.get(0)),
+        };
         let mut counts: Vec<(&str, f64)> = ["received_total", "raw_persisted_total", "duplicate_total", "out_of_order_total", "late_total",
             "gap_total", "outbox_deferred_total", "outbox_historical_deferred_total"].map(|n| (n, 0.0)).to_vec();
         let mut count = |name: &str| counts.iter_mut().filter(|c| c.0 == name).for_each(|c| c.1 += 1.0);
@@ -360,6 +370,7 @@ impl Postgres {
             &[&(oldest as f64), &counts.iter().map(|c| c.0).collect::<Vec<_>>(), &counts.iter().map(|c| c.1).collect::<Vec<_>>(), &(depth as f64)])?;
         tx.commit()?;
         connection.progress = known;
+        connection.depth = Some((counted, depth));
         Ok(())
     }
 

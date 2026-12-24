@@ -147,6 +147,41 @@ def test_the_same_rows_as_python(seed: int, url: str) -> None:
     asyncio.run(compare())
 
 
+def test_the_open_work_is_counted_once_a_second_and_whenever_it_decides(url: str) -> None:
+    """In between somebody else finishes all work. Python counts for every trade, so it would always see that at once."""
+    done = "UPDATE ingestion_outbox SET status='COMPLETED',completed_at=clock_timestamp(),output_hash=input_hash WHERE status='PENDING'"
+
+    async def run(queue: int, historical: int) -> tuple[list[float], list[tuple]]:
+        connection = await asyncpg.connect(url)
+        await connection.execute(f"TRUNCATE {TABLES} CASCADE")
+        store = await asyncio.create_subprocess_exec(str(STORE), "BTCUSDT", str(queue), str(historical), stdin=-1, stdout=-1,
+                                                     env={"TIM_ENGINE_TEST_DATABASE_URL": url})
+        rng, depths = random.Random(1), []
+
+        async def commit(numbers: range) -> None:
+            lines = [f"T {NOW + 60_000_000} {json.dumps(_raw(rng, n))}\n" for n in numbers] + ["C\n"]
+            store.stdin.write("".join(lines).encode())
+            assert await asyncio.wait_for(store.stdout.readline(), 10) == b"Ok(())\n"
+            depths.append(await connection.fetchval("SELECT numeric_value FROM ingestion_metrics WHERE metric_name='queue_depth'"))
+
+        await commit(range(100, 140))
+        await connection.execute(done)
+        await commit(range(150, 160))
+        await commit(range(140, 145))  # behind the cursor
+        await asyncio.sleep(1.1)
+        await connection.execute(done)
+        await commit(range(160, 162))
+        store.stdin.close()
+        await store.wait()
+        status = [tuple(r) for r in await connection.fetch("SELECT status,count(*) FROM ingestion_outbox GROUP BY 1 ORDER BY 1")]
+        await connection.close()
+        return depths, status
+
+    assert asyncio.run(run(50_000, 1_000)) == ([40, 50, 15, 2], [("COMPLETED", 55), ("PENDING", 2)])
+    # 40 + 10 is close to 55, so it counts at once. With the old 50 the late ones would have been put off (historical 20).
+    assert asyncio.run(run(55, 20)) == ([40, 10, 15, 2], [("COMPLETED", 55), ("PENDING", 2)])
+
+
 def test_other_content_under_a_known_id_stops_and_changes_nothing(url: str) -> None:
     trade = {"a": 7, "p": "100.5", "q": "2", "T": NOW, "m": True}
     lines = [f"T 1 {json.dumps(trade)}", "C"]

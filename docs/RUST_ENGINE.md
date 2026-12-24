@@ -196,6 +196,10 @@ Prüfsummen, Cursor, Lücken, Zähler.
 - Ankunft bis Schreiben der Arbeitszeile, kurz vor dem Bestätigen (Mac, 14.830 Trades nach dem Ausfall): p50 12,5 ms, p95 26 ms,
   höchstens 512 ms. Trades aus dem Ausfall warteten bis zu 60 s.
 - Der Median je Minute stieg im Lauf von 4 auf 13 bis 19 ms, während die unbearbeiteten Arbeitszeilen auf 34.169 wuchsen (im Test
-  bearbeitet sie niemand). Vermutliche Ursache: Beide Fassungen zählen bei jedem Speichern die offenen Zeilen. Nicht einzeln gemessen.
+  bearbeitet sie niemand). Nachgemessen in der Cloud (Bündel von 5, bis 36.801 offene Zeilen): von 3,5 auf 7,8 ms, und das Zählen
+  der offenen Zeilen bei jedem Bündel wuchs dabei von unter 0,2 auf 4,7 ms, erklärt den Anstieg also ganz. Seither wird höchstens einmal je
+  Sekunde gezählt: 2,2 bis 2,6 ms bei jeder Tiefe. Genau gezählt wird weiter, wo die Zahl über `DEFERRED` entscheidet: bei Trades
+  hinter dem Cursor und ab 90 % der Warteschlange. Dazwischen kann `queue_depth` bis zu einer Sekunde alt sein; Python zählt bei jedem
+  Trade. Am Mac nicht nachgemessen.
 - Nicht belegt: große gefüllte Tabellen, mehrere Schreiber gleichzeitig, volle Platte, Stromausfall. Beim Verbinden
   werden alle Nummern des Symbols einmal gelesen; das reicht für Tests, nicht für Jahre an Daten.
