@@ -196,11 +196,13 @@ def test_the_progress_begins_two_days_before_the_newest_trade(url: str) -> None:
         return done.stdout.splitlines()
 
     assert json.loads(store(*old, *new, "C", "P")[1])["gaps"] == [[12, 13], [16, 19], [23, 29]]  # its own trades since the start
-    after = {"first_id": 20, "last_id": 31, "gaps": [[23, 29]]}
-    out = store("P", trade(12, 12), "C", "P", trade(23, 4 * day), "C", "P", f"L {NOW - 5 * day}", f"L {NOW - 2 * day}")
-    assert [json.loads(out[i]) for i in (0, 2, 4)] == [after, after, {**after, "gaps": [[24, 29]]}]
-    assert [t[0] for t in json.loads(out[5])] == [10, 11, 12, 14, 15, 20, 21, 22, 23, 30, 31]
-    assert [t[0] for t in json.loads(out[6])] == [15, 20, 21, 22, 23, 30, 31]
+    # The gap across the border is told as well: nobody knows when its trades were.
+    after = {"first_id": 20, "last_id": 31, "gaps": [[16, 19], [23, 29]]}
+    out = store("P", trade(12, 12), "C", "P", trade(23, 4 * day), "C", "P", trade(17, 17), "C", "P", f"L {NOW - 5 * day}", f"L {NOW - 2 * day}")
+    assert [json.loads(out[i]) for i in (0, 2, 4, 6)] == [
+        after, after, {**after, "gaps": [[16, 19], [24, 29]]}, {**after, "gaps": [[16, 16], [18, 19], [24, 29]]}]
+    assert [t[0] for t in json.loads(out[7])] == [10, 11, 12, 14, 15, 17, 20, 21, 22, 23, 30, 31]
+    assert [t[0] for t in json.loads(out[8])] == [17, 20, 21, 22, 23, 30, 31]
 
     async def open_gaps() -> list[tuple]:
         connection = await asyncpg.connect(url)
@@ -273,6 +275,20 @@ def test_trades_of_others_keep_their_time_and_their_arrival(url: str) -> None:
     store.store(f'T {now} {{"a":8,"p":"1","q":"1","T":{NOW + 60_000},"m":true}}', f'T {now} {{"a":9,"p":"1","q":"1","T":{now},"m":true}}')
     store.close()
     assert _query(url, "SELECT numeric_value<5 FROM ingestion_metrics WHERE metric_name='source_to_store_latency'") == [(True,)]  # of the last one
+
+
+def test_raw_trades_beyond_the_cursor_do_not_stop_the_store(url: str) -> None:
+    """Somebody stored trades without moving the cursor. Python then sees a gap and goes on; so does Rust."""
+    line = {n: f"T {NOW} {json.dumps(_raw(random.Random(n), n))}" for n in range(100, 107)}
+    first = _Store(url)
+    first.store(*(line[n] for n in range(100, 106)))
+    first.close()
+    _query(url, "UPDATE ingestion_cursors SET last_aggregate_trade_id=100")
+    second = _Store(url)
+    second.store(line[106])
+    second.close()
+    assert _query(url, "SELECT last_aggregate_trade_id,recovery_state FROM ingestion_cursors") == [(106, "GAP_DETECTED")]
+    assert _query(url, "SELECT missing_from_id,missing_to_id FROM ingestion_gap_incidents") == [(101, 105)]
 
 
 def test_other_content_under_a_known_id_stops_and_changes_nothing(url: str) -> None:
@@ -356,7 +372,7 @@ class _Line:
     """Between program and database: answers are swallowed, so it is open whether a commit counted, then nobody is there."""
 
     def __init__(self, port: int) -> None:
-        self.port, self.mute, self.down, self.swallowed, self.writers = port, False, False, 0, set()
+        self.port, self.mute, self.down, self.swallowed, self.writers, self.silent = port, False, False, 0, set(), set()
 
     async def connect(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         if self.down:
@@ -367,7 +383,7 @@ class _Line:
 
         async def pump(source: asyncio.StreamReader, target: asyncio.StreamWriter, answers: bool) -> None:
             while data := await source.read(65536):
-                if answers and self.mute:
+                if answers and (self.mute or target in self.silent):
                     self.swallowed += 1
                     continue
                 target.write(data)
@@ -462,3 +478,36 @@ def test_what_arrived_before_the_end_is_stored(url: str, tmp_path: Path, monkeyp
     assert done.returncode == 0, done.stderr
     assert json.loads((tmp_path / "run" / "summary.json").read_text())["last_id"] >= sent
     _complete(exchange, tmp_path / "run", url)
+
+
+def test_a_database_that_stops_answering_is_left(url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The connection stays open, but no answer comes any more, as behind a broken proxy."""
+    exchange, line = Exchange(2, False), _Line(urlsplit(url).port)
+
+    async def run() -> subprocess.CompletedProcess:
+        async def hush() -> None:
+            await asyncio.sleep(2)
+            line.silent = set(line.writers)
+
+        async with await asyncio.start_server(line.connect, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            monkeypatch.setenv("TIM_ENGINE_TEST_DATABASE_URL", url.replace(f":{line.port}/", f":{port}/"))
+            done, _ = await asyncio.gather(_record(exchange, tmp_path / "run", 16, "store=postgres"), hush())
+            return done
+
+    done = asyncio.run(run())
+    assert done.returncode == 0 and "no answer" in done.stderr and line.swallowed > 0, done.stderr
+    _complete(exchange, tmp_path / "run", url)
+
+
+def test_the_run_writes_down_its_own_days_only(url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not every trade the table holds: that would be years."""
+    monkeypatch.setenv("TIM_ENGINE_TEST_DATABASE_URL", url)
+    old = int(time.time() * 1000) - 3 * 86_400_000
+    store = _Store(url)
+    store.store(*(f'T {old} {{"a":{n},"p":"1","q":"1","T":{old + n},"m":true}}' for n in (998, 999)))
+    store.close()
+    done = asyncio.run(_record(Exchange(0, False), tmp_path / "run", 4, "store=postgres"))
+    assert done.returncode == 0, done.stderr
+    stored = [json.loads(line)[0] for line in (tmp_path / "run" / "trades.jsonl").read_text().splitlines()]
+    assert stored[:2] == [999, 1000] and len(stored) > 100  # with the last one before

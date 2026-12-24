@@ -202,7 +202,7 @@ Prüfsummen, Cursor, Lücken, Zähler.
   konnte die Kapazität überschreiten. Python zählt genauso, und die Warteschlange ist auf 50.000 Zeilen begrenzt.
 - **Volle Tabelle:** Beim Verbinden werden nur die Nummern der letzten zwei Tage vor dem neuesten Trade gelesen, mehr braucht keine
   Lage. Der Anker (`first_id`) liegt dann dort; über ältere Trades sagt der Fortschritt nichts, und ältere Lücken bleiben TIMs
-  Nachlieferung überlassen. Der erste Trade eines Zeitpunkts wird über den Zeitindex gesucht, denn die einfache Abfrage las alle
+  Nachlieferung überlassen, außer der Lücke direkt vor dem Anker. Der erste Trade eines Zeitpunkts wird über den Zeitindex gesucht, denn die einfache Abfrage las alle
   älteren Trades. Mit 12 Mio. gleichmäßig verteilten Trades (Cloud): Verbinden 0,5 statt 4,3 s, Laden des Tages (564.192 Trades) 1,1
   statt 3,1 s, beides vorher wachsend mit der Tabelle. Speichern (Bündel von 5) p50 2,8 ms, p95 4,0 ms,
   gemessen mit der Zählung einmal je Sekunde; offene Zeilen kommen jetzt wie oben dazu.
@@ -213,8 +213,9 @@ Prüfsummen, Cursor, Lücken, Zähler.
   denselben 3.000 Trades, dann dieselben zwei neben Pythons `ingest_trade` (je ein Lauf, Cloud): jeder Trade und jede Arbeitszeile genau
   einmal, keine Lücke offen, Zähler richtig. Dabei 26 und 367 Wiederholungen, gedacht ist also ein Schreiber.
   Füllen zwei zusammen eine Lücke, wird ihr Vorfall geschlossen, und fremde Trades kommen über einen Neuaufbau in beide Zustände.
-- **Bekannte Grenzen (Prüfung durch ChatGPT, 24.12.):** Schweigt die Datenbank bei offener Verbindung, wartet der Speicher ohne
-  Zeitgrenze. Eine Lücke, die über die Zwei-Tage-Grenze reicht, meldet nur TIMs Vorfall, nicht der Fortschritt. Ein Widerspruch zwischen
-  Cursor und Trades wird endlos neu versucht. Am Ende werden alle Trades des Symbols nach `trades.jsonl` geschrieben, bei einer großen
-  Tabelle dauert das zu lange. Alles vor einem Einsatz zu lösen.
+- **Nach der Prüfung durch ChatGPT (24.12.) behoben:** Der Speicher wird über einen eigenen Thread gefragt. Kommt 10 s keine Antwort
+  (90 s beim Laden), obwohl die Verbindung offen ist, wird er verlassen und neu verbunden; der Server beendet eine Transaktion, die
+  10 s stillsteht. Die Lücke direkt vor den zwei Tagen steht im Fortschritt und wird nachgeholt. Liegen Trades hinter dem Cursor, die
+  ein anderer ohne Cursor gespeichert hat, entsteht wie in Python ein Vorfall, und es geht weiter. `trades.jsonl` enthält die Trades
+  ab dem Tag des Starts, nicht mehr die ganze Tabelle.
 - Nicht belegt: mehr als 12 Mio. Trades, volle Platte, Stromausfall.

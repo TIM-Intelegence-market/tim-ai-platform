@@ -54,14 +54,17 @@ impl Progress {
             (self.first_id, self.last_id) = (Some(id), Some(id));
             return;
         };
+        // First, because a store may tell a gap that ends right before its anchor.
+        if let Some(at) = self.gaps.iter().position(|g| g.0 <= id && id <= g.1) {
+            let (from, to) = self.gaps[at];
+            self.gaps.splice(at..=at, [(from, id - 1), (id + 1, to)].into_iter().filter(|g| g.0 <= g.1));
+            return;
+        }
         (self.first_id, self.last_id) = (Some(first.min(id)), Some(last.max(id)));
         if id > last + 1 {
             self.gaps.push((last + 1, id - 1));
         } else if id < first - 1 {
             self.gaps.insert(0, (id + 1, first - 1));
-        } else if let Some(at) = self.gaps.iter().position(|g| g.0 <= id && id <= g.1) {
-            let (from, to) = self.gaps[at];
-            self.gaps.splice(at..=at, [(from, id - 1), (id + 1, to)].into_iter().filter(|g| g.0 <= g.1));
         }
     }
 

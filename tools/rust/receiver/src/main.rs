@@ -5,7 +5,7 @@
 //! Public market data only: no key, no account, no order. Trades are kept in memory, or with `store=postgres` in the local test
 //! database named by TIM_ENGINE_TEST_DATABASE_URL, where a later run continues. Written to
 //! `out`: `stream.txt` (what the core was given, readable by `tim-engine`), `states.jsonl` (one state per second, or every
-//! `keep`-th of them), `trades.jsonl` (every stored trade) and `summary.json`. The last two come at the end.
+//! `keep`-th of them), `trades.jsonl` (the stored trades since the day of the start began) and `summary.json`. The last two come at the end.
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, VecDeque};
@@ -426,6 +426,8 @@ fn run(c: Config) -> Result<(), Failure> {
     } else {
         Box::new(Memory::default())
     };
+    // What a check of the states needs: the day of the first one and the half hour before it.
+    let written_since = (now_ms() - now_ms() % 86_400_000).min(now_ms() - 1_860_000);
     let continued = store.progress().is_ok_and(|p| p.last_id.is_some());
     let pipeline = Pipeline::start(store, rest, c.level, BUFFER, now_ms())?;
     let mut run = Run { pipeline, arrived: VecDeque::new(), stream: file("stream.txt")?, states: file("states.jsonl")?, notes: Notes::default(), symbol: c.symbol.clone(), last_state: 0, keep: c.keep, states_made: 0 };
@@ -500,7 +502,7 @@ fn run(c: Config) -> Result<(), Failure> {
         std::thread::sleep(Duration::from_millis(200));
         last = run.state()?;
     }
-    let stored = run.pipeline.store.load(0).map_err(|e| format!("store not readable at the end: {e:?}"))?;
+    let stored = run.pipeline.store.load(written_since).map_err(|e| format!("store not readable at the end: {e:?}"))?;
     for t in &stored {
         writeln!(trades, "[{},{},{},{},{},{}]", t.id, t.time_ms, t.available_ms, t.price, t.qty, t.side == Side::Sell)?;
     }
