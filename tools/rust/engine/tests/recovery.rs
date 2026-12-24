@@ -419,6 +419,7 @@ fn what_another_writer_stored_reaches_both_states() {
     let state = p.state(now).unwrap();
     assert!(!state.repair_pending);
     assert_eq!((state.live.counts.missing_ids, state.durable.counts.missing_ids, state.durable_through), (0, 0, Some(1003)));
+    assert_eq!(state.open_gaps, vec![]); // the store tells them as stored, and its word counts from its first trade on
 }
 
 /// The stream showed trades that were left out because the queue was full, more of them than are kept for the moment
@@ -915,6 +916,99 @@ fn a_late_trade_without_room_is_told_as_left_out() {
     assert!(world.borrow().rows.keys().copied().eq(1001..1302));
     assert!(p.stored(1150) && !p.stored(1000));
     assert_eq!(p.left_out(), Some((1000, 1150)));
+}
+
+/// Two trades of the stream are kept because the queue was full, and they follow right behind the last known one. Then
+/// there is room, the exchange's history shows nothing new, and the stream repeats its last trade. The repeat goes in, and
+/// the kept ones behind it, like behind any other trade. (Review of the store, round 5: the late trade went in and nothing
+/// else happened, so the kept ones waited for the next repair although nothing was in their way)
+#[test]
+fn the_kept_trades_follow_a_late_one() {
+    let world = world(13, 302);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    let now = trades[301].time_ms;
+    (world.borrow_mut().happened, world.borrow_mut().now) = (302, now);
+    let mut p = start(&world).unwrap();
+    world.borrow_mut().store_down = true;
+    for t in &trades {
+        p.receive(t).unwrap(); // room for 300 only: 1300 and 1301 are kept
+    }
+    (world.borrow_mut().store_down, world.borrow_mut().behind) = (false, 5);
+    flush(&mut p, &world);
+    let state = p.state(now).unwrap();
+    assert_eq!((state.overloaded, state.queued), (true, 100)); // asked, and the exchange had nothing from 1300 on
+    let at = now + 7;
+    world.borrow_mut().now = at;
+    assert!(p.receive(&Trade { available_ms: at, ..trades[299] }).unwrap());
+    let state = p.state(at).unwrap();
+    assert_eq!((state.overloaded, state.queued, state.repair_pending), (false, 103, false));
+    assert_eq!(p.waiting().skip(100).map(|t| (t.id, t.available_ms)).collect::<Vec<_>>(), [(1299, at), (1300, at), (1301, at)]);
+}
+
+/// The store told a gap, and later its progress begins behind it: it reaches a certain time back from its newest trade,
+/// and that one has moved on. Meanwhile a repair had fetched the missing trade, but the store did not take it. The gap is
+/// not closed by the store no longer telling it. It stays open until the trade is confirmed as stored, and it is asked
+/// for again until then. (Review of the store, round 5: the rebuild took the store's word for all there is to know, the
+/// gap was gone, and the run ended as whole without a trade the exchange had already delivered)
+#[test]
+fn a_gap_the_store_no_longer_tells_stays_open_until_its_trade_is_stored() {
+    let world = world(14, 5);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    let now = trades[4].time_ms + 1000;
+    {
+        let w = &mut *world.borrow_mut();
+        (w.happened, w.now, w.source_down) = (4, now, true);
+        w.rows = trades[..4].iter().filter(|t| t.id != 1001).map(|t| (t.id, *t)).collect();
+    }
+    let mut p = start(&world).unwrap(); // the first repair gets no answer
+    assert_eq!(p.state(now).unwrap().open_gaps, vec![(1001, 1001)]);
+    world.borrow_mut().happened = 5;
+    assert!(p.receive(&trades[4]).unwrap());
+    flush(&mut p, &world);
+    // The exchange delivers the missing trade, and the store does not take it.
+    (world.borrow_mut().source_down, world.borrow_mut().store_down) = (false, true);
+    p.heal(now).unwrap();
+    assert!(p.state(now).unwrap().repair_pending && !world.borrow().rows.contains_key(&1001));
+    // The store is back and begins at 1003 now. The exchange does not answer.
+    {
+        let w = &mut *world.borrow_mut();
+        (w.source_down, w.store_down, w.anchor) = (true, false, Some(1003));
+    }
+    p.heal(now).unwrap();
+    let state = p.state(now).unwrap();
+    assert_eq!((state.open_gaps, state.repair_pending, state.durable_through), (vec![(1001, 1001)], false, Some(1000)));
+    // Once the trade is stored the gap is closed, although the store says nothing about it.
+    world.borrow_mut().source_down = false;
+    p.heal(now).unwrap();
+    let state = p.state(now).unwrap();
+    assert_eq!((state.open_gaps, state.repair_pending, state.durable_through), (vec![], false, Some(1004)));
+    assert_eq!(world.borrow().gaps(), vec![]);
+}
+
+/// A trade from before the store's first one comes again, and the store confirms it. Until the states are rebuilt it
+/// counts as a gap of theirs. It is none of the store: when the repair gets no answer from the exchange, nothing stays
+/// open. (Found while fixing the one above: what stays open there must not keep what the store has confirmed)
+#[test]
+fn what_the_store_confirmed_does_not_stay_open_before_its_first_trade() {
+    let world = world(14, 10);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    let now = trades[9].time_ms + 1000;
+    {
+        let w = &mut *world.borrow_mut();
+        (w.happened, w.now, w.anchor) = (10, now, Some(1005));
+        w.rows = trades.iter().map(|t| (t.id, *t)).collect();
+    }
+    let mut p = start(&world).unwrap();
+    p.receive(&trades[0]).unwrap();
+    flush(&mut p, &world);
+    assert_eq!(p.state(now).unwrap().open_gaps, vec![(1000, 1000)]);
+    world.borrow_mut().source_down = true;
+    p.heal(now).unwrap();
+    let state = p.state(now).unwrap();
+    assert_eq!((state.open_gaps, state.repair_pending, state.durable_through), (vec![], false, Some(1009)));
 }
 
 /// With a full queue there is no room to ask for anything.

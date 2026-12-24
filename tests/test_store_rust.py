@@ -506,6 +506,87 @@ def test_an_older_trade_is_stored_while_a_restart_still_catches_up(url: str, tmp
     _complete(exchange, tmp_path / "1", url)
 
 
+class _GapAtTheEdge(Exchange):
+    """Five trades and a quiet stream. The first three are two days older than the fourth, which is as far back as the
+    store's progress reaches, and the fifth is ten seconds newer. The first question for the second trade is refused, the
+    second answered, the third refused; `again` says whether later ones are answered."""
+
+    def __init__(self, again: bool) -> None:
+        super().__init__(0, False)
+        now, day = int(time.time() * 1000) - 60_000, 86_400_000
+        times = (now - 2 * day + 1000, now - 2 * day + 2000, now - 2 * day + 3000, now, now + 10_000)
+        self.trades = [{"a": 1000 + i, "p": "60000.00", "q": "0.01000", "f": 1, "l": 1, "T": ms, "m": i % 2 == 0} for i, ms in enumerate(times)]
+        self.again, self.asked, self.delivered = again, 0, asyncio.Event()
+
+    async def trade(self) -> None:
+        await asyncio.Event().wait()
+
+    async def http(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        request = await reader.readuntil(b"\r\n\r\n")
+        if b"fromId=1001&" in request:
+            self.asked += 1
+            if self.asked in (1, 3) or (self.asked > 3 and not self.again):
+                writer.write(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+                writer.close()
+                return
+            self.delivered.set()
+        again = asyncio.StreamReader()
+        again.feed_data(request)
+        await super().http(again, writer)
+
+
+@pytest.mark.parametrize("again", [False, True])
+def test_a_gap_stays_open_when_the_store_begins_behind_it_after_a_failed_repair(again: bool, url: str, tmp_path: Path,
+                                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    """The store lacks a trade that is two days old, just inside what its progress reaches back. The first repair gets no
+    answer. A newer trade is stored. The next repair fetches the missing trade, but its commit fails: the database ends it
+    because TIM's lock is taken. The connection is given up, and read anew the progress begins behind the gap, because the
+    newest trade has moved on. The gap is not closed by that. The run asks for the trade until it is stored, and is not
+    whole before. (Review of the store, round 5: the gap was gone with the new progress, and the run ended as whole without
+    a trade the exchange had already delivered)"""
+    monkeypatch.setenv("TIM_ENGINE_TEST_DATABASE_URL", url)
+    exchange = _GapAtTheEdge(again)
+
+    def store(*lines: str) -> list[str]:
+        done = subprocess.run([str(STORE), "BTCUSDT", "50000", "1000"], input="\n".join(lines) + "\n", capture_output=True, text=True,
+                              timeout=30, env={"TIM_ENGINE_TEST_DATABASE_URL": url})
+        assert done.returncode == 0, done.stderr
+        return done.stdout.splitlines()
+
+    held = [f"T {t['T']} {json.dumps({k: t[k] for k in 'apqTm'})}" for t in exchange.trades[:4] if t["a"] != 1001]
+    assert store(*held, "C") == ["Ok(())"]
+    assert json.loads(store("P")[0]) == {"first_id": 1000, "last_id": 1003, "gaps": [[1001, 1001]]}
+
+    async def run() -> subprocess.CompletedProcess:
+        connection = await asyncpg.connect(url)
+
+        async def block() -> None:
+            while await connection.fetchval("SELECT max(aggregate_trade_id) FROM agg_trades") != 1004:
+                await asyncio.sleep(0.05)
+            async with connection.transaction():
+                await connection.execute("SELECT pg_advisory_xact_lock($1)", DurableIngestionStore._QUEUE_LOCK_KEY)
+                await asyncio.wait_for(exchange.delivered.wait(), 60)
+                await asyncio.sleep(5.5)  # the commit of the repair waits for the lock, and after 5 s the database ends it
+
+        done, _ = await asyncio.gather(_record(exchange, tmp_path / "run", 19, "store=postgres", "stale_ms=60000"), block())
+        await connection.close()
+        return done
+
+    done = asyncio.run(run())
+    summary = json.loads((tmp_path / "run" / "summary.json").read_text())
+    assert "(57014)" in done.stderr and exchange.asked >= 3, done.stderr  # the commit was ended, and asked again afterwards
+    stored = [row[0] for row in _query(url, "SELECT aggregate_trade_id FROM agg_trades ORDER BY 1")]
+    if again:
+        assert (done.returncode, summary["complete"], summary["open_gaps"]) == (0, True, []), (done.stderr, summary)
+        assert stored == [1000, 1001, 1002, 1003, 1004]
+    else:
+        assert (done.returncode, summary["complete"], summary["open_gaps"]) == (2, False, [[1001, 1001]]), (done.stderr, summary)
+        assert stored == [1000, 1002, 1003, 1004]
+        # The store itself no longer tells the gap: only the run that knew it does.
+        assert json.loads(store("P")[0]) == {"first_id": 1003, "last_id": 1004, "gaps": []}
+
+
 def test_what_arrived_before_the_end_is_stored(url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The last commit takes until after the end; meanwhile trades arrive that nobody has looked at yet."""
     monkeypatch.setenv("TIM_ENGINE_TEST_DATABASE_URL", url)
