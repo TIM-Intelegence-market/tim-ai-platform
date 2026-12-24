@@ -155,7 +155,10 @@ def test_flow_columns_and_archive(tmp_path):
     (tmp_path / "archive").mkdir()
     with gzip.open(tmp_path / "archive" / "perp-2026-12-25.json.gz", "wt") as f:
         json.dump({"rows": [[1_798_156_800, 50_000.0, 2.0, 7.0]]}, f)  # Speicher: erst Verkäufe, dann Käufe
-    assert s60.load_flow(tmp_path)[1_798_156_800_000] == [[50_000.0, 7.0, 2.0]]
+    (tmp_path / "ETHUSDT").mkdir()
+    with gzip.open(tmp_path / "ETHUSDT" / "perp-2026-12-26.json.gz", "wt") as f:
+        json.dump({"rows": [[1_798_243_200, 2_000.0, 1.0, 1.0]]}, f)  # anderer Coin: darf nicht mitzählen
+    assert s60.load_flow(tmp_path) == {1_798_156_800_000: [[50_000.0, 7.0, 2.0]]}
 
 
 def test_cut_is_fixed_at_the_fortieth_valid_case():

@@ -88,3 +88,8 @@ Vierstundenwerte lag in Uzis Gegenprobe bei 1,6 %. 40 Fälle erkennen damit Unte
 
 Die Aufnahmen laufen schon, es kommt kein neuer Dienst dazu. Aus dem Orderbuch werden Minutenstände gerechnet (`digest`, alle Tage eines
 Zeitraums in einem Aufruf, damit Buch und Wandalter über Mitternacht erhalten bleiben), dann nur Fallzahlen (`count`), am Ende einmal `result`.
+
+## Änderungen nach dem Einfrieren
+
+- **1.1, 24.12.2026, vor dem ersten zählenden Fall:** Beim Orderflow las das Programm auch die Ordner anderer Coins (ETH, SOL, XMR) ein.
+  Jetzt nur noch BTC. Regeln, Gruppen und Hauptmessung sind unverändert.
