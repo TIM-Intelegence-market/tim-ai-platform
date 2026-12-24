@@ -190,5 +190,12 @@ Prüfsummen, Cursor, Lücken, Zähler.
   `ingest_live_bundle` 11.100 bis 11.500. Einzeln gespeichert ist Rust langsamer (rund 400 gegen 490 Trades/s), auch wegen der
   zusätzlichen Tabelle. Das Speichern ist also kein Grund für Rust.
 - Ankunft bis bestätigt gespeichert mit nachgestellter Börse (Cloud, 5.897 Trades in 20 s): p50 4,6 ms, p95 8,2 ms, höchstens 30 ms.
-- Nicht belegt: am Mac, große gefüllte Tabellen, mehrere Schreiber gleichzeitig, volle Platte, Stromausfall. Beim Verbinden
+- Am Mac (24.12.2026, 13:43 bis 14:23, echte BTCUSDT-Trades, eigener Testserver mit PostgreSQL 16, Commit df6963d): 9 Minuten Lauf,
+  `SIGKILL`, 1 Minute Pause, 30 Minuten Lauf mit einem harten Datenbank-Ausfall von 1 Minute. Danach 34.169 Trades, alle wie bei der
+  Börse, keine Nummer fehlt oder ist doppelt, alle Prüfsummen wie Python, 181 von 181 Lagen stimmen mit den gespeicherten Trades überein.
+- Ankunft bis Schreiben der Arbeitszeile, kurz vor dem Bestätigen (Mac, 14.830 Trades nach dem Ausfall): p50 12,5 ms, p95 26 ms,
+  höchstens 512 ms. Trades aus dem Ausfall warteten bis zu 60 s.
+- Der Median je Minute stieg im Lauf von 4 auf 13 bis 19 ms, während die unbearbeiteten Arbeitszeilen auf 34.169 wuchsen (im Test
+  bearbeitet sie niemand). Vermutliche Ursache: Beide Fassungen zählen bei jedem Speichern die offenen Zeilen. Nicht einzeln gemessen.
+- Nicht belegt: große gefüllte Tabellen, mehrere Schreiber gleichzeitig, volle Platte, Stromausfall. Beim Verbinden
   werden alle Nummern des Symbols einmal gelesen; das reicht für Tests, nicht für Jahre an Daten.
