@@ -140,10 +140,11 @@ def broken(zone: Mapping[str, Any], candles: Sequence[Mapping[str, Any]]) -> str
     (or from inside) and the next candle did not come back."""
     last = candles[-1]
     today = float(last["time"]) - float(last["time"]) % 86400
+    start = max(today, float(zone.get("since") or 0))   # a zone of option levels did not exist before its newest level
     seq = list(candles)
     for i in range(1, len(seq) - 1):
         prev, a, b = seq[i - 1], seq[i], seq[i + 1]
-        if float(a["time"]) < today:
+        if float(a["time"]) < start:
             continue
         if float(prev["close"]) >= zone["low"] and float(a["close"]) < zone["low"] and float(b["close"]) < zone["low"]:
             return "unten"

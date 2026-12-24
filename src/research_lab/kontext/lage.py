@@ -94,8 +94,16 @@ def _gamma(snapshot: dict[str, Any] | None, now: datetime) -> dict[str, Any] | N
             "main_expiry": built["main_expiry"]["expiry"]}
 
 
+def _known(rows: list[dict[str, Any]], now: datetime) -> list[dict[str, Any]]:
+    """Rows received up to ``now``; a later (or untimed) row could not be known at the evaluated time."""
+    limit = now.timestamp() * 1000
+    return [r for r in rows if isinstance(r.get("recv_ms"), (int, float)) and not isinstance(r.get("recv_ms"), bool)
+            and r["recv_ms"] <= limit]
+
+
 def build_row(now: datetime, rows_today: list[dict[str, Any]], options_snapshot: dict[str, Any] | None) -> dict[str, Any]:
     gaps: list[str] = []
+    rows_today = _known(rows_today, now)
     coinbase = _latest(rows_today, "coinbase_ticker")
     price = _num((coinbase or {}).get("price") if isinstance(coinbase, dict) else None, True)
     prices = [p for p in (_num((r.get("data") or {}).get("price") if isinstance(r.get("data"), dict) else None, True)

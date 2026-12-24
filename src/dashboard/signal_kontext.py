@@ -9,8 +9,8 @@ Regel ``signal-kontext/1`` (vorab festgelegt, bevor ein Ergebnis gesehen wurde; 
 
 1. ``wand`` (Orderbuch, eigene Binance-Perp-Aufnahme, stehende Wände aus ``gamma_zones``): eine Wand der Gegenseite
    (SHORT: Kaufwand, LONG: Verkaufswand) zwischen Einstieg und Ziel 1 = ``vor_ziel``; sonst eine Wand der eigenen Seite
-   zwischen Stop und Einstieg = ``schuetzt_stop``; sonst ``frei``. Stand mehr als ``WAND_ALT`` vom Einstieg entfernt
-   = keine Messung (zur Laufzeit liegt er wenige Minuten nach dem Einstieg: kleiner, bekannter Blick nach vorn).
+   zwischen Stop und Einstieg = ``schuetzt_stop``; sonst ``frei``. Stand von nach dem Einstieg oder mehr als
+   ``WAND_ALT`` davor = keine Messung (ein späterer Stand wäre ein Blick nach vorn).
 2. ``gamma`` (Deribit): Ziel 1 jenseits der Put-Wand (SHORT) bzw. Call-Wand (LONG) = ``ziel_hinter_wand``; Ziel 1
    außerhalb der erwarteten Spanne bis zum Hauptverfall = ``ziel_ausserhalb_spanne``; sonst ``frei``. Stand älter
    als ``GAMMA_ALT`` = keine Messung.
@@ -71,7 +71,9 @@ def wand(richtung: str, einstieg: float, stop: float, ziel_1: float, at: datetim
          zonen: Mapping[str, Any] | None) -> dict[str, Any]:
     if not zonen or not zonen.get("walls_as_of"):
         return _fehlt("kein Orderbuch-Stand")
-    abstand = abs(at - _zeit(zonen["walls_as_of"]))  # Laufzeit: Stand kommt bis zu ein paar Minuten nach dem Einstieg
+    abstand = at - _zeit(zonen["walls_as_of"])  # a book stand from after the entry could not be known then
+    if abstand < timedelta(0):
+        return _fehlt("Orderbuch-Stand von nach dem Einstieg")
     if abstand > WAND_ALT or zonen.get("status") in ("STALE", "MISSING", "CATCHING_UP"):
         return _fehlt("Orderbuch-Stand alt oder ohne Anschluss")
     waende = [w for w in (zonen.get("walls_all") or zonen.get("walls") or []) if isinstance(w, Mapping)]

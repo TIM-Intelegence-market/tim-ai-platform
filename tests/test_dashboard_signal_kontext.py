@@ -21,6 +21,13 @@ def w(seite, low, qty):
     return {"side": seite, "low": low, "high": low + 50, "qty": qty, "ratio": 6.0, "since_ms": 0}
 
 
+def test_wand_stand_nach_dem_einstieg_zaehlt_nicht():
+    spaeter = zonen(w("bid", 47300, 50), alt=timedelta(minutes=-2))
+    out = sk.wand("SHORT", 47808.41, 48216.17, 47196.77, AT, spaeter)
+    assert out["status"] == "FEHLT" and "nach dem Einstieg" in out["grund"]
+    assert sk.wand("SHORT", 47808.41, 48216.17, 47196.77, AT, zonen(w("bid", 47300, 50), alt=timedelta(0)))["lage"] == "vor_ziel"
+
+
 def gamma(put=45000.0, call=50000.0, em_low=43528.0, em_high=50655.0, alt=timedelta(minutes=2)):
     return {"as_of": (AT - alt).isoformat(), "analysis_input": {"as_of": (AT - alt).isoformat(), "put_wall": put, "call_wall": call,
                                                                 "expected_move_low": em_low, "expected_move_high": em_high}}

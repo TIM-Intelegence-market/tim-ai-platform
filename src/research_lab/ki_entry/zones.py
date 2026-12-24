@@ -141,6 +141,8 @@ def build(model: Mapping[str, Any], price: float, history: Sequence[Mapping[str,
             # option levels only: the zone as it is exists since its newest level; without a start nothing is counted
             starts = [m.get("since") for m in option]
             bounce = rejections(zone, [c for c in recent if float(c["time"]) >= max(starts)]) if all(s is not None for s in starts) else 0
+            if all(s is not None for s in starts):
+                zone["since"] = max(starts)     # the zone exists from here on: nothing before it can have broken it
         bonus = min(REACT_MAX, bounce * REACT_EACH)
         zone["rejections"] = bounce
         zone["strength"] = round(sum(m["weight"] for m in members) + bonus, 2)

@@ -119,6 +119,27 @@ def test_zone_broken_today_is_left_out():
     assert found.get("why") == "Zone heute gebrochen"
 
 
+def test_option_zone_is_not_broken_by_candles_before_it_existed():
+    c = flat()
+    c[110] = candle(110, 60100, 60120, 59800, 59850)
+    c[111] = candle(111, 59850, 59900, 59800, 59860)
+    c.append(grab_candle())
+    zone = {"low": 59950.0, "high": 60050.0}
+    assert engine.broken(zone, c) == "unten"
+    assert engine.broken({**zone, "since": c[-2]["time"]}, c) is None             # the level began after the two closes
+    assert engine.broken({**zone, "since": c[110]["time"]}, c) == "unten"
+
+
+def test_zone_of_option_levels_only_carries_its_start():
+    from datetime import datetime, timezone
+    start = datetime.fromtimestamp(T0 + 112 * 900, timezone.utc).isoformat()
+    c = flat() + [grab_candle()]
+    m = model(c)
+    m["drawings"] = [{"group": "gamma_ob", "label": "Gamma-Zone Put Wall", "price": 60000.0, "band": [59950.0, 60050.0], "start": start}]
+    zone = engine.all_zones(m, c)[0]
+    assert zone["since"] == pytest.approx(T0 + 112 * 900)
+
+
 def test_stale_or_running_candle_is_not_used():
     c = flat() + [grab_candle()]
     assert engine.find(model(c), [], now_after(c) + 3600)["why"] == "Kerzen veraltet"
