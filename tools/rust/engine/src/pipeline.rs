@@ -54,14 +54,17 @@ impl Progress {
             (self.first_id, self.last_id) = (Some(id), Some(id));
             return;
         };
+        // First, because a store may tell a gap that ends right before its anchor.
+        if let Some(at) = self.gaps.iter().position(|g| g.0 <= id && id <= g.1) {
+            let (from, to) = self.gaps[at];
+            self.gaps.splice(at..=at, [(from, id - 1), (id + 1, to)].into_iter().filter(|g| g.0 <= g.1));
+            return;
+        }
         (self.first_id, self.last_id) = (Some(first.min(id)), Some(last.max(id)));
         if id > last + 1 {
             self.gaps.push((last + 1, id - 1));
         } else if id < first - 1 {
             self.gaps.insert(0, (id + 1, first - 1));
-        } else if let Some(at) = self.gaps.iter().position(|g| g.0 <= id && id <= g.1) {
-            let (from, to) = self.gaps[at];
-            self.gaps.splice(at..=at, [(from, id - 1), (id + 1, to)].into_iter().filter(|g| g.0 <= g.1));
         }
     }
 
@@ -121,6 +124,8 @@ pub struct Pipeline<S, X> {
     progress: Progress,
     /// Newest id in the live state.
     last_id: Option<i64>,
+    /// Newest id the stream showed, also of trades left out while overloaded. The overload is over only when it is fetched.
+    seen: Option<i64>,
     overloaded: bool,
     /// A trade came after newer ones, or a refill went straight to the store: a state lacks it until both are rebuilt.
     stale: bool,
@@ -131,7 +136,7 @@ impl<S: Store, X: Source> Pipeline<S, X> {
     pub fn start(store: S, source: X, level: i64, capacity: usize, now_ms: i64) -> Result<Self, String> {
         let mut p = Self {
             store, source, level, capacity: capacity.max(1), live: Engine::new(level)?, durable: Engine::new(level)?,
-            queue: VecDeque::new(), progress: Progress::default(), last_id: None, overloaded: false, stale: false,
+            queue: VecDeque::new(), progress: Progress::default(), last_id: None, seen: None, overloaded: false, stale: false,
         };
         if !p.rebuild(now_ms)? {
             return Err("store not readable".into());
@@ -166,6 +171,7 @@ impl<S: Store, X: Source> Pipeline<S, X> {
 
     /// One trade from the stream. An error means contradictory data: stop and let a person decide.
     pub fn receive(&mut self, t: &Trade) -> Result<(), String> {
+        self.seen = self.seen.max(Some(t.id));
         if self.overloaded {
             return Ok(()); // fetched later, in order
         }
@@ -228,7 +234,7 @@ impl<S: Store, X: Source> Pipeline<S, X> {
                 if self.stale {
                     // A gap the store has filled is still a gap in both states until they are rebuilt.
                     let known = std::mem::take(&mut self.progress.gaps);
-                    let gaps = joined([known, progress.gaps.clone(), missed].concat());
+                    let gaps = joined([known, expected.gaps, progress.gaps.clone(), missed].concat());
                     self.progress = Progress { gaps, ..progress };
                 } else {
                     self.progress = progress;
@@ -285,19 +291,22 @@ impl<S: Store, X: Source> Pipeline<S, X> {
             for t in &found {
                 self.accept(t)?;
             }
-            self.overloaded = found.len() == wanted;
+            self.overloaded = found.len() == wanted || self.last_id < self.seen;
+            if found.is_empty() {
+                break; // the exchange does not show yet what the stream did
+            }
         }
         Ok(())
     }
 
     /// Ask once for what is newer than the last known trade; nothing else would find a gap at the end. False without an answer.
     pub fn refresh(&mut self) -> Result<bool, String> {
-        let (Some(last), wanted) = (self.last_id, self.room().min(PAGE)) else { return Ok(false) };
+        let (Some(last), wanted @ 1..) = (self.last_id, self.room().min(PAGE)) else { return Ok(false) };
         let Ok(found) = self.source.fetch(last + 1, wanted) else { return Ok(false) };
         for t in &found {
             self.accept(t)?;
         }
-        self.overloaded |= found.len() == wanted;
+        self.overloaded |= found.len() == wanted || self.last_id < self.seen;
         Ok(true)
     }
 

@@ -38,6 +38,8 @@ struct World {
     crash: bool,
     /// The next commit happens, but its answer is lost.
     lose_answer: bool,
+    /// How many of the newest trades the exchange's REST side does not show yet.
+    behind: usize,
     seen: BTreeMap<&'static str, u32>,
 }
 
@@ -116,8 +118,9 @@ impl Source for Exchange {
             w.note("source unanswered");
             return Err("no answer".into());
         }
+        assert!(limit > 0, "asked for nothing");
         let now = w.now;
-        Ok(w.history[..w.happened].iter().filter(|t| t.id >= first).take(limit).map(|t| Trade { available_ms: now, ..*t }).collect())
+        Ok(w.history[..w.happened - w.behind.min(w.happened)].iter().filter(|t| t.id >= first).take(limit).map(|t| Trade { available_ms: now, ..*t }).collect())
     }
 }
 
@@ -227,7 +230,7 @@ fn check(p: &mut Pipeline<Db, Exchange>, world: &Rc<RefCell<World>>) {
 fn world(seed: u64, count: usize) -> Rc<RefCell<World>> {
     Rc::new(RefCell::new(World {
         history: history(&mut Rng(seed), count), happened: 0, now: START, rows: BTreeMap::new(), confirmed: BTreeSet::new(),
-        answered: vec![], rng: Rng(seed ^ 0x5eed), store_down: false, source_down: false, faults: true, crash: false, lose_answer: false, seen: BTreeMap::new(),
+        answered: vec![], rng: Rng(seed ^ 0x5eed), store_down: false, source_down: false, faults: true, crash: false, lose_answer: false, behind: 0, seen: BTreeMap::new(),
     }))
 }
 
@@ -390,11 +393,60 @@ fn what_another_writer_stored_reaches_both_states() {
     }
     p.receive(&trades[3]).unwrap();
     flush(&mut p, &world);
-    assert!(p.state(now).unwrap().repair_pending);
+    // Until the rebuild the durable state lacks the two, and nothing may claim otherwise.
+    let state = p.state(now).unwrap();
+    assert!(state.repair_pending);
+    assert_eq!((state.durable_through, state.open_gaps, state.durable.counts.missing_ids), (Some(1000), vec![(1001, 1002)], 2));
     p.heal(now).unwrap();
     let state = p.state(now).unwrap();
     assert!(!state.repair_pending);
     assert_eq!((state.live.counts.missing_ids, state.durable.counts.missing_ids, state.durable_through), (0, 0, Some(1003)));
+}
+
+/// The stream showed a trade that was left out because the queue was full. Until it is fetched the overload is not over,
+/// even while the exchange's history does not show it yet. (Review of the store, round 3)
+#[test]
+fn a_trade_seen_while_overloaded_is_still_owed() {
+    let world = world(6, 400);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    let now = trades[399].time_ms + 1000;
+    (world.borrow_mut().happened, world.borrow_mut().now) = (400, now);
+    let mut p = start(&world).unwrap();
+    world.borrow_mut().store_down = true;
+    for t in &trades {
+        p.receive(t).unwrap(); // room for 300 only
+    }
+    assert!(p.state(now).unwrap().overloaded);
+    (world.borrow_mut().store_down, world.borrow_mut().behind) = (false, 50);
+    for _ in 0..5 {
+        flush(&mut p, &world);
+    }
+    let state = p.state(now).unwrap();
+    assert_eq!((state.queued, state.overloaded, state.durable_through), (0, true, Some(1349)));
+    assert!(p.refresh().unwrap());
+    assert!(p.state(now).unwrap().overloaded);
+    world.borrow_mut().behind = 0;
+    for _ in 0..3 {
+        flush(&mut p, &world);
+    }
+    let state = p.state(now).unwrap();
+    assert_eq!((state.queued, state.overloaded, state.durable_through), (0, false, Some(1399)));
+}
+
+/// With a full queue there is no room to ask for anything.
+#[test]
+fn a_full_queue_asks_for_nothing_at_the_end() {
+    let world = world(7, 400);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    (world.borrow_mut().happened, world.borrow_mut().now) = (400, trades[399].time_ms);
+    let mut p = start(&world).unwrap();
+    world.borrow_mut().store_down = true;
+    for t in &trades[..300] {
+        p.receive(t).unwrap();
+    }
+    assert!(!p.refresh().unwrap());
 }
 
 #[test]

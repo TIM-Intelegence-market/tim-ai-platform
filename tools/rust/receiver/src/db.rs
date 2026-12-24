@@ -9,6 +9,9 @@ use postgres::{Client, Config, GenericClient, IsolationLevel, NoTls, Transaction
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tim_engine::core::{units, Side, Trade};
 use tim_engine::pipeline::{Progress, Store, StoreError};
@@ -18,6 +21,11 @@ const QUEUE_LOCK: i64 = 0x5449_4D4F_5554_4258;
 const WORKER: &str = "CANDLE_V1";
 const RAW_SOURCE: &str = "BINANCE_SPOT_AGGTRADE";
 const RETRY_AFTER: Duration = Duration::from_secs(1);
+/// How long an answer may take: every statement ends after 5 s, reading a day of trades or a large table after 60 s.
+const ANSWER: Duration = Duration::from_secs(10);
+const LONG_ANSWER: Duration = Duration::from_secs(90);
+/// Threads that may still wait for a database that says nothing. With more, no new one is started until one has ended.
+const MAX_WAITING: usize = 4;
 const REACH_MS: i64 = 2 * 86_400_000;
 const DATABASE_PREFIX: &str = "tim_engine_test";
 const LOCAL: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
@@ -75,6 +83,8 @@ struct Connection {
     progress: Progress,
     /// The progress does not begin with the first stored trade.
     older: bool,
+    /// Where the cursor stood when we last saw it. Trades may reach further: somebody may store them without moving it.
+    cursor: Option<i64>,
 }
 
 enum Failure {
@@ -90,18 +100,19 @@ impl From<postgres::Error> for Failure {
     }
 }
 
-pub struct Postgres {
+struct Direct {
     config: Config,
     symbol: String,
     queue_capacity: i64,
     historical_capacity: i64,
     connection: RefCell<Option<Connection>>,
     not_before: RefCell<Option<Instant>>,
+    /// Nobody waits for the answer any more: nothing further is committed.
+    left: Arc<AtomicBool>,
 }
 
-impl Postgres {
-    /// The capacities decide, as in Python, which outbox rows wait as DEFERRED (there 50,000 and 1,000).
-    pub fn open(url: &str, symbol: &str, queue_capacity: i64, historical_capacity: i64) -> Result<Self, String> {
+impl Direct {
+    fn open(url: &str, symbol: &str, queue_capacity: i64, historical_capacity: i64, left: Arc<AtomicBool>) -> Result<Self, String> {
         let mut config: Config = url.parse().map_err(|_| "not a PostgreSQL address")?;
         let local = config.get_hosts().iter().all(|h| match h {
             postgres::config::Host::Tcp(name) => LOCAL.contains(&name.as_str()),
@@ -114,9 +125,10 @@ impl Postgres {
             return Err(format!("only a database whose name begins with {DATABASE_PREFIX} is allowed"));
         }
         config.connect_timeout(Duration::from_secs(3)).tcp_user_timeout(Duration::from_secs(5));
-        config.options("-c statement_timeout=5000 -c timezone=UTC").application_name("tim-receiver");
+        // Whoever stops in the middle of a transaction holds TIM's lock; the server ends that after 10 s.
+        config.options("-c statement_timeout=5000 -c idle_in_transaction_session_timeout=10000 -c timezone=UTC").application_name("tim-receiver");
         let store = Self {
-            config, symbol: symbol.into(), queue_capacity, historical_capacity, connection: RefCell::new(None), not_before: RefCell::new(None),
+            config, symbol: symbol.into(), queue_capacity, historical_capacity, connection: RefCell::new(None), not_before: RefCell::new(None), left,
         };
         store.connect().map_err(|e| format!("database: {}", explain(&e)))?;
         Ok(store)
@@ -125,8 +137,8 @@ impl Postgres {
     fn connect(&self) -> Result<(), postgres::Error> {
         let mut client = self.config.connect(NoTls)?;
         client.batch_execute(AVAILABILITY)?;
-        let (progress, older) = progress(&mut client, &self.symbol)?;
-        *self.connection.borrow_mut() = Some(Connection { client, progress, older });
+        let (progress, older, cursor) = progress(&mut client, &self.symbol)?;
+        *self.connection.borrow_mut() = Some(Connection { client, progress, older, cursor });
         Ok(())
     }
 
@@ -173,9 +185,10 @@ fn first_since(client: &mut impl GenericClient, symbol: &str, since_ms: i64) -> 
          SELECT min(id) FROM near"), &[&(since_ms as f64), &symbol])?.get(0))
 }
 
-/// The progress over the last two days before the newest trade, and whether there are older ones. A state never needs more, and
+/// The progress over the last two days before the newest trade, and whether there are older ones. With the gap right before these
+/// two days, because nobody knows when its trades were. A state never needs more, and
 /// reading the ids of years would take minutes at every start. All from one moment, whatever others write meanwhile.
-fn progress(client: &mut Client, symbol: &str) -> Result<(Progress, bool), postgres::Error> {
+fn progress(client: &mut Client, symbol: &str) -> Result<(Progress, bool, Option<i64>), postgres::Error> {
     let mut tx = client.build_transaction().isolation_level(IsolationLevel::RepeatableRead).read_only(true).start()?;
     let newest = tx.query_opt(
         "SELECT floor(extract(epoch FROM trade_time)*1000)::bigint FROM agg_trades WHERE symbol=$1 ORDER BY aggregate_trade_id DESC LIMIT 1", &[&symbol])?;
@@ -188,9 +201,13 @@ fn progress(client: &mut Client, symbol: &str) -> Result<(Progress, bool), postg
         "SELECT max(aggregate_trade_id),coalesce(min(aggregate_trade_id)<$2,false) FROM agg_trades WHERE symbol=$1", &[&symbol, &first])?;
     let gaps = tx.query(
         "SELECT before+1,id-1 FROM (SELECT aggregate_trade_id AS id,lag(aggregate_trade_id) OVER (ORDER BY aggregate_trade_id) AS before
-         FROM agg_trades WHERE symbol=$1 AND aggregate_trade_id>=$2) AS t WHERE before<id-1 ORDER BY id", &[&symbol, &first])?;
+         FROM agg_trades WHERE symbol=$1 AND aggregate_trade_id>=coalesce((SELECT max(aggregate_trade_id) FROM agg_trades
+             WHERE symbol=$1 AND aggregate_trade_id<$2),$2)) AS t WHERE before<id-1 ORDER BY id", &[&symbol, &first])?;
+    let cursor = tx.query_one(
+        "SELECT coalesce((SELECT last_aggregate_trade_id FROM ingestion_cursors WHERE source='BINANCE' AND market='SPOT' AND symbol=$1
+             AND data_type='AGG_TRADE'),(SELECT max(aggregate_trade_id) FROM agg_trades WHERE symbol=$1))", &[&symbol])?.get(0);
     tx.commit()?;
-    Ok((Progress { first_id: first, last_id: ends.get(0), gaps: gaps.iter().map(|r| (r.get(0), r.get(1))).collect() }, ends.get(1)))
+    Ok((Progress { first_id: first, last_id: ends.get(0), gaps: gaps.iter().map(|r| (r.get(0), r.get(1))).collect() }, ends.get(1), cursor))
 }
 
 const US: &str = "(extract(epoch FROM last_event_time)*1000000)::bigint,(extract(epoch FROM last_persisted_at)*1000000)::bigint";
@@ -279,7 +296,7 @@ fn resolve(tx: &mut Transaction, symbol: &str, gaps: &[(i64, i64)], late: &[i64]
     Ok(closed > 0 && closed as usize == open.len())
 }
 
-impl Postgres {
+impl Direct {
     fn write(&self, connection: &mut Connection, batch: &[Trade]) -> Result<(), Failure> {
         let symbol = self.symbol.as_str();
         if let Some(unknown) = batch.iter().find(|t| t.side == Side::Unknown) {
@@ -289,7 +306,7 @@ impl Postgres {
         let mut tx = connection.client.transaction()?;
         tx.execute("SELECT pg_advisory_xact_lock($1)", &[&QUEUE_LOCK])?;
         let mut cursor = read_cursor(&mut tx, symbol)?;
-        if cursor.as_ref().map(|c| c.id) != known.last_id {
+        if cursor.as_ref().map(|c| c.id) != connection.cursor {
             return Err(Failure::Moved);
         }
 
@@ -367,7 +384,7 @@ impl Postgres {
                 let recovery = if gap_found { "GAP_DETECTED".into() } else { cursor.map_or_else(|| "NORMAL".into(), |c| c.recovery) };
                 cursor = Some(Cursor { id: t.id, event_us, persisted_us, recovery });
             }
-            if !connection.older || known.first_id.is_none_or(|first| t.id > first) {
+            if !connection.older || known.first_id.is_none_or(|first| t.id > first) || known.gaps.iter().any(|g| g.0 <= t.id && t.id <= g.1) {
                 known.add(t.id);
             }
         }
@@ -396,8 +413,11 @@ impl Postgres {
                  WHEN 'COUNTER' THEN ingestion_metrics.numeric_value+EXCLUDED.numeric_value
                  WHEN 'MAX' THEN greatest(ingestion_metrics.numeric_value,EXCLUDED.numeric_value) ELSE EXCLUDED.numeric_value END"),
             &[&(last_ms as f64), &counts.iter().map(|c| c.0).collect::<Vec<_>>(), &counts.iter().map(|c| c.1).collect::<Vec<_>>(), &(depth as f64), &details])?;
+        if self.left.load(Ordering::Relaxed) {
+            return Err(Failure::Moved); // given up meanwhile: the same trades are on their way through a new connection
+        }
         tx.commit()?;
-        connection.progress = known;
+        (connection.progress, connection.cursor) = (known, cursor.map(|c| c.id));
         Ok(())
     }
 
@@ -422,7 +442,7 @@ impl Postgres {
     }
 }
 
-impl Store for Postgres {
+impl Store for Direct {
     fn commit(&mut self, batch: &[Trade]) -> Result<(), StoreError> {
         self.with(|c| self.write(c, batch))
     }
@@ -448,6 +468,130 @@ impl Store for Postgres {
                 Ok(Trade { id, time_ms: r.get(1), available_ms: r.get(5), price, qty, price_f, qty_f, side })
             }).collect()
         })
+    }
+}
+
+enum Job {
+    Commit(Vec<Trade>),
+    Progress,
+    Load(i64),
+}
+
+enum Answer {
+    Done(Result<(), StoreError>),
+    Progress(Result<Progress, StoreError>),
+    Trades(Result<Vec<Trade>, StoreError>),
+}
+
+struct Worker {
+    jobs: Sender<Job>,
+    answers: Receiver<Answer>,
+    left: Arc<AtomicBool>,
+}
+
+/// Counts a thread for as long as it lives.
+struct Alive(Arc<AtomicUsize>);
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The store, asked through a thread of its own: a database that keeps the connection open and says nothing would hold the
+/// caller for ever, and the library knows no time limit for an answer. After the limit the thread is left alone and a new one
+/// connects anew. The old one commits nothing once it is left; a commit already on its way is one of the same trades, which
+/// changes nothing. Left threads end with their connection, and only a few may wait at a time.
+pub struct Postgres {
+    url: String,
+    symbol: String,
+    capacities: (i64, i64),
+    worker: RefCell<Option<Worker>>,
+    not_before: RefCell<Option<Instant>>,
+    threads: Arc<AtomicUsize>,
+}
+
+impl Postgres {
+    /// The capacities decide, as in Python, which outbox rows wait as DEFERRED (there 50,000 and 1,000).
+    pub fn open(url: &str, symbol: &str, queue_capacity: i64, historical_capacity: i64) -> Result<Self, String> {
+        let store = Self {
+            url: url.into(), symbol: symbol.into(), capacities: (queue_capacity, historical_capacity), worker: RefCell::new(None),
+            not_before: RefCell::new(None), threads: Arc::default(),
+        };
+        *store.worker.borrow_mut() = Some(store.start()?);
+        Ok(store)
+    }
+
+    fn start(&self) -> Result<Worker, String> {
+        let ((jobs, todo), (done, answers), (tell, opened)) = (channel(), channel(), channel());
+        let (url, symbol, (queue, historical)) = (self.url.clone(), self.symbol.clone(), self.capacities);
+        let waiting = self.threads.load(Ordering::Relaxed);
+        if waiting >= MAX_WAITING {
+            return Err(format!("database: {waiting} connections still without an answer"));
+        }
+        let (left, alive) = (Arc::new(AtomicBool::new(false)), Alive(self.threads.clone()));
+        self.threads.fetch_add(1, Ordering::Relaxed);
+        let gone = left.clone();
+        std::thread::spawn(move || {
+            let _alive = alive;
+            let mut store = match Direct::open(&url, &symbol, queue, historical, gone) {
+                Ok(store) => store,
+                Err(why) => return drop(tell.send(Err(why))),
+            };
+            drop(tell.send(Ok(())));
+            for job in todo {
+                let answer = match job {
+                    Job::Commit(batch) => Answer::Done(store.commit(&batch)),
+                    Job::Progress => Answer::Progress(store.progress()),
+                    Job::Load(since_ms) => Answer::Trades(store.load(since_ms)),
+                };
+                if done.send(answer).is_err() {
+                    return;
+                }
+            }
+        });
+        // Connecting reads no trades, so it gets the short limit: meanwhile nothing is computed.
+        opened.recv_timeout(ANSWER).unwrap_or_else(|_| Err("database: no answer".into())).map(|()| Worker { jobs, answers, left })
+    }
+
+    fn ask(&self, job: Job, wait: Duration) -> Result<Answer, StoreError> {
+        if self.not_before.borrow().is_some_and(|t| Instant::now() < t) {
+            return Err(StoreError::Unavailable);
+        }
+        let mut worker = self.worker.borrow_mut();
+        if worker.is_none() {
+            *worker = self.start().inspect_err(|why| eprintln!("tim-receiver: {why}")).ok();
+        }
+        let answer = worker.as_ref().and_then(|w| w.jobs.send(job).ok().and_then(|()| w.answers.recv_timeout(wait).ok()));
+        if answer.is_none() {
+            if let Some(old) = worker.take() {
+                old.left.store(true, Ordering::Relaxed);
+                eprintln!("tim-receiver: database: no answer within {} s", wait.as_secs());
+            }
+            *self.not_before.borrow_mut() = Some(Instant::now() + RETRY_AFTER);
+        }
+        answer.ok_or(StoreError::Unavailable)
+    }
+}
+
+impl Store for Postgres {
+    fn commit(&mut self, batch: &[Trade]) -> Result<(), StoreError> {
+        match self.ask(Job::Commit(batch.to_vec()), ANSWER)? {
+            Answer::Done(result) => result,
+            _ => Err(StoreError::Unavailable),
+        }
+    }
+    fn progress(&self) -> Result<Progress, StoreError> {
+        match self.ask(Job::Progress, ANSWER)? {
+            Answer::Progress(result) => result,
+            _ => Err(StoreError::Unavailable),
+        }
+    }
+    fn load(&self, since_ms: i64) -> Result<Vec<Trade>, StoreError> {
+        match self.ask(Job::Load(since_ms), LONG_ANSWER)? {
+            Answer::Trades(result) => result,
+            _ => Err(StoreError::Unavailable),
+        }
     }
 }
 

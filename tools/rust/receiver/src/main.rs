@@ -5,7 +5,7 @@
 //! Public market data only: no key, no account, no order. Trades are kept in memory, or with `store=postgres` in the local test
 //! database named by TIM_ENGINE_TEST_DATABASE_URL, where a later run continues. Written to
 //! `out`: `stream.txt` (what the core was given, readable by `tim-engine`), `states.jsonl` (one state per second, or every
-//! `keep`-th of them), `trades.jsonl` (every stored trade) and `summary.json`. The last two come at the end.
+//! `keep`-th of them), `trades.jsonl` (the stored trades since the day of the start began) and `summary.json`. The last two come at the end.
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, VecDeque};
@@ -328,7 +328,10 @@ impl Run {
         self.write(before)?;
         self.notes.trade_to_arrival.push((at - trade.time_ms) as f64);
         self.notes.sent_to_arrival.push((at - sent) as f64);
-        self.notes.arrival_to_state.push(clock.elapsed().as_secs_f64() * 1e6);
+        if self.pipeline.waiting().count() > before {
+            // A trade left out while overloaded was not computed.
+            self.notes.arrival_to_state.push(clock.elapsed().as_secs_f64() * 1e6);
+        }
         self.arrived.resize(self.pipeline.waiting().count(), clock);
         Ok(())
     }
@@ -360,6 +363,7 @@ impl Run {
             if stored {
                 let batch = waiting.min(BUNDLE);
                 self.notes.arrival_to_stored.extend(self.arrived.drain(..batch).map(|t| t.elapsed().as_secs_f64() * 1e3));
+                self.write(waiting - batch)?; // what was fetched after an overload went into the states as well
             }
             if !stored {
                 break;
@@ -372,6 +376,7 @@ impl Run {
     fn catch_up(&mut self) -> Result<(), Failure> {
         if self.pipeline.waiting().next().is_none() {
             self.pipeline.flush()?;
+            self.write(0)?;
         }
         Ok(())
     }
@@ -426,6 +431,8 @@ fn run(c: Config) -> Result<(), Failure> {
     } else {
         Box::new(Memory::default())
     };
+    // What a check of the states needs: the day of the first one and the half hour before it.
+    let written_since = (now_ms() - now_ms() % 86_400_000).min(now_ms() - 1_860_000);
     let continued = store.progress().is_ok_and(|p| p.last_id.is_some());
     let pipeline = Pipeline::start(store, rest, c.level, BUFFER, now_ms())?;
     let mut run = Run { pipeline, arrived: VecDeque::new(), stream: file("stream.txt")?, states: file("states.jsonl")?, notes: Notes::default(), symbol: c.symbol.clone(), last_state: 0, keep: c.keep, states_made: 0 };
@@ -478,12 +485,10 @@ fn run(c: Config) -> Result<(), Failure> {
     drop(news);
     run.store()?;
     // Close what is still open, then a last state, which is always written down. No later trade shows any more that the last ones
-    // are missing, so after a fault the exchange is asked.
-    let mut known = run.notes.lost.is_empty() && run.notes.unreadable == 0 && !overloaded && run.notes.connected > 0;
-    if !known {
-        known = run.refresh()?;
-        run.store()?;
-    }
+    // are missing, so the exchange is asked: a connection can be quiet for a while without being called lost. After a fault the
+    // answer is needed, otherwise the run counts as whole without it.
+    let mut known = run.refresh()? || (run.notes.lost.is_empty() && run.notes.unreadable == 0 && !overloaded && run.notes.connected > 0);
+    run.store()?;
     run.keep = 1;
     let mut last = run.state()?;
     let complete = |s: &State, known: bool| known && !s.repair_pending && !s.overloaded && s.open_gaps.is_empty() && s.queued == 0;
@@ -500,7 +505,7 @@ fn run(c: Config) -> Result<(), Failure> {
         std::thread::sleep(Duration::from_millis(200));
         last = run.state()?;
     }
-    let stored = run.pipeline.store.load(0).map_err(|e| format!("store not readable at the end: {e:?}"))?;
+    let stored = run.pipeline.store.load(written_since).map_err(|e| format!("store not readable at the end: {e:?}"))?;
     for t in &stored {
         writeln!(trades, "[{},{},{},{},{},{}]", t.id, t.time_ms, t.available_ms, t.price, t.qty, t.side == Side::Sell)?;
     }

@@ -110,7 +110,7 @@ class Exchange:
         writer.close()
 
 
-async def _record(exchange: Exchange, out: Path, seconds: int, *more: str) -> subprocess.CompletedProcess:
+async def _record(exchange: Exchange, out: Path, seconds: int, *more: str, patience: int = 30) -> subprocess.CompletedProcess:
     from websockets.asyncio.server import serve
 
     async with serve(exchange.socket, "127.0.0.1", 0) as sockets, await asyncio.start_server(exchange.http, "127.0.0.1", 0) as pages:
@@ -119,7 +119,7 @@ async def _record(exchange: Exchange, out: Path, seconds: int, *more: str) -> su
         process = await asyncio.create_subprocess_exec(
             str(BINARY), f"out={out}", f"seconds={seconds}", f"ws=ws://127.0.0.1:{ws}", f"http=http://127.0.0.1:{http}", "stale_ms=800",
             "backoff_ms=50", *more, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        output = await asyncio.wait_for(process.communicate(), seconds + 30)
+        output = await asyncio.wait_for(process.communicate(), seconds + patience)
         market.cancel()
         return subprocess.CompletedProcess([], process.returncode, *(x.decode() for x in output))
 
@@ -139,7 +139,7 @@ def test_nothing_is_lost_or_counted_twice(seed: int, faults: bool, tmp_path: Pat
         assert summary["connected"] > 1 and 0 < summary["unreadable"] <= exchange.seen["garbled"] + exchange.seen["other symbol"]
     else:
         assert summary["connected"] == 1 and summary["lost"] == [] and summary["unreadable"] == 0
-        assert summary["rest_requests"] == 1  # only the clock
+        assert summary["rest_requests"] == 2  # the clock, and the question at the end
     assert pruefen.states_of_stream(out) > 0
     compared, incomplete = pruefen.states_of_store(out)
     assert compared > incomplete  # the last state is always complete
@@ -239,6 +239,44 @@ def test_what_a_lost_connection_leaves_open_is_fetched_or_told(reachable: bool, 
     summary = json.loads((out / "summary.json").read_text())
     assert summary["complete"] is reachable and done.returncode == (0 if reachable else 2), done.stderr
     assert (summary["last_id"] >= sent) is reachable
+
+
+class _Hushed(Exchange):
+    """Shortly before the end nothing arrives any more, but the connection stays open and is not yet called stale."""
+
+    def __init__(self) -> None:
+        super().__init__(0, False)
+        self.begun = time.monotonic()
+
+    async def send(self, trade: dict) -> None:
+        if time.monotonic() - self.begun < 3.4:
+            await super().send(trade)
+
+
+def test_what_a_quiet_connection_held_back_is_asked_for_at_the_end(tmp_path: Path) -> None:
+    """(Review of the store, round 3)"""
+    exchange, out = _Hushed(), tmp_path / "run"
+
+    async def run() -> tuple[subprocess.CompletedProcess, int]:
+        async def note() -> int:
+            await asyncio.sleep(3.8)
+            return exchange.trades[-1]["a"]
+
+        return await asyncio.gather(_record(exchange, out, 4), note())
+
+    done, made = asyncio.run(run())
+    summary = json.loads((out / "summary.json").read_text())
+    assert done.returncode == 0 and summary["lost"] == [] and summary["last_id"] >= made, done.stderr
+
+
+def test_the_stream_file_holds_what_was_fetched_at_the_end(tmp_path: Path) -> None:
+    """More than one page is missing at the end; whatever went into the states is written down. (Review of the store, round 3)"""
+    exchange, out = _Gone(True), tmp_path / "run"
+    done = asyncio.run(_record(exchange, out, 8))
+    stored = [json.loads(line)[0] for line in (out / "trades.jsonl").read_text().splitlines()]
+    written = [json.loads(line.split(" ", 2)[2])["a"] for line in (out / "stream.txt").read_text().splitlines() if line[0] == "T"]
+    assert done.returncode == 0 and len(stored) > 1300, done.stderr
+    assert written == stored
 
 
 def test_a_server_that_never_answers_is_given_up(tmp_path: Path) -> None:
