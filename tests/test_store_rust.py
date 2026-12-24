@@ -182,6 +182,39 @@ def test_the_open_work_is_counted_once_a_second_and_whenever_it_decides(url: str
     assert asyncio.run(run(55, 20)) == ([40, 10, 15, 2], [("COMPLETED", 55), ("PENDING", 2)])
 
 
+def test_the_progress_begins_two_days_before_the_newest_trade(url: str) -> None:
+    """What is older stays as it is: nothing is claimed about it, and storing one of these trades makes no gap up to today."""
+    day, rng = 86_400_000, random.Random(3)
+
+    def trade(number: int, ms: int) -> str:
+        return f"T {NOW} {json.dumps({**_raw(rng, number), 'T': NOW - 5 * day + ms})}"
+
+    old = [trade(n, n) for n in (10, 11, 14, 15)]
+    # Ids and times cross at the border: 20 is later than 21.
+    new = [trade(20, 3 * day + 5), trade(21, 3 * day + 1), trade(22, 3 * day + 9), trade(30, 5 * day), trade(31, 5 * day)]
+
+    def store(*lines: str) -> list[str]:
+        done = subprocess.run([str(STORE), "BTCUSDT", "50000", "1000"], input="\n".join(lines) + "\n", capture_output=True, text=True,
+                              timeout=30, env={"TIM_ENGINE_TEST_DATABASE_URL": url})
+        assert done.returncode == 0, done.stderr
+        return done.stdout.splitlines()
+
+    assert json.loads(store(*old, *new, "C", "P")[1])["gaps"] == [[12, 13], [16, 19], [23, 29]]  # its own trades since the start
+    after = {"first_id": 20, "last_id": 31, "gaps": [[23, 29]]}
+    out = store("P", trade(12, 12), "C", "P", trade(23, 4 * day), "C", "P", f"L {NOW - 5 * day}", f"L {NOW - 2 * day}")
+    assert [json.loads(out[i]) for i in (0, 2, 4)] == [after, after, {**after, "gaps": [[24, 29]]}]
+    assert [t[0] for t in json.loads(out[5])] == [10, 11, 12, 14, 15, 20, 21, 22, 23, 30, 31]
+    assert [t[0] for t in json.loads(out[6])] == [15, 20, 21, 22, 23, 30, 31]
+
+    async def open_gaps() -> list[tuple]:
+        connection = await asyncpg.connect(url)
+        found = await connection.fetch("SELECT missing_from_id,missing_to_id FROM ingestion_gap_incidents WHERE status='OPEN' ORDER BY 1")
+        await connection.close()
+        return [tuple(r) for r in found]
+
+    assert asyncio.run(open_gaps()) == [(12, 13), (16, 19), (23, 29)]  # none of them is filled
+
+
 def test_other_content_under_a_known_id_stops_and_changes_nothing(url: str) -> None:
     trade = {"a": 7, "p": "100.5", "q": "2", "T": NOW, "m": True}
     lines = [f"T 1 {json.dumps(trade)}", "C"]

@@ -18,6 +18,7 @@ const QUEUE_LOCK: i64 = 0x5449_4D4F_5554_4258;
 const WORKER: &str = "CANDLE_V1";
 const RAW_SOURCE: &str = "BINANCE_SPOT_AGGTRADE";
 const RETRY_AFTER: Duration = Duration::from_secs(1);
+const REACH_MS: i64 = 2 * 86_400_000;
 const COUNT_AGAIN: Duration = Duration::from_secs(1);
 const DATABASE_PREFIX: &str = "tim_engine_test";
 const LOCAL: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
@@ -73,6 +74,8 @@ struct Cursor {
 struct Connection {
     client: Client,
     progress: Progress,
+    /// The progress does not begin with the first stored trade.
+    older: bool,
     /// When the open work of the queue was last counted, and how much it is since then with our own rows.
     depth: Option<(Instant, i64)>,
 }
@@ -125,8 +128,8 @@ impl Postgres {
     fn connect(&self) -> Result<(), postgres::Error> {
         let mut client = self.config.connect(NoTls)?;
         client.batch_execute(AVAILABILITY)?;
-        let progress = progress(&mut client, &self.symbol)?;
-        *self.connection.borrow_mut() = Some(Connection { client, progress, depth: None });
+        let (progress, older) = progress(&mut client, &self.symbol)?;
+        *self.connection.borrow_mut() = Some(Connection { client, progress, older, depth: None });
         Ok(())
     }
 
@@ -163,15 +166,33 @@ fn explain(error: &postgres::Error) -> String {
     error.as_db_error().map_or_else(|| error.to_string(), |e| format!("{} ({})", e.message(), e.code().code()))
 }
 
-/// Reads all ids of the symbol once per connection. Enough for a test database, too slow for years of trades.
-fn progress(client: &mut Client, symbol: &str) -> Result<Progress, postgres::Error> {
+/// The first id among the trades from `since_ms` on. Asked in the obvious way PostgreSQL walks through all older trades, so: the
+/// earliest of these trades by time, then the smallest id within ten minutes of it. Ids and times never run apart that far.
+fn first_since(client: &mut Client, symbol: &str, since_ms: i64) -> Result<Option<i64>, postgres::Error> {
+    Ok(client.query_one(&format!(
+        "WITH near AS MATERIALIZED (
+             SELECT aggregate_trade_id AS id FROM agg_trades WHERE symbol=$2 AND trade_time>={FROM_MS} AND trade_time<interval '10 minutes'+(
+                 SELECT trade_time FROM agg_trades WHERE symbol=$2 AND trade_time>={FROM_MS} ORDER BY symbol DESC,trade_time LIMIT 1))
+         SELECT min(id) FROM near"), &[&(since_ms as f64), &symbol])?.get(0))
+}
+
+/// The progress over the last two days before the newest trade, and whether there are older ones. A state never needs more, and
+/// reading the ids of years would take minutes at every start.
+fn progress(client: &mut Client, symbol: &str) -> Result<(Progress, bool), postgres::Error> {
+    let newest = client.query_opt(
+        "SELECT (extract(epoch FROM trade_time)*1000)::bigint FROM agg_trades WHERE symbol=$1 ORDER BY aggregate_trade_id DESC LIMIT 1", &[&symbol])?;
+    let first = match newest {
+        Some(row) => first_since(client, symbol, row.get::<_, i64>(0) - REACH_MS)?,
+        None => None,
+    };
     client.batch_execute("SET statement_timeout=60000")?;
-    let ends = client.query_one("SELECT min(aggregate_trade_id),max(aggregate_trade_id) FROM agg_trades WHERE symbol=$1", &[&symbol])?;
+    let ends = client.query_one(
+        "SELECT max(aggregate_trade_id),coalesce(min(aggregate_trade_id)<$2,false) FROM agg_trades WHERE symbol=$1", &[&symbol, &first])?;
     let gaps = client.query(
         "SELECT before+1,id-1 FROM (SELECT aggregate_trade_id AS id,lag(aggregate_trade_id) OVER (ORDER BY aggregate_trade_id) AS before
-         FROM agg_trades WHERE symbol=$1) AS t WHERE before<id-1 ORDER BY id", &[&symbol])?;
+         FROM agg_trades WHERE symbol=$1 AND aggregate_trade_id>=$2) AS t WHERE before<id-1 ORDER BY id", &[&symbol, &first])?;
     client.batch_execute("SET statement_timeout=5000")?;
-    Ok(Progress { first_id: ends.get(0), last_id: ends.get(1), gaps: gaps.iter().map(|r| (r.get(0), r.get(1))).collect() })
+    Ok((Progress { first_id: first, last_id: ends.get(0), gaps: gaps.iter().map(|r| (r.get(0), r.get(1))).collect() }, ends.get(1)))
 }
 
 const US: &str = "(extract(epoch FROM last_event_time)*1000000)::bigint,(extract(epoch FROM last_persisted_at)*1000000)::bigint";
@@ -346,7 +367,9 @@ impl Postgres {
                 let recovery = if gap_found { "GAP_DETECTED".into() } else { cursor.map_or_else(|| "NORMAL".into(), |c| c.recovery) };
                 cursor = Some(Cursor { id: t.id, event_us, persisted_us, recovery });
             }
-            known.add(t.id);
+            if !connection.older || known.first_id.is_none_or(|first| t.id > first) {
+                known.add(t.id);
+            }
         }
         self.outbox(&mut tx, &work)?;
         if filled && resolve(&mut tx, symbol, &known.gaps)? {
@@ -405,13 +428,15 @@ impl Store for Postgres {
     fn load(&self, since_ms: i64) -> Result<Vec<Trade>, StoreError> {
         self.with(|c| {
             // The time index is not in id order, so: the first id of that time, then everything from the id before it on.
-            let first: Option<i64> = c.client.query_one(&format!("SELECT min(aggregate_trade_id) FROM agg_trades WHERE symbol=$2 AND trade_time>={FROM_MS}"), &[&(since_ms as f64), &self.symbol])?.get(0);
+            let first = first_since(&mut c.client, &self.symbol, since_ms)?;
+            c.client.batch_execute("SET statement_timeout=60000")?; // up to a day of trades
             let rows = c.client.query(
                 "SELECT r.aggregate_trade_id,(extract(epoch FROM trade_time)*1000)::bigint,price,quantity,buyer_is_maker,
                      coalesce(a.available_ms,ceil(extract(epoch FROM ingest_timestamp)*1000)::bigint)
                  FROM agg_trades r LEFT JOIN engine_trade_availability a USING(symbol,aggregate_trade_id)
                  WHERE symbol=$1 AND aggregate_trade_id>=coalesce((SELECT max(aggregate_trade_id) FROM agg_trades WHERE symbol=$1
                      AND aggregate_trade_id<coalesce($2,9223372036854775807)),0) ORDER BY 1", &[&self.symbol, &first])?;
+            c.client.batch_execute("SET statement_timeout=5000")?;
             rows.iter().map(|r| {
                 let (id, price_f, qty_f) = (r.get(0), r.get::<_, f64>(2), r.get::<_, f64>(3));
                 let (Ok(price), Ok(qty)) = (units(&price_f.to_string()), units(&qty_f.to_string())) else { return Err(Failure::Conflict(id)) };
