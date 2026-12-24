@@ -206,3 +206,35 @@ def test_s41_stays_locked_when_the_package_is_loaded_again() -> None:
     assert sum(type(finder).__name__ == "_S41Finder" for finder in sys.meta_path) == 1
     module = importlib.reload(importlib.import_module("src.research_lab.forward.gamma_callwall"))
     assert module.summarize(["gehalten"] * 30, ["gebrochen"] * 30, 60, 0)["verdict"] == "NICHT_VALIDIERT"
+
+
+def test_s41_lock_also_holds_when_the_frozen_file_is_run_directly(tmp_path) -> None:
+    """Uzi 24.12.2026 "sperre zu": a direct start of the frozen file used to print the frozen rule's verdict."""
+    import runpy
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    script = root / "src/research_lab/forward/gamma_callwall.py"
+    log = tmp_path / "empty.jsonl"
+    log.write_text("")  # no snapshots: nothing is fetched and nothing of the study is evaluated
+    for cwd in (root, tmp_path):
+        out = subprocess.run([sys.executable, str(script), "--log", str(log)], cwd=cwd, capture_output=True, text=True, check=True)
+        result = json.loads(out.stdout)
+        assert result["verdict"] == "NICHT_VALIDIERT" and result["verdict_frozen_rule"] == "ZU_WENIG_DATEN"
+    namespace = runpy.run_path(str(script), run_name="anything")
+    assert namespace["summarize"]([], [], 0, 0)["verdict"] == "NICHT_VALIDIERT"
+    module = importlib.import_module("src.research_lab.forward.gamma_callwall")
+    locked = module.summarize([], [], 0, 0)  # the import is locked once, not twice
+    assert locked["verdict"] == "NICHT_VALIDIERT" and locked["verdict_frozen_rule"] == "ZU_WENIG_DATEN"
+
+
+def test_unsettled_stretch_is_english_on_the_public_page() -> None:
+    from src.dashboard import public_en
+
+    german = ("Gamma-Zustand: Modell-GEX am Indexpreis POSITIV (Händler-Absicherung könnte Bewegungen dämpfen). "
+              "Vorzeichenwechsel bei steigendem Preis (±15 %): 46,986 (− → +); 1 sehr schmale Stelle(n) mit unbekanntem Vorzeichen bei 46,986.37. "
+              "Schätzung, Annahme: Händler long Calls, short Puts; Open Interest 8 h alt.")
+    text = public_en.english_note(german)
+    assert text is not None and "sehr schmale" not in text and "very narrow stretch(es) with unknown sign at 46,986.37" in text
