@@ -76,7 +76,7 @@ async def _picture(connection: asyncpg.Connection) -> dict:
         "gaps": await rows("SELECT gap_id,source,market,symbol,data_type,missing_from_id,missing_to_id,gap_started_at,gap_ended_at,reason,status,"
                            "resolved_at IS NULL,details FROM ingestion_gap_incidents ORDER BY missing_from_id,missing_to_id"),
         "cursor": tuple(cursor[k] for k in ("last_aggregate_trade_id", "last_event_time", "last_trade_time", "cursor_version", "recovery_state")),
-        "metrics": await rows("SELECT metric_name,metric_kind,numeric_value FROM ingestion_metrics WHERE metric_name<>'source_to_store_latency' ORDER BY 1"),
+        "metrics": await rows("SELECT metric_name,metric_kind,numeric_value,metadata::text FROM ingestion_metrics WHERE metric_name<>'source_to_store_latency' ORDER BY 1"),
     }
 
 
@@ -209,6 +209,70 @@ def test_the_progress_begins_two_days_before_the_newest_trade(url: str) -> None:
         return [tuple(r) for r in found]
 
     assert asyncio.run(open_gaps()) == [(12, 13), (16, 19), (23, 29)]  # none of them is filled
+
+
+class _Store:
+    """The Rust store as a process that is asked line by line."""
+
+    def __init__(self, url: str) -> None:
+        self.process = subprocess.Popen([str(STORE), "BTCUSDT", "50000", "1000"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                        env={"TIM_ENGINE_TEST_DATABASE_URL": url})
+
+    def ask(self, *lines: str) -> str:
+        self.process.stdin.write("\n".join(lines) + "\n")
+        self.process.stdin.flush()
+        return self.process.stdout.readline().strip()
+
+    def store(self, *trades: str) -> None:
+        for _ in range(3):  # a refused try reads everything anew
+            if self.ask(*trades, "C") == "Ok(())":
+                return
+        raise AssertionError("not stored")
+
+    def close(self) -> None:
+        self.process.stdin.close()
+        assert self.process.wait(10) == 0
+
+
+def _query(url: str, query: str) -> list[tuple]:
+    async def run() -> list[tuple]:
+        connection = await asyncpg.connect(url)
+        rows = await connection.fetch(query)
+        await connection.close()
+        return [tuple(r) for r in rows]
+
+    return asyncio.run(run())
+
+
+def test_two_writers_fill_one_gap_together(url: str) -> None:
+    line = {n: f"T {NOW} {json.dumps(_raw(random.Random(n), n))}" for n in range(100, 104)}
+    first = _Store(url)
+    first.store(line[100], line[103])
+    second = _Store(url)
+    assert json.loads(second.ask("P"))["gaps"] == [[101, 102]]
+    first.store(line[101])
+    second.store(line[102])  # still believes that 101 is missing
+    first.close()
+    second.close()
+    assert _query(url, "SELECT status FROM ingestion_gap_incidents") == [("RESOLVED",)]
+    assert _query(url, "SELECT recovery_state FROM ingestion_cursors") == [("NORMAL",)]
+
+
+def test_trades_of_others_keep_their_time_and_their_arrival(url: str) -> None:
+    """Rows of an older collector are finer than a millisecond; Python cuts that off. Stored by Python, they have no arrival of their own."""
+    late = NOW + 50_000_000
+    _query(url, "INSERT INTO agg_trades(symbol,aggregate_trade_id,trade_time,price,quantity,buyer_is_maker,source,ingest_timestamp) "
+                f"VALUES('BTCUSDT',7,to_timestamp({NOW // 1000})+interval '59.9999 seconds',100.5,2,true,'BINANCE_SPOT_AGGTRADE',"
+                f"to_timestamp({NOW // 1000 + 61}))")
+    store = _Store(url)
+    before = json.loads(store.ask("L 0"))
+    assert before == [[7, NOW + 59_999, NOW + 61_000, to_units("100.5"), to_units("2")]]
+    store.store(f'T {late} {{"a":7,"p":"100.5","q":"2","T":{NOW + 59_999},"m":true}}')
+    assert json.loads(store.ask("L 0")) == before
+    now = int(time.time() * 1000)
+    store.store(f'T {now} {{"a":8,"p":"1","q":"1","T":{NOW + 60_000},"m":true}}', f'T {now} {{"a":9,"p":"1","q":"1","T":{now},"m":true}}')
+    store.close()
+    assert _query(url, "SELECT numeric_value<5 FROM ingestion_metrics WHERE metric_name='source_to_store_latency'") == [(True,)]  # of the last one
 
 
 def test_other_content_under_a_known_id_stops_and_changes_nothing(url: str) -> None:

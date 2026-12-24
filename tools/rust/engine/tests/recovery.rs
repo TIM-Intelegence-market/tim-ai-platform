@@ -374,6 +374,29 @@ fn a_later_commit_never_hides_a_gap() {
     assert_eq!((state.durable_through, state.open_gaps, state.durable.counts.missing_ids), (Some(1003), vec![], 0));
 }
 
+/// Another writer stored trades this process never saw. The store is complete, both states are not. (Review of the store, round 2)
+#[test]
+fn what_another_writer_stored_reaches_both_states() {
+    let world = world(5, 4);
+    (world.borrow_mut().faults, world.borrow_mut().source_down) = (false, true);
+    let trades = world.borrow().history.clone();
+    let now = trades[3].time_ms + 1000;
+    (world.borrow_mut().happened, world.borrow_mut().now) = (4, now);
+    let mut p = start(&world).unwrap();
+    p.receive(&trades[0]).unwrap();
+    flush(&mut p, &world);
+    for t in &trades[1..3] {
+        world.borrow_mut().rows.insert(t.id, *t);
+    }
+    p.receive(&trades[3]).unwrap();
+    flush(&mut p, &world);
+    assert!(p.state(now).unwrap().repair_pending);
+    p.heal(now).unwrap();
+    let state = p.state(now).unwrap();
+    assert!(!state.repair_pending);
+    assert_eq!((state.live.counts.missing_ids, state.durable.counts.missing_ids, state.durable_through), (0, 0, Some(1003)));
+}
+
 #[test]
 fn a_contradiction_in_the_store_stops_the_process() {
     let world = world(2, 2);

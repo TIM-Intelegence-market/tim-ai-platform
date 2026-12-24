@@ -206,9 +206,15 @@ Prüfsummen, Cursor, Lücken, Zähler.
   älteren Trades. Mit 12 Mio. gleichmäßig verteilten Trades (Cloud): Verbinden 0,5 statt 4,3 s, Laden des Tages (564.192 Trades) 1,1
   statt 3,1 s, beides vorher wachsend mit der Tabelle. Speichern (Bündel von 5) p50 2,8 ms, p95 4,0 ms,
   gemessen mit der Zählung einmal je Sekunde; offene Zeilen kommen jetzt wie oben dazu.
-- **Ende:** Was bis zum Ende angekommen ist, wird noch gespeichert, auch wenn das letzte Bündel lange brauchte. Vorher fehlte es im
-  Lauf, ohne dass der Bericht es sagte; ein Neustart holte es von der Börse nach.
+- **Ende:** Was bis zum Ende angekommen ist, wird noch gespeichert, auch wenn das letzte Bündel lange brauchte. Gab es Störungen, wird
+  die Börse am Ende gefragt, ob Trades fehlen. `complete` im Bericht sagt, ob alles da und gespeichert ist; sonst endet das Programm
+  nach dem Bericht mit Exit 2. Vorher konnte beides still fehlen.
 - **Mehrere Schreiber:** Bewegt ein anderer den Cursor, wird nichts gespeichert, neu gelesen und wiederholt. Zwei Rust-Schreiber mit
   denselben 3.000 Trades, dann dieselben zwei neben Pythons `ingest_trade` (je ein Lauf, Cloud): jeder Trade und jede Arbeitszeile genau
   einmal, keine Lücke offen, Zähler richtig. Dabei 26 und 367 Wiederholungen, gedacht ist also ein Schreiber.
+  Füllen zwei zusammen eine Lücke, wird ihr Vorfall geschlossen, und fremde Trades kommen über einen Neuaufbau in beide Zustände.
+- **Bekannte Grenzen (Prüfung durch ChatGPT, 24.12.):** Schweigt die Datenbank bei offener Verbindung, wartet der Speicher ohne
+  Zeitgrenze. Eine Lücke, die über die Zwei-Tage-Grenze reicht, meldet nur TIMs Vorfall, nicht der Fortschritt. Ein Widerspruch zwischen
+  Cursor und Trades wird endlos neu versucht. Am Ende werden alle Trades des Symbols nach `trades.jsonl` geschrieben, bei einer großen
+  Tabelle dauert das zu lange. Alles vor einem Einsatz zu lösen.
 - Nicht belegt: mehr als 12 Mio. Trades, volle Platte, Stromausfall.

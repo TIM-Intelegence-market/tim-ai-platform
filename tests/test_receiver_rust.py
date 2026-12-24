@@ -199,3 +199,62 @@ def test_the_check_knows_a_day_high_older_than_its_own_history(tmp_path: Path) -
     states[10]["day"]["high"] += 1.0  # a wrong high is still found
     with pytest.raises(AssertionError):
         check()
+
+
+class _Gone(Exchange):
+    """The connection breaks before the end and does not come back; older trades stay available, or not."""
+
+    def __init__(self, reachable: bool) -> None:
+        super().__init__(0, False)
+        self.reachable = reachable
+
+    async def socket(self, socket) -> None:
+        if self.down_until:
+            return
+        self.sockets.add(socket)
+        await asyncio.sleep(2)
+        self.sockets.discard(socket)
+        self.down_until = time.monotonic() + 1000
+        socket.transport.abort()
+
+    async def http(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if self.down_until and not self.reachable:
+            writer.close()
+            return
+        await super().http(reader, writer)
+
+
+@pytest.mark.parametrize("reachable", [True, False])
+def test_what_a_lost_connection_leaves_open_is_fetched_or_told(reachable: bool, tmp_path: Path) -> None:
+    exchange, out = _Gone(reachable), tmp_path / "run"
+
+    async def run() -> tuple[subprocess.CompletedProcess, int]:
+        async def note() -> int:
+            await asyncio.sleep(3.5)
+            return exchange.trades[-1]["a"]
+
+        return await asyncio.gather(_record(exchange, out, 4), note())
+
+    done, sent = asyncio.run(run())
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["complete"] is reachable and done.returncode == (0 if reachable else 2), done.stderr
+    assert (summary["last_id"] >= sent) is reachable
+
+
+def test_a_server_that_never_answers_is_given_up(tmp_path: Path) -> None:
+    async def run() -> subprocess.CompletedProcess:
+        async def silent(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            await reader.read()
+            writer.close()
+
+        async with await asyncio.start_server(silent, "127.0.0.1", 0) as server, await asyncio.start_server(Exchange(0, False).http, "127.0.0.1", 0) as pages:
+            ws, http = (s.sockets[0].getsockname()[1] for s in (server, pages))
+            process = await asyncio.create_subprocess_exec(
+                str(BINARY), f"out={tmp_path / 'run'}", "seconds=3", f"ws=ws://127.0.0.1:{ws}", f"http=http://127.0.0.1:{http}", "stale_ms=800",
+                "backoff_ms=50", stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            output = await asyncio.wait_for(process.communicate(), 30)
+            return subprocess.CompletedProcess([], process.returncode, *(x.decode() for x in output))
+
+    done = asyncio.run(run())
+    summary = json.loads((tmp_path / "run" / "summary.json").read_text())
+    assert len(summary["lost"]) >= 2 and summary["complete"] is False and done.returncode == 2
