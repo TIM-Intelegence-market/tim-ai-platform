@@ -1641,7 +1641,10 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
     if symbol == "BTCUSDT":
         from src.dashboard.day_light import day_light
 
-        model["day_light"] = day_light(cache.get(symbol, "4h", VIEW_LIMIT)[0], now)
+        try:
+            model["day_light"] = day_light(cache.get(symbol, "4h", VIEW_LIMIT)[0], now)
+        except Exception:  # noqa: BLE001 - a display line must never break the chart
+            model["day_light"] = None
     from src.dashboard.macro_calendar import chart_markers, load_calendar, upcoming_markers
 
     calendar = load_calendar() if macro is None else macro

@@ -63,3 +63,26 @@ def test_chart_model_and_pages_carry_it_for_bitcoin_only():
     assert build_live_chart("ETHUSDT", "1h", cache=KlineCache(fake_fetch()), now=NOW)["day_light"] is None
     for html in (chart_page("BTCUSDT", "1h"), _live_section("BTCUSDT", "1h")):
         assert "id='tc-live-day'" in html and "id='tc-live-day-2'" in html
+
+
+def test_the_light_changes_at_eight_utc_in_any_timezone():
+    rows = candles(0.5, DAY + timedelta(days=1), 206)
+    before = day_light(rows, DAY - timedelta(minutes=1))
+    assert before["until"] == DAY.isoformat()
+    berlin = DAY.astimezone(timezone(timedelta(hours=1)))
+    assert day_light(rows, berlin) == day_light(rows, DAY) and day_light(rows, DAY)["from"] == DAY.isoformat()
+
+
+def test_a_gap_or_an_open_candle_before_the_start_gives_no_light():
+    rows = candles(0.5, DAY + timedelta(hours=8), 202)
+    assert day_light(rows, DAY + timedelta(hours=8)) is not None
+    assert day_light(rows[:199] + rows[200:], DAY + timedelta(hours=8)) is None
+    assert day_light(candles(0.5)[:-1] + [{**candles(0.5)[-1], "closed": False}], DAY) is None
+
+
+def test_a_broken_light_leaves_the_chart_alone(monkeypatch):
+    def broken(*_):
+        raise ValueError("bad candle")
+    monkeypatch.setattr("src.dashboard.day_light.day_light", broken)
+    model = build_live_chart("BTCUSDT", "1h", cache=KlineCache(fake_fetch()), now=NOW)
+    assert model["day_light"] is None and model["candles"]

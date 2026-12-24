@@ -2740,8 +2740,8 @@
     name.textContent = EN ? `Today: rather ${restless ? 'restless' : 'calm'}` : `Heute eher ${restless ? 'unruhig' : 'ruhig'}`;
     const text = document.createElement('span');
     text.textContent = EN
-      ? `BTC usually moves about ${pct(d.move_pct)} % on such days (≈ ${usd} $), up or down · until ${end}`
-      : `Bitcoin bewegt sich an solchen Tagen im Schnitt ${pct(d.move_pct)} % (≈ ${usd} $), nach oben oder unten · gilt bis ${end}`;
+      ? `On such days (2021–2022) BTC was on average ${pct(d.move_pct)} % (≈ ${usd} $) away by the next morning, higher or lower · until ${end}`
+      : `An solchen Tagen (2021–2022) lag Bitcoin am nächsten Morgen im Schnitt ${pct(d.move_pct)} % (≈ ${usd} $) entfernt, höher oder tiefer · gilt bis ${end}`;
     dayBox.replaceChildren(name, text);
   }
 
@@ -2836,6 +2836,7 @@
       status.textContent = fresh + `${model.candles.length} ${T.candles} · Level: ${model.level_source || '–'}${trades}${health} · ${new Date().toLocaleTimeString(LOCALE)}` + (allNotes ? ' · ' + allNotes : '');
     } catch (error) {
       status.textContent = T.failed(error.message);
+      showDayLight();  // an outage must not leave yesterday's light standing
     } finally {
       if (running) timer = setTimeout(load, LIVE_EVERY_MS);
     }
