@@ -45,6 +45,8 @@ class Exchange:
                 await self.send(self.trades[-1])
 
     async def send(self, trade: dict) -> None:
+        from websockets.exceptions import ConnectionClosed
+
         if not self.sockets or time.monotonic() < self.silent_until:
             return
         message = json.dumps({"e": "aggTrade", "E": trade["T"] + 1, "s": "BTCUSDT", **trade, "M": True})
@@ -66,8 +68,12 @@ class Exchange:
         for socket in list(self.sockets):
             if fate >= 10.7 and fate < 11.4:
                 continue
-            for text in out:
-                await socket.send(text)
+            try:
+                for text in out:
+                    await socket.send(text)
+            except ConnectionClosed:  # the receiver died meanwhile: the trades of the exchange go on
+                self.sockets.discard(socket)
+                continue
             if fate > 999 and self.faults:
                 self.sockets.discard(socket)
                 if self.rng.random() < 0.3:
@@ -226,6 +232,29 @@ class _Gone(Exchange):
             writer.close()
             return
         await super().http(reader, writer)
+
+
+def test_a_receiver_that_dies_does_not_end_the_simulated_exchange() -> None:
+    """Killed while the exchange sends to it. Its trades must go on: every later run of a test would see none."""
+    from websockets.asyncio.client import connect
+    from websockets.asyncio.server import serve
+    from websockets.protocol import State
+
+    exchange = Exchange(0, False)
+
+    async def run() -> bool:
+        async with serve(exchange.socket, "127.0.0.1", 0) as server:
+            client = await connect(f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}")
+            while not exchange.sockets:
+                await asyncio.sleep(0)
+            client.transport.abort()  # no closing handshake, as after SIGKILL
+            while any(socket.state is State.OPEN for socket in exchange.sockets):
+                await asyncio.sleep(0)
+            known_as_dead = bool(exchange.sockets)  # the exchange has not taken it out yet
+            await exchange.send({"a": 1000, "p": "60000.00", "q": "1.00000", "f": 1, "l": 1, "T": 1, "m": False})
+            return known_as_dead
+
+    assert asyncio.run(run()) and not exchange.sockets
 
 
 @pytest.mark.parametrize("reachable", [True, False])

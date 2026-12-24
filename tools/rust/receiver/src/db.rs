@@ -170,9 +170,7 @@ impl Direct {
                 Failure::Moved => StoreError::Unavailable, // the next try reads everything again
                 Failure::Database(error) => {
                     eprintln!("tim-receiver: database: {}", explain(&error));
-                    // Wrong data, a broken rule of a table, a table that is not there: the same again whenever it is tried.
-                    // Anything else may pass: a timeout, a full disk, a trade from the future on a slow clock.
-                    if error.code().is_some_and(|c| ["22", "23", "42"].iter().any(|class| c.code().starts_with(class))) {
+                    if lasting(&error) {
                         return StoreError::Broken(explain(&error));
                     }
                     *self.not_before.borrow_mut() = Some(Instant::now() + RETRY_AFTER);
@@ -181,6 +179,12 @@ impl Direct {
             }
         })
     }
+}
+
+/// Wrong data, a broken rule of a table, a table that is not there or may not be read: the same again whenever it is tried.
+/// Anything else may pass: a timeout, a full disk, a trade from the future on a slow clock.
+fn lasting(error: &postgres::Error) -> bool {
+    error.code().is_some_and(|c| ["22", "23", "42"].iter().any(|class| c.code().starts_with(class)))
 }
 
 /// What the server said, never the address.
@@ -563,11 +567,12 @@ impl Postgres {
             url: url.into(), symbol: symbol.into(), capacities: (queue_capacity, historical_capacity), worker: RefCell::new(None),
             not_before: RefCell::new(None), threads: Arc::default(), wait: ANSWER, long: LONG_ANSWER, full_since: RefCell::new(None),
         };
-        *store.worker.borrow_mut() = Some(store.start()?);
+        *store.worker.borrow_mut() = Some(store.start().map_err(|(why, _)| why)?);
         Ok(store)
     }
 
-    fn start(&self) -> Result<Worker, String> {
+    /// A thread with a connection that knows where the store stands. Otherwise why not, and whether that stays so.
+    fn start(&self) -> Result<Worker, (String, bool)> {
         let ((jobs, todo), (done, answers), (tell, told)) = (channel(), channel(), channel());
         let (url, symbol, (queue, historical)) = (self.url.clone(), self.symbol.clone(), self.capacities);
         let (left, alive) = (Arc::new(AtomicU8::new(WAITED_FOR)), Alive(self.threads.clone()));
@@ -575,8 +580,9 @@ impl Postgres {
         let gone = left.clone();
         std::thread::spawn(move || {
             let _alive = alive;
-            let said = |e: postgres::Error| format!("database: {}", explain(&e));
-            let reached = Direct::open(&url, &symbol, queue, historical, gone).and_then(|store| store.reach().map(|client| (store, client)).map_err(said));
+            let said = |e: postgres::Error| (format!("database: {}", explain(&e)), lasting(&e));
+            let reached = Direct::open(&url, &symbol, queue, historical, gone).map_err(|why| (why, true))
+                .and_then(|store| store.reach().map(|client| (store, client)).map_err(said));
             let (mut store, client) = match reached {
                 Ok(both) => both,
                 Err(why) => return drop(tell.send(Err(why))),
@@ -599,7 +605,7 @@ impl Postgres {
         });
         // Reaching the database reads no trades, so it gets the short limit: meanwhile nothing is computed. Reading where the
         // store stands goes through two days of trades and gets the long one.
-        let answer = |wait: Duration| told.recv_timeout(wait).unwrap_or_else(|_| Err("database: no answer".into()));
+        let answer = |wait: Duration| told.recv_timeout(wait).unwrap_or_else(|_| Err(("database: no answer".into(), false)));
         answer(self.wait).and_then(|()| answer(self.long)).map(|()| Worker { jobs, answers, left })
     }
 
@@ -610,7 +616,14 @@ impl Postgres {
         let mut full_since = self.full_since.borrow_mut();
         if waiting < MAX_WAITING {
             *full_since = None;
-            return Ok(self.start().inspect_err(|why| eprintln!("tim-receiver: {why}")).ok());
+            return match self.start() {
+                Ok(worker) => Ok(Some(worker)),
+                Err((why, true)) => Err(StoreError::Broken(why)), // as on a connection that was not given up
+                Err((why, false)) => {
+                    eprintln!("tim-receiver: {why}");
+                    Ok(None)
+                }
+            };
         }
         if full_since.get_or_insert_with(Instant::now).elapsed() > self.long {
             return Err(StoreError::Broken(format!("{waiting} connections to the database hang without an end, only a new start gets rid of them")));

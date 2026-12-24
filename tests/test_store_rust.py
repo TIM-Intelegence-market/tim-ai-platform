@@ -22,7 +22,7 @@ from src.database.connection import Database
 from src.models.market_data import Trade
 from src.research_lab.depth.book import to_units
 from tests.test_engine_rust import _time
-from tests.test_receiver_rust import BINARY, Exchange, _record
+from tests.test_receiver_rust import BINARY, Exchange, _Hushed, _record
 from tools.rust.receiver import pruefen
 
 URL = os.getenv("TIM_DURABLE_TEST_DATABASE_URL", "")
@@ -592,6 +592,36 @@ def test_reading_where_the_store_stands_may_take_longer_than_reaching_it(url: st
     assert _query(url, "SELECT count(*) FROM agg_trades") == [(1,)]
 
 
+def test_a_new_connection_that_is_refused_for_good_is_told_as_such(url: str) -> None:
+    """The program gave up a connection that said nothing. When it connects anew, a table is gone: waiting does not bring it
+    back, so the store says so, as it does on a connection that was never given up. Before, it tried again for ever.
+    (Review of the store, round 4, second reading)"""
+    line = _Line(urlsplit(url).port)
+    trade = {n: f"T {NOW} {json.dumps(_raw(random.Random(n), n))}" for n in (100, 101)}
+
+    async def run() -> str:
+        line.hold = asyncio.Event()
+        async with await asyncio.start_server(line.connect, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            store = _Store(url.replace(f":{line.port}/", f":{port}/"))
+            line.hold.set()
+            assert await asyncio.to_thread(store.ask, trade[100], "C") == "Ok(())"
+            line.hold.clear()
+            assert await asyncio.to_thread(store.ask, trade[101], "C") == "Err(Unavailable)"  # after ten seconds without an answer
+            await asyncio.to_thread(_query, url, "ALTER TABLE agg_trades RENAME TO agg_trades_away")
+            try:
+                await asyncio.sleep(1.2)
+                return await asyncio.to_thread(store.ask, trade[101], "C")  # through a new connection
+            finally:
+                await asyncio.to_thread(_query, url, "ALTER TABLE agg_trades_away RENAME TO agg_trades")
+                line.hold.set()
+                await asyncio.to_thread(store.close)
+
+    answer = asyncio.run(run())
+    assert answer.startswith("Err(Broken(") and "42P01" in answer, answer
+    assert _query(url, "SELECT aggregate_trade_id FROM agg_trades") == [(100,)]
+
+
 def test_a_commit_whose_answer_never_comes_counts_once(url: str) -> None:
     """The database has stored the bundle, but the program never hears of it and gives the connection up. The same trade goes
     once more through a new connection: one row, counted as a repeat, as when Python gets a trade twice. (Review of the
@@ -683,7 +713,7 @@ def test_the_stream_takes_over_again_while_the_history_lags(url: str, tmp_path: 
     round 4)"""
     exchange, now = _Lagging(5, False), int(time.time() * 1000)
     exchange.trades = [{"a": 1000 + i, "p": f"{60000 + i % 50}.00", "q": "0.01000", "f": 1, "l": 1, "T": now - 150_000 + i, "m": i % 2 == 0}
-                       for i in range(110_000)]
+                       for i in range(130_000)]  # 30,000 more than the queue holds: fetching those takes some seconds
     before = _Store(url)
     before.store(f"T {now} {json.dumps(exchange.trades[0])}")
     before.close()
@@ -694,6 +724,42 @@ def test_the_stream_takes_over_again_while_the_history_lags(url: str, tmp_path: 
     assert states[0]["overloaded"] and not any(s["overloaded"] for s in states[-4:]), [s["overloaded"] for s in states]
     # Counted only for trades that went from the stream straight into the state.
     assert json.loads((tmp_path / "run" / "summary.json").read_text())["arrival_to_computed_us"]["n"] > 300
+    _complete(exchange, tmp_path / "run", url)
+
+
+class _LateHistory(_Hushed):
+    """Shows no older trades until its stream falls quiet shortly before the end. The trading goes on."""
+
+    def hushed(self) -> bool:
+        return bool(self.connected) and time.monotonic() - self.connected >= 5.6  # the run ends 6 s after it connected
+
+    async def http(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        request = await reader.readuntil(b"\r\n\r\n")
+        if b"aggTrades" in request and not self.hushed():
+            writer.write(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            writer.close()
+            return
+        again = asyncio.StreamReader()
+        again.feed_data(request)
+        await super().http(again, writer)
+
+
+def test_a_full_last_page_is_not_the_end(url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """After a restart the exchange shows no older trades, so those of the stream are kept for later. Shortly before the end
+    the connection falls quiet, and only then the exchange answers: with a full page, which the kept trades follow. What
+    was traded after them is asked for as well. Before, the run was called whole without it. (Review of the store, round 4,
+    second reading)"""
+    exchange, now = _LateHistory(), int(time.time() * 1000)
+    exchange.trades = [{"a": 1000 + i, "p": "60000.00", "q": "0.01000", "f": 1, "l": 1, "T": now - 1000 + i, "m": i % 2 == 0} for i in range(101)]
+    before = _Store(url)
+    before.store(f"T {now} {json.dumps(exchange.trades[0])}")
+    before.close()
+    monkeypatch.setenv("TIM_ENGINE_TEST_DATABASE_URL", url)
+    done = asyncio.run(_record(exchange, tmp_path / "run", 6, "store=postgres"))
+    summary = json.loads((tmp_path / "run" / "summary.json").read_text())
+    assert done.returncode == 0 and summary["complete"] is True, done.stderr
+    assert exchange.first_held > 2001 and summary["last_id"] >= exchange.first_held, (exchange.first_held, summary["last_id"])
     _complete(exchange, tmp_path / "run", url)
 
 
@@ -762,8 +828,10 @@ def test_the_state_of_each_second_is_made_while_a_backlog_is_stored(url: str, tm
     monkeypatch.setenv("TIM_ENGINE_TEST_DATABASE_URL", url)
     done = asyncio.run(_record(exchange, tmp_path / "run", 8, "store=postgres", patience=60))
     assert done.returncode == 0, done.stderr
-    seconds = {json.loads(line)["live"]["as_of_ms"] // 1000 for line in (tmp_path / "run" / "states.jsonl").read_text().splitlines()}
-    assert len(seconds) >= 7, sorted(seconds)
+    times = [json.loads(line)["live"]["as_of_ms"] for line in (tmp_path / "run" / "states.jsonl").read_text().splitlines()]
+    assert len({ms // 1000 for ms in times}) >= 7, times
+    # While the run lasts no second is left out. The last state may come later: before it everything left is stored.
+    assert max(later - earlier for earlier, later in zip(times[:7], times[1:7])) < 2000, times
     _complete(exchange, tmp_path / "run", url)
 
 

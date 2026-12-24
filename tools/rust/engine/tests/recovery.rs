@@ -40,7 +40,7 @@ struct World {
     lose_answer: bool,
     /// How many of the newest trades the exchange's REST side does not show yet.
     behind: usize,
-    /// The store will never take a commit, for this reason.
+    /// The store will never take a commit or tell its progress, for this reason.
     refuse: Option<String>,
     /// The store's progress begins here although it holds older trades.
     anchor: Option<i64>,
@@ -97,6 +97,9 @@ impl Store for Db {
     }
     fn progress(&self) -> Result<Progress, StoreError> {
         let w = &mut *self.0.borrow_mut();
+        if let Some(why) = &w.refuse {
+            return Err(StoreError::Broken(why.clone()));
+        }
         if w.store_down {
             return Err(StoreError::Unavailable);
         }
@@ -433,7 +436,7 @@ fn a_trade_seen_while_overloaded_is_still_owed() {
     }
     let state = p.state(now).unwrap();
     assert_eq!((state.queued, state.overloaded, state.durable_through), (0, true, Some(1649)));
-    assert!(p.refresh().unwrap());
+    assert!(!p.refresh().unwrap()); // the exchange has answered, but what the stream showed is owed
     assert!(p.state(now).unwrap().overloaded);
     world.borrow_mut().behind = 0;
     for _ in 0..12 {
@@ -618,6 +621,85 @@ fn without_a_first_trade_the_last_question_has_no_answer() {
     assert!(p.refresh().unwrap());
 }
 
+/// After a restart the exchange did not answer, so the stream's trades were kept for later. Then the connection went quiet
+/// while the exchange traded on. The question at the end brings a full page, and the kept trades follow it: about what
+/// comes behind them nobody has asked yet, so the end is not known. The next question tells. (Review of the store, round 4,
+/// second reading)
+#[test]
+fn a_full_last_page_with_the_stream_behind_it_does_not_tell_the_end() {
+    let world = world(12, 1151);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    let now = trades[1150].time_ms;
+    {
+        let w = &mut *world.borrow_mut();
+        (w.happened, w.now, w.source_down) = (1151, now, true);
+        w.rows.insert(trades[0].id, trades[0]);
+    }
+    let mut p = Pipeline::start(Db(world.clone()), Exchange(world.clone()), LEVEL, 3000, now).unwrap();
+    for t in &trades[101..=1100] {
+        assert!(!p.receive(t).unwrap()); // 1001 to 1100 are missing before them
+    }
+    world.borrow_mut().source_down = false;
+    assert!(!p.refresh().unwrap()); // 1001 to 2000 fetched, 2001 to 2100 from the stream: what follows 2100?
+    let state = p.state(now).unwrap();
+    assert_eq!((state.overloaded, state.queued), (false, 1100));
+    assert!(p.refresh().unwrap());
+    assert_eq!(p.waiting().map(|t| t.id).collect::<Vec<_>>(), (1001..=2150).collect::<Vec<_>>());
+}
+
+/// The queue was full and one trade of the stream was left out. Then there is room again, but the exchange's history does
+/// not show that trade yet. It follows right behind the last known one, so nothing has to be fetched: it goes in with the
+/// next trade of the stream, as of that moment. (Review of the store, round 4, second reading)
+#[test]
+fn the_stream_goes_on_by_itself_while_the_exchange_shows_nothing() {
+    let world = world(13, 302);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    (world.borrow_mut().happened, world.borrow_mut().now) = (301, trades[300].time_ms);
+    let mut p = start(&world).unwrap();
+    world.borrow_mut().store_down = true;
+    for t in &trades[..301] {
+        p.receive(t).unwrap(); // room for 300 only
+    }
+    (world.borrow_mut().store_down, world.borrow_mut().behind) = (false, 5);
+    flush(&mut p, &world);
+    let state = p.state(trades[300].time_ms).unwrap();
+    assert_eq!((state.overloaded, state.queued), (true, 100)); // asked, and the exchange had nothing from 1300 on
+    let at = trades[301].time_ms + 7;
+    (world.borrow_mut().happened, world.borrow_mut().now) = (302, at);
+    assert!(p.receive(&Trade { available_ms: at, ..trades[301] }).unwrap());
+    let state = p.state(at).unwrap();
+    assert_eq!((state.overloaded, state.queued, state.repair_pending), (false, 102, false));
+    // No state before this moment had the trade that was left out.
+    assert_eq!(p.waiting().skip(100).map(|t| (t.id, t.available_ms)).collect::<Vec<_>>(), [(1300, at), (1301, at)]);
+}
+
+/// The same when no further trade comes, as at the end of a run: `heal` lets the kept trade in, and then the exchange can be
+/// asked what follows it. (Review of the store, round 4, second reading)
+#[test]
+fn the_stream_goes_on_by_itself_without_a_further_trade() {
+    let world = world(13, 301);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    let now = trades[300].time_ms;
+    (world.borrow_mut().happened, world.borrow_mut().now) = (301, now);
+    let mut p = start(&world).unwrap();
+    world.borrow_mut().store_down = true;
+    for t in &trades {
+        p.receive(t).unwrap(); // room for 300 only
+    }
+    (world.borrow_mut().store_down, world.borrow_mut().behind) = (false, 5);
+    flush(&mut p, &world);
+    assert!(!p.refresh().unwrap()); // the exchange shows nothing from 1300 on, but the stream did: not everything is in
+    assert!(p.state(now).unwrap().overloaded);
+    p.heal(now + 1).unwrap();
+    assert_eq!(p.waiting().last().map(|t| (t.id, t.available_ms)), Some((1300, now + 1)));
+    assert!(p.refresh().unwrap());
+    let state = p.state(now + 1).unwrap();
+    assert_eq!((state.overloaded, state.queued), (false, 101));
+}
+
 /// With a full queue there is no room to ask for anything.
 #[test]
 fn a_full_queue_asks_for_nothing_at_the_end() {
@@ -645,6 +727,24 @@ fn a_store_that_cannot_go_on_stops_the_process() {
     world.borrow_mut().refuse = Some("a rule of the table (23514)".into());
     p.receive(&trades[0]).unwrap();
     assert_eq!(p.flush(), Err("the store cannot go on: a rule of the table (23514)".into()));
+}
+
+/// The same when the store cannot even be read: neither a start nor a rebuild waits for a store that will never answer
+/// otherwise. (Review of the store, round 4, second reading)
+#[test]
+fn a_store_that_cannot_be_read_for_good_is_not_waited_for() {
+    let world = world(8, 3);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    (world.borrow_mut().happened, world.borrow_mut().now, world.borrow_mut().source_down) = (3, trades[2].time_ms, true);
+    let mut p = start(&world).unwrap();
+    p.receive(&trades[0]).unwrap();
+    p.receive(&trades[2]).unwrap();
+    p.receive(&trades[1]).unwrap(); // after a newer one: both states are to be rebuilt
+    let why = Err("the store cannot go on: no right to read the table (42501)".to_string());
+    world.borrow_mut().refuse = Some("no right to read the table (42501)".into());
+    assert_eq!(p.heal(trades[2].time_ms), why);
+    assert_eq!(start(&world).err(), why.err());
 }
 
 #[test]
