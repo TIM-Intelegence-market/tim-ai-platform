@@ -217,7 +217,7 @@ def _at(m: Minutes, t: int) -> int | None:
 def load_flow(folder: Path) -> dict[int, list[list[float]]]:
     """5-Minuten-Beginn (ms) -> [Preisstufe, Käufe, Verkäufe] aus TIMs Perp-Handelsspeicher, auch aus dem Archiv."""
     out: dict[int, list[list[float]]] = defaultdict(list)
-    for p in sorted({q.name: q for q in folder.rglob("perp-*.json.gz")}.values()):
+    for p in sorted([*folder.glob("perp-*.json.gz"), *folder.glob("archive/perp-*.json.gz")]):  # Unterordner sind andere Coins
         with gzip.open(p, "rt") as f:
             for t, price, sell, buy in json.load(f)["rows"]:
                 out[int(t) * 1000].append([price, buy, sell])
