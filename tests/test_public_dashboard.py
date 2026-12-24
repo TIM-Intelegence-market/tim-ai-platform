@@ -269,8 +269,10 @@ def test_public_chart_carries_tims_plans(server, tmp_path):
     status, headers, body = _get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers={"Authorization": ""})
     assert status == 200 and json.loads(body)["plans"] == [] and "abc123def456" not in body  # the Mac itself: no plans
     outside = {"Authorization": "", "CF-Connecting-IP": "203.0.113.9"}
-    assert _get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers=outside)[0] == 401  # tunnel: login first
-    assert _get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers={**_login("wrong"), "CF-Connecting-IP": "203.0.113.9"})[0] == 401
+    status, _, body = _get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers=outside)
+    assert status == 200 and json.loads(body)["plans"] == [] and "abc123def456" not in body  # tunnel: open chart, no plans (Uzi 24.12.)
+    status, _, body = _get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers={**_login("wrong"), "CF-Connecting-IP": "203.0.113.9"})
+    assert status == 200 and json.loads(body)["plans"] == []  # a wrong login gets the open chart, never the plans
     status, headers, body = _get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers=_login())
     model = json.loads(body)
     assert headers["Cache-Control"] == "no-store"
@@ -485,10 +487,13 @@ def test_chart_page_text_names_plans_only_after_login(server, monkeypatch):
     assert status == 200 and "Paper plans: 1 running." in member and headers["Cache-Control"] == "no-store"
     assert "paper plans" not in _get(base + "/chart", headers={"Authorization": ""})[2].lower()  # not reused
     tunnel = {"Authorization": "", "CF-Connecting-IP": "203.0.113.9"}
-    assert _get(base + "/chart", headers=tunnel)[0] == 401  # a visitor through the tunnel must log in
-    assert _get(base + "/chart", headers={"Authorization": "", "X-Forwarded-For": "203.0.113.9"})[0] == 401
+    # Uzi 24.12.2026: the chart is open for everyone through the tunnel too, but without plans; the rest stays behind the login.
+    for headers in (tunnel, {"Authorization": "", "X-Forwarded-For": "203.0.113.9"}):
+        status, _, outside_page = _get(base + "/chart", headers=headers)
+        assert status == 200 and "paper plans" not in outside_page.lower()
     assert _get(base + "/guide", headers=tunnel)[0] == 401
-    assert _get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers=tunnel)[0] == 401
+    for path in ("/journal", "/live", "/group", "/desk", "/bitcoin", "/analyses", "/api/plan-journal"):
+        assert _get(base + path, headers=tunnel)[0] == 401, path
 
 
 def test_plan_guessing_through_the_chart_is_paused_too(server):
