@@ -473,6 +473,39 @@ def test_a_restart_continues_although_the_exchange_refuses_at_first(url: str, tm
     _complete(exchange, tmp_path / "1", url)
 
 
+class _OlderFirst(_Refusing):
+    """Keeps its first trade back. Once `late` is set, whoever is connected gets that one before the next trade."""
+
+    late = False
+
+    async def send(self, trade: dict) -> None:
+        if trade["a"] == 1000:
+            return
+        if self.late and self.sockets:
+            self.late = False
+            await super().send(self.trades[0])
+        await super().send(trade)
+
+
+def test_an_older_trade_is_stored_while_a_restart_still_catches_up(url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The store holds trades, but not the first one of the exchange. After a restart the exchange refuses the first question,
+    so the receiver still waits to catch up, and now the stream brings that first trade. Nothing would ever fetch it: it has
+    to be stored like at any other time. Before, it was dropped without a note and the run ended as whole. (Review of the
+    store, round 4, fifth reading)"""
+    monkeypatch.setenv("TIM_ENGINE_TEST_DATABASE_URL", url)
+    exchange = _OlderFirst(2, False)
+    for number, seconds in enumerate((2, 7)):
+        exchange.refused, exchange.late = number == 0, number == 1
+        done = asyncio.run(_record(exchange, tmp_path / str(number), seconds, "store=postgres"))
+        assert done.returncode == 0, done.stderr
+    assert exchange.refused and not exchange.late
+    summary = json.loads((tmp_path / "1" / "summary.json").read_text())
+    assert summary["complete"] is True, summary
+    assert _query(url, "SELECT min(aggregate_trade_id) FROM agg_trades") == [(1000,)]
+    assert summary["left_out"] is None
+    _complete(exchange, tmp_path / "1", url)
+
+
 def test_what_arrived_before_the_end_is_stored(url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The last commit takes until after the end; meanwhile trades arrive that nobody has looked at yet."""
     monkeypatch.setenv("TIM_ENGINE_TEST_DATABASE_URL", url)

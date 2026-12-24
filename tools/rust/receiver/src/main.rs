@@ -119,8 +119,8 @@ impl LeftOut {
 }
 
 /// Reads the socket and nothing else, so that slow work behind it never delays an answer to a ping. The run ends at `end`:
-/// from then on it reads nothing more and ends by itself, so that the run can wait for it and then knows of everything it
-/// has read. That is what it handed over through `news`, and the trades in `left_out`.
+/// from then on it begins no read and hands over nothing, and it ends by itself, so that the run can wait for it and then
+/// knows of everything that belongs to it. That is what the reader handed over through `news`, and the trades in `left_out`.
 fn listen(c: &Config, news: &SyncSender<News>, left_out: &LeftOut, end: Instant) {
     let url = format!("{}/ws/{}@aggTrade", c.ws, c.symbol.to_lowercase());
     let mut failed = 0u32;
@@ -147,14 +147,18 @@ fn timeout(socket: &WebSocket<MaybeTlsStream<TcpStream>>, wait: Duration) -> std
 }
 
 /// Connected by hand: `tungstenite::connect` waits without end for a server that takes the connection and then says nothing.
-/// No server is waited for longer than until the run ends at `end`; after that every try fails at once.
+/// No step waits longer than until the run ends at `end`: neither connecting nor any answer while the two sides greet each
+/// other. After that every try fails at once. That is no limit for all of it: looking the name up has none, and several
+/// answers in a row can each take what was left when the greeting began. How long the run waits for a reader that is
+/// held up like that is `CLOSING`.
 fn open(c: &Config, url: &str, end: Instant) -> Result<WebSocket<MaybeTlsStream<TcpStream>>, Failure> {
     let host = c.ws.split_once("://").ok_or("no address")?.1;
     let mut failed: Failure = "no address".into();
+    let left = || c.stale.min(Duration::from_secs(10)).min(end.saturating_duration_since(Instant::now()));
     for address in host.to_socket_addrs()? {
-        let wait = c.stale.min(Duration::from_secs(10)).min(end.saturating_duration_since(Instant::now()));
-        match TcpStream::connect_timeout(&address, wait) {
+        match TcpStream::connect_timeout(&address, left()) {
             Ok(stream) => {
+                let wait = left(); // what connecting took is gone; with nothing left the next lines fail, as they should
                 stream.set_nodelay(true)?;
                 stream.set_read_timeout(Some(wait))?;
                 stream.set_write_timeout(Some(wait))?;
@@ -179,7 +183,7 @@ fn session(c: &Config, url: &str, news: &SyncSender<News>, healthy: &mut bool, l
     }
     let mut last = Instant::now();
     loop {
-        // Nothing is read once the run has ended, and no read waits for a message longer than until then.
+        // No read begins once the run has ended, and none waits for a message longer than until then.
         let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return Ok(());
@@ -190,6 +194,9 @@ fn session(c: &Config, url: &str, news: &SyncSender<News>, healthy: &mut bool, l
         match socket.read() {
             Ok(Message::Text(text)) => {
                 let (at, clock) = (now_ms(), Instant::now());
+                if clock >= end {
+                    return Ok(()); // the read began in time and came back too late: this one is not the run's any more
+                }
                 last = clock;
                 *healthy = true;
                 match news.try_send(News::Text(at, clock, text.to_string())) {
@@ -432,12 +439,11 @@ impl Run {
         if computed {
             // A trade left out while overloaded was not computed, also when a fetched one before it made the queue longer.
             self.notes.arrival_to_state.push(clock.elapsed().as_secs_f64() * 1e6);
-            // It arrived when it was read. What was fetched or let in on the way keeps its own moment; and where kept trades
-            // went in behind it, it keeps the millisecond it became available, like them.
-            if self.pipeline.waiting().last().is_some_and(|newest| newest.id == trade.id) {
-                if let Some(own) = self.arrived.back_mut() {
-                    *own = clock;
-                }
+            // It arrived when it was read, wherever it stands among the waiting ones: fetched trades may have gone in before
+            // it and kept ones behind it, and those keep their own moment.
+            let own = self.pipeline.waiting().skip(before).position(|t| t.id == trade.id);
+            if let Some(own) = own.and_then(|place| self.arrived.get_mut(before + place)) {
+                *own = clock;
             }
         }
         Ok(())
@@ -508,8 +514,9 @@ impl Run {
     /// The end of the run. The reader stops by itself at the agreed moment. Until it has, and once more after, everything it
     /// handed over is taken: what it read last, for example during a slow last commit, and the note it may have been
     /// waiting to hand over behind a full row. True when it has ended: then nothing it read is unknown to the run. False
-    /// when it has not after `patience`, for example because it waits for a server that does not answer: what it reads
-    /// from then on nobody takes.
+    /// when it has not, for example because it waits for a server that does not answer: what it reads from then on nobody
+    /// takes. `patience` is how long the run waits for it at least, not a limit for the reader: storing what it handed over
+    /// can take longer, and a reader that has ended by the time the run looks again has ended.
     fn close(&mut self, news: Receiver<News>, reader: JoinHandle<()>, patience: Duration) -> Result<bool, Failure> {
         let until = Instant::now() + patience;
         while !reader.is_finished() && Instant::now() < until {
@@ -521,11 +528,21 @@ impl Run {
         Ok(ended && reader.join().is_ok())
     }
 
+    /// The smallest and the largest id of the trades that were read and taken by nobody: `reader` are those the network
+    /// thread could not hand over, the others came late and found no room in the core.
+    fn left_out(&self, reader: Option<(i64, i64)>) -> Option<(i64, i64)> {
+        match (reader, self.pipeline.left_out()) {
+            (Some(a), Some(b)) => Some((a.0.min(b.0), a.1.max(b.1))),
+            (a, b) => a.or(b),
+        }
+    }
+
     /// Nothing is missing at the end of a run: the exchange's newest answer was the end of what it shows, all of that is
-    /// stored, and so is every trade the reader could hand to nobody. Stored, not computed: a trade with an earlier time than
-    /// the one before it never goes into a state, and the states end before it.
-    fn whole(&self, last: &State, left_out: Option<(i64, i64)>) -> bool {
-        let stored = left_out.is_none_or(|(first, newest)| self.pipeline.stored(first) && self.pipeline.stored(newest));
+    /// stored, and so is every trade that was read and taken by nobody, `reader` being those of the network thread.
+    /// Stored, not computed: a trade with an earlier time than the one before it never goes into a state, and the states
+    /// end before it.
+    fn whole(&self, last: &State, reader: Option<(i64, i64)>) -> bool {
+        let stored = self.left_out(reader).is_none_or(|(first, newest)| self.pipeline.stored(first) && self.pipeline.stored(newest));
         self.pipeline.end_known() && stored && !last.repair_pending && !last.overloaded && last.open_gaps.is_empty() && last.queued == 0
     }
 
@@ -676,6 +693,7 @@ fn run(c: Config) -> Result<(), Failure> {
     // A store that cannot be read now may only be away for a moment. The report is written all the same; it says so.
     let stored = run.pipeline.store.load(written_since).map_err(|e| format!("store not readable at the end: {e:?}"));
     let complete = reader_stopped && stored.is_ok() && run.whole(&last, left_out);
+    let left_out = run.left_out(left_out);
     let rows = stored.as_deref().unwrap_or_default();
     for t in rows {
         writeln!(trades, "[{},{},{},{},{},{}]", t.id, t.time_ms, t.available_ms, t.price, t.qty, t.side == Side::Sell)?;
@@ -764,20 +782,39 @@ mod tests {
         address
     }
 
+    /// A stream that sends trade after trade to whoever connects, without a pause.
+    fn flood() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("ws://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for socket in listener.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let Ok(mut socket) = tungstenite::accept(socket) else { return };
+                    let mut id = 0;
+                    while socket.send(Message::text(trade(id))).is_ok() {
+                        id += 1;
+                    }
+                });
+            }
+        });
+        address
+    }
+
     /// A run without a network thread, with room for `capacity` waiting trades, at an exchange that has every trade at once.
     fn run(capacity: usize) -> Run {
         run_at(exchange(Duration::ZERO, i64::MAX), capacity, false)
     }
 
-    /// A store that takes its time before it confirms.
+    /// A store that takes its time before it confirms: half of it for the commit, half for telling how far it reaches.
     struct Slow(Memory, Duration);
 
     impl Store for Slow {
         fn commit(&mut self, batch: &[Trade]) -> Result<(), StoreError> {
-            std::thread::sleep(self.1);
+            std::thread::sleep(self.1 / 2);
             self.0.commit(batch)
         }
         fn progress(&self) -> Result<Progress, StoreError> {
+            std::thread::sleep(self.1 / 2);
             self.0.progress()
         }
         fn load(&self, since_ms: i64) -> Result<Vec<Trade>, StoreError> {
@@ -790,7 +827,7 @@ mod tests {
         run_with(exchange, capacity, continued, Duration::ZERO)
     }
 
-    /// The same with a store that takes `slow` for every commit.
+    /// The same with a store that takes `slow` to confirm a commit.
     fn run_with(exchange: String, capacity: usize, continued: bool, slow: Duration) -> Run {
         static RUNS: AtomicI64 = AtomicI64::new(0); // tests run side by side, and each run writes its own files
         let out = std::env::temp_dir().join(format!("tim-receiver-test-{}-{}", std::process::id(), RUNS.fetch_add(1, Ordering::Relaxed)));
@@ -826,15 +863,17 @@ mod tests {
         after_gap.message(now_ms(), long_ago, &trade(4)).unwrap();
         assert_eq!(after_gap.pipeline.waiting().map(|t| t.id).collect::<Vec<_>>(), [1, 2, 3, 4]);
         assert_eq!(after_gap.arrived.iter().map(recent).collect::<Vec<_>>(), [false, true, true, false]);
-        // A trade that comes late, and the kept one behind it goes in with it: the kept one does not take its arrival.
+        // A trade that comes late, and the kept one behind it goes in with it. The late one arrived when it was read, also
+        // when a state was written while it waited to be looked at; the kept one when it went in.
         let mut late = run_at(exchange(Duration::ZERO, 2), 2, false); // the exchange shows nothing after trade 2
         for id in [1, 2, 4] {
             late.message(now_ms(), long_ago, &trade(id)).unwrap(); // 3 is missing, and 4 finds no room
         }
         assert!(!late.store(false).unwrap()); // 1 and 2 are stored, and nothing can be fetched
-        late.message(now_ms(), long_ago, &trade(3)).unwrap();
+        late.state().unwrap();
+        late.message(now_ms() - 5000, long_ago, &trade(3)).unwrap();
         assert_eq!(late.pipeline.waiting().map(|t| t.id).collect::<Vec<_>>(), [3, 4]);
-        assert!(late.arrived.iter().all(recent), "{:?}", late.arrived);
+        assert_eq!(late.arrived.iter().map(recent).collect::<Vec<_>>(), [false, true]);
     }
 
     /// What the program fetches in several pages arrived page by page: the first one has waited while the others came.
@@ -851,18 +890,19 @@ mod tests {
         assert!(waited.iter().all(|step| *step >= Duration::from_millis(50)), "{waited:?}");
     }
 
-    /// Stored is when the store confirmed: not before, here it takes 120 ms, and not later either. What the core does
-    /// afterwards, here a slow question to the exchange, is not time the trades waited. (Review of the store, round 4,
-    /// third reading; the lower bound since the fourth)
+    /// Stored is when the store confirmed: not before, here that takes 120 ms, half for the commit and half for telling
+    /// how far it reaches, and not later either. What the core does afterwards, here a slow question to the exchange, is
+    /// not time the trades waited. (Review of the store, round 4, third reading; the lower bound since the fourth, the
+    /// slow progress and the wider distance to the question since the fifth)
     #[test]
     fn stored_is_when_the_store_confirmed() {
-        let mut run = run_with(exchange(Duration::from_millis(300), i64::MAX), 2, false, Duration::from_millis(120));
+        let mut run = run_with(exchange(Duration::from_millis(600), i64::MAX), 2, false, Duration::from_millis(120));
         for id in 1..=3 {
             run.message(now_ms(), Instant::now(), &trade(id)).unwrap(); // the third finds no room
         }
-        assert!(run.store(false).unwrap()); // 1 and 2 are stored, then 3 and 4 are fetched: that takes 300 ms
+        assert!(run.store(false).unwrap()); // 1 and 2 are stored, then 3 and 4 are fetched: that takes 600 ms
         let stored = run.notes.arrival_to_stored;
-        assert!(stored.n == 2 && stored.max.is_some_and(|ms| (120.0..270.0).contains(&ms)), "{:?}", stored.max);
+        assert!(stored.n == 2 && stored.max.is_some_and(|ms| (120.0..500.0).contains(&ms)), "{:?}", stored.max);
     }
 
     /// A kept trade that goes in after a repair was not available before the repair had ended, however long it took: it
@@ -899,6 +939,13 @@ mod tests {
         assert_eq!(left_out.range(), Some((7, 7)));
         assert!(matches!(news.recv_timeout(Duration::from_secs(1)), Ok(News::Connected)));
         assert!(matches!(news.recv_timeout(Duration::from_secs(1)), Ok(News::Lost(why)) if why == "too many unprocessed messages"));
+        // Of several, the smallest and the largest stay known, in whatever order they came.
+        let several = LeftOut::new();
+        assert_eq!(several.range(), None);
+        for id in [5, 3, 9, 4] {
+            several.add(id);
+        }
+        assert_eq!(several.range(), Some((3, 9)));
     }
 
     /// At the end of the run the network thread stops by itself, also on a quiet connection where it would wait five
@@ -917,8 +964,9 @@ mod tests {
         while !reader.is_finished() && Instant::now() < end + Duration::from_secs(2) {
             std::thread::sleep(Duration::from_millis(5));
         }
-        let late = Instant::now().saturating_duration_since(end);
-        assert!(reader.is_finished() && late < Duration::from_millis(300), "{late:?}");
+        let stopped = Instant::now();
+        let late = stopped.saturating_duration_since(end);
+        assert!(reader.is_finished() && stopped >= end && late < Duration::from_millis(300), "{late:?}"); // not before the end either
         assert!(matches!(news.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
 
         // The same while it waits for a server that took the connection and says nothing, which it would do for ten
@@ -936,6 +984,35 @@ mod tests {
         assert!(reader.is_finished() && late < Duration::from_millis(300), "{late:?}");
         assert!(matches!(news.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
         drop(silent);
+    }
+
+    /// A read that began before the end of the run can come back after it, with a message that arrived in between. That
+    /// message is not handed over: what belongs to the run is settled at its end. Here the stream never pauses, so a read
+    /// is under way at every end. (Review of the store, round 4, fifth reading: the end was only asked before a read)
+    #[test]
+    fn nothing_read_after_the_end_is_handed_over() {
+        let address = flood();
+        for _ in 0..20 {
+            let args = ["out=unused".to_string(), format!("ws={address}"), "stale_ms=20000".into(), "backoff_ms=50".into()];
+            let c = Config::read(args.into_iter()).unwrap();
+            let (sender, news) = sync_channel(BUFFER);
+            let end = Instant::now() + Duration::from_millis(100);
+            let reader = std::thread::spawn(move || listen(&c, &sender, &LeftOut::new(), end));
+            let mut read = 0;
+            loop {
+                match news.recv_timeout(Duration::from_secs(5)) {
+                    Ok(News::Text(_, clock, _)) => {
+                        assert!(clock < end, "read {:?} after the end", clock.duration_since(end));
+                        read += 1;
+                    }
+                    Ok(_) => {}
+                    Err(RecvTimeoutError::Disconnected) => break, // the reader has ended
+                    Err(RecvTimeoutError::Timeout) => panic!("the reader did not end"),
+                }
+            }
+            reader.join().unwrap();
+            assert!(read > 0);
+        }
     }
 
     /// The row of waiting messages was full at the end, and behind it the reader waited to say that it had given the
@@ -996,6 +1073,36 @@ mod tests {
         run.refresh().unwrap();
         assert!(run.whole(&last, None) && run.whole(&last, Some((2, 4))) && run.whole(&last, Some((3, 3))));
         assert!(!run.whole(&last, Some((5, 5))) && !run.whole(&last, Some((3, 5))) && !run.whole(&last, Some((1, 3))));
+    }
+
+    /// A trade that comes after newer ones while the run still catches up, here after a restart at an exchange that does
+    /// not answer: it is stored like at any other time. And one the core could not take because its queue was full counts
+    /// like one the reader could not hand over: before the first stored trade nothing fetches it, so the run is not whole.
+    /// (Review of the store, round 4, fifth reading: while it caught up or was overloaded the core dropped such a trade
+    /// without a note, and the run ended as whole although a trade it had read was missing)
+    #[test]
+    fn a_late_trade_is_stored_or_the_run_is_not_whole() {
+        let mut run = run_at("http://127.0.0.1:1".into(), 7, true); // nobody answers there; the store holds trade 1
+        assert!(run.pipeline.state(now_ms()).unwrap().overloaded);
+        run.message(now_ms(), Instant::now(), &trade(0)).unwrap();
+        run.pipeline.source.base = exchange(Duration::ZERO, -1); // it answers again, and shows nothing: the one of the tests would give trade 0 another time
+        run.store(true).unwrap();
+        run.heal().unwrap();
+        run.refresh().unwrap();
+        let last = run.state().unwrap();
+        assert!(run.pipeline.store.load(0).unwrap().iter().map(|t| t.id).eq(0..=1));
+        assert_eq!((run.whole(&last, None), run.left_out(None), run.left_out(Some((0, 0)))), (true, None, Some((0, 0))));
+
+        let mut run = run_at(exchange(Duration::ZERO, 4), 2, false);
+        for id in [2, 3, 4, 1] {
+            run.message(now_ms(), Instant::now(), &trade(id)).unwrap(); // room for 2 and 3; 4 is kept, and 1 comes last
+        }
+        run.store(true).unwrap();
+        run.refresh().unwrap();
+        let last = run.state().unwrap();
+        assert_eq!((last.queued, last.overloaded, last.repair_pending, last.open_gaps.len()), (0, false, false, 0));
+        assert!(run.pipeline.store.load(0).unwrap().iter().map(|t| t.id).eq(2..=4));
+        assert_eq!((run.whole(&last, None), run.left_out(None), run.left_out(Some((3, 5)))), (false, Some((1, 1)), Some((1, 5))));
     }
 
     /// The last trade of a run has an earlier time than the one before it. It is stored, but it never goes into a state:

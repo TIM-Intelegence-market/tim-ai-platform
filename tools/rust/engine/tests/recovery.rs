@@ -860,6 +860,63 @@ fn a_trade_that_was_missing_before_the_kept_ones_goes_in_when_it_comes_late() {
     }
 }
 
+/// The store holds one trade; the one before it was never stored. After a restart the exchange does not answer, so the
+/// pipeline still waits to catch up, and now the stream brings that older trade. It goes in and is stored like at any
+/// other time. (Review of the store, round 4, fifth reading: while it caught up or was overloaded the pipeline dropped
+/// every trade that was not newer than the last known one. Nothing fetches a trade before the first stored one, so it
+/// was gone, and the run could still end as whole)
+#[test]
+fn a_late_trade_goes_in_while_the_pipeline_catches_up() {
+    let world = world(14, 2);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    let now = trades[1].time_ms + 1000;
+    {
+        let w = &mut *world.borrow_mut();
+        (w.happened, w.now, w.source_down) = (2, now, true);
+        w.rows.insert(trades[1].id, trades[1]);
+    }
+    let mut p = start(&world).unwrap();
+    assert!(p.state(now).unwrap().overloaded); // nobody could tell what happened meanwhile
+    assert!(p.receive(&trades[0]).unwrap());
+    world.borrow_mut().source_down = false;
+    flush(&mut p, &world);
+    p.heal(now).unwrap();
+    let state = p.state(now).unwrap();
+    assert_eq!((state.overloaded, state.repair_pending, state.open_gaps.len(), state.queued), (false, false, 0, 0));
+    assert!(world.borrow().rows.keys().copied().eq(1000..1002));
+    assert!(p.end_known() && p.stored(1000) && p.left_out().is_none());
+}
+
+/// The same without room: the queue is full, and a late trade cannot wait anywhere. Then it is told as left out, and it
+/// stays that until it is stored. One that lies in a gap is fetched with the gap. One before the first stored trade is
+/// fetched by nobody, so the run that read it must not be called whole. (Review of the store, round 4, fifth reading)
+#[test]
+fn a_late_trade_without_room_is_told_as_left_out() {
+    let world = world(14, 302);
+    (world.borrow_mut().faults, world.borrow_mut().source_down) = (false, true);
+    let trades = world.borrow().history.clone();
+    let now = trades[301].time_ms + 1000;
+    (world.borrow_mut().happened, world.borrow_mut().now) = (302, now);
+    let mut p = start(&world).unwrap();
+    world.borrow_mut().store_down = true;
+    for t in trades[1..].iter().filter(|t| t.id != 1150) {
+        assert!(p.receive(t).unwrap()); // 300 trades: the queue is full
+    }
+    assert!(p.left_out().is_none());
+    assert!(!p.receive(&trades[150]).unwrap() && !p.receive(&trades[0]).unwrap());
+    assert_eq!(p.left_out(), Some((1000, 1150)));
+    (world.borrow_mut().source_down, world.borrow_mut().store_down) = (false, false);
+    flush(&mut p, &world);
+    flush(&mut p, &world);
+    p.heal(now).unwrap();
+    let state = p.state(now).unwrap();
+    assert_eq!((state.overloaded, state.repair_pending, state.open_gaps.len(), state.queued), (false, false, 0, 0));
+    assert!(world.borrow().rows.keys().copied().eq(1001..1302));
+    assert!(p.stored(1150) && !p.stored(1000));
+    assert_eq!(p.left_out(), Some((1000, 1150)));
+}
+
 /// With a full queue there is no room to ask for anything.
 #[test]
 fn a_full_queue_asks_for_nothing_at_the_end() {

@@ -154,6 +154,8 @@ pub struct Pipeline<S, X> {
     end: bool,
     /// A trade came after newer ones, or a refill went straight to the store: a state lacks it until both are rebuilt.
     stale: bool,
+    /// The smallest and the largest id of the trades the stream brought late or again when the queue was full.
+    left_out: Option<(i64, i64)>,
 }
 
 impl<S: Store, X: Source> Pipeline<S, X> {
@@ -162,7 +164,7 @@ impl<S: Store, X: Source> Pipeline<S, X> {
         let mut p = Self {
             store, source, level, capacity: capacity.max(1), live: Engine::new(level)?, durable: Engine::new(level)?,
             queue: VecDeque::new(), progress: Progress::default(), last_id: None, seen: None, ahead: VecDeque::new(), overloaded: false, end: false,
-            stale: false,
+            stale: false, left_out: None,
         };
         if !p.rebuild(now_ms)? {
             return Err("store not readable".into());
@@ -216,6 +218,15 @@ impl<S: Store, X: Source> Pipeline<S, X> {
                 return self.accept(t).map(|()| true);
             }
             self.overloaded = true;
+        }
+        if self.last_id.is_some_and(|last| t.id <= last) {
+            // Late, or a repeat. Fetching goes on behind the last known trade and never brings this one, so with room it
+            // goes in as at any other time. Without room it is left out, and that is told.
+            if self.room() > 0 {
+                return self.accept(t).map(|()| true);
+            }
+            self.left_out = Some(self.left_out.map_or((t.id, t.id), |(first, last)| (first.min(t.id), last.max(t.id))));
+            return Ok(false);
         }
         // Left out and fetched later, in order. Only the newest ones are kept, for the moment the fetched trades reach them.
         // Where they follow right behind the last known trade there is nothing to fetch, whatever the exchange shows: those
@@ -414,6 +425,13 @@ impl<S: Store, X: Source> Pipeline<S, X> {
     /// trade with an earlier time than the one before it is stored but never goes into a state.
     pub fn stored(&self, id: i64) -> bool {
         self.progress.has(id)
+    }
+
+    /// The smallest and the largest id of the trades the stream brought when they were not newer than the last known one
+    /// and the queue was full. Such a trade is fetched only if it lies in a gap. Whoever calls a run whole has to ask
+    /// whether these two are stored: one before the first stored trade never will be.
+    pub fn left_out(&self) -> Option<(i64, i64)> {
+        self.left_out
     }
 
     pub fn state(&mut self, now_ms: i64) -> Result<State, String> {
