@@ -1,6 +1,6 @@
 # S57: Kursbewegung rund um den Options-Verfall (Vorab-Regeln)
 
-Stand 24.12.2026, Version 0.2, **Entwurf, wartet auf Uzis Wort** (Forschungsplan P6: Verfallstest auf alten Daten „nur mit Uzis Wort“). Anlass: Uzi 24.12. „Wir brauchen einen Edge Researcher“, Schwerpunkt Gamma. Diese Regeln
+Stand 24.12.2026, Version 1.0, **eingefroren**. Uzi hat den Test auf alten Daten am 24.12.2026 um 16:53 Ortszeit freigegeben (Forschungsplan P6). Anlass: Uzi 24.12. „Wir brauchen einen Edge Researcher“, Schwerpunkt Gamma. Diese Regeln
 stehen fest, bevor ein Ergebnis gerechnet wurde (Commit-Zeit = Beleg). Rückblick, keine Papier-Trades, kein Echtgeld,
 nichts live. Ab 2025 wird keine Datei geöffnet (`HOLDOUT_LOCK.json`).
 
