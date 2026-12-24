@@ -500,6 +500,28 @@ def test_a_database_that_stops_answering_is_left(url: str, tmp_path: Path, monke
     _complete(exchange, tmp_path / "run", url)
 
 
+def test_a_database_that_never_answers_again_ends_the_run_in_time(url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """New connections get no answer either. The run says so and ends; it does not wait 90 s for each try. (Review, round 3)"""
+    exchange, line = Exchange(3, False), _Line(urlsplit(url).port)
+
+    async def run() -> subprocess.CompletedProcess:
+        async def hush() -> None:
+            await asyncio.sleep(2)
+            line.mute = True
+
+        async with await asyncio.start_server(line.connect, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            monkeypatch.setenv("TIM_ENGINE_TEST_DATABASE_URL", url.replace(f":{line.port}/", f":{port}/"))
+            begun = time.monotonic()
+            done, _ = await asyncio.gather(_record(exchange, tmp_path / "run", 4, "store=postgres", patience=90), hush())
+            assert time.monotonic() - begun < 85
+            return done
+
+    done = asyncio.run(run())
+    assert done.returncode == 2 and done.stderr.count("database: no answer") >= 3, done.stderr
+    assert not (tmp_path / "run" / "summary.json").read_text()  # the store could not be read at the end
+
+
 def test_the_run_writes_down_its_own_days_only(url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Not every trade the table holds: that would be years."""
     monkeypatch.setenv("TIM_ENGINE_TEST_DATABASE_URL", url)

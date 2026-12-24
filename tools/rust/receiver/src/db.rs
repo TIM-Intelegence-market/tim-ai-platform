@@ -9,7 +9,9 @@ use postgres::{Client, Config, GenericClient, IsolationLevel, NoTls, Transaction
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tim_engine::core::{units, Side, Trade};
 use tim_engine::pipeline::{Progress, Store, StoreError};
@@ -22,6 +24,8 @@ const RETRY_AFTER: Duration = Duration::from_secs(1);
 /// How long an answer may take: every statement ends after 5 s, reading a day of trades or a large table after 60 s.
 const ANSWER: Duration = Duration::from_secs(10);
 const LONG_ANSWER: Duration = Duration::from_secs(90);
+/// Threads that may still wait for a database that says nothing. With more, no new one is started until one has ended.
+const MAX_WAITING: usize = 4;
 const REACH_MS: i64 = 2 * 86_400_000;
 const DATABASE_PREFIX: &str = "tim_engine_test";
 const LOCAL: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
@@ -103,10 +107,12 @@ struct Direct {
     historical_capacity: i64,
     connection: RefCell<Option<Connection>>,
     not_before: RefCell<Option<Instant>>,
+    /// Nobody waits for the answer any more: nothing further is committed.
+    left: Arc<AtomicBool>,
 }
 
 impl Direct {
-    fn open(url: &str, symbol: &str, queue_capacity: i64, historical_capacity: i64) -> Result<Self, String> {
+    fn open(url: &str, symbol: &str, queue_capacity: i64, historical_capacity: i64, left: Arc<AtomicBool>) -> Result<Self, String> {
         let mut config: Config = url.parse().map_err(|_| "not a PostgreSQL address")?;
         let local = config.get_hosts().iter().all(|h| match h {
             postgres::config::Host::Tcp(name) => LOCAL.contains(&name.as_str()),
@@ -122,7 +128,7 @@ impl Direct {
         // Whoever stops in the middle of a transaction holds TIM's lock; the server ends that after 10 s.
         config.options("-c statement_timeout=5000 -c idle_in_transaction_session_timeout=10000 -c timezone=UTC").application_name("tim-receiver");
         let store = Self {
-            config, symbol: symbol.into(), queue_capacity, historical_capacity, connection: RefCell::new(None), not_before: RefCell::new(None),
+            config, symbol: symbol.into(), queue_capacity, historical_capacity, connection: RefCell::new(None), not_before: RefCell::new(None), left,
         };
         store.connect().map_err(|e| format!("database: {}", explain(&e)))?;
         Ok(store)
@@ -407,6 +413,9 @@ impl Direct {
                  WHEN 'COUNTER' THEN ingestion_metrics.numeric_value+EXCLUDED.numeric_value
                  WHEN 'MAX' THEN greatest(ingestion_metrics.numeric_value,EXCLUDED.numeric_value) ELSE EXCLUDED.numeric_value END"),
             &[&(last_ms as f64), &counts.iter().map(|c| c.0).collect::<Vec<_>>(), &counts.iter().map(|c| c.1).collect::<Vec<_>>(), &(depth as f64), &details])?;
+        if self.left.load(Ordering::Relaxed) {
+            return Err(Failure::Moved); // given up meanwhile: the same trades are on their way through a new connection
+        }
         tx.commit()?;
         (connection.progress, connection.cursor) = (known, cursor.map(|c| c.id));
         Ok(())
@@ -477,17 +486,29 @@ enum Answer {
 struct Worker {
     jobs: Sender<Job>,
     answers: Receiver<Answer>,
+    left: Arc<AtomicBool>,
+}
+
+/// Counts a thread for as long as it lives.
+struct Alive(Arc<AtomicUsize>);
+
+impl Drop for Alive {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// The store, asked through a thread of its own: a database that keeps the connection open and says nothing would hold the
 /// caller for ever, and the library knows no time limit for an answer. After the limit the thread is left alone and a new one
-/// connects anew. What the old one still gets done is a commit of the same trades, which changes nothing.
+/// connects anew. The old one commits nothing once it is left; a commit already on its way is one of the same trades, which
+/// changes nothing. Left threads end with their connection, and only a few may wait at a time.
 pub struct Postgres {
     url: String,
     symbol: String,
     capacities: (i64, i64),
     worker: RefCell<Option<Worker>>,
     not_before: RefCell<Option<Instant>>,
+    threads: Arc<AtomicUsize>,
 }
 
 impl Postgres {
@@ -495,7 +516,7 @@ impl Postgres {
     pub fn open(url: &str, symbol: &str, queue_capacity: i64, historical_capacity: i64) -> Result<Self, String> {
         let store = Self {
             url: url.into(), symbol: symbol.into(), capacities: (queue_capacity, historical_capacity), worker: RefCell::new(None),
-            not_before: RefCell::new(None),
+            not_before: RefCell::new(None), threads: Arc::default(),
         };
         *store.worker.borrow_mut() = Some(store.start()?);
         Ok(store)
@@ -504,8 +525,16 @@ impl Postgres {
     fn start(&self) -> Result<Worker, String> {
         let ((jobs, todo), (done, answers), (tell, opened)) = (channel(), channel(), channel());
         let (url, symbol, (queue, historical)) = (self.url.clone(), self.symbol.clone(), self.capacities);
+        let waiting = self.threads.load(Ordering::Relaxed);
+        if waiting >= MAX_WAITING {
+            return Err(format!("database: {waiting} connections still without an answer"));
+        }
+        let (left, alive) = (Arc::new(AtomicBool::new(false)), Alive(self.threads.clone()));
+        self.threads.fetch_add(1, Ordering::Relaxed);
+        let gone = left.clone();
         std::thread::spawn(move || {
-            let mut store = match Direct::open(&url, &symbol, queue, historical) {
+            let _alive = alive;
+            let mut store = match Direct::open(&url, &symbol, queue, historical, gone) {
                 Ok(store) => store,
                 Err(why) => return drop(tell.send(Err(why))),
             };
@@ -521,7 +550,8 @@ impl Postgres {
                 }
             }
         });
-        opened.recv_timeout(LONG_ANSWER).unwrap_or_else(|_| Err("database: no answer".into())).map(|()| Worker { jobs, answers })
+        // Connecting reads no trades, so it gets the short limit: meanwhile nothing is computed.
+        opened.recv_timeout(ANSWER).unwrap_or_else(|_| Err("database: no answer".into())).map(|()| Worker { jobs, answers, left })
     }
 
     fn ask(&self, job: Job, wait: Duration) -> Result<Answer, StoreError> {
@@ -534,7 +564,8 @@ impl Postgres {
         }
         let answer = worker.as_ref().and_then(|w| w.jobs.send(job).ok().and_then(|()| w.answers.recv_timeout(wait).ok()));
         if answer.is_none() {
-            if worker.take().is_some() {
+            if let Some(old) = worker.take() {
+                old.left.store(true, Ordering::Relaxed);
                 eprintln!("tim-receiver: database: no answer within {} s", wait.as_secs());
             }
             *self.not_before.borrow_mut() = Some(Instant::now() + RETRY_AFTER);

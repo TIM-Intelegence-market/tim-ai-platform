@@ -218,4 +218,15 @@ Prüfsummen, Cursor, Lücken, Zähler.
   10 s stillsteht. Die Lücke direkt vor den zwei Tagen steht im Fortschritt und wird nachgeholt. Liegen Trades hinter dem Cursor, die
   ein anderer ohne Cursor gespeichert hat, entsteht wie in Python ein Vorfall, und es geht weiter. `trades.jsonl` enthält die Trades
   ab dem Tag des Starts, nicht mehr die ganze Tabelle.
+- **Dritte Prüfung (24.12.) behoben:** Am Ende wird die Börse immer gefragt, auch ohne gemeldete Störung (eine Verbindung kann
+  kurz still sein, ohne als verloren zu gelten). Die höchste Nummer, die der Stream gezeigt hat, bleibt geschuldet: Eine Überlastung
+  gilt erst als vorbei, wenn sie nachgeholt ist. Was nach einer Überlastung nachgeholt wird, steht auch in `stream.txt`; ausgelassene
+  Trades zählen nicht in die Rechenzeit. `durable_through` verspricht vor einem Neuaufbau nicht mehr, als der gesicherte Zustand
+  hat. Ein verlassener Speicher-Thread schreibt nichts mehr fest; höchstens vier dürfen gleichzeitig warten, und ein neuer
+  Verbindungsaufbau hält das Rechnen höchstens 10 s auf (vorher 90 s).
+- **Bleibt als Grenze:** „Vollständig" heißt: alles, was die Börse bis zur Frage am Ende gezeigt hat. Zeigt ihre Abfrage einen Trade
+  noch nicht und kam er auch nicht über den Stream, kann das Programm ihn nicht kennen. Ein Fehler, den die Datenbank bei jedem
+  Versuch wieder meldet, hält die Warteschlange an (sichtbar, Ende mit Exit 2). Dauernd mehr Trades, als gespeichert werden können,
+  halten das Rechnen auf. Mehrere Schreiber gleichzeitig sind nur für die geprüften Fälle belegt; ein Cursor ohne Nummer (alter
+  Bestand) wird anders als in Python behandelt.
 - Nicht belegt: mehr als 12 Mio. Trades, volle Platte, Stromausfall.
