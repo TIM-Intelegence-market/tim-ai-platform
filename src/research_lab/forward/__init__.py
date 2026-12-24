@@ -3,8 +3,8 @@
 import sys as _sys
 
 # S41 is NOT VALIDATED (docs/research_lab/studien/S41_STATUS_NICHT_VALIDIERT.md): it measured the call gamma wall, not
-# the registered call open interest wall. The frozen study file stays byte for byte as registered, so the lock sits
-# in how the module is loaded: whatever the frozen rule computes is kept as ``verdict_frozen_rule`` and the verdict
+# the registered call open interest wall. The rules of the frozen study file stay as registered, so the lock sits
+# in how the module is loaded (and, since 24.12.2026, the file calls it itself when it is run directly): whatever the frozen rule computes is kept as ``verdict_frozen_rule`` and the verdict
 # itself says so. The lock is put on after every execution of the module (import, ``importlib.reload``), and
 # ``python -m`` / ``runpy``, which run a module's code afresh, are handed a few lines that call the locked module.
 S41_NOT_VALIDATED = "NICHT_VALIDIERT"
@@ -12,14 +12,19 @@ _S41_MODULE = "src.research_lab.forward.gamma_callwall"
 
 
 def _s41_lock(module) -> None:
-    frozen = module.summarize
+    _s41_lock_globals(vars(module))
+
+
+def _s41_lock_globals(namespace: dict) -> None:
+    """Puts the lock on a namespace the frozen file was executed in (the file calls this when run directly)."""
+    frozen = namespace["summarize"]
 
     def summarize(*args, **kwargs) -> dict:
         result = frozen(*args, **kwargs)
         return {**result, "verdict_frozen_rule": result["verdict"], "verdict": S41_NOT_VALIDATED,
                 "note": "S41 misst nicht das registrierte Merkmal; kein Ergebnis ist ein Beleg (S41_STATUS_NICHT_VALIDIERT.md)"}
 
-    module.summarize = summarize
+    namespace["summarize"] = summarize
 
 
 class _S41Loader:

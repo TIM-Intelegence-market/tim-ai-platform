@@ -38,12 +38,13 @@ def _english(note: str) -> str:
 
 
 def test_e01_s41_is_marked_not_validated_and_its_originals_are_unchanged() -> None:
+    # The study file's digest is the one of 24.12.2026: only the lock for a direct start was appended (Uzi: "sperre zu").
     status = (ROOT / "docs/research_lab/studien/S41_STATUS_NICHT_VALIDIERT.md").read_text()
     assert "NICHT VALIDIERT" in status and "Open-Interest" in status and "Gamma-Exposure" in status
     for path, digest in (("docs/research_lab/studien/S41_GAMMA_CALLWALL_VORWAERTS_PRAEREGISTRIERUNG.md",
                           "15e2ba341d10bd5c26fb40f8f43b18aebefca17d0dde1776f03551c67b07504c"),
                          ("src/research_lab/forward/gamma_callwall.py",
-                          "54cf26a0e9004da12e1d7a53c16635b22a78076ba14f751f83731551be68a84d")):
+                          "f19ed33fde8b26bf349c73c3772a0bcb13ad7b330a8ea209eca8d231196475af")):
         assert hashlib.sha256((ROOT / path).read_bytes()).hexdigest() == digest
     assert gamma_callwall.FROZEN
     # The defect itself: the logged feature is the gamma wall, which differs from the OI wall.

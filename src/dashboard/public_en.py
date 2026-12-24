@@ -195,7 +195,7 @@ NOTES_EN: tuple[tuple[str, str], ...] = (
     (r"^Nasdaq-100: Zeitrahmen (\w+) gibt es nicht", r"Nasdaq-100: timeframe \1 is not available (the source offers 1m, 5m, 15m, 30m, 1h, 2h, 4h, 1d, 1w, 1M)."),
     (r"^Gamma-Zustand: Modell-GEX am Indexpreis (NEGATIV|POSITIV) \(Händler-Absicherung könnte Bewegungen (?:verstärken|dämpfen)\)\. Vorzeichenwechsel bei steigendem Preis \(±15 %\): (.*)\. Schätzung, Annahme: Händler long Calls, short Puts; Open Interest 8 h alt\.(?: Je nach Annahme läge das Modell-GEX zwischen −([\d,.]+) und \+[\d,.]+ Mio\. USD je 1 %\.)?(?: Level gelten für den Deribit-Index \(([\d,]+)\); Binance-Perp ([\d,]+), Abstand ([+-][\d,]+) USD\.)?$",
      lambda m: f"Gamma state: model GEX at the index price is {'NEGATIVE (dealer hedging could amplify moves)' if m[1] == 'NEGATIV' else 'POSITIVE (dealer hedging could damp moves)'}. "
-               f"Sign changes as price rises (±15 %): {m[2].replace('keine', 'none')}. Estimate, assumption: dealers long calls, short puts; open interest 8 h old."
+               f"Sign changes as price rises (±15 %): {re.sub(r'(\d+) sehr schmale Stelle\(n\) mit unbekanntem Vorzeichen bei', r'\1 very narrow stretch(es) with unknown sign at', m[2].replace('keine', 'none'))}. Estimate, assumption: dealers long calls, short puts; open interest 8 h old."
                + (f" Depending on the assumption model GEX would lie between −{m[3]} and +{m[3]} million USD per 1 %." if m[3] else "")
                + (f" Levels are Deribit index prices ({m[4]}); Binance perp {m[5]}, distance {m[6]} USD." if m[4] else "")),
     (r"^Gamma: Quellzeit von Deribit unbekannt.*", "Gamma: Deribit source time unknown or invalid, levels hidden."),

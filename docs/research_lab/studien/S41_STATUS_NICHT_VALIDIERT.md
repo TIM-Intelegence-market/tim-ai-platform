@@ -24,13 +24,16 @@ nicht die 4-Stunden-Stichprobe der Studie. Die Liste liegt nicht im Repo (Log am
 - Das Level-Log behält das Feld `call_wall` mit derselben Bedeutung. Neue Zeilen nennen die Definition mit
   (`schema`, `definitions`).
 
-## Grenze der Ausgabesperre
+## Ausgabesperre
 
-Die Sperre sitzt im Paket (`src/research_lab/forward/__init__.py`), weil die eingefrorene Datei nicht geändert wird.
-Sie greift bei jedem Import und bei jedem Aufruf über `python -m` oder `runpy` (der Lader des Moduls gibt dort das gesperrte Modul aus). Wer die Datei direkt
-als Skript startet (`python src/research_lab/forward/gamma_callwall.py`), umgeht das Paket und sieht das Urteil der
-eingefrorenen Regel. Das ließe sich nur durch eine Änderung an der eingefrorenen Datei oder ihrem Ort verhindern und
-braucht deshalb Uzis Wort. Der registrierte Befehl in der Präregistrierung ist der `-m`-Aufruf.
+Die Sperre sitzt im Paket (`src/research_lab/forward/__init__.py`). Sie greift bei jedem Import und bei jedem Aufruf
+über `python -m` oder `runpy` (der Lader des Moduls gibt dort das gesperrte Modul aus).
+
+Seit 24.12.2026 (Uzis Wort „sperre zu“) greift sie auch beim Direktstart: Am Ende der eingefrorenen Datei stehen
+wenige Zeilen, die die Sperre des Pakets selbst setzen, wenn die Datei nicht über den Lader des Pakets läuft
+(`python src/research_lab/forward/gamma_callwall.py`, `runpy.run_path`, `exec`). Regeln, Schwellen, Rechenweg und
+Ergebnisse der Studie sind unverändert; geändert hat sich nur der Prüfwert der Datei (Test E-01). Der registrierte
+Befehl in der Präregistrierung bleibt der `-m`-Aufruf.
 
 ## Nächster Schritt (nicht freigegeben, Paket G-8)
 
