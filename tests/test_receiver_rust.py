@@ -20,6 +20,7 @@ from src.research_lab.depth.book import to_units
 from tools.rust.receiver import pruefen
 
 BINARY = Path(__file__).resolve().parents[1] / "tools" / "rust" / "receiver" / "target" / "release" / "tim-receiver"
+ENGINE = BINARY.parents[3] / "engine" / "target" / "release" / "tim-engine"
 pytestmark = pytest.mark.skipif(not BINARY.exists() and not os.environ.get("TIM_ENGINE_REQUIRED"), reason="Rust receiver not built")
 
 
@@ -170,3 +171,31 @@ def test_only_every_nth_state_is_kept_and_the_last(tmp_path: Path) -> None:
     moments = [json.loads(line)["live"]["as_of_ms"] for line in (out / "states.jsonl").read_text().splitlines()]
     assert len(moments) in (3, 4) and moments[1] - moments[0] > 3500
     assert pruefen.states_of_stream(out) == len(moments)
+
+
+def test_the_check_knows_a_day_high_older_than_its_own_history(tmp_path: Path) -> None:
+    """Found by the 24 hour run: high and low of the day lay before the 31 minutes Python was given."""
+    rng, start = random.Random(3), 1_800_054_000_000  # 23:00 UTC, so the day changes on the way
+    stream, stored, price = [], [], 6_000_000
+    for i in range(7200):  # two hours, the high of each day in its first minutes
+        ms = start + i * 1000
+        price = 6_000_000 + (12_000 if i % 3600 == 60 else -12_000 if i % 3600 == 90 else rng.randint(-5_000, 5_000))
+        maker, qty = rng.random() < 0.5, rng.randint(1, 90_000) / 1e5
+        text = {"a": i, "p": f"{price // 100}.{price % 100:02d}", "q": f"{qty:.5f}", "T": ms, "m": maker}
+        stream.append(f"T {ms + 20} {json.dumps(text)}")
+        stored.append([i, ms, ms + 20, to_units(text["p"]), to_units(text["q"]), maker])
+        if i % 300 == 299:
+            stream.append(f"S {ms + 500}")
+    done = subprocess.run([str(ENGINE), "5"], input="\n".join(stream) + "\n", capture_output=True, text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    states = [json.loads(line) for line in done.stdout.splitlines() if '"schema"' in line]
+    (tmp_path / "trades.jsonl").write_text("\n".join(map(json.dumps, stored)))
+
+    def check() -> tuple[int, int]:
+        (tmp_path / "states.jsonl").write_text("\n".join(json.dumps({"live": s, "repair_pending": False, "overloaded": False}) for s in states))
+        return pruefen.states_of_store(tmp_path)
+
+    assert check() == (24, 0)
+    states[10]["day"]["high"] += 1.0  # a wrong high is still found
+    with pytest.raises(AssertionError):
+        check()
