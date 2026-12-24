@@ -152,7 +152,8 @@ def test_random_markets_match_python(seed: int) -> None:
         assert (None if got["last_trade_ms"] is None else _time(got["last_trade_ms"]).isoformat()) == want["last_trade_at"]
         assert got["reader"]["not_yet_visible"] == want["future_trades"]
         assert got["computed_through"] == (seen[-1][0] if seen else None)
-        assert (got["status"] in ("VERZUG", "UNBEKANNT")) == want["stale"]
+        assert (got["status"] in ("VERZUG", "UNBEKANNT")) == (want["last_trade_at"] is None or now - got["last_trade_ms"] > 15_000)
+        assert not want["stale"] or got["status"] in ("VERZUG", "UNBEKANNT")  # Python says it after 120 s
         for name, window in want["windows"].items():
             mine = got["windows"][name]
             assert {k: mine[k] for k in SAME} == {k: window[k] for k in SAME}
@@ -401,8 +402,18 @@ def test_expired_quantities_never_overflow() -> None:  # F7
 
 def test_status_without_data() -> None:
     assert _rows([f"S {START}"])[2][0]["status"] == "UNBEKANNT"
-    assert _rows([_t(1, START), f"S {START + 120_000}"])[2][0]["status"] == "LÜCKE"
-    assert _rows([_t(1, START), f"S {START + 120_001}"])[2][0]["status"] == "VERZUG"
+    assert _rows([_t(1, START), f"S {START + 15_000}"])[2][0]["status"] == "LÜCKE"
+    assert _rows([_t(1, START), f"S {START + 15_001}"])[2][0]["status"] == "VERZUG"
+
+
+def test_a_stall_is_a_delay_until_the_newest_trades_are_there() -> None:
+    """As on 24.12.2026: silence, then old trades in a burst. Old trades alone do not end the delay."""
+    now = START + 25 * 60_000
+    steady = [_t(i, START + i * 1000) for i in range(1, 1501)]
+    stuck = [_t(1500 + i, now + i * 1000, now + 30_000 if i <= 10 else now + 31_000) for i in range(1, 31)]
+    stream = [*steady, f"S {now}", f"S {now + 15_000}", f"S {now + 15_001}", *stuck[:10], f"S {now + 30_000}", *stuck[10:], f"S {now + 31_000}"]
+    states = _rows(stream)[2]
+    assert [s["status"] for s in states] == ["OK", "OK", "VERZUG", "VERZUG", "OK"]
 
 
 @pytest.mark.parametrize("line", [
