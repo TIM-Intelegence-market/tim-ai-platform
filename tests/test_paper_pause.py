@@ -151,7 +151,7 @@ def test_chart_hides_unfollowed_trades_and_shows_the_current_picture(tmp_path, p
     assert [e["id"] for e in chart_live.load_plan_journals(paths)["lagebild"]] == ["done"]
     assert chart_live.market_picture(paths, now) == {"side": "NEUTRAL", "as_of": "2026-12-24T15:00:00Z"}
     assert chart_live.market_picture(paths, now + timedelta(hours=3)) is None  # an old picture is not "now"
-    assert chart_live.market_picture(paths, now - timedelta(hours=1)) is None  # nor is one from the future
+    assert chart_live.market_picture(paths, now - timedelta(minutes=5, seconds=30)) is None  # nor is one from the future
     assert path.read_bytes() == before
     path.write_text(json.dumps({**state, "lage_unbekannt": True}), encoding="utf-8")
     assert chart_live.market_picture(paths, now) is None
