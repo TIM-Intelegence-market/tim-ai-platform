@@ -81,3 +81,22 @@ def test_intro_names_the_refresh_rhythm():
     page = lambda every, lang: public_en.board_page({"markets": [], "built": 1797360000, "every_h": every}, None, lang)
     assert "Neu jede Stunde," in page(1, "de") and "Refreshed every hour," in page(1, "en")
     assert "Neu alle 3 Stunden," in page(3, "de") and "Refreshed every 3 hours," in page(3, "en")
+
+
+def test_cards_show_their_time_and_old_ones_are_marked(tmp_path):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+
+    now = datetime.now(ZoneInfo("Europe/Berlin"))
+    fresh = _market("ETH", as_of=(now - timedelta(minutes=10)).isoformat(timespec="minutes"))
+    stale = _market("SOL", as_of=(now - timedelta(hours=5)).isoformat(timespec="minutes"))
+    board = {"markets": [fresh, stale], "built": now.timestamp(), "every_h": 0.5}
+    page = public_en.board_page(watch_board.load(write_board(tmp_path, [fresh, stale])) | {"every_h": 0.5, "built": now.timestamp()}, None, "de")
+    page = page.decode() if isinstance(page, bytes) else page
+    assert page.count("class='wb-old'") == 1 and "ALT ·" in page and "Stand " in page
+    assert "alle 30 Minuten" in page
+    assert board["every_h"] == 0.5  # the job may write half hours
+
+
+def test_every_text_for_one_and_three_hours():
+    assert public_en._board_every(1, True) == "jede Stunde" and public_en._board_every(3, False) == "3 hours"

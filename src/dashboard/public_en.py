@@ -1403,7 +1403,7 @@ ARCHIVE_CSS = READING_CSS + (
     ".wb-paths{margin:0;padding:0;list-style:none;display:grid;gap:6px}"
     ".wb-paths li{padding:8px 10px;border:1px solid var(--line);border-left-width:4px;border-radius:8px;font-size:.92rem}"
     ".wb-a{border-left-color:#ff6b6b}.wb-b{border-left-color:#3ddc97}.wb-warn{border-left-color:#ffc53d}"
-    ".wb-more{align-self:flex-start;margin-top:auto;padding:6px 12px;border:1px solid var(--line);border-radius:8px;text-decoration:none}"
+    ".wb-old{color:#ffc53d;font-weight:600;font-size:.88rem}.wb-more{align-self:flex-start;margin-top:auto;padding:6px 12px;border:1px solid var(--line);border-radius:8px;text-decoration:none}"
     ".wb-deep .wb-img{margin:0 0 12px}"
     ".wb-group h2{margin:0 0 10px;font-size:1.25rem}.wb-group{scroll-margin-top:80px}"
     ".wb-group .wb-grid{grid-template-columns:repeat(auto-fill,minmax(min(460px,100%),1fr))}.wb-card .wb-more{width:100%;text-align:center;box-sizing:border-box}"
@@ -1421,6 +1421,24 @@ def archive_csp() -> str:
     style_hash = base64.b64encode(hashlib.sha256(ARCHIVE_STYLE.encode()).digest()).decode()
     return (f"default-src 'none'; style-src 'sha256-{style_hash}'; script-src 'none'; connect-src 'none'; img-src 'self' data:; "
             "font-src 'none'; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+
+
+def _board_old(value: str, every: float | None) -> bool:
+    """True when a card is clearly older than the job's rhythm (Uzi 24.12.2026: "nicht aktuell"): over twice as old, at least 90 minutes."""
+    try:
+        age = (datetime.now(ZoneInfo("Europe/Berlin")) - datetime.fromisoformat(value)).total_seconds()
+    except (TypeError, ValueError):
+        return True
+    return age > max(2 * (every or 1) * 3600, 5400)
+
+
+def _board_every(every: float, de: bool) -> str:
+    if every < 1:
+        minutes = round(every * 60)
+        return f"alle {minutes} Minuten" if de else f"{minutes} minutes"
+    if every == 1:
+        return "jede Stunde" if de else "hour"
+    return f"alle {every:g} Stunden" if de else f"{every:g} hours"
 
 
 def _board_stamp(value: str) -> str:
@@ -1453,10 +1471,10 @@ def board_page(board: Mapping[str, Any], market: str | None, lang: str) -> str:
     every = board.get("every_h")
     when = _board_stamp(datetime.fromtimestamp(board["built"], ZoneInfo("Europe/Berlin")).isoformat()) if board.get("built") else "–"
     intro = ((f"Je Markt ein Chart und TIMs aktuelle Beobachtung: worauf TIM schaut und die zwei Wege. "
-              f"Ein Klick zeigt die tiefere Analyse. Neu {'jede Stunde' if every == 1 else f'alle {every:g} Stunden'}, zuletzt {when}." if every else
+              f"Ein Klick zeigt die tiefere Analyse. Neu {_board_every(every, True)}, zuletzt {when}." if every else
               "Je Markt ein Chart und TIMs aktuelle Beobachtung.") if de else
              (f"One place per market: a chart and TIM's current observation, what TIM looks at and the two paths. "
-              f"Click for the deeper analysis. Refreshed every {'hour' if every == 1 else f'{every:g} hours'}, last {when}." if every else
+              f"Click for the deeper analysis. Refreshed every {_board_every(every, False)}, last {when}." if every else
               "One place per market: a chart and TIM's current observation."))
     current = next((m for m in markets if m["market"] == market), None)
 
@@ -1488,8 +1506,11 @@ def board_page(board: Mapping[str, Any], market: str | None, lang: str) -> str:
         card = m.get("card") or (m["images"][1] if len(m["images"]) > 1 else m["images"][0] if m["images"] else None)
         pic = img(card, name) if card else ""
         follow = f"<p class='wb-soft'>{_safe(m['follow']['de' if de else 'en'])}</p>" if m.get("follow") else ""
+        old = _board_old(m["as_of"], every)
+        age = (f"<span class='wb-old'>{'ALT' if de else 'OLD'} · {_board_stamp(m['as_of'])}</span>" if old
+               else f"<span class='wb-soft'>{'Stand' if de else 'As of'} {_board_stamp(m['as_of'])}</span>")
         return (
-            f"<article class='wb-card'><div class='wb-head'><h3>{_safe(name)}</h3><span class='wb-price'>{_safe(m['price'])}</span></div>"
+            f"<article class='wb-card'><div class='wb-head'><h3>{_safe(name)}</h3><span class='wb-price'>{_safe(m['price'])}</span></div>{age}"
             f"{pic}<p class='wb-look'>{_safe(t['look'])}</p><p class='wb-p'>{_board_lean(m['lean'], de)} {_safe(t['lean'])}</p>"
             f"{_board_paths(t)}{follow}"
             f"<a class='wb-more' href='/analyses?m={_safe(m['market'])}&amp;lang={'de' if de else 'en'}'>{'Tiefere Analyse →' if de else 'Deeper analysis →'}</a></article>")
