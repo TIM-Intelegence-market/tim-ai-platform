@@ -152,7 +152,20 @@ Lauf mit der echten Börse (Mac, 23.12.2026, 10 Minuten, BTCUSDT Spot, ruhiger M
 - Vom Handel bis zur Ankunft p50 116 ms, p95 124 ms (Uhren nur auf ±150 ms verglichen). Ankunft bis gerechnet p50 0,06 ms,
   p95 0,31 ms. Lage p50 0,43 ms, p95 0,87 ms. 0,6 s Rechenzeit in 10 Minuten, 19 MB Arbeitsspeicher.
 - Status immer `LÜCKE`, weil 10 Minuten die 23 für `OK` nötigen Minuten nicht belegen.
-- Nicht belegt: hohe Last, ein echter Abbruch, mehr als 24 Stunden.
+
+Lauf über 24 Stunden (Mac, 23.12.2026 13:05 bis 24.12. 13:05, BTCUSDT Spot, Commit 3b71a15, ohne Speicher):
+
+- 1.126.470 Trades, eine Verbindung, nichts nachgeholt, keine Nummer fehlt. Alle danach über REST abgefragt: 0 Abweichungen.
+- Jede 60. aufgeschriebene Lage geprüft: 145 gleich wie der Python-Tracker auf demselben Strom, 145 gleich wie aus den gespeicherten
+  Trades. Die zweite Prüfung meldete zuerst eine Abweichung. Ursache war `pruefen.py`: Python bekam nur 31 Minuten Verlauf und kannte
+  ein älteres Tageshoch oder Tagestief nicht. Behoben, mit eigenem Test.
+- Handel bis Ankunft p50 134 ms, p95 183 ms, p99 379 ms (Uhren ±149 ms). Ankunft bis gerechnet p50 0,07 ms, p95 0,33 ms. Lage p50
+  0,97 ms, p95 2,2 ms, höchstens 91 ms. Spitze 1.177 Trades in einer Sekunde.
+- 847 Trades (0,08 %) kamen später als 2 s an, höchstens 44 s, in zwei Ereignissen: 23.12. 23:28 und 24.12. 04:19 bis 04:20. Es war
+  jeweils ein Stau mit anschließender Nachlieferung. TIM sah das erste genauso (146 Trades über 2 s) und verlor beim zweiten die
+  Verbindung. Der Verzug lag also auf dem Weg von der Börse, nicht im Programm. **Der Status blieb dabei `OK`:** er meldet fehlende
+  Trades, aber keinen Verzug.
+- Nicht belegt: ein echter Abbruch der eigenen Verbindung, mehr als 24 Stunden, ein Sturmtag.
 
 ## Speicher (getrennter Test)
 

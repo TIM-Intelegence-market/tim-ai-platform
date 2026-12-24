@@ -8,7 +8,7 @@ import json
 import sys
 import time
 import urllib.request
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -55,6 +55,8 @@ def states_of_stream(out: Path, every: int = 1) -> int:
 def states_of_store(out: Path, every: int = 1) -> tuple[int, int]:
     """Any state, also after a rebuild: price, windows and levels are those of the stored trades available by then.
 
+    Python gets the last 31 minutes. The high and low of the day are often older, so they are taken from the whole day.
+
     Second number: states that said themselves that they lack a trade; those are not compared.
     """
     stored = [json.loads(line) for line in (out / "trades.jsonl").open()]
@@ -72,7 +74,10 @@ def states_of_store(out: Path, every: int = 1) -> tuple[int, int]:
         for i, ms, available, price, qty, maker in stored[bisect_right(times, as_of - 1_860_000) : bisect_right(times, as_of + 60_000)]:
             if available <= as_of:
                 tracker.ingest([_trade(i, ms, price / 1e8, qty / 1e8, maker)], available_at=_time(available))
-        mine, want = RustLage("BTCUSDT", 5).state(state["live"]), tracker.snapshot(_time(as_of))
+        today = [t[3] for t in stored[bisect_left(times, as_of - as_of % 86_400_000) : bisect_right(times, as_of)] if t[2] <= as_of]
+        day = [{"name": f"day {name}", "price": price / 1e8} for name, price in (("Tages-Hoch", max(today)), ("Tages-Tief", min(today)))] if today else []
+        mine, want = RustLage("BTCUSDT", 5).state(state["live"]), tracker.snapshot(_time(as_of), day)
+        want["levels"] = [{**row, "name": row["name"][4:]} for row in want["levels"] if row["name"].startswith("day ")]
         for key in ("price", "windows", "levels"):
             left, right = ({n: {k: v for k, v in w.items() if k != "complete"} for n, w in x[key].items()} if key == "windows" else x[key] for x in (mine, want))
             assert left == right, (as_of, key)
