@@ -736,3 +736,27 @@ def test_login_log_cannot_be_flooded_by_one_visitor(tmp_path):
     path.write_bytes(path.read_bytes() + b"\xff\xfe broken\n")
     assert len(public_auth.read_login_log(path)) == public_auth.LoginLog.PER_CLIENT_HOUR + 1
 
+
+
+def test_parallel_pictures_of_one_page_all_pass_the_login(server, monkeypatch, tmp_path):
+    public, base = server
+    from tests.test_watch_board import write_board
+
+    public.watch_board_dir = write_board(tmp_path)
+    monkeypatch.setattr(public_auth, "CHECK_WAIT", 0.05)
+    slow = public_auth.check_login
+    monkeypatch.setattr(public_auth, "check_login", lambda *a: (__import__("time").sleep(0.3), slow(*a))[1])
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(7) as pool:
+        codes = list(pool.map(lambda _: _get(base + "/analyses/img/btc-2.png", headers=_login())[0], range(7)))
+    assert codes == [200] * 7  # Uzi 24.12.2026: before, most of them got 429 and showed as broken pictures
+
+
+def test_parallel_wrong_password_still_counts(server, tmp_path):
+    public, base = server
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(7) as pool:
+        codes = sorted(pool.map(lambda _: _get(base + "/analyses/img/btc-2.png", headers=_login("wrong"))[0], range(7)))
+    assert codes == [401] * public_auth.FAIL_LIMIT + [429] * (7 - public_auth.FAIL_LIMIT)
