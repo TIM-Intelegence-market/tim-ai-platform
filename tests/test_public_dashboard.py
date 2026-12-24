@@ -751,3 +751,12 @@ def test_parallel_pictures_of_one_page_all_pass_the_login(server, monkeypatch, t
     with ThreadPoolExecutor(7) as pool:
         codes = list(pool.map(lambda _: _get(base + "/analyses/img/btc-2.png", headers=_login())[0], range(7)))
     assert codes == [200] * 7  # Uzi 24.12.2026: before, most of them got 429 and showed as broken pictures
+
+
+def test_parallel_wrong_password_still_counts(server, tmp_path):
+    public, base = server
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(7) as pool:
+        codes = sorted(pool.map(lambda _: _get(base + "/analyses/img/btc-2.png", headers=_login("wrong"))[0], range(7)))
+    assert codes == [401] * public_auth.FAIL_LIMIT + [429] * (7 - public_auth.FAIL_LIMIT)
