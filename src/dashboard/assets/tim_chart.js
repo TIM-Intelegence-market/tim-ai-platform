@@ -89,6 +89,7 @@
   const MARKET_STORE = 'tim-chart-market-v1' + PANE + SPACE;
   let market = (() => { try { return localStorage.getItem(MARKET_STORE) || 'spot'; } catch (error) { return 'spot'; } })();
   let lines = [];
+  let flipTrail = [];  // one pale line through the earlier gamma flips (see drawFlipTrail)
 
   // The public view (src/dashboard/public_en.py) sets data-lang='en'; the Control Center stays German.
   const EN = host.dataset.lang === 'en';
@@ -2563,9 +2564,12 @@
 
   function drawLines() {
     for (const item of lines) chart.removeSeries(item.series);
+    for (const series of flipTrail) chart.removeSeries(series);
     lines = [];
+    flipTrail = [];
     const groups = shownGroups();
     for (const d of model.drawings) {
+      if (d.past && d.key === 'flip') continue;  // drawn as one pale line, see drawFlipTrail
       const series = chart.addLineSeries({
         color: d.color, lineWidth: ['trend', 'week', 'month', 'quarter', 'year', 'vwap'].includes(d.group) ? 2 : 1,
         // Finished segments (BOS/MSS, broken trend lines) get no label on the price axis: they are history, not a live level.
@@ -2589,12 +2593,48 @@
       series.setData(points);
       lines.push({ series, group: d.group, drawing: d });
     }
+    drawFlipTrail(groups);
     labelLines(groups);
     positions.groups = groups;
     reading.groups = groups;
     if (reading.requestUpdate) reading.requestUpdate();
     drawPlans(groups);
     planMarkers(groups);
+  }
+
+  // Uzi 24.12.2026: the short earlier gamma-flip stretches carry no name and were mistaken for unfinished auctions,
+  // and the chart looked too full. They are not drawn one by one any more: they join into one pale line (a step from one stretch to the next); a recording gap breaks the line, it is not
+  // bridged. One name, "Gamma Flip (past)", sits under the middle of the newest line, away from the current flip's name.
+  function drawFlipTrail(groups) {
+    const step = model.interval_seconds || 0;
+    const past = model.drawings.filter(d => d.past && d.key === 'flip' && d.t2 > d.t1).sort((a, b) => a.t1 - b.t1);
+    const chains = [];
+    for (const d of past) {
+      const chain = chains[chains.length - 1];
+      const prev = chain && chain[chain.length - 1];
+      if (prev && d.t1 - prev.t2 <= Math.max(step, 60)) chain.push(d); else chains.push([d]);
+    }
+    chains.forEach((chain, index) => {
+      const series = chart.addLineSeries({
+        color: 'rgba(255,176,32,0.45)', lineWidth: 1, lineStyle: LWC.LineStyle.Solid, lastValueVisible: false,
+        priceLineVisible: false, crosshairMarkerVisible: false, title: '', visible: groups.has('gamma'),
+        autoscaleInfoProvider: () => null,
+      });
+      const points = [];
+      let at = -Infinity;  // times must rise; a stretch that starts where the last one ended starts one second later
+      for (const d of chain) {
+        const t1 = Math.max(d.t1, at + 1), t2 = Math.max(d.t2, t1 + 1);
+        points.push({ time: local(t1), value: d.p1 }, { time: local(t2), value: d.p2 });
+        at = t2;
+      }
+      series.setData(points);
+      if (index === chains.length - 1) {
+        const mid = chain[Math.floor(chain.length / 2)];
+        series.setMarkers([{ time: local(mid.t1), position: 'belowBar',
+          color: 'rgba(255,176,32,0.6)', shape: 'circle', size: 0.3, text: EN ? 'Gamma Flip (past)' : 'Gamma Flip (früher)' }]);
+      }
+      flipTrail.push(series);
+    });
   }
 
   // Names of the level lines, with shown lines that sit on the same spot merged into one text

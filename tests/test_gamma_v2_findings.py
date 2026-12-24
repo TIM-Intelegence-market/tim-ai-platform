@@ -240,3 +240,7 @@ def test_e17_the_eight_hour_delay_of_open_interest_is_disclosed() -> None:
 def test_e18_a_repeated_instrument_is_not_counted_twice() -> None:
     doubled = _snapshot(FIXTURE["result"] + FIXTURE["result"])
     assert doubled["all_expiries"]["open_interest"] == _snapshot()["all_expiries"]["open_interest"]
+
+
+def test_past_flip_trail_has_one_name():
+    assert "function drawFlipTrail" in JS and "Gamma Flip (past)" in JS
