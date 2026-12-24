@@ -1,0 +1,479 @@
+//! Receives the public Binance spot trades of one symbol live and feeds them to the core (docs/RUST_ENGINE.md).
+//!
+//!   tim-receiver symbol=BTCUSDT seconds=600 out=/some/new/folder
+//!
+//! Public market data only: no key, no account, no order. Trades are kept in memory, or with `store=postgres` in the local test
+//! database named by TIM_ENGINE_TEST_DATABASE_URL, where a later run continues. Written to
+//! `out`: `stream.txt` (what the core was given, readable by `tim-engine`), `states.jsonl` (one state per second, or every
+//! `keep`-th of them), `trades.jsonl` (every stored trade) and `summary.json`. The last two come at the end.
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use std::collections::{BTreeMap, VecDeque};
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::net::TcpStream;
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tim_engine::core::{units, Side, Trade};
+use tim_engine::pipeline::{Pipeline, Progress, Source, Store, StoreError};
+use tim_engine::wire::agg_trade;
+use tim_receiver::db::Postgres;
+use tungstenite::stream::MaybeTlsStream;
+use tungstenite::{Message, WebSocket};
+
+const WS: &str = "wss://stream.binance.com:9443";
+const HTTP: &str = "https://api.binance.com";
+const BUFFER: usize = 100_000; // like the Python stream: messages waiting before the connection is given up
+const HEAL_EVERY: Duration = Duration::from_secs(5);
+const MAX_BODY: u64 = 2_000_000;
+const BUNDLE: usize = 200; // waiting trades that are stored before more are read
+const CAPACITIES: (i64, i64) = (50_000, 1_000); // of the outbox, as in Python
+
+type Failure = Box<dyn std::error::Error>;
+
+fn now_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
+struct Config {
+    symbol: String,
+    level: i64,
+    seconds: u64,
+    /// Seconds between two states that are written down.
+    keep: u64,
+    out: String,
+    /// The database instead of the memory.
+    postgres: bool,
+    ws: String,
+    http: String,
+    stale: Duration,
+    /// First pause before a new connection; doubles up to 16 times this.
+    backoff: Duration,
+}
+
+impl Config {
+    fn read(args: impl Iterator<Item = String>) -> Result<Self, String> {
+        let mut c = Self {
+            symbol: "BTCUSDT".into(), level: units("5")?, seconds: 60, keep: 1, out: String::new(), postgres: false, ws: WS.into(), http: HTTP.into(),
+            stale: Duration::from_secs(60), backoff: Duration::from_secs(2),
+        };
+        for arg in args {
+            let (key, value) = arg.split_once('=').ok_or_else(|| format!("expected key=value: {arg:?}"))?;
+            let number = || value.parse::<u64>().map_err(|_| format!("not a number: {arg:?}"));
+            match key {
+                "symbol" => c.symbol = value.to_uppercase(),
+                "level" => c.level = units(value)?,
+                "seconds" => c.seconds = number()?,
+                "keep" => c.keep = number()?.max(1),
+                "out" => c.out = value.into(),
+                "store" if value == "postgres" => c.postgres = true,
+                "ws" => c.ws = value.into(),
+                "http" => c.http = value.into(),
+                "stale_ms" => c.stale = Duration::from_millis(number()?),
+                "backoff_ms" => c.backoff = Duration::from_millis(number()?),
+                _ => return Err(format!("unknown setting {arg:?}")),
+            }
+        }
+        if !(3..=20).contains(&c.symbol.len()) || !c.symbol.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err("invalid symbol".into());
+        }
+        if c.out.is_empty() {
+            return Err("out=<new folder> is missing".into());
+        }
+        // Nothing but the public hosts; a local address is for the tests.
+        if !(c.ws == WS || c.ws.starts_with("ws://127.0.0.1:")) || !(c.http == HTTP || c.http.starts_with("http://127.0.0.1:")) {
+            return Err("only the public Binance hosts are allowed".into());
+        }
+        Ok(c)
+    }
+}
+
+/// What the network thread reports, each with the time it was read from the socket.
+enum News {
+    Connected,
+    Text(i64, Instant, String),
+    Lost(String),
+}
+
+/// Reads the socket and nothing else, so that slow work behind it never delays an answer to a ping.
+fn listen(c: &Config, news: &SyncSender<News>) {
+    let url = format!("{}/ws/{}@aggTrade", c.ws, c.symbol.to_lowercase());
+    let mut failed = 0u32;
+    loop {
+        let mut healthy = false;
+        let why = match session(c, &url, news, &mut healthy) {
+            Ok(()) => return, // nobody listens any more
+            Err(e) => e.to_string(),
+        };
+        if news.send(News::Lost(why)).is_err() {
+            return;
+        }
+        failed = if healthy { 0 } else { failed + 1 };
+        std::thread::sleep(c.backoff * (1 << failed.min(4)));
+    }
+}
+
+fn timeout(socket: &WebSocket<MaybeTlsStream<TcpStream>>, wait: Duration) -> std::io::Result<()> {
+    match socket.get_ref() {
+        MaybeTlsStream::Plain(s) => s.set_read_timeout(Some(wait)),
+        MaybeTlsStream::Rustls(s) => s.get_ref().set_read_timeout(Some(wait)),
+        _ => Ok(()),
+    }
+}
+
+fn session(c: &Config, url: &str, news: &SyncSender<News>, healthy: &mut bool) -> Result<(), Failure> {
+    let (mut socket, _) = tungstenite::connect(url)?;
+    timeout(&socket, (c.stale / 4).min(Duration::from_secs(5)))?;
+    if news.send(News::Connected).is_err() {
+        return Ok(());
+    }
+    let mut last = Instant::now();
+    loop {
+        match socket.read() {
+            Ok(Message::Text(text)) => {
+                let (at, clock) = (now_ms(), Instant::now());
+                last = clock;
+                *healthy = true;
+                match news.try_send(News::Text(at, clock, text.to_string())) {
+                    Ok(()) => {}
+                    Err(std::sync::mpsc::TrySendError::Full(_)) => return Err("too many unprocessed messages".into()),
+                    Err(_) => return Ok(()),
+                }
+            }
+            Ok(Message::Close(_)) => return Err("closed by the server".into()),
+            Ok(_) => {} // a ping is answered by the library with the next read
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(e) => return Err(e.into()),
+        }
+        if last.elapsed() > c.stale {
+            return Err("no market data".into());
+        }
+    }
+}
+
+/// Older trades by id over REST.
+struct Rest {
+    agent: ureq::Agent,
+    base: String,
+    symbol: String,
+    /// Told by the exchange to wait.
+    not_before: Option<Instant>,
+    /// Time of the newest state. What is fetched after it was not available for it, even within the same millisecond.
+    last_state: i64,
+    asked: u32,
+    failed: u32,
+}
+
+impl Rest {
+    fn get(&mut self, path: &str) -> Result<String, String> {
+        if self.not_before.is_some_and(|t| Instant::now() < t) {
+            return Err("waiting as told by the exchange".into());
+        }
+        self.asked += 1;
+        let mut answer = self.agent.get(format!("{}{path}", self.base)).call().map_err(|e| e.to_string())?;
+        let status = answer.status().as_u16();
+        if status == 429 || status == 418 {
+            let told = answer.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
+            self.not_before = Some(Instant::now() + Duration::from_secs(told.unwrap_or(60)));
+        }
+        if status != 200 {
+            return Err(format!("HTTP status {status}"));
+        }
+        answer.body_mut().with_config().limit(MAX_BODY).read_to_string().map_err(|e| e.to_string())
+    }
+
+    fn page(&mut self, first: i64, limit: usize) -> Result<Vec<Trade>, String> {
+        let body = self.get(&format!("/api/v3/aggTrades?symbol={}&fromId={first}&limit={limit}", self.symbol))?;
+        let at = now_ms().max(self.last_state + 1);
+        let rows: Vec<&RawValue> = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        let trades = rows.iter().map(|r| agg_trade(at, r.get())).collect::<Result<Vec<_>, _>>()?;
+        if trades.iter().any(|t| t.id < first || t.side == Side::Unknown) || trades.windows(2).any(|w| w[1].id <= w[0].id) {
+            return Err("ids below the asked one, not increasing, or a trade without a side".into());
+        }
+        Ok(trades)
+    }
+
+    /// Milliseconds the exchange's clock is ahead of ours, and how uncertain that is.
+    fn clock(&mut self) -> Option<(i64, i64)> {
+        #[derive(Deserialize)]
+        struct Time {
+            #[serde(rename = "serverTime")]
+            server_time: i64,
+        }
+        let before = now_ms();
+        let time: Time = serde_json::from_str(&self.get("/api/v3/time").ok()?).ok()?;
+        let after = now_ms();
+        Some((time.server_time - (before + after) / 2, (after - before) / 2))
+    }
+}
+
+impl Source for Rest {
+    fn fetch(&mut self, first: i64, limit: usize) -> Result<Vec<Trade>, String> {
+        self.page(first, limit).inspect_err(|e| {
+            self.failed += 1;
+            eprintln!("{} tim-receiver: older trades from {first}: {e}", now_ms());
+        })
+    }
+}
+
+/// Stand-in for the database: same contract, but gone with the process.
+#[derive(Default)]
+struct Memory {
+    trades: BTreeMap<i64, Trade>,
+    progress: Progress,
+}
+
+impl Store for Memory {
+    fn commit(&mut self, batch: &[Trade]) -> Result<(), StoreError> {
+        for t in batch {
+            if self.trades.get(&t.id).is_some_and(|old| Trade { available_ms: t.available_ms, ..*old } != *t) {
+                return Err(StoreError::Conflict(t.id));
+            }
+        }
+        for t in batch {
+            self.trades.entry(t.id).or_insert(*t);
+            self.progress.add(t.id);
+        }
+        Ok(())
+    }
+    fn progress(&self) -> Result<Progress, StoreError> {
+        Ok(self.progress.clone())
+    }
+    fn load(&self, since_ms: i64) -> Result<Vec<Trade>, StoreError> {
+        let first = self.trades.values().position(|t| t.time_ms >= since_ms).unwrap_or(self.trades.len());
+        Ok(self.trades.values().skip(first.saturating_sub(1)).copied().collect())
+    }
+}
+
+/// p50, p95, p99 and the maximum.
+fn spread(mut values: Vec<f64>) -> serde_json::Value {
+    values.sort_by(f64::total_cmp);
+    let at = |share: f64| values.get(((values.len() as f64 * share) as usize).min(values.len().saturating_sub(1)));
+    serde_json::json!({"n": values.len(), "p50": at(0.5), "p95": at(0.95), "p99": at(0.99), "max": values.last()})
+}
+
+#[derive(Default)]
+struct Notes {
+    connected: u32,
+    lost: Vec<String>,
+    unreadable: u32,
+    announced_shutdowns: u32,
+    /// Exchange trade time to arrival, exchange send time to arrival (ms, by our clock), arrival to computed (µs).
+    trade_to_arrival: Vec<f64>,
+    sent_to_arrival: Vec<f64>,
+    arrival_to_state: Vec<f64>,
+    /// Arrival to the confirmed commit (ms).
+    arrival_to_stored: Vec<f64>,
+    state: Vec<f64>,
+}
+
+#[derive(Deserialize)]
+struct Head<'a> {
+    e: &'a str,
+    s: Option<&'a str>,
+    #[serde(rename = "E")]
+    sent_ms: Option<i64>,
+    m: Option<bool>,
+}
+
+struct Run {
+    pipeline: Pipeline<Box<dyn Store>, Rest>,
+    /// Arrival of each waiting trade, in the order of the queue.
+    arrived: VecDeque<Instant>,
+    stream: BufWriter<File>,
+    states: BufWriter<File>,
+    notes: Notes,
+    symbol: String,
+    last_state: i64,
+    keep: u64,
+    states_made: u64,
+}
+
+impl Run {
+    /// One message of the stream. Only contradictory data ends the run; what cannot be read is a gap in the ids and refetched.
+    fn message(&mut self, at: i64, clock: Instant, text: &str) -> Result<(), Failure> {
+        // Whatever is read after a state was not available for it.
+        let available = at.max(self.last_state + 1);
+        let head = serde_json::from_str::<Head>(text).ok();
+        if head.as_ref().is_some_and(|h| h.e == "serverShutdown") {
+            self.notes.announced_shutdowns += 1;
+            return Ok(());
+        }
+        let sent = head.filter(|h| h.e == "aggTrade" && h.s == Some(&self.symbol) && h.m.is_some()).and_then(|h| h.sent_ms);
+        let (Some(sent), Ok(trade)) = (sent, agg_trade(available, text)) else {
+            self.notes.unreadable += 1;
+            return Ok(());
+        };
+        let before = self.pipeline.waiting().count();
+        self.pipeline.receive(&trade)?;
+        for t in self.pipeline.waiting().skip(before) {
+            let decimal = |v: i64| format!("{}.{:08}", v / 100_000_000, v % 100_000_000);
+            let maker = t.side == Side::Sell;
+            writeln!(self.stream, r#"T {} {{"a":{},"p":"{}","q":"{}","T":{},"m":{maker}}}"#, t.available_ms, t.id, decimal(t.price), decimal(t.qty), t.time_ms)?;
+        }
+        self.notes.trade_to_arrival.push((at - trade.time_ms) as f64);
+        self.notes.sent_to_arrival.push((at - sent) as f64);
+        self.notes.arrival_to_state.push(clock.elapsed().as_secs_f64() * 1e6);
+        self.arrived.resize(self.pipeline.waiting().count(), clock);
+        Ok(())
+    }
+
+    /// Store what waits, as far as the store answers.
+    fn store(&mut self) -> Result<(), Failure> {
+        while let waiting @ 1.. = self.pipeline.waiting().count() {
+            // What `start` or an overload fetched itself has no arrival yet: that is now.
+            self.arrived.resize(waiting, Instant::now());
+            let stored = self.pipeline.flush()?;
+            if stored {
+                let batch = waiting.min(BUNDLE);
+                self.notes.arrival_to_stored.extend(self.arrived.drain(..batch).map(|t| t.elapsed().as_secs_f64() * 1e3));
+            }
+            if !stored {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Continue where fetching failed before; without this nothing would try again once nothing waits.
+    fn catch_up(&mut self) -> Result<(), Failure> {
+        if self.pipeline.waiting().next().is_none() {
+            self.pipeline.flush()?;
+        }
+        Ok(())
+    }
+
+    fn news(&mut self, news: News) -> Result<(), Failure> {
+        match news {
+            News::Text(at, clock, text) => self.message(at, clock, &text)?,
+            News::Connected => self.notes.connected += 1,
+            News::Lost(why) => {
+                eprintln!("{} tim-receiver: connection lost: {why}", now_ms());
+                self.notes.lost.push(why);
+            }
+        }
+        Ok(())
+    }
+
+    fn state(&mut self) -> Result<tim_engine::pipeline::State, Failure> {
+        self.last_state = now_ms().max(self.last_state);
+        self.pipeline.source.last_state = self.last_state;
+        let begun = Instant::now();
+        let state = self.pipeline.state(self.last_state)?;
+        self.notes.state.push(begun.elapsed().as_secs_f64() * 1e6);
+        if self.states_made.is_multiple_of(self.keep) {
+            writeln!(self.stream, "S {}", self.last_state)?;
+            serde_json::to_writer(&mut self.states, &state)?;
+            self.states.write_all(b"\n")?;
+        }
+        self.states_made += 1;
+        if self.states_made.is_multiple_of(60) {
+            // A long run that ends unexpectedly still leaves what it was given.
+            self.stream.flush()?;
+            self.states.flush()?;
+        }
+        Ok(state)
+    }
+
+    fn heal(&mut self) -> Result<(), Failure> {
+        writeln!(self.stream, "# rebuilt")?; // from here on the stream alone no longer explains the states
+        Ok(self.pipeline.heal(now_ms())?)
+    }
+}
+
+fn run(c: Config) -> Result<(), Failure> {
+    std::fs::create_dir(&c.out).map_err(|e| format!("{}: {e}", c.out))?; // never writes into an existing folder
+    let file = |name: &str| File::create(format!("{}/{name}", c.out)).map(BufWriter::new);
+    let config = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).http_status_as_error(false).build();
+    let mut rest = Rest { agent: config.into(), base: c.http.clone(), symbol: c.symbol.clone(), not_before: None, last_state: 0, asked: 0, failed: 0 };
+    let clock = rest.clock();
+    let store: Box<dyn Store> = if c.postgres {
+        let url = std::env::var("TIM_ENGINE_TEST_DATABASE_URL").map_err(|_| "TIM_ENGINE_TEST_DATABASE_URL is missing")?;
+        Box::new(Postgres::open(&url, &c.symbol, CAPACITIES.0, CAPACITIES.1)?)
+    } else {
+        Box::new(Memory::default())
+    };
+    let continued = store.progress().is_ok_and(|p| p.last_id.is_some());
+    let pipeline = Pipeline::start(store, rest, c.level, BUFFER, now_ms())?;
+    let mut run = Run { pipeline, arrived: VecDeque::new(), stream: file("stream.txt")?, states: file("states.jsonl")?, notes: Notes::default(), symbol: c.symbol.clone(), last_state: 0, keep: c.keep, states_made: 0 };
+    if continued {
+        writeln!(run.stream, "# rebuilt")?; // the stream begins in the middle
+    }
+    let (mut summary, mut trades) = (file("summary.json")?, file("trades.jsonl")?);
+    let (seconds, out) = (c.seconds, c.out.clone());
+    let (sender, news): (_, Receiver<News>) = sync_channel(BUFFER);
+    std::thread::spawn(move || listen(&c, &sender));
+
+    let begun = Instant::now();
+    let end = begun + Duration::from_secs(seconds);
+    let (mut next_state, mut next_heal) = (begun + Duration::from_secs(1), begun + HEAL_EVERY);
+    while Instant::now() < end {
+        match news.recv_timeout(next_state.min(end).saturating_duration_since(Instant::now())) {
+            Ok(first) => {
+                run.news(first)?;
+                // Whatever arrived during the last commit goes into the next one together.
+                while run.arrived.len() < BUNDLE {
+                    let Ok(next) = news.try_recv() else { break };
+                    run.news(next)?;
+                }
+                run.store()?;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Err("the network thread ended".into()),
+        }
+        if Instant::now() >= next_state {
+            next_state += Duration::from_secs(1);
+            let state = run.state()?;
+            run.store()?; // also when no trade comes in while the store is back
+            if (state.repair_pending || state.overloaded || !state.open_gaps.is_empty()) && Instant::now() >= next_heal {
+                run.heal()?;
+                run.catch_up()?;
+                next_heal = Instant::now() + HEAL_EVERY;
+            }
+        }
+    }
+    // Close what is still open, then a last state, which is always written down.
+    run.keep = 1;
+    let mut last = run.state()?;
+    for _ in 0..20 {
+        if !last.repair_pending && !last.overloaded && last.open_gaps.is_empty() && last.queued == 0 {
+            break;
+        }
+        run.heal()?;
+        run.catch_up()?;
+        run.store()?;
+        std::thread::sleep(Duration::from_millis(200));
+        last = run.state()?;
+    }
+    let stored = run.pipeline.store.load(0).map_err(|e| format!("store not readable at the end: {e:?}"))?;
+    for t in &stored {
+        writeln!(trades, "[{},{},{},{},{},{}]", t.id, t.time_ms, t.available_ms, t.price, t.qty, t.side == Side::Sell)?;
+    }
+    trades.flush()?;
+    run.stream.flush()?;
+    run.states.flush()?;
+    let (n, rest) = (run.notes, &run.pipeline.source);
+    let report = serde_json::json!({
+        "seconds": begun.elapsed().as_secs_f64(), "trades": stored.len(),
+        "first_id": stored.first().map(|t| t.id), "last_id": stored.last().map(|t| t.id), "waiting": last.queued,
+        "open_gaps": last.open_gaps, "status": last.live.status, "connected": n.connected, "lost": n.lost, "unreadable": n.unreadable,
+        "announced_shutdowns": n.announced_shutdowns, "rest_requests": rest.asked, "rest_failed": rest.failed,
+        "exchange_clock_ahead_ms": clock.map(|x| x.0), "clock_uncertain_ms": clock.map(|x| x.1),
+        "trade_to_arrival_ms": spread(n.trade_to_arrival), "sent_to_arrival_ms": spread(n.sent_to_arrival),
+        "arrival_to_computed_us": spread(n.arrival_to_state), "arrival_to_stored_ms": spread(n.arrival_to_stored), "state_us": spread(n.state),
+    });
+    serde_json::to_writer_pretty(&mut summary, &report)?;
+    summary.flush()?;
+    println!("{out}/summary.json");
+    Ok(())
+}
+
+fn main() {
+    // Deprecated only for its missing post-quantum key exchange, which public prices do not need.
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    if let Err(message) = Config::read(std::env::args().skip(1)).map_err(Failure::from).and_then(run) {
+        eprintln!("tim-receiver: {message}");
+        std::process::exit(2);
+    }
+}

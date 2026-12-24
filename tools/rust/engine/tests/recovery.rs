@@ -1,0 +1,484 @@
+//! Crashes, lost confirmations, an unreachable store or source and a full queue, all simulated and reproducible by seed.
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+use tim_engine::core::{Engine, Side, Snapshot, Trade, SCALE};
+use tim_engine::pipeline::{Pipeline, Progress, Source, Store, StoreError};
+
+const START: i64 = 1_714_607_100_000; // 01.05.2024 23:45 UTC: the run crosses midnight
+const LEVEL: i64 = 5 * SCALE;
+const CAPACITY: usize = 300;
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self, below: u64) -> u64 {
+        self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) % below
+    }
+    fn chance(&mut self, permille: u64) -> bool {
+        self.next(1000) < permille
+    }
+}
+
+/// Everything outside the process: the exchange's history, the database, and the faults to come.
+struct World {
+    history: Vec<Trade>,
+    /// How many trades of the history have happened.
+    happened: usize,
+    now: i64,
+    rows: BTreeMap<i64, Trade>,
+    /// Ids the running process knows to be stored, and those of the last commit that was answered.
+    confirmed: BTreeSet<i64>,
+    answered: Vec<i64>,
+    rng: Rng,
+    store_down: bool,
+    source_down: bool,
+    faults: bool,
+    crash: bool,
+    /// The next commit happens, but its answer is lost.
+    lose_answer: bool,
+    seen: BTreeMap<&'static str, u32>,
+}
+
+impl World {
+    fn note(&mut self, what: &'static str) {
+        *self.seen.entry(what).or_default() += 1;
+    }
+    fn gaps(&self) -> Vec<(i64, i64)> {
+        let ids: Vec<i64> = self.rows.keys().copied().collect();
+        ids.windows(2).filter(|w| w[1] > w[0] + 1).map(|w| (w[0] + 1, w[1] - 1)).collect()
+    }
+}
+
+#[derive(Clone)]
+struct Db(Rc<RefCell<World>>);
+
+#[derive(Clone)]
+struct Exchange(Rc<RefCell<World>>);
+
+impl Store for Db {
+    fn commit(&mut self, batch: &[Trade]) -> Result<(), StoreError> {
+        let w = &mut *self.0.borrow_mut();
+        assert!((1..=200).contains(&batch.len()), "a commit of {} trades", batch.len());
+        let fault = if w.faults { w.rng.next(100) } else { 99 };
+        if w.store_down || fault < 4 {
+            w.crash |= fault < 2;
+            w.note(if fault < 2 { "crash before commit" } else { "commit refused" });
+            return Err(StoreError::Unavailable);
+        }
+        for t in batch {
+            if w.rows.get(&t.id).is_some_and(|r| (r.price, r.qty, r.time_ms, r.side) != (t.price, t.qty, t.time_ms, t.side)) {
+                return Err(StoreError::Conflict(t.id));
+            }
+        }
+        for t in batch {
+            w.rows.entry(t.id).or_insert(*t);
+        }
+        if fault < 8 {
+            w.crash |= fault < 6;
+            w.note(if fault < 6 { "crash after commit" } else { "confirmation lost" });
+            return Err(StoreError::Unavailable);
+        }
+        if std::mem::take(&mut w.lose_answer) {
+            return Err(StoreError::Unavailable);
+        }
+        w.answered = batch.iter().map(|t| t.id).collect();
+        Ok(())
+    }
+    fn progress(&self) -> Result<Progress, StoreError> {
+        let w = &mut *self.0.borrow_mut();
+        if w.store_down {
+            return Err(StoreError::Unavailable);
+        }
+        if w.faults && w.rng.chance(20) {
+            w.note("progress unanswered");
+            return Err(StoreError::Unavailable);
+        }
+        Ok(Progress { first_id: w.rows.keys().next().copied(), last_id: w.rows.keys().last().copied(), gaps: w.gaps() })
+    }
+    fn load(&self, since_ms: i64) -> Result<Vec<Trade>, StoreError> {
+        let w = &mut *self.0.borrow_mut();
+        if w.store_down {
+            return Err(StoreError::Unavailable);
+        }
+        w.confirmed = w.rows.keys().copied().collect(); // whoever reads the store knows what is in it
+        let rows: Vec<Trade> = w.rows.values().copied().collect();
+        let first = rows.iter().position(|t| t.time_ms >= since_ms).unwrap_or(rows.len());
+        Ok(rows[first.saturating_sub(1)..].to_vec())
+    }
+}
+
+impl Source for Exchange {
+    fn fetch(&mut self, first: i64, limit: usize) -> Result<Vec<Trade>, String> {
+        let w = &mut *self.0.borrow_mut();
+        if w.source_down || (w.faults && w.rng.chance(100)) {
+            w.note("source unanswered");
+            return Err("no answer".into());
+        }
+        let now = w.now;
+        Ok(w.history[..w.happened].iter().filter(|t| t.id >= first).take(limit).map(|t| Trade { available_ms: now, ..*t }).collect())
+    }
+}
+
+fn history(rng: &mut Rng, count: usize) -> Vec<Trade> {
+    let (mut time_ms, mut price) = (START, 60_000 * SCALE);
+    (0..count as i64).map(|i| {
+        time_ms += rng.next(2500) as i64;
+        price += (rng.next(2001) as i64 - 1000) * SCALE / 100;
+        let qty = (1 + rng.next(900_000) as i64) * 1000;
+        let side = [Side::Buy, Side::Sell, Side::Unknown][rng.next(3) as usize];
+        Trade { id: 1000 + i, time_ms, available_ms: time_ms, price, qty, price_f: price as f64 / 1e8, qty_f: qty as f64 / 1e8, side }
+    }).collect()
+}
+
+/// The state without the counters of harmless repeats and the bookkeeping of the reader (refills arrive later).
+fn plain(state: impl serde::Serialize) -> serde_json::Value {
+    let mut value = serde_json::to_value(state).unwrap();
+    value.as_object_mut().unwrap().remove("reader");
+    let counts = value["counts"].as_object_mut().unwrap();
+    counts.remove("duplicates");
+    counts.remove("unchecked");
+    value
+}
+
+/// Volume, delta and unknown volume of some trades, in 1e-8 units.
+fn sums(trades: &[&Trade]) -> [i64; 3] {
+    let of = |side: Side| trades.iter().filter(|t| t.side == side).map(|t| t.qty).sum::<i64>();
+    let (buy, sell, unknown) = (of(Side::Buy), of(Side::Sell), of(Side::Unknown));
+    [buy + sell + unknown, buy - sell, unknown]
+}
+
+fn extremes(trades: &[&Trade]) -> (Option<f64>, Option<f64>) {
+    let prices = || trades.iter().map(|t| t.price);
+    (prices().max().map(|p| p as f64 / 1e8), prices().min().map(|p| p as f64 / 1e8))
+}
+
+/// Windows and minutes counted anew from a plain list of trades, without the engine.
+fn assert_recent(got: &serde_json::Value, trades: &[&Trade], now: i64) {
+    let float = |units: i64| units as f64 / 1e8;
+    let between = |from: i64, until: i64| -> Vec<&Trade> { trades.iter().filter(|t| from <= t.time_ms && t.time_ms < until).copied().collect() };
+    for (name, seconds) in [("1m", 60), ("5m", 300), ("15m", 900)] {
+        let (inside, window) = (between(now - seconds * 1000, now + 1), &got["windows"][name]);
+        let [volume, delta, unknown] = sums(&inside);
+        assert_eq!(window["trades"], inside.len(), "{name}");
+        assert_eq!([&window["volume"], &window["delta"], &window["unknown_volume"]], [float(volume), float(delta), float(unknown)], "{name}");
+        let (high, low) = extremes(&inside);
+        assert_eq!((window["high"].as_f64(), window["low"].as_f64()), (high, low), "{name}");
+    }
+    for (i, minute) in got["minutes"].as_array().unwrap().iter().enumerate() {
+        let start = now - (23 - i as i64) * 60_000;
+        let [volume, delta, _] = sums(&between(start, start + 60_000));
+        assert_eq!([&minute["volume"], &minute["delta"]], [float(volume), float(delta)], "minute {i}");
+    }
+}
+
+/// The same for the whole snapshot, with the UTC day.
+fn assert_counted(snapshot: &Snapshot, trades: &[&Trade], now: i64) {
+    let got = serde_json::to_value(snapshot).unwrap();
+    assert_recent(&got, trades, now);
+    let today: Vec<&Trade> = trades.iter().filter(|t| t.time_ms >= now - now % 86_400_000).copied().collect();
+    assert_eq!(got["day"].is_null(), today.is_empty());
+    if !today.is_empty() {
+        let ([_, delta, unknown], (high, low)) = (sums(&today), extremes(&today));
+        assert_eq!((&got["day"]["cvd_units"], &got["day"]["unknown_units"]), (&delta.into(), &unknown.into()));
+        assert_eq!((got["day"]["high"].as_f64(), got["day"]["low"].as_f64()), (high, low));
+    }
+}
+
+fn check(p: &mut Pipeline<Db, Exchange>, world: &Rc<RefCell<World>>) {
+    let now = world.borrow().now;
+    let state = p.state(now).unwrap();
+    if state.overloaded {
+        world.borrow_mut().note("overloaded");
+    }
+    if state.live.counts.late > 0 || state.durable.counts.late > 0 {
+        world.borrow_mut().note("refill after newer trades");
+    }
+    let w = world.borrow();
+    assert!(state.queued <= CAPACITY);
+    // The durable state is exactly the confirmed trades; what it lacks of them is still listed as a gap.
+    let open = |id: &i64| state.open_gaps.iter().any(|g| g.0 <= *id && *id <= g.1);
+    let inside: Vec<&Trade> = w.confirmed.iter().filter(|id| !open(id)).map(|id| &w.rows[id]).collect();
+    assert_counted(&state.durable, &inside, now);
+    assert_eq!(state.durable.computed_through, w.confirmed.last().copied());
+    // Nothing is missing up to `durable_through`, and what is missing after it is listed.
+    if let Some(through) = state.durable_through {
+        let (first, last) = (*w.confirmed.first().unwrap(), *w.confirmed.last().unwrap());
+        assert!((first..=through).all(|id| w.rows.contains_key(&id)));
+        assert!((first..last).filter(|id| !w.rows.contains_key(id)).all(|id| open(&id)));
+    }
+    // Without an announced repair the live state is exactly the confirmed and the waiting trades.
+    if !state.repair_pending {
+        let mut all: BTreeMap<i64, &Trade> = p.waiting().map(|t| (t.id, t)).collect();
+        all.extend(w.confirmed.iter().map(|id| (*id, &w.rows[id])));
+        assert_counted(&state.live, &all.into_values().collect::<Vec<_>>(), now);
+    }
+    // Neither state is OK while trades of its last 23 minutes are missing or counted twice.
+    for snapshot in [&state.live, &state.durable] {
+        if snapshot.status == "OK" {
+            let through = snapshot.computed_through.unwrap();
+            let all: Vec<&Trade> = w.history.iter().filter(|t| t.id <= through).collect();
+            assert_recent(&serde_json::to_value(snapshot).unwrap(), &all, now);
+        }
+    }
+}
+
+fn world(seed: u64, count: usize) -> Rc<RefCell<World>> {
+    Rc::new(RefCell::new(World {
+        history: history(&mut Rng(seed), count), happened: 0, now: START, rows: BTreeMap::new(), confirmed: BTreeSet::new(),
+        answered: vec![], rng: Rng(seed ^ 0x5eed), store_down: false, source_down: false, faults: true, crash: false, lose_answer: false, seen: BTreeMap::new(),
+    }))
+}
+
+fn start(world: &Rc<RefCell<World>>) -> Result<Pipeline<Db, Exchange>, String> {
+    let now = world.borrow().now;
+    Pipeline::start(Db(world.clone()), Exchange(world.clone()), LEVEL, CAPACITY, now)
+}
+
+fn flush(p: &mut Pipeline<Db, Exchange>, world: &Rc<RefCell<World>>) {
+    world.borrow_mut().answered.clear();
+    if p.flush().unwrap() {
+        let w = &mut *world.borrow_mut();
+        w.confirmed.extend(&w.answered);
+    }
+}
+
+/// Runs one market through all faults; returns how often each one happened.
+fn run(seed: u64) -> BTreeMap<&'static str, u32> {
+    let mut rng = Rng(!seed);
+    let world = world(seed, 3000);
+    let history = world.borrow().history.clone();
+    (world.borrow_mut().happened, world.borrow_mut().now) = (1, history[0].time_ms);
+    if seed.is_multiple_of(2) {
+        world.borrow_mut().rows.insert(history[0].id, history[0]); // the others start with an empty store
+    }
+    let mut promised: BTreeSet<i64> = BTreeSet::new(); // accepted by the running process
+    let mut delayed: Vec<(usize, Trade)> = vec![]; // still under way, and when they arrive
+    let mut process = start(&world).ok();
+    let (mut back, mut store_until) = (0, 0); // when the crashed process and the store return
+    for (i, t) in history.iter().enumerate() {
+        {
+            let w = &mut *world.borrow_mut();
+            (w.happened, w.now) = (i + 1, t.time_ms);
+            if i >= store_until {
+                w.store_down = rng.chance(2);
+                if w.store_down {
+                    w.note("store down");
+                    store_until = i + 50 + rng.next(500) as usize;
+                }
+            }
+        }
+        if process.is_none() && i >= back {
+            process = start(&world).ok(); // tries again with the next trade when the store does not answer
+        }
+        let Some(p) = process.as_mut() else { continue };
+        let (arrived, waiting) = delayed.into_iter().partition(|x| x.0 <= i);
+        delayed = waiting;
+        for (_, late) in arrived {
+            p.receive(&Trade { available_ms: t.time_ms, ..late }).unwrap();
+            promised.extend(p.waiting().last().map(|x| x.id));
+        }
+        if rng.chance(20) {
+            world.borrow_mut().note("trade delayed");
+            let longest = if rng.chance(500) { 5 } else { 1200 };
+            delayed.push((i + 1 + rng.next(longest) as usize, *t));
+        } else if rng.chance(990) {
+            p.receive(t).unwrap();
+            promised.extend(p.waiting().last().map(|x| x.id));
+        } else {
+            world.borrow_mut().note("trade not delivered");
+        }
+        if rng.chance(100) {
+            flush(p, &world);
+        }
+        if rng.chance(10) {
+            p.heal(t.time_ms).unwrap();
+        }
+        if std::mem::take(&mut world.borrow_mut().crash) || rng.chance(1) {
+            world.borrow_mut().note("crash");
+            process = None;
+            promised.clear(); // what was not stored yet is gone; before the first stored trade nobody fetches it again
+            back = i + rng.next(400) as usize;
+        } else if rng.chance(100) {
+            check(p, &world);
+        }
+    }
+    // Everything answers again: whatever happened, nothing is lost or counted twice.
+    let now = {
+        let w = &mut *world.borrow_mut();
+        (w.faults, w.store_down) = (false, false);
+        w.now += 1000;
+        w.now
+    };
+    let mut p = process.map_or_else(|| start(&world), Ok).unwrap();
+    p.receive(history.last().unwrap()).unwrap();
+    for _ in 0..40 {
+        flush(&mut p, &world);
+        p.heal(now).unwrap();
+    }
+    check(&mut p, &world);
+    let state = p.state(now).unwrap();
+    // The first stored trade is the anchor: what happened before it is not claimed.
+    let anchor = *world.borrow().rows.keys().next().unwrap();
+    assert!(promised.iter().all(|id| world.borrow().rows.contains_key(id)));
+    let claimed: Vec<&Trade> = history.iter().filter(|t| t.id >= anchor).collect();
+    assert_counted(&state.live, &claimed, now);
+    assert_counted(&state.durable, &claimed, now);
+    let mut reference = Engine::new(LEVEL).unwrap();
+    claimed.iter().for_each(|t| drop(reference.trade(t).unwrap()));
+    let want = plain(reference.snapshot(now).unwrap());
+    assert_eq!(plain(&state.live), want);
+    assert_eq!(plain(&state.durable), want);
+    assert_eq!((state.durable_through, state.open_gaps.len(), state.queued, state.overloaded), (Some(3999), 0, 0, false));
+    assert!(world.borrow().rows.keys().copied().eq(anchor..4000));
+    let seen = world.borrow().seen.clone();
+    seen
+}
+
+#[test]
+fn two_hundred_markets_survive_every_fault() {
+    let mut seen: BTreeMap<&str, u32> = BTreeMap::new();
+    for seed in 0..200 {
+        let one = std::panic::catch_unwind(|| run(seed)).unwrap_or_else(|_| panic!("seed {seed}"));
+        one.into_iter().for_each(|(what, n)| *seen.entry(what).or_default() += n);
+    }
+    println!("{seen:#?}");
+    for what in ["crash before commit", "crash after commit", "confirmation lost", "commit refused", "progress unanswered",
+        "source unanswered", "store down", "trade not delivered", "trade delayed",
+        "refill after newer trades", "overloaded", "crash"] {
+        assert!(seen.get(what).is_some_and(|n| *n >= 100), "{what} is hardly tested: {:?}", seen.get(what));
+    }
+}
+
+#[test]
+fn a_later_commit_never_hides_a_gap() {
+    let world = world(1, 4);
+    world.borrow_mut().faults = false;
+    let mut p = start(&world).unwrap();
+    let trades = world.borrow().history.clone();
+    (world.borrow_mut().happened, world.borrow_mut().now) = (4, trades[3].time_ms);
+    world.borrow_mut().source_down = true;
+    for i in [0, 2, 3] {
+        p.receive(&trades[i]).unwrap(); // id 1001 is missing
+    }
+    assert_eq!(p.state(world.borrow().now).unwrap().durable.computed_through, None); // nothing is stored yet
+    flush(&mut p, &world);
+    let state = p.state(world.borrow().now).unwrap();
+    assert_eq!((state.durable_through, state.open_gaps), (Some(1000), vec![(1001, 1001)]));
+    assert_eq!((state.durable.computed_through, state.durable.counts.missing_ids), (Some(1003), 1));
+    world.borrow_mut().source_down = false;
+    let now = world.borrow().now;
+    p.heal(now).unwrap();
+    let state = p.state(now).unwrap();
+    assert_eq!((state.durable_through, state.open_gaps, state.durable.counts.missing_ids), (Some(1003), vec![], 0));
+}
+
+#[test]
+fn a_contradiction_in_the_store_stops_the_process() {
+    let world = world(2, 2);
+    world.borrow_mut().faults = false;
+    let mut p = start(&world).unwrap();
+    let t = world.borrow().history[0];
+    p.receive(&t).unwrap();
+    world.borrow_mut().rows.insert(t.id, Trade { qty: t.qty + 1, ..t });
+    assert!(p.flush().unwrap_err().contains("different content"));
+}
+
+/// A trade that arrives after newer ones: into the same commit, into a later one, before the first stored trade, with a
+/// lost confirmation and across a restart. The store has it, so both states must get it too. (Review round 2, P1)
+#[test]
+fn a_refill_from_the_stream_reaches_both_states() {
+    let orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    let bits = |n: usize| [n & 1 > 0, n & 2 > 0, n & 4 > 0];
+    for (order, flush_after, [lost, restart, heal_first]) in
+        (0..144).map(|n| (orders[n / 24], n / 8 % 3 + 1, bits(n))) {
+        let world = world(3, 3);
+        (world.borrow_mut().faults, world.borrow_mut().source_down) = (false, true);
+        let trades = world.borrow().history.clone();
+        let now = trades[2].time_ms + 1000;
+        (world.borrow_mut().happened, world.borrow_mut().now) = (3, now);
+        let mut p = start(&world).unwrap();
+        for (i, at) in order.into_iter().enumerate() {
+            p.receive(&trades[at]).unwrap();
+            check(&mut p, &world);
+            if i + 1 == flush_after {
+                world.borrow_mut().lose_answer = lost;
+                flush(&mut p, &world);
+                check(&mut p, &world);
+            }
+        }
+        if heal_first {
+            p.heal(now).unwrap(); // the source is silent, but the live state can already take what is waiting
+            check(&mut p, &world);
+        }
+        flush(&mut p, &world);
+        // Until the states are rebuilt, what they lack is an open gap.
+        check(&mut p, &world);
+        p.heal(now).unwrap();
+        if restart {
+            p = start(&world).unwrap();
+        }
+        check(&mut p, &world);
+        let state = p.state(now).unwrap();
+        assert_eq!((state.durable_through, state.open_gaps), (Some(1002), vec![]));
+        for snapshot in [state.live, state.durable] {
+            let got = serde_json::to_value(&snapshot).unwrap();
+            assert_eq!(got["windows"]["15m"]["trades"], 3, "{order:?} {flush_after} {lost} {restart}");
+            assert_eq!((snapshot.counts.missing_ids, snapshot.counts.late), (0, 0));
+        }
+    }
+}
+
+/// The refill waits in the queue while `heal` asks the exchange for the same id: the first arrival counts, also after a
+/// restart. (Review round 3, R2)
+#[test]
+fn a_refetched_trade_keeps_its_first_arrival() {
+    let world = world(4, 3);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    let arrived = trades[2].time_ms + 1000;
+    (world.borrow_mut().happened, world.borrow_mut().now, world.borrow_mut().source_down) = (3, arrived, true);
+    let mut p = start(&world).unwrap();
+    p.receive(&trades[0]).unwrap();
+    p.receive(&trades[2]).unwrap();
+    flush(&mut p, &world);
+    p.receive(&Trade { available_ms: arrived, ..trades[1] }).unwrap();
+    (world.borrow_mut().now, world.borrow_mut().source_down) = (arrived + 60_000, false);
+    p.heal(arrived + 60_000).unwrap();
+    flush(&mut p, &world);
+    check(&mut p, &world);
+    assert_eq!(world.borrow().rows[&1001].available_ms, arrived);
+    world.borrow_mut().now = arrived;
+    let early = start(&world).unwrap().state(arrived).unwrap().durable; // the past, calculated again from the store
+    assert_eq!((early.computed_through, early.counts.missing_ids), (Some(1002), 0));
+}
+
+/// A refetched trade the store refused was in no state yet, so only the later fetch that got through counts. Dated back to
+/// the first fetch, the past calculated again would know a trade that no state showed then. (Review round 4, R2)
+#[test]
+fn a_refused_refill_is_not_dated_back() {
+    let world = world(4, 3);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    let (first, second) = (trades[2].time_ms + 1000, trades[2].time_ms + 61_000);
+    (world.borrow_mut().happened, world.borrow_mut().now, world.borrow_mut().source_down) = (3, first, true);
+    let mut p = start(&world).unwrap();
+    p.receive(&trades[0]).unwrap();
+    p.receive(&trades[2]).unwrap();
+    flush(&mut p, &world);
+    (world.borrow_mut().source_down, world.borrow_mut().store_down) = (false, true);
+    p.heal(first).unwrap();
+    let shown = p.state(first).unwrap();
+    assert!(shown.repair_pending && shown.open_gaps == vec![(1001, 1001)]);
+    assert_eq!((shown.live.counts.missing_ids, shown.durable.counts.missing_ids), (1, 1));
+    (world.borrow_mut().now, world.borrow_mut().store_down) = (second, false);
+    p.heal(second).unwrap();
+    check(&mut p, &world);
+    assert_eq!(world.borrow().rows[&1001].available_ms, second);
+    let state = p.state(second).unwrap();
+    assert_eq!((state.durable_through, state.repair_pending), (Some(1002), false));
+    // Calculated again from the store, the past does not contain the refill either.
+    let again = start(&world).unwrap().state(first).unwrap().durable;
+    assert!(again.computed_through < Some(1001), "{:?}", again.computed_through);
+}

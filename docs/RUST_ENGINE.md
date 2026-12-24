@@ -1,0 +1,178 @@
+# Rust-Engine (Mission B): Prototyp des Rechenkerns
+
+Stand 23.12.2026. **Isolierter Prototyp:** der Rechenkern hat kein Netz und keine Datenbank, es gibt keinen Dienst, von keinem TIM-Programm aufgerufen.
+Er ersetzt nichts. Python bleibt die Referenz (`src/data_ingestion/aggregator.py`, `src/orderflow/live_state.py`).
+
+## Was er tut
+
+`tools/rust/engine` liest einen aufgezeichneten Trade-Strom von stdin und gibt JSON-Zeilen aus:
+
+- geschlossene Kerzen 1m, 5m, 15m, 1h, bei 1m mit Footprint je Preisstufe,
+- eine Zeile je Lücke: Nummern, Zeitspanne und ab wann sie bekannt war (`missing` = nie geliefert, `late` = zu spät geliefert),
+- auf Anfrage die Lage zu einem Zeitpunkt: Fenster 1m/5m/15m, die letzten 23 Minuten, Tages-CVD, Tages-Hoch/-Tief.
+
+Eingabe: `T <verfügbar_ms> <aggTrade-JSON>` für einen Trade, `S <jetzt_ms>` für eine Lage. Aufruf: `tim-engine 5 < strom`
+(5 = Höhe einer Preisstufe). Bauen: `cargo build --release --locked` in `tools/rust/engine`.
+
+## Regeln
+
+- **Laufende Summen statt Neuberechnung:** Jeder Trade trägt die Summen bis zu ihm. Ein Fenster ist die Differenz zweier
+  Einträge, der Aufwand je Lage hängt nicht mehr von der Fensterlänge ab.
+- **Exakt:** Preise und Mengen sind ganze Zahlen in 1e-8. Kerzen führen zusätzlich die Kommazahl-Summe in
+  Trade-Reihenfolge, weil TIM heute diesen Wert speichert.
+- **Was nicht exakt geht, endet mit Exit 2** (Exponenten, mehr als 8 Nachkommastellen, Überlauf, Zeiten außerhalb von Python,
+  kaputte Zeile, Lage rückwärts, dieselbe Nummer mit anderem Inhalt, Zahlen, deren Kommawert als andere Dezimalzahl zurückkommt).
+  Dann entscheidet Python, wie bei `tools/rust/aggreduce`. Grenze heute: 90 Mio. Stück je Fenster, für BTC weit weg, für sehr
+  billige Coins zu wenig.
+- **Sichtbarkeit wie im Python-Tracker:** Eine Lage sieht nur Trades, die bis dahin geschehen und verfügbar waren, immer als
+  lückenlosen Anfang des Stroms. Das gilt auch für Lücken und Zähler: Was später bekannt wird, ändert keine frühere Lage.
+  Ausnahme ist `reader`, die Buchführung des Lesers. `held_back` daraus steht wie in Python im `snapshot_hash`.
+- **Späte Trades** werden gezählt, nie rückwirkend eingefügt, und verschieben die Nummerngrenze nicht.
+- **Lücken sind nie still:** `status` ist `OK` (alle 23 Minuten belegt), `LÜCKE`, `VERZUG` (letzter Trade älter als 120 s) oder
+  `UNBEKANNT`. Kerzen, Fenster, einzelne Minuten und der Tag tragen `complete`. Eine Lücken-Zeile kann eine schon ausgegebene Kerze
+  zurücknehmen, denn eine Kerze sagt nur, was bei ihrem Schluss bekannt war: Wer Kerzen liest, muss sie anwenden. Annahme: Ein nie gelieferter Trade geschah zwischen seinen Nachbarn.
+  Erkannt wird das an fortlaufenden Nummern, also bei Binance. Hyperliquid braucht eine eigene Regel.
+- **Wiederholung, Nachlieferung, Widerspruch** werden unterschieden, solange die Nummern noch im Speicher sind (30 Minuten). Danach
+  zählt die Lieferung als `unchecked`.
+
+## Die ganze Orderflow-Lage (`tools/rust/engine/lage.py`)
+
+Rust liefert die Summen, auch je Preisstufe der letzten 15 Minuten. Tempo, Welle, Urteil an den Leveln, Perp-Delta und Text rechnen die
+unveränderten Funktionen aus `src/orderflow/live_state.py`. Das Ergebnis ist dieselbe Lage mit demselben `snapshot_hash`. Einziger Unterschied
+außerhalb des Hashs ist `late_dropped`: Python zählt eine Nachlieferung mit kleinerer Nummer gar nicht und einen zweimal gelieferten späten
+Trade doppelt.
+Zusätzlich steht in `quality`, ob die Werte auf lückenlosen Daten beruhen. Der Hash deckt das nicht ab, Python kennt es nicht.
+
+Die Preisstufen addiert Python als Kommazahlen ab Fensterbeginn. Damit das bitgleich bleibt, summiert Rust sie als Einziges bei jeder Lage neu.
+
+Gemessen in der Cloud mit 95.600 künstlichen Trades in 30 Minuten (53 je Sekunde): 0,7 ms in Rust plus 0,2 ms in Python, gegen 378 ms für die
+heutige volle Rechnung. Ohne Übertragung zwischen den Prozessen. Im ungünstigsten Fall, Preise zufällig über 60 USD verteilt, 4,3 ms bei
+189 und 54 ms bei 1.393 Trades je Sekunde über 30 Minuten.
+
+## Bewusst anders als Python
+
+Nach mehr als 30 stillen Minuten nimmt der Python-Tracker auch einen Trade an, der älter ist als der letzte. Der Rechenkern verwirft
+ihn wie sonst als verspätet, so wie es der Kerzen-Teil von TIM verlangt.
+
+## Nachweis
+
+`tests/test_engine_rust.py` vergleicht ohne Toleranz mit Python: 100 Zufallsmärkte über gut zwei Stunden mit Lücken, Wiederholungen,
+Nachlieferungen, späten Trades, Trades ohne Seite, langen Pausen und Tageswechsel, mit Lagen genau vor, auf und nach den Fenstergrenzen.
+Verglichen wird die ganze Lage samt `snapshot_hash`. Welche Trades zählen, entscheidet der Python-Tracker selbst. `complete` wird gegen den vollen Zufallsmarkt geprüft. 20 weitere Märkte
+zeigen, dass spätere Lieferungen keine frühere Lage ändern. Jeder Codefund der vier Prüfrunden hat einen eigenen Test.
+
+**Ohne gebautes Programm werden die Tests übersprungen, auch in der CI.** Mit `TIM_ENGINE_REQUIRED=1` schlagen sie dann fehl.
+
+### Echte Börsentage (23.12.2026)
+
+Sechs Tage Binance USD-M BTCUSDT (10.09.2023, 05.03., 04.08., 05.08., 06.08. und 05.12.2024), 19,8 Mio. Trades, Prüfsummen von Binance bestätigt,
+darunter der Absturztag 05.08.2024 mit bis zu 434.960 Trades in 30 Minuten:
+
+- alle 11.064 Kerzen mit Footprint gleich, kein Trade ging an Python zurück,
+- 936 ganze Lagen gleich mit der heutigen und mit der schnelleren Python-Fassung aus Mission A, einschließlich `snapshot_hash`,
+- 312 weitere Lagen mit absichtlich verlorenen, doppelten und verspäteten Trades: `snapshot_hash` gleich, Status immer `LÜCKE`.
+
+Rechenzeit je Lage auf demselben Cloud-Rechner, Mitte aus 40 Lagen im Sekundentakt. Rust mit Übergabe als JSON und Python-Zusammenbau:
+
+| Trades in 30 Minuten | Python heute | Python Mission A | Rust |
+|---:|---:|---:|---:|
+| 30.076 | 110 ms | 17 ms | 0,5 ms |
+| 123.421 | 494 ms | 74 ms | 1,8 ms |
+| 434.468 | 1.963 ms | 318 ms | 3,9 ms |
+
+Die Archivdateien enthalten keine Ankunftszeit, sie war künstlich (20 bis 900 ms). Kurse, Mengen, Seiten und Handelszeiten sind echt. Nicht
+gemessen: Mac, laufender Börsenempfang, Datenbank.
+
+## Gesichert, Absturz und Wiederanlauf (`src/pipeline.rs`)
+
+Vertrag für einen späteren Dienst. Speicher und Börse sind Schnittstellen, simuliert im Kern, echt in den beiden letzten Abschnitten.
+
+- **Zwei Zustände statt zweier Marken.** `live` enthält jeden angenommenen Trade. `durable` ist ein zweiter Rechenkern, der einen
+  Trade erst bekommt, wenn dessen Speichern bestätigt ist. Eine Auswertung, die nur Gesichertes nutzen darf, liest nur `durable`.
+- **`durable_through`** ist die letzte Nummer, vor der seit dem ersten gespeicherten Trade nichts fehlt. Offene Lücken stehen einzeln in
+  `open_gaps`. Eine Lücke, die die Börse nie nachliefert, bleibt offen, bis ein Mensch sie abschließt.
+- **Speichern:** höchstens 200 Trades, Fortschritt und Lücken in einer Transaktion. Bleibt die Antwort aus, gehen dieselben Trades noch
+  einmal hin. Gleicher Inhalt ändert nichts, anderer Inhalt unter derselben Nummer hält den Dienst an.
+- **Lücke im Strom:** erst nachfragen, dann weiterrechnen. Gelingt das nicht, zeigen beide Zustände die Lücke. Wird sie später
+  gefüllt, werden beide Zustände aus dem Speicher neu aufgebaut, nichts wird in einen laufenden Zustand eingefügt.
+- **Verspätet aus dem Strom:** Kommt ein Trade nach neueren an, gilt dasselbe. `repair_pending` ist wahr, bis `heal` beide Zustände neu aufgebaut
+  hat. Fehlt der Trade in `durable`, bleibt seine Nummer so lange auch in `open_gaps`, selbst wenn der Speicher ihn schon hat. Fehlt er nur in
+  `live`, meldet das allein `repair_pending`. `durable_through` verspricht nie mehr, als `durable` enthält.
+- **Volle Warteschlange:** Neue Trades werden nicht mehr angenommen, `overloaded` steht auf wahr, der Speicherbedarf bleibt begrenzt.
+  Sobald Platz ist, holt der Dienst sie lückenlos von der Börse nach.
+- **Absturz:** Was nur im Arbeitsspeicher lag, ist weg und wird von der Börse nachgeholt, beginnend hinter dem letzten gespeicherten
+  Trade. Dazu lädt der Dienst alle Trades seit Tagesbeginn, mindestens 30 Minuten, und den letzten davor. Ist noch nichts gespeichert,
+  beginnt der Dienst neu: Trades vor dem ersten gespeicherten holt niemand nach.
+- **Ursprüngliche Verfügbarkeit** muss je Trade mitgespeichert werden, sonst lässt sich eine frühere Lage nicht nachrechnen. Die heutigen
+  Tabellen speichern nur die Ankunft in der Datenbank. Nachgeholte Trades tragen den Zeitpunkt des Nachholens.
+  Kommt derselbe Trade auf zwei Wegen, zählt die erste Ankunft. **Angekommen** ist ein Trade, sobald er in der Warteschlange oder im Speicher
+  steht. Ein Abruf, den der Speicher abgelehnt hat, oder ein Trade, der mit einem Absturz verloren ging, zählt erst beim nächsten Mal: Vorher
+  hat ihn kein gültiger Zustand mehr, und eine Rückdatierung ließe die Vergangenheit etwas wissen, das sie nicht wusste. Eine `live`-Lage von
+  kurz vor einem Absturz lässt sich deshalb nicht immer nachrechnen, eine `durable`-Lage enthält nur Gespeichertes.
+- **Voraussetzungen:** fortlaufende Nummern und eine Börse, die alte Trades nach Nummer liefert. Für Hyperliquid gilt dieser Teil nicht.
+- **Rückweg:** Der Dienst schreibt nur in seine eigene Datenbank. Abschalten genügt, Python läuft unverändert weiter.
+
+`tests/recovery.rs` (`cargo test --release --locked`) spielt 200 Zufallsmärkte mit zusammen über 1.000 Abstürzen durch: vor und nach dem
+Speichern, bei verlorener Bestätigung, bei verspäteten Trades, bei nicht erreichbarem Speicher oder nicht erreichbarer Börse und bei voller Warteschlange. Die Hälfte beginnt mit leerem Speicher.
+Unterwegs und am Ende werden Fenster, Minuten und Tag gegen eine Nachzählung ohne Rechenkern geprüft, am Ende zusätzlich gegen den
+ungestörten Lauf. Echte Transaktionen und Prozessabbrüche prüft der Abschnitt „Speicher“.
+
+## Orderbuch (`src/book.rs`)
+
+Gleiche Regeln wie `src/research_lab/depth/sync.py` (Binance USD-M). Nach Lücke, Abbruch oder überkreuztem Buch gibt es keine Preise, bis
+ein neues Startbild nachweislich an den Strom anschließt. 40 Zufallsläufe stimmen Schritt für Schritt mit Python und mit dem
+simulierten echten Buch überein. Der Spot-Strom hat andere Anschlussregeln und fehlt noch.
+
+## Noch nicht enthalten
+
+Laufender Austausch mit Python, Arbeiter nach dem Speichern (Kerzen in der Datenbank). Der Ablauf
+mit Wiederanlauf gibt bisher nur Lagen aus, keine Kerzen. Der Rechenkern ist mit echten Börsentagen geprüft, der Wiederanlauf und das Orderbuch nicht.
+
+## Live-Empfang (getrennter Test)
+
+`tools/rust/receiver` ist ein eigenes Programm, damit der Rechenkern ohne Netz bleibt. Es liest nur öffentliche
+Binance-Spot-Trades (feste Adressen, kein Schlüssel, kein Konto), hält sie im Arbeitsspeicher oder in einer Testdatenbank
+(nächster Abschnitt) und schreibt einen Mitschnitt in einen neuen Ordner. TIM ruft es nicht auf.
+
+- Aufruf: `tim-receiver symbol=BTCUSDT seconds=600 out=<neuer Ordner>`. Für lange Läufe `keep=10`: gerechnet wird jede Sekunde,
+  aufgeschrieben jede zehnte Lage. Prüfen: `python tools/rust/receiver/pruefen.py <Ordner> every=60` (Börse und Python).
+- Der Leser stempelt nur die Ankunft; gerechnet wird in einem zweiten Thread. Mehr als 100.000 unverarbeitete Nachrichten,
+  60 s Stille oder ein Fehler beenden die Verbindung; neu verbunden wird nach 2 bis 32 s.
+- Fehlende Trades werden alle 5 s über REST nachgeholt (`429`/`418` mit `Retry-After`). Eine unlesbare Nachricht wird gezählt
+  und fehlt damit in der Nummernfolge, also wird sie ebenfalls nachgeholt.
+- `serverShutdown` wird nur gezählt: die Verbindung wird erst neu aufgebaut, wenn der Server sie wirklich trennt.
+- Prüfung: `tests/test_receiver_rust.py` stellt eine Börse nach (verlorene, doppelte, kaputte und fremde Nachrichten, Stille,
+  Abbrüche, abgelehnte Abrufe). Jeder Trade zwischen dem ersten und dem letzten muss genau einmal und unverändert gespeichert sein.
+  In der CI wird kein Rust gebaut, dort wird der Test übersprungen.
+
+Lauf mit der echten Börse (Mac, 23.12.2026, 10 Minuten, BTCUSDT Spot, ruhiger Markt mit 9,5 Trades/s, Commit 6bffe4e):
+
+- 5.729 Trades empfangen, Verbindung nie getrennt, nichts nachgeholt. Danach dieselben Nummern über REST abgefragt: 0 Abweichungen.
+- 601 gezeigte Lagen, eine je Sekunde: `snapshot_hash` gleich wie im Python-Tracker auf demselben Mitschnitt.
+- Vom Handel bis zur Ankunft p50 116 ms, p95 124 ms (Uhren nur auf ±150 ms verglichen). Ankunft bis gerechnet p50 0,06 ms,
+  p95 0,31 ms. Lage p50 0,43 ms, p95 0,87 ms. 0,6 s Rechenzeit in 10 Minuten, 19 MB Arbeitsspeicher.
+- Status immer `LÜCKE`, weil 10 Minuten die 23 für `OK` nötigen Minuten nicht belegen.
+- Nicht belegt: hohe Last, ein echter Abbruch, mehr als 24 Stunden.
+
+## Speicher (getrennter Test)
+
+`tools/rust/receiver/src/db.rs` speichert in PostgreSQL, in TIMs unveränderten Tabellen und nach den Regeln von
+`DurableIngestionStore`. Einschalten: `store=postgres` und `TIM_ENGINE_TEST_DATABASE_URL`. Ein Bündel (höchstens 200 Trades) ist
+eine Transaktion und hinterlässt, was `ingest_trade` für dieselben Trades nacheinander hinterlässt: Rohdaten, Arbeitszeilen mit
+Prüfsummen, Cursor, Lücken, Zähler.
+
+- **Schutz:** nur eine Datenbank auf demselben Rechner, deren Name mit `tim_engine_test` beginnt. Alles andere wird abgelehnt.
+- **Zusätzlich zu Python:** gefüllte Lücken werden in derselben Transaktion geschlossen. Die erste Ankunft jedes Trades steht in
+  einer eigenen Tabelle `engine_trade_availability`, weil TIMs Tabellen dafür keinen Platz haben und ein Neustart sie braucht.
+- **Ausfall:** ohne Antwort der Datenbank wird weiter gerechnet, die Trades warten, jede Sekunde ein neuer Versuch. Ist offen, ob
+  ein Bündel noch gespeichert wurde, wird es wiederholt und als doppelt erkannt. Anderer Inhalt unter bekannter Nummer beendet das Programm.
+- Prüfung: `tests/test_store_rust.py` (`TIM_DURABLE_TEST_DATABASE_URL` auf eine leere Datenbank `tim_engine_test…`; die Tests leeren
+  deren Tabellen). 24 zufällige Folgen mit Lücken, Doppelten, Verspäteten und vollen Warteschlangen ergeben dieselben Zeilen wie
+  Python. Dazu 6 Läufe mit je bis zu drei `SIGKILL` und getrennten Verbindungen, drei Ausfälle mit verschluckten Antworten und
+  ein Neustart, bei dem die Börse zuerst ablehnt. In der CI wird auch dieser Test übersprungen.
+- Tempo (Cloud, leere Testdatenbank, je zwei Läufe mit 20.000 Trades, Bündel 200): Rust 12.200 bis 13.100 Trades/s, Python
+  `ingest_live_bundle` 11.100 bis 11.500. Einzeln gespeichert ist Rust langsamer (rund 400 gegen 490 Trades/s), auch wegen der
+  zusätzlichen Tabelle. Das Speichern ist also kein Grund für Rust.
+- Ankunft bis bestätigt gespeichert mit nachgestellter Börse (Cloud, 5.897 Trades in 20 s): p50 4,6 ms, p95 8,2 ms, höchstens 30 ms.
+- Nicht belegt: am Mac, große gefüllte Tabellen, mehrere Schreiber gleichzeitig, volle Platte, Stromausfall. Beim Verbinden
+  werden alle Nummern des Symbols einmal gelesen; das reicht für Tests, nicht für Jahre an Daten.
