@@ -144,6 +144,9 @@ pub struct Pipeline<S, X> {
     /// behind its stream.
     ahead: VecDeque<Trade>,
     overloaded: bool,
+    /// The exchange's newest answer reached the end of what it shows, and nothing has come in since. False after a question
+    /// that got no answer.
+    end: bool,
     /// A trade came after newer ones, or a refill went straight to the store: a state lacks it until both are rebuilt.
     stale: bool,
 }
@@ -153,7 +156,7 @@ impl<S: Store, X: Source> Pipeline<S, X> {
     pub fn start(store: S, source: X, level: i64, capacity: usize, now_ms: i64) -> Result<Self, String> {
         let mut p = Self {
             store, source, level, capacity: capacity.max(1), live: Engine::new(level)?, durable: Engine::new(level)?,
-            queue: VecDeque::new(), progress: Progress::default(), last_id: None, seen: None, ahead: VecDeque::new(), overloaded: false,
+            queue: VecDeque::new(), progress: Progress::default(), last_id: None, seen: None, ahead: VecDeque::new(), overloaded: false, end: false,
             stale: false,
         };
         if !p.rebuild(now_ms)? {
@@ -182,7 +185,9 @@ impl<S: Store, X: Source> Pipeline<S, X> {
         for t in &all {
             live.trade(t)?;
         }
-        self.last_id = self.queue.iter().map(|t| t.id).chain(progress.last_id).max();
+        let last_id = self.queue.iter().map(|t| t.id).chain(progress.last_id).max();
+        self.end &= last_id == self.last_id; // a newer trade of another writer: nobody has asked what follows it
+        self.last_id = last_id;
         (self.live, self.durable, self.progress) = (live, durable, progress);
         Ok(true)
     }
@@ -208,8 +213,11 @@ impl<S: Store, X: Source> Pipeline<S, X> {
             self.overloaded = true;
         }
         // Left out and fetched later, in order. Only the newest ones are kept, for the moment the fetched trades reach them.
-        let kept = Some(t.id) > self.last_id;
-        if kept {
+        // Where they follow right behind the last known trade there is nothing to fetch, whatever the exchange shows: those
+        // go in first, because the new trade may push them out of what is kept.
+        let before = self.last_id;
+        self.join(t.available_ms)?;
+        if Some(t.id) > self.last_id && self.ahead.back().is_none_or(|newest| t.id > newest.id) {
             if self.ahead.back().is_some_and(|newest| t.id != newest.id + 1) {
                 self.ahead.clear();
             }
@@ -217,16 +225,16 @@ impl<S: Store, X: Source> Pipeline<S, X> {
                 self.ahead.pop_front();
             }
             self.ahead.push_back(*t);
+            self.join(t.available_ms)?;
         }
-        // Where they follow right behind the last known trade there is nothing to fetch, whatever the exchange shows.
-        self.join(t.available_ms)?;
-        Ok(kept && Some(t.id) <= self.last_id)
+        Ok(Some(t.id) > before && Some(t.id) == self.last_id)
     }
 
     /// The kept trades of the stream go on right behind the last known one, as far as there is room. They go in as of `at`,
     /// a moment after every state so far: none of those had them. True when one went in; then the overload is over as soon
-    /// as the newest trade the stream showed is in.
-    fn join(&mut self, at: i64) -> Result<bool, String> {
+    /// as the newest trade the stream showed is in. Called from outside after `heal`, or nothing would let them in while
+    /// no trade comes and the exchange shows nothing: `at` is that moment, not the one the repair began.
+    pub fn join(&mut self, at: i64) -> Result<bool, String> {
         let mut joined = false;
         while let Some(next) = self.ahead.front().copied() {
             let known = Some(next.id) <= self.last_id; // it came in another way meanwhile
@@ -255,6 +263,7 @@ impl<S: Store, X: Source> Pipeline<S, X> {
     }
 
     fn accept(&mut self, t: &Trade) -> Result<(), String> {
+        self.end = false; // nobody has asked yet what follows it
         self.stale |= self.live.misses(t.id);
         self.live.trade(t)?;
         self.queue.push_back(*t);
@@ -308,7 +317,6 @@ impl<S: Store, X: Source> Pipeline<S, X> {
     }
 
     /// Fetch gaps of the store again and rebuild if a state lacks something. A filled gap rebuilds both states, trades are never inserted into a running one.
-    /// Kept trades of the stream that follow the last known one go in as of `now_ms`, so that has to be later than every state so far.
     pub fn heal(&mut self, now_ms: i64) -> Result<(), String> {
         for (first, last) in self.progress.gaps.clone() {
             let limit = ((last - first + 1) as usize).min(PAGE);
@@ -334,15 +342,13 @@ impl<S: Store, X: Source> Pipeline<S, X> {
         if self.stale {
             self.stale = !self.rebuild(now_ms)?;
         }
-        // Without a new trade and without an answer of the exchange nothing else would let the kept trades go on.
-        self.join(now_ms)?;
         Ok(())
     }
 
     /// After an overload or a restart: continue right behind the last known trade, as far as there is room.
     fn catch_up(&mut self) -> Result<(), String> {
         while self.overloaded && self.room() > 0 {
-            if !self.page()?.is_some_and(|(found, _)| found > 0) {
+            if !self.page()?.is_some_and(|found| found > 0) {
                 break; // no answer, or the exchange does not show yet what the stream did
             }
         }
@@ -350,10 +356,12 @@ impl<S: Store, X: Source> Pipeline<S, X> {
     }
 
     /// Fetch what comes right behind the last known trade, then let the kept trades of the stream go on from there. None
-    /// without an answer. Otherwise how many trades were fetched, and whether that was all the exchange has: fewer than asked
-    /// for, and none of the stream behind them, because about what follows those nobody has asked.
-    fn page(&mut self) -> Result<Option<(usize, bool)>, String> {
+    /// without an answer, otherwise how many trades were fetched. Afterwards it is known whether more is owed, and whether
+    /// the answer was the end of what the exchange has: fewer than asked for, and none of the stream behind them, because
+    /// about what follows those nobody has asked.
+    fn page(&mut self) -> Result<Option<usize>, String> {
         let wanted = self.room().min(PAGE);
+        self.end = false;
         let Ok(found) = self.source.fetch(self.last_id.map_or(0, |last| last + 1), wanted) else { return Ok(None) };
         for t in &found {
             self.accept(t)?;
@@ -366,17 +374,26 @@ impl<S: Store, X: Source> Pipeline<S, X> {
         let full = found.len() == wanted;
         // A full page says that there is more, unless the stream has taken over.
         self.overloaded = (full && !joined) || self.last_id < self.seen;
-        Ok(Some((found.len(), !full && !joined)))
+        self.end = !full && !joined && !self.overloaded;
+        Ok(Some(found.len()))
     }
 
     /// Ask once for what is newer than the last known trade; nothing else would find a gap at the end. True when the answer
     /// was all the exchange has and nothing the stream showed is owed. Then nothing more comes in until the next trade.
     /// False without an answer, and when more may follow what came in: then the next question tells.
     pub fn refresh(&mut self) -> Result<bool, String> {
-        if self.last_id.is_none() || self.room() == 0 {
-            return Ok(false);
+        self.end = false;
+        if self.last_id.is_some() && self.room() > 0 {
+            self.page()?;
         }
-        Ok(self.page()?.is_some_and(|(_, all)| all) && !self.overloaded)
+        Ok(self.end)
+    }
+
+    /// Whether the newest answer of the exchange was the end of what it has, with nothing come in since. That answer may
+    /// also be one the pipeline asked for itself while it caught up; an older one does not count after a question that got
+    /// none.
+    pub fn end_known(&self) -> bool {
+        self.end
     }
 
     pub fn state(&mut self, now_ms: i64) -> Result<State, String> {

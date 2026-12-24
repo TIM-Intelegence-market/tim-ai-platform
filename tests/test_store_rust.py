@@ -11,6 +11,7 @@ import random
 import signal
 import subprocess
 import time
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -590,6 +591,37 @@ def test_reading_where_the_store_stands_may_take_longer_than_reaching_it(url: st
 
     asyncio.run(run())
     assert _query(url, "SELECT count(*) FROM agg_trades") == [(1,)]
+
+
+def test_the_first_questions_about_a_busy_table_may_wait_as_long_as_the_others(url: str) -> None:
+    """Reading where the store stands and loading its trades have a long limit, because they read much. Their first questions
+    had the short one of five seconds: while the table was locked for longer, as by maintenance, such a store did not come up
+    and could not load. (Found by DeepSeek, 24.12.)"""
+    first = _Store(url)
+    first.store(f"T {NOW} {json.dumps(_raw(random.Random(1), 100))}")  # its own table is there from now on
+    first.close()
+
+    async def run() -> tuple[str, str]:
+        async def locked(ask: Callable[[], str]) -> str:
+            busy = await asyncpg.connect(url)
+            await busy.execute("BEGIN; LOCK TABLE agg_trades IN ACCESS EXCLUSIVE MODE")
+            asking = asyncio.create_task(asyncio.to_thread(ask))
+            await asyncio.sleep(7)
+            given_up = asking.done()
+            await busy.execute("ROLLBACK")
+            await busy.close()
+            assert not given_up
+            return await asking
+
+        store: list[_Store] = []
+        progress = await locked(lambda: store.append(_Store(url)) or store[0].ask("P"))
+        loaded = await locked(lambda: store[0].ask(f"L {NOW - 86_400_000}"))
+        await asyncio.to_thread(store[0].close)
+        return progress, loaded
+
+    progress, loaded = asyncio.run(run())
+    assert json.loads(progress) == {"first_id": 100, "last_id": 100, "gaps": []}, progress
+    assert [row[0] for row in json.loads(loaded)] == [100], loaded
 
 
 def test_a_new_connection_that_is_refused_for_good_is_told_as_such(url: str) -> None:

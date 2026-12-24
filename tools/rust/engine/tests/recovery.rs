@@ -42,6 +42,8 @@ struct World {
     behind: usize,
     /// The store will never take a commit or tell its progress, for this reason.
     refuse: Option<String>,
+    /// The store will never hand out its trades, for this reason.
+    unreadable: Option<String>,
     /// The store's progress begins here although it holds older trades.
     anchor: Option<i64>,
     seen: BTreeMap<&'static str, u32>,
@@ -112,6 +114,9 @@ impl Store for Db {
     }
     fn load(&self, since_ms: i64) -> Result<Vec<Trade>, StoreError> {
         let w = &mut *self.0.borrow_mut();
+        if let Some(why) = &w.unreadable {
+            return Err(StoreError::Broken(why.clone()));
+        }
         if w.store_down {
             return Err(StoreError::Unavailable);
         }
@@ -241,7 +246,7 @@ fn check(p: &mut Pipeline<Db, Exchange>, world: &Rc<RefCell<World>>) {
 fn world(seed: u64, count: usize) -> Rc<RefCell<World>> {
     Rc::new(RefCell::new(World {
         history: history(&mut Rng(seed), count), happened: 0, now: START, rows: BTreeMap::new(), confirmed: BTreeSet::new(),
-        answered: vec![], rng: Rng(seed ^ 0x5eed), store_down: false, source_down: false, faults: true, crash: false, lose_answer: false, behind: 0, refuse: None, anchor: None, seen: BTreeMap::new(),
+        answered: vec![], rng: Rng(seed ^ 0x5eed), store_down: false, source_down: false, faults: true, crash: false, lose_answer: false, behind: 0, refuse: None, unreadable: None, anchor: None, seen: BTreeMap::new(),
     }))
 }
 
@@ -308,6 +313,7 @@ fn run(seed: u64) -> BTreeMap<&'static str, u32> {
         }
         if rng.chance(10) {
             p.heal(t.time_ms).unwrap();
+            p.join(t.time_ms).unwrap(); // as the service does after every repair
         }
         if std::mem::take(&mut world.borrow_mut().crash) || rng.chance(1) {
             world.borrow_mut().note("crash");
@@ -330,6 +336,7 @@ fn run(seed: u64) -> BTreeMap<&'static str, u32> {
     for _ in 0..40 {
         flush(&mut p, &world);
         p.heal(now).unwrap();
+        p.join(now).unwrap();
     }
     check(&mut p, &world);
     let state = p.state(now).unwrap();
@@ -675,8 +682,9 @@ fn the_stream_goes_on_by_itself_while_the_exchange_shows_nothing() {
     assert_eq!(p.waiting().skip(100).map(|t| (t.id, t.available_ms)).collect::<Vec<_>>(), [(1300, at), (1301, at)]);
 }
 
-/// The same when no further trade comes, as at the end of a run: `heal` lets the kept trade in, and then the exchange can be
-/// asked what follows it. (Review of the store, round 4, second reading)
+/// The same when no further trade comes, as at the end of a run: `join` lets the kept trade in, and then the exchange can be
+/// asked what follows it. It goes in as of the moment `join` is told, not the one the repair before it began. (Review of the
+/// store, round 4, second and third reading)
 #[test]
 fn the_stream_goes_on_by_itself_without_a_further_trade() {
     let world = world(13, 301);
@@ -694,10 +702,123 @@ fn the_stream_goes_on_by_itself_without_a_further_trade() {
     assert!(!p.refresh().unwrap()); // the exchange shows nothing from 1300 on, but the stream did: not everything is in
     assert!(p.state(now).unwrap().overloaded);
     p.heal(now + 1).unwrap();
-    assert_eq!(p.waiting().last().map(|t| (t.id, t.available_ms)), Some((1300, now + 1)));
+    assert_eq!(p.waiting().last().map(|t| t.id), Some(1299)); // a repair may take long: when the trade goes in is told after it
+    assert!(p.join(now + 9).unwrap());
+    assert_eq!(p.waiting().last().map(|t| (t.id, t.available_ms)), Some((1300, now + 9)));
     assert!(p.refresh().unwrap());
-    let state = p.state(now + 1).unwrap();
+    let state = p.state(now + 9).unwrap();
     assert_eq!((state.overloaded, state.queued), (false, 101));
+}
+
+/// The question at the end brought a full page. Storing it made room, the pipeline asked on by itself, and that answer was
+/// the end. It counts like an answer to `refresh`: the last question of a run must not be lost because nobody called it
+/// one. A trade that comes in later makes the end unknown again. (Review of the store, round 4, third reading)
+#[test]
+fn the_end_is_known_from_whatever_answer_came_last() {
+    let world = world(12, 1152);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    let now = trades[1150].time_ms;
+    {
+        let w = &mut *world.borrow_mut();
+        (w.happened, w.now, w.source_down) = (1151, now, true);
+        w.rows.insert(trades[0].id, trades[0]);
+    }
+    let mut p = Pipeline::start(Db(world.clone()), Exchange(world.clone()), LEVEL, 3000, now).unwrap();
+    world.borrow_mut().source_down = false;
+    assert!(!p.refresh().unwrap() && !p.end_known()); // 1001 to 2000, a full page: more may follow
+    flush(&mut p, &world); // 200 are stored, and the pipeline asks on: 2001 to 2150, fewer than it asked for
+    assert!(p.end_known());
+    while p.waiting().next().is_some() {
+        flush(&mut p, &world);
+    }
+    assert!(p.end_known());
+    (world.borrow_mut().happened, world.borrow_mut().now) = (1152, trades[1151].time_ms);
+    assert!(p.receive(&trades[1151]).unwrap() && !p.end_known());
+    world.borrow_mut().source_down = true;
+    assert!(!p.refresh().unwrap() && !p.end_known()); // no answer
+    world.borrow_mut().source_down = false;
+    assert!(p.refresh().unwrap() && p.end_known());
+}
+
+/// A full row of kept trades follows right behind the last known one, and the exchange's history shows none of them yet.
+/// The next trade of the stream must not push the first of them out before they go in: they are all there, nothing has to
+/// be fetched. (Review of the store, round 4, third reading)
+#[test]
+fn a_full_row_of_kept_trades_goes_in_before_the_next_one_pushes_the_first_out() {
+    let world = world(14, 1400);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    (world.borrow_mut().happened, world.borrow_mut().now) = (1300, trades[1299].time_ms);
+    let mut p = start(&world).unwrap();
+    world.borrow_mut().store_down = true;
+    for t in &trades[..1300] {
+        p.receive(t).unwrap(); // room for 300, the thousand after them are kept
+    }
+    // The store is back. The history of the exchange stays far behind its stream: it never shows one of the kept trades.
+    (world.borrow_mut().store_down, world.borrow_mut().behind) = (false, 1100);
+    for (i, t) in trades[1300..].iter().enumerate() {
+        flush(&mut p, &world);
+        let at = t.time_ms + 7;
+        (world.borrow_mut().happened, world.borrow_mut().now) = (1301 + i, at);
+        p.receive(&Trade { available_ms: at, ..*t }).unwrap();
+    }
+    while p.waiting().next().is_some() {
+        flush(&mut p, &world);
+    }
+    let state = p.state(world.borrow().now).unwrap();
+    assert_eq!((state.overloaded, state.repair_pending, state.durable_through), (false, false, Some(trades[1399].id)));
+    assert_eq!((world.borrow().rows.len(), world.borrow().gaps()), (1400, vec![]));
+}
+
+/// The same when the stream itself breaks off: what is kept and follows goes in before the newer trade takes its place.
+/// (Review of the store, round 4, third reading)
+#[test]
+fn kept_trades_go_in_before_a_break_in_the_stream_drops_them() {
+    let world = world(14, 361);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    (world.borrow_mut().happened, world.borrow_mut().now) = (350, trades[349].time_ms);
+    let mut p = start(&world).unwrap();
+    world.borrow_mut().store_down = true;
+    for t in &trades[..350] {
+        p.receive(t).unwrap(); // room for 300, fifty are kept
+    }
+    (world.borrow_mut().store_down, world.borrow_mut().behind) = (false, 361);
+    flush(&mut p, &world);
+    // The stream lost 1350 to 1359.
+    let at = trades[360].time_ms + 7;
+    (world.borrow_mut().happened, world.borrow_mut().now) = (361, at);
+    assert!(!p.receive(&Trade { available_ms: at, ..trades[360] }).unwrap());
+    assert_eq!(p.waiting().last().map(|t| (t.id, t.available_ms)), Some((1349, at)));
+    assert!(p.state(at).unwrap().overloaded); // the lost ones are owed
+    world.borrow_mut().behind = 0;
+    while p.waiting().next().is_some() {
+        flush(&mut p, &world);
+    }
+    assert!(!p.state(at).unwrap().overloaded);
+    assert_eq!((world.borrow().rows.len(), world.borrow().gaps()), (361, vec![]));
+}
+
+/// A repeat of a kept trade changes nothing about what is kept. (Found while fixing the two above)
+#[test]
+fn a_repeat_does_not_drop_the_kept_trades() {
+    let world = world(14, 351);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    (world.borrow_mut().happened, world.borrow_mut().now) = (350, trades[349].time_ms);
+    let mut p = start(&world).unwrap();
+    world.borrow_mut().store_down = true;
+    for t in &trades[..350] {
+        p.receive(t).unwrap(); // room for 300, fifty are kept
+    }
+    assert!(!p.receive(&trades[349]).unwrap()); // the exchange sent its last trade twice
+    (world.borrow_mut().store_down, world.borrow_mut().behind) = (false, 351);
+    flush(&mut p, &world);
+    let at = trades[350].time_ms + 7;
+    (world.borrow_mut().happened, world.borrow_mut().now) = (351, at);
+    assert!(p.receive(&Trade { available_ms: at, ..trades[350] }).unwrap());
+    assert_eq!((p.waiting().last().map(|t| t.id), p.state(at).unwrap().overloaded), (Some(1350), false));
 }
 
 /// With a full queue there is no room to ask for anything.
@@ -743,6 +864,10 @@ fn a_store_that_cannot_be_read_for_good_is_not_waited_for() {
     p.receive(&trades[1]).unwrap(); // after a newer one: both states are to be rebuilt
     let why = Err("the store cannot go on: no right to read the table (42501)".to_string());
     world.borrow_mut().refuse = Some("no right to read the table (42501)".into());
+    assert_eq!(p.heal(trades[2].time_ms), why);
+    assert_eq!(start(&world).err(), why.clone().err());
+    // The same when it tells where it stands and only the trades cannot be read.
+    (world.borrow_mut().refuse, world.borrow_mut().unreadable) = (None, Some("no right to read the table (42501)".into()));
     assert_eq!(p.heal(trades[2].time_ms), why);
     assert_eq!(start(&world).err(), why.err());
 }

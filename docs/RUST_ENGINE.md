@@ -102,9 +102,11 @@ Vertrag für einen späteren Dienst. Speicher und Börse sind Schnittstellen, si
 - **Volle Warteschlange:** Neue Trades werden nicht mehr angenommen, `overloaded` steht auf wahr, der Speicherbedarf bleibt begrenzt.
   Sobald Platz ist, holt der Dienst sie lückenlos von der Börse nach. Die neuesten lückenlosen Trades des Stroms (höchstens 1.000)
   bleiben so lange liegen und schließen an, sobald das Nachgeholte bis zu ihnen reicht. Folgen sie direkt auf den letzten bekannten
-  Trade, braucht es die Börse dafür nicht: Sie gehen mit dem nächsten Trade des Stroms oder beim nächsten `heal` hinein. So endet
+  Trade, braucht es die Börse dafür nicht: Sie gehen mit dem nächsten Trade des Stroms oder nach der nächsten Reparatur (`heal`,
+  danach `join`) hinein, und zwar bevor ein neuer Trade den vordersten von ihnen verdrängen kann. So endet
   die Überlastung auch, wenn die Abfrage der Börse dem Strom dauernd etwas hinterherläuft oder gerade nichts zeigt. Angekommen sind
-  sie in dem Moment, in dem sie hineingehen: mit der Seite, an die sie anschließen, mit dem Trade, der sie mitnimmt, oder beim `heal`.
+  sie in dem Moment, in dem sie hineingehen: mit der Seite, an die sie anschließen, mit dem Trade, der sie mitnimmt, oder am Ende
+  der Reparatur. Deren Anfang wäre zu früh: Sie fragt die Börse und kann Sekunden dauern.
 - **Absturz:** Was nur im Arbeitsspeicher lag, ist weg und wird von der Börse nachgeholt, beginnend hinter dem letzten gespeicherten
   Trade. Dazu lädt der Dienst alle Trades seit Tagesbeginn, mindestens 30 Minuten, und den letzten davor. Ist noch nichts gespeichert,
   beginnt der Dienst neu: Trades vor dem ersten gespeicherten holt niemand nach.
@@ -142,7 +144,8 @@ Binance-Spot-Trades (feste Adressen, kein Schlüssel, kein Konto), hält sie im 
 - Aufruf: `tim-receiver symbol=BTCUSDT seconds=600 out=<neuer Ordner>`. Für lange Läufe `keep=10`: gerechnet wird jede Sekunde,
   aufgeschrieben jede zehnte Lage. Prüfen: `python tools/rust/receiver/pruefen.py <Ordner> every=60` (Börse und Python).
 - Der Leser stempelt nur die Ankunft; gerechnet wird in einem zweiten Thread. Mehr als 100.000 unverarbeitete Nachrichten,
-  60 s Stille oder ein Fehler beenden die Verbindung; neu verbunden wird nach 2 bis 32 s.
+  60 s Stille oder ein Fehler beenden die Verbindung; neu verbunden wird nach 2 bis 32 s. Die Nachricht, die keinen Platz mehr
+  fand, gibt der Leser nicht weiter. Er merkt sich aber die höchste Trade-Nummer, die er gelesen hat (`read_through` im Bericht).
 - Fehlende Trades werden alle 5 s über REST nachgeholt (`429`/`418` mit `Retry-After`). Eine unlesbare Nachricht wird gezählt
   und fehlt damit in der Nummernfolge, also wird sie ebenfalls nachgeholt.
 - `serverShutdown` wird nur gezählt: die Verbindung wird erst neu aufgebaut, wenn der Server sie wirklich trennt.
@@ -235,7 +238,9 @@ Prüfsummen, Cursor, Lücken, Zähler.
   Lage; vorher wartete beides, bis der ganze Rückstand gespeichert war. Rechenzeit zählt nur für Trades, die direkt aus dem Strom
   in den Zustand gingen. Nachgeholte Trades werden vor dem Speichern geprüft wie die des Stroms. Trades eines anderen Schreibers vor dem eigenen ersten kommen über einen Neuaufbau in beide
   Zustände; eine alte Wiederholung vor dem Anker öffnet keine Lücke zwischen sich und dem Anker. Sie selbst steht bis zum nächsten
-  `heal` (höchstens 5 s) als einzelne Nummer in `open_gaps`, weil nur der Speicher weiß, ob er sie schon hatte. Das kostet eine
+  `heal` als einzelne Nummer in `open_gaps`, weil nur der Speicher weiß, ob er sie schon hatte. Das `heal` kommt frühestens 5 s nach
+  dem vorigen und zusammen mit einer Sekunden-Lage, also meist binnen 6 s; es kommt später, solange ein Bündel gespeichert oder die
+  Börse gefragt wird (je Frage bis zu 10 s). Das kostet eine
   Abfrage und einen Neuaufbau.
   Ein verlassener Speicher-Thread beginnt kein Festschreiben mehr (Prüfen und Beginnen sind ein Schritt). Ein Festschreiben, dessen
   Antwort ausbleibt, wird wiederholt und zählt einmal. Hängen vier Verbindungen länger als 90 s, endet das Programm mit dieser
@@ -256,7 +261,30 @@ Prüfsummen, Cursor, Lücken, Zähler.
   das endlos weiter. Jeder wartende Trade hat eine eigene Ankunft für `arrival_to_stored_ms`: aus dem Strom den Moment des
   Lesens, nachgeholt den Moment des Nachholens. Vorher bekamen nachgeholte Trades die Ankunft der nächsten gelesenen Nachricht,
   die schon Sekunden gewartet haben konnte.
-- **Bleibt als Grenze:** „Vollständig" heißt: alles, was die Börse bis zur Frage am Ende gezeigt hat. Zeigt ihre Abfrage einen Trade
+- **Zweite Nachprüfung der vierten Prüfung (24.12.) behoben:** Eine volle Reihe liegengebliebener Trades (1.000), die direkt an
+  den letzten bekannten anschließt, geht hinein, bevor der nächste Trade des Stroms dazukommt. Vorher verdrängte dieser den
+  vordersten, die Reihe schloss nicht mehr an, und die Überlastung endete erst mit der Börse; ebenso ging die Reihe bei einem
+  Sprung in der Nummernfolge oder einer Wiederholung verloren. Für das Urteil am Ende zählt die neueste Antwort der Börse, wer
+  auch gefragt hat: auch die Nachfrage, die der Kern beim Speichern selbst stellt. Vorher zählte nur die Antwort auf die eine
+  Frage am Ende; ging die gute Antwort im letzten der 20 Durchgänge an den Kern, endete ein vollständiger Lauf mit Exit 2. Ein
+  neuerer Trade eines anderen Schreibers macht das Ende wieder unbekannt. Ein Trade, den der Leser gelesen hat und wegen der
+  vollen Nachrichten-Warteschlange nicht weitergeben konnte, gehört zum Lauf: Solange er nicht gespeichert ist, heißt der Lauf
+  nicht vollständig. Vorher fehlte er still, wenn danach kein Trade mehr kam und die Abfrage der Börse ihn am Ende noch nicht
+  zeigte (Exit 0). Dafür zählt, was der Leser bis zum Ende des Laufs gelesen hat; was er danach noch liest, gehört nicht mehr dazu.
+  Liegengebliebene Trades, die nach einer Reparatur hineingehen, tragen die Zeit an deren Ende, nicht an deren Anfang.
+  `arrival_to_stored_ms` misst jetzt von dem Moment, ab dem ein Trade hier verfügbar war (aus dem Strom das Lesen, nachgeholt die
+  Antwort der Börse auf die Millisekunde, auch über mehrere Seiten und beim Start), bis der Speicher das Bündel festgeschrieben
+  und seinen Fortschritt genannt hat. Vorher bekamen alle Seiten einer Nachholung dieselbe späte Ankunft, und eine Nachfrage bei
+  der Börse nach dem Festschreiben zählte als Speicherzeit mit. Ein falsches Passwort, eine fehlende Rolle, Datenbank oder ein
+  fehlendes Schema (SQLSTATE-Klassen 28, 3D, 3F) beenden das Programm mit dem Grund; vorher versuchte es jede Sekunde neu.
+- **Hinweise eines zweiten Prüfers (DeepSeek, 24.12.) geprüft:** Beim Verbinden und beim Laden haben auch die ersten Abfragen
+  die lange Grenze von 60 s. Vorher hatten sie nur 5 s: An einer Tabelle, die länger gesperrt oder sehr träge war, kam der
+  Speicher nicht hoch und konnte nicht laden (nachgestellt mit einer 7 s gesperrten Tabelle). Am Ende eines Laufs wird auch die
+  eine Meldung gelesen, die der Leser hinter einer vollen Reihe von Nachrichten noch abgeben wollte; vorher fehlte genau diese
+  verlorene Verbindung im Bericht. Kein Fehler: Ein Trade mit höherer Nummer und früherer Handelszeit bleibt wie in Python als
+  verspätet draußen. Ein Neuaufbau rechnet in Nummernfolge und käme zum selben Ergebnis, deshalb löst so ein Trade keinen aus.
+- **Bleibt als Grenze:** „Vollständig" heißt: alles, was die Börse bis zur Frage am Ende gezeigt hat, und alles, was der Leser bis
+  zum Ende des Laufs gelesen hat. Zeigt ihre Abfrage einen Trade
   noch nicht und kam er auch nicht über den Stream, kann das Programm ihn nicht kennen. Dauernd mehr Trades, als gespeichert werden
   können, halten das Rechnen auf. Während einer Überlastung wird eine Wiederholung aus dem Strom nicht mit dem Bekannten verglichen;
   ein Widerspruch darin bleibt unbemerkt. Solange die Datenbank nicht antwortet, steht das Rechnen: bis zu 10 s je Frage, bei einem
@@ -267,5 +295,6 @@ Prüfsummen, Cursor, Lücken, Zähler.
   Für Trades, die während einer Überlastung liegen blieben, zählt `arrival_to_stored_ms` erst ab dem Moment, in dem sie in den
   Zustand gingen; die Wartezeit davor fehlt in dieser Messreihe (die Lagen dieser Zeit zeigen `overloaded`).
   Ein Festschreiben, das beim Verlassen schon begonnen hatte, kann noch ankommen; dann gilt der Fall der ausgebliebenen Antwort.
-  Mehrere Schreiber gleichzeitig sind nur für die geprüften Fälle belegt.
+  Mehrere Schreiber gleichzeitig sind nur für die geprüften Fälle belegt; dass ein fremder neuerer Trade das Ende wieder
+  unbekannt macht, hat keinen eigenen Test. Die Ankunft nachgeholter Trades ist nur auf eine Millisekunde genau.
 - Nicht belegt: mehr als 12 Mio. Trades, volle Platte, Stromausfall.
