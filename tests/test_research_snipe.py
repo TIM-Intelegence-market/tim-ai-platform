@@ -165,6 +165,15 @@ def test_play_half_at_target1_rest_at_target2():
     assert out["r"] == pytest.approx(out["r_gross"] - 60000 * 0.001 / 300, abs=1e-3)
 
 
+def test_candle_running_at_the_decision_is_not_played():
+    # decided 4 minutes after the close: the candle that started at the close was already running, its low may be older
+    c = bars((60100, 60120, 59950, 60050), (60050, 60650, 60040, 60600), (60600, 61250, 60550, 61200))
+    on_time = {**decision(), "written_at": engine._iso(T0 + 900)}
+    assert engine.play(on_time, c)["outcome"] == "Ziel 2"
+    late = {**decision(), "written_at": engine._iso(T0 + 900 + 240)}
+    assert engine.play(late, c)["outcome"] == "weggelaufen"           # without the running candle target 1 came before any fill
+
+
 def test_play_stop_first_and_gap():
     both = bars((60100, 60120, 59990, 60050), (60050, 60700, 59600, 60000))
     assert engine.play(decision(), both)["outcome"] == "Stop"
@@ -207,7 +216,7 @@ def test_short_mirror():
 def test_settle_appends_result_and_report(tmp_path: Path):
     c = flat() + [grab_candle()]
     log = tmp_path / "snipe.jsonl"
-    engine.run(model(c), log, now=now_after(c))
+    engine.run(model(c), log, now=c[-1]["time"] + 900)               # decided at the close: the next candle can fill
     rest = [candle(N, 60100, 60150, 60040, 60100), candle(N + 1, 60100, 61600, 60090, 61550),
             candle(N + 2, 61550, 62400, 61500, 62350)]                       # fills, target 1, target 2
     later = c + rest

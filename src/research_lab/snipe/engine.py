@@ -381,7 +381,7 @@ def check_sentence(check: Mapping[str, Any]) -> str:
 
 def play(decision: Mapping[str, Any], candles: Sequence[Mapping[str, Any]],
          funding: Sequence[Sequence[float]] = ()) -> dict[str, Any] | None:
-    """Paper result, or None while still running. Candles after the decision candle only; stop first when a candle
+    """Paper result, or None while still running. Candles after the decision only (the first one starting at or after ``written_at``); stop first when a candle
     touches stop and a target; a candle that opens beyond the stop exits at its open (gap)."""
     plan = decision["plan"]
     entry, stop, t1 = float(plan["entry"]), float(plan["stop"]), float(plan["target1"])
@@ -389,6 +389,12 @@ def play(decision: Mapping[str, Any], candles: Sequence[Mapping[str, Any]],
     long = decision["action"] == "LONG"
     sign = 1 if long else -1
     first = float(decision["candle"]) + BAR_S
+    try:   # decided later than the candle's close: the candle that was already running then is not played (its low may lie before)
+        decided = datetime.fromisoformat(str(decision["written_at"]).replace("Z", "+00:00")).timestamp()
+        if decided > first:
+            first += -(-(decided - first) // BAR_S) * BAR_S
+    except (KeyError, ValueError):
+        pass
     after = [c for c in candles if float(c["time"]) >= first]
     if after and (float(after[0]["time"]) != first
                   or any(float(b["time"]) - float(a["time"]) != BAR_S for a, b in pairwise(after))):

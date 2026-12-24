@@ -43,10 +43,11 @@ OPTION_GROUPS = ("gamma", "gamma_ob")
 
 def _since(drawing: Mapping[str, Any]) -> float | None:
     """Since when an option mark stands where it is (epoch), from the drawing's own start; None when it names none."""
-    from datetime import datetime
+    from datetime import datetime, timezone
     try:
         # ``price_since``: since when the level has this very price (a level keeps its ``start`` while it drifts a little)
-        return datetime.fromisoformat(str(drawing.get("price_since") or drawing["start"])).timestamp()
+        moment = datetime.fromisoformat(str(drawing.get("price_since") or drawing["start"]))
+        return (moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)).timestamp()   # no zone given = UTC
     except (KeyError, TypeError, ValueError):
         return None
 
