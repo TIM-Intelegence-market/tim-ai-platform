@@ -36,6 +36,14 @@ fn joined(mut ranges: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
     out
 }
 
+/// The ranges without this id. False when none of them held it.
+fn without(ranges: &mut Vec<(i64, i64)>, id: i64) -> bool {
+    let Some(at) = ranges.iter().position(|g| g.0 <= id && id <= g.1) else { return false };
+    let (from, to) = ranges[at];
+    ranges.splice(at..=at, [(from, id - 1), (id + 1, to)].into_iter().filter(|g| g.0 <= g.1));
+    true
+}
+
 /// How far the store reaches. `gaps` are the id ranges missing between its first and its last trade. The first one is the
 /// anchor: about trades before it nothing is claimed.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -58,9 +66,7 @@ impl Progress {
             return;
         };
         // First, because a store may tell a gap that ends right before its anchor.
-        if let Some(at) = self.gaps.iter().position(|g| g.0 <= id && id <= g.1) {
-            let (from, to) = self.gaps[at];
-            self.gaps.splice(at..=at, [(from, id - 1), (id + 1, to)].into_iter().filter(|g| g.0 <= g.1));
+        if without(&mut self.gaps, id) {
             return;
         }
         (self.first_id, self.last_id) = (Some(first.min(id)), Some(last.max(id)));
@@ -156,6 +162,12 @@ pub struct Pipeline<S, X> {
     stale: bool,
     /// The smallest and the largest id of the trades the stream brought late or again when the queue was full.
     left_out: Option<(i64, i64)>,
+    /// Known gaps before the store's first trade, where its progress claims nothing. The store told them once, and that it
+    /// tells one no longer does not close it: each stays open, and is asked for, until its trades are confirmed as stored.
+    owed: Vec<(i64, i64)>,
+    /// Ids the store has confirmed since the last rebuild although a gap known here holds them. Until both states are
+    /// rebuilt they are gaps of the states, no longer of the store.
+    filled: Vec<i64>,
 }
 
 impl<S: Store, X: Source> Pipeline<S, X> {
@@ -164,7 +176,7 @@ impl<S: Store, X: Source> Pipeline<S, X> {
         let mut p = Self {
             store, source, level, capacity: capacity.max(1), live: Engine::new(level)?, durable: Engine::new(level)?,
             queue: VecDeque::new(), progress: Progress::default(), last_id: None, seen: None, ahead: VecDeque::new(), overloaded: false, end: false,
-            stale: false, left_out: None,
+            stale: false, left_out: None, owed: vec![], filled: vec![],
         };
         if !p.rebuild(now_ms)? {
             return Err("store not readable".into());
@@ -195,6 +207,13 @@ impl<S: Store, X: Source> Pipeline<S, X> {
         let last_id = self.queue.iter().map(|t| t.id).chain(progress.last_id).max();
         self.end &= last_id == self.last_id; // a newer trade of another writer: nobody has asked what follows it
         self.last_id = last_id;
+        // From its first trade on the store tells its gaps itself. About what lies before that one it says nothing, so a
+        // gap that was known there is closed only by what the store has confirmed of it.
+        let mut open = self.gaps();
+        for id in self.filled.drain(..) {
+            without(&mut open, id);
+        }
+        self.owed = open.into_iter().map(|g| (g.0, progress.first_id.map_or(g.1, |first| g.1.min(first - 1)))).filter(|g| g.0 <= g.1).collect();
         (self.live, self.durable, self.progress) = (live, durable, progress);
         Ok(true)
     }
@@ -221,9 +240,12 @@ impl<S: Store, X: Source> Pipeline<S, X> {
         }
         if self.last_id.is_some_and(|last| t.id <= last) {
             // Late, or a repeat. Fetching goes on behind the last known trade and never brings this one, so with room it
-            // goes in as at any other time. Without room it is left out, and that is told.
+            // goes in as at any other time, and what is kept of the stream follows the last known trade behind it as
+            // behind any other. Without room it is left out, and that is told.
             if self.room() > 0 {
-                return self.accept(t).map(|()| true);
+                self.accept(t)?;
+                self.join(t.available_ms)?;
+                return Ok(true);
             }
             self.left_out = Some(self.left_out.map_or((t.id, t.id), |(first, last)| (first.min(t.id), last.max(t.id))));
             return Ok(false);
@@ -278,6 +300,11 @@ impl<S: Store, X: Source> Pipeline<S, X> {
         Ok(joined)
     }
 
+    /// Every gap known here: those the store tells, and those it told once.
+    fn gaps(&self) -> Vec<(i64, i64)> {
+        joined([self.owed.clone(), self.progress.gaps.clone()].concat())
+    }
+
     /// Accepted trades whose storage is not confirmed yet, in order of arrival.
     pub fn waiting(&self) -> impl Iterator<Item = &Trade> {
         self.queue.iter()
@@ -324,6 +351,7 @@ impl<S: Store, X: Source> Pipeline<S, X> {
                 self.queue.drain(..batch.len());
                 if self.stale {
                     // A gap the store has filled is still a gap in both states until they are rebuilt.
+                    self.filled.extend(missed.iter().map(|m| m.0));
                     let known = std::mem::take(&mut self.progress.gaps);
                     let gaps = joined([known, expected.gaps, progress.gaps.clone(), missed].concat());
                     self.progress = Progress { gaps, ..progress };
@@ -342,8 +370,9 @@ impl<S: Store, X: Source> Pipeline<S, X> {
     }
 
     /// Fetch gaps of the store again and rebuild if a state lacks something. A filled gap rebuilds both states, trades are never inserted into a running one.
+    /// The gaps the store no longer tells are fetched as well.
     pub fn heal(&mut self, now_ms: i64) -> Result<(), String> {
-        for (first, last) in self.progress.gaps.clone() {
+        for (first, last) in self.gaps() {
             let limit = ((last - first + 1) as usize).min(PAGE);
             let mut found = self.source.fetch(first, limit).unwrap_or_default();
             found.retain(|t| t.id <= last);
@@ -362,6 +391,7 @@ impl<S: Store, X: Source> Pipeline<S, X> {
                 if self.commit(part)?.is_none() {
                     break;
                 }
+                self.filled.extend(part.iter().map(|t| t.id));
             }
         }
         if self.stale {
@@ -436,12 +466,14 @@ impl<S: Store, X: Source> Pipeline<S, X> {
 
     pub fn state(&mut self, now_ms: i64) -> Result<State, String> {
         let durable = self.durable.snapshot(now_ms)?;
+        // A stored trade from a moment our clock has not reached is not in the durable state yet.
+        let through = self.progress.durable_through().min(durable.computed_through);
         Ok(State {
             live: self.live.snapshot(now_ms)?,
-            // A stored trade from a moment our clock has not reached is not in the durable state yet.
-            durable_through: self.progress.durable_through().min(durable.computed_through),
+            // Nor does it pass a gap the store no longer tells.
+            durable_through: self.owed.first().map_or(through, |g| through.min(Some(g.0 - 1))),
             durable,
-            open_gaps: self.progress.gaps.clone(),
+            open_gaps: self.gaps(),
             queued: self.queue.len(),
             overloaded: self.overloaded,
             repair_pending: self.stale,

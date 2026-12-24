@@ -90,7 +90,10 @@ Vertrag für einen späteren Dienst. Speicher und Börse sind Schnittstellen, si
 - **Zwei Zustände statt zweier Marken.** `live` enthält jeden angenommenen Trade. `durable` ist ein zweiter Rechenkern, der einen
   Trade erst bekommt, wenn dessen Speichern bestätigt ist. Eine Auswertung, die nur Gesichertes nutzen darf, liest nur `durable`.
 - **`durable_through`** ist die letzte Nummer, vor der seit dem ersten gespeicherten Trade nichts fehlt. Offene Lücken stehen einzeln in
-  `open_gaps`. Eine Lücke, die die Börse nie nachliefert, bleibt offen, bis ein Mensch sie abschließt.
+  `open_gaps`. Eine Lücke, die die Börse nie nachliefert, bleibt offen, bis ein Mensch sie abschließt. Über Trades vor seinem
+  Anfang sagt der Fortschritt des Speichers nichts. Beginnt er später als zuvor, schließt das deshalb keine Lücke, die er
+  einmal genannt hat: Sie bleibt in `open_gaps` und wird weiter nachgefragt, bis der Speicher ihre Trades bestätigt hat, und
+  `durable_through` bleibt so lange vor ihr stehen.
 - **Speichern:** höchstens 200 Trades, Fortschritt und Lücken in einer Transaktion. Bleibt die Antwort aus, gehen dieselben Trades noch
   einmal hin. Gleicher Inhalt ändert nichts, anderer Inhalt unter derselben Nummer hält den Dienst an.
 - **Lücke im Strom:** erst nachfragen, dann weiterrechnen. Gelingt das nicht, zeigen beide Zustände die Lücke. Wird sie später
@@ -109,7 +112,8 @@ Vertrag für einen späteren Dienst. Speicher und Börse sind Schnittstellen, si
   die Überlastung auch, wenn die Abfrage der Börse dem Strom dauernd etwas hinterherläuft oder gerade nichts zeigt. Ein Trade, der
   nicht neuer ist als der letzte bekannte (verspätet oder wiederholt), wird nie nachgeholt, denn das Nachholen beginnt hinter dem
   letzten bekannten. Er geht deshalb auch während einer Überlastung und während des Aufholens nach einem Neustart hinein, sobald
-  Platz ist, wie zu jeder anderen Zeit. Ohne Platz bleibt er draußen, und das wird gemeldet (`left_out`, siehe „Live-Empfang"):
+  Platz ist, wie zu jeder anderen Zeit, und die liegengebliebenen Trades, die an den letzten bekannten anschließen, gehen
+  hinter ihm hinein wie hinter jedem anderen. Ohne Platz bleibt er draußen, und das wird gemeldet (`left_out`, siehe „Live-Empfang"):
   Liegt er in einer Lücke, kommt er mit ihr; vor dem ersten gespeicherten Trade holt ihn niemand. Angekommen sind
   sie in dem Moment, in dem sie hineingehen: mit der Seite, an die sie anschließen, mit dem Trade, der sie mitnimmt, oder am Ende
   der Reparatur. Deren Anfang wäre zu früh: Sie fragt die Börse und kann Sekunden dauern.
@@ -156,13 +160,19 @@ Binance-Spot-Trades (feste Adressen, kein Schlüssel, kein Konto), hält sie im 
   seine Warteschlange voll war. Solange die kleinste und die größte dieser Nummern nicht gespeichert sind, heißt kein Lauf
   vollständig.
 - Der Lauf endet zu einem festen Zeitpunkt. Ab dann beginnt der Leser kein Lesen mehr und gibt nichts mehr weiter, auch nicht,
-  was ein vorher begonnenes Lesen erst danach bringt; er beendet sich selbst. Beim Aufbau einer neuen Verbindung wartet kein
+  was ein vorher begonnenes Lesen erst danach bringt; er beendet sich selbst. Gelesen ist eine Nachricht in dem Moment, den der
+  Leser direkt nach dem Lesen festhält, und nur dieser Moment entscheidet: Einen früheren kennt das Programm nicht. Liegt er am
+  Ende des Laufs oder danach, gehört die Nachricht nicht zum Lauf, wie eine, die einen Augenblick später käme. Das gilt auch,
+  wenn die Börse sie vorher gesendet hat oder der Leser nur zwischen dem Lesen und dem Festhalten aufgehalten wurde. Sie wird
+  nirgends vermerkt; die Frage am Ende kann sie bringen, der nächste Start holt sie. Beim Aufbau einer neuen Verbindung wartet kein
   einzelner Schritt länger als bis dahin. Das ist keine Grenze für den ganzen Aufbau: Die Namensauflösung hat keine eigene, und
   mehrere Antworten nacheinander können zusammen länger dauern. Der Lauf wartet mindestens 30 s auf den Leser und nimmt alles,
   was er bis dahin übergibt. Hat der Leser aufgehört, wenn der Lauf zuletzt nachsieht, kennt der Lauf alles, was zu ihm gehört:
   Es kam über die Warteschlange, oder es steht in `left_out`. Sonst heißt er nicht vollständig (`reader_stopped`).
-- Fehlende Trades werden alle 5 s über REST nachgeholt (`429`/`418` mit `Retry-After`). Eine unlesbare Nachricht wird gezählt
-  und fehlt damit in der Nummernfolge, also wird sie ebenfalls nachgeholt.
+- Fehlende Trades werden alle 5 s über REST nachgeholt (`429`/`418` mit `Retry-After`). Eine unlesbare Nachricht wird nur gezählt
+  (`unreadable`), auch wenn ihre Trade-Nummer lesbar wäre und nur ein anderes Feld fehlt, etwa die Sendezeit. War sie ein
+  Trade, zeigt der nächste Trade die Lücke in der Nummernfolge, und sie wird nachgeholt. Nach der letzten Nachricht eines Laufs
+  bringt sie nur die Frage am Ende, soweit die Börse sie dann schon zeigt.
 - `serverShutdown` wird nur gezählt: die Verbindung wird erst neu aufgebaut, wenn der Server sie wirklich trennt.
 - Prüfung: `tests/test_receiver_rust.py` stellt eine Börse nach (verlorene, doppelte, kaputte und fremde Nachrichten, Stille,
   Abbrüche, abgelehnte Abrufe). Jeder Trade zwischen dem ersten und dem letzten muss genau einmal und unverändert gespeichert sein.
@@ -225,7 +235,9 @@ Prüfsummen, Cursor, Lücken, Zähler.
   konnte die Kapazität überschreiten. Python zählt genauso, und die Warteschlange ist auf 50.000 Zeilen begrenzt.
 - **Volle Tabelle:** Beim Verbinden werden nur die Nummern der letzten zwei Tage vor dem neuesten Trade gelesen, mehr braucht keine
   Lage. Der Anker (`first_id`) liegt dann dort; über ältere Trades sagt der Fortschritt nichts, und ältere Lücken bleiben TIMs
-  Nachlieferung überlassen, außer der Lücke direkt vor dem Anker. Der erste Trade eines Zeitpunkts wird über den Zeitindex gesucht, denn die einfache Abfrage las alle
+  Nachlieferung überlassen, außer der Lücke direkt vor dem Anker. Der Anker wird bei jedem Verbindungsaufbau neu bestimmt und
+  wandert in einer bestehenden Verbindung nicht mit. Eine Lücke, die das laufende Programm schon kannte, behält es, auch wenn
+  der Anker nach einem neuen Aufbau hinter ihr liegt (siehe `open_gaps`). Der erste Trade eines Zeitpunkts wird über den Zeitindex gesucht, denn die einfache Abfrage las alle
   älteren Trades. Mit 12 Mio. gleichmäßig verteilten Trades (Cloud): Verbinden 0,5 statt 4,3 s, Laden des Tages (564.192 Trades) 1,1
   statt 3,1 s, beides vorher wachsend mit der Tabelle. Speichern (Bündel von 5) p50 2,8 ms, p95 4,0 ms,
   gemessen mit der Zählung einmal je Sekunde; offene Zeilen kommen jetzt wie oben dazu.
@@ -306,8 +318,9 @@ Prüfsummen, Cursor, Lücken, Zähler.
   Exit 2, obwohl nichts fehlte (nachgestellt mit dem ganzen Programm). Jetzt zählt, was gespeichert ist. Das Ende eines Laufs ist
   eindeutig (siehe „Live-Empfang"): Vorher las der Leser weiter, während der Lauf seine letzten Nachrichten holte. Ein Trade
   konnte gelesen und noch nicht vermerkt sein, spätere Nachrichten konnten noch dazukommen, und eine Meldung, mit der der Leser
-  hinter der vollen Reihe wartete, konnte fehlen. Hört der Leser nicht binnen 30 s auf, etwa weil er auf einen Server wartet, der
-  nicht antwortet, heißt der Lauf nicht vollständig (`reader_stopped` im Bericht). Statt der höchsten gelesenen Nummer zählen die
+  hinter der vollen Reihe wartete, konnte fehlen. Hat der Leser nicht aufgehört, wenn der Lauf zuletzt nachsieht, etwa weil er
+  auf einen Server wartet, der nicht antwortet, heißt der Lauf nicht vollständig (`reader_stopped` im Bericht); der Lauf wartet
+  mindestens 30 s auf ihn. Statt der höchsten gelesenen Nummer zählen die
   kleinste und die größte, die der Leser nicht weitergeben konnte. Liegt die kleinste vor dem ersten gespeicherten Trade, holt
   sie niemand nach, und der Lauf heißt nicht vollständig; vorher blieb das unbemerkt. Ist der Speicher am Ende nicht lesbar,
   wird der Bericht trotzdem geschrieben (`error`, `trades` ohne Zahl, `complete` falsch, Exit 2). Vorher endete der Lauf ohne
@@ -324,17 +337,45 @@ Prüfsummen, Cursor, Lücken, Zähler.
   Nachricht, wenn hinter ihm liegengebliebene Trades mit hineingehen; vorher bekam er in diesem Fall den Moment, ab dem er
   verfügbar war, und der kann um die Wartezeit vor dem Verarbeiten später liegen. Die 30 s am Ende sind die Zeit, die der Lauf
   mindestens auf den Leser wartet, keine Grenze für den Leser (siehe „Live-Empfang").
+- **Fünfte Nachprüfung der vierten Prüfung (24.12., „Runde 5") behoben:** Wieder blieb ein Fall, in dem ein Trade fehlen und der
+  Lauf trotzdem vollständig heißen konnte, und er war älter als die Korrekturen dieser Runde. Der Speicher nennt Lücken nur ab
+  dem Anfang seines Fortschritts, und der wird bei jedem neuen Verbindungsaufbau neu bestimmt (zwei Tage vor dem neuesten
+  Trade). Ein Neuaufbau der Zustände übernahm diesen Fortschritt ganz: Lag eine bekannte Lücke nun vor dem Anfang, war sie weg.
+  Beispiel: Gespeichert sind 100, 102 und 103, die ersten beiden zwei Tage älter als die 103, die 101 fehlt. Die erste
+  Nachfrage scheitert, die 104 wird gespeichert, die zweite Nachfrage liefert die 101, aber ihr Festschreiben scheitert, und
+  die Verbindung wird verworfen. Neu gelesen beginnt der Fortschritt bei 103 (nachgestellt mit dem ganzen Programm und
+  PostgreSQL: Exit 0 und `complete`, `open_gaps` leer, obwohl die 101 fehlte und die Börse sie schon geliefert hatte). Jetzt
+  bleibt eine Lücke offen, die der Speicher nicht mehr nennt, bis er ihre Trades bestätigt hat, und sie wird weiter
+  nachgefragt (siehe `open_gaps`): Derselbe Ablauf endet mit Exit 2 und der Lücke im Bericht, oder mit der gespeicherten 101,
+  sobald die Börse wieder antwortet. Zwei kleinere Punkte hatte die Korrektur davor selbst eingeführt. Erstens: Ging während
+  einer Überlastung ein verspäteter oder wiederholter Trade hinein, folgten ihm die liegengebliebenen Trades nicht, obwohl
+  Platz war und sie anschlossen; sie warteten auf den nächsten neuen Trade oder die nächste Reparatur. Jetzt gehen sie hinter
+  ihm hinein (siehe „Volle Warteschlange"). Zweitens war nicht gesagt, welcher Moment am Ende eines Laufs entscheidet. Jetzt
+  steht es da: der, den der Leser direkt nach dem Lesen festhält (siehe „Live-Empfang"); am Programm ändert das nichts.
+  Berichtigt in dieser Beschreibung: was eine unlesbare Nachricht bedeutet, wann der Anfang des Fortschritts wandert, und die
+  30 s am Ende. Vier Tests gehen nicht mehr nach der Stoppuhr, sondern nach der Reihenfolge dessen, was geschah: Das Lesen über
+  das Ende des Laufs hinweg wird hergestellt (eine Nachricht in zwei Hälften, vor und nach dem Ende), statt darauf zu hoffen;
+  „gespeichert" wird an beiden gemessenen Werten und an der Antwort des Speichers geprüft; das Ende des Lesers nennt der Leser
+  selbst; mehrere ausgelassene Trades liest der Leser wirklich. Der Test mit der Börse, die nicht antwortet, braucht keinen
+  Port mehr, an dem niemand lauschen darf.
 - **Bleibt als Grenze:** „Vollständig" heißt: alles, was die Börse bis zur Frage am Ende gezeigt hat, und alles, was der Leser bis
-  zum Ende des Laufs gelesen hat. Zeigt ihre Abfrage einen Trade
+  zum Ende des Laufs gelesen hat; gelesen heißt, vor dem Ende vom Leser festgehalten (siehe „Live-Empfang"). Zeigt ihre Abfrage einen Trade
   noch nicht und kam er auch nicht über den Stream, kann das Programm ihn nicht kennen. Dauernd mehr Trades, als gespeichert werden
   können, halten das Rechnen auf. Während einer Überlastung wird eine Wiederholung aus dem Strom nur mit dem Bekannten verglichen,
   wenn sie nicht neuer ist als der letzte bekannte Trade und Platz in der Warteschlange ist; sonst bleibt ein Widerspruch darin
   unbemerkt. Ob ein ausgelassener Trade gespeichert ist, sagt allein der Fortschritt des Speichers, und der behauptet nichts über
   Trades vor seinem Anfang (er reicht zwei Tage zurück). Ein ausgelassener Trade davor gilt deshalb als nicht gespeichert, auch
-  wenn die Datenbank ihn hat, etwa bei einer Wiederholung: Der Lauf endet dann mit Exit 2, obwohl nichts fehlt. Dasselbe folgt
-  für einen Lauf über mehr als zwei Tage, in dem früh ein Trade ausgelassen und später nachgeholt wurde: Am Ende liegt er vor dem
-  Anfang des Fortschritts (aus dem Code gefolgert, nicht nachgestellt). Nach einzelnen Nummern fragt das Programm den Speicher
-  nicht. Solange die Datenbank nicht antwortet, steht das Rechnen: bis zu 10 s je Frage, bei einem
+  wenn die Datenbank ihn hat, etwa bei einer Wiederholung: Der Lauf endet dann mit Exit 2, obwohl nichts fehlt. Der Anfang des
+  Fortschritts wandert nicht von selbst mit: In einer bestehenden Verbindung bleibt er, wo er beim Verbinden lag, auch über
+  mehr als zwei Tage. Erst nach einem neuen Verbindungsaufbau (Fehler der Datenbank, ausgebliebene Antwort) liegt er zwei Tage
+  vor dem dann neuesten Trade. Ein früh ausgelassener und später nachgeholter Trade kann danach vor dem Anfang liegen und gilt
+  dann als nicht gespeichert (aus dem Code gefolgert, nicht nachgestellt). Nach einzelnen Nummern fragt das Programm den Speicher
+  nicht. Dasselbe gilt für eine Lücke, die der Speicher nicht mehr nennt: Sie schließt nur die eigene Bestätigung. Hat ein
+  anderer Schreiber sie gefüllt, oder kam das eigene Festschreiben an und nur seine Antwort nicht, bleibt sie offen, bis die
+  Börse den Trade noch einmal liefert und der Speicher ihn bestätigt (das ändert an der Datenbank nichts). Antwortet die Börse
+  bis zum Ende nicht, endet der Lauf mit Exit 2, obwohl nichts fehlt. Ein neu gestartetes Programm weiß von so einer Lücke
+  nichts: Es kennt, was der Fortschritt beim Start nennt, also zwei Tage und die Lücke direkt davor.
+  Solange die Datenbank nicht antwortet, steht das Rechnen: bis zu 10 s je Frage, bei einem
   neuen Aufbau bis zu 10 s für das Erreichen und bis zu 90 s für das Lesen des Fortschritts. Hängende Verbindungen lassen sich nicht
   beenden, nur zählen. Verbindet sich ein Speicher-Thread nach einem Fehler selbst neu, läuft auch das Lesen des Fortschritts in
   den 10 s der Frage; reicht das auf einer großen Tabelle nicht, wird er verlassen, und erst der neue Thread hat die eigenen 90 s
@@ -351,6 +392,8 @@ Prüfsummen, Cursor, Lücken, Zähler.
   vor seiner eigenen Uhr bemerken kann und dann normal endet, hat keinen eigenen Test; ebenso wenig, dass beim Verbindungsaufbau
   die Zeit des Verbindens von der Zeit für das Begrüßen abgeht (ein langsames Verbinden lässt sich im Test nicht herstellen).
   Den verspäteten Trade ohne Platz in der Warteschlange belegen Tests im Rechenkern und im Empfänger, keiner mit dem ganzen
-  Programm.
+  Programm. Dass der Leser zwischen dem Lesen und dem Festhalten des Moments aufgehalten wird, lässt sich im Test nicht
+  herstellen; hergestellt wird nur das Lesen, das über das Ende hinweg dauert. Die liegengebliebenen Trades hinter einem
+  verspäteten belegt ein Test im Rechenkern, keiner mit dem ganzen Programm.
   Beendet ein dauerhafter Fehler der Datenbank den Lauf mittendrin, gibt es keinen Bericht, nur die Fehlermeldung und Exit 2.
 - Nicht belegt: mehr als 12 Mio. Trades, volle Platte, Stromausfall.
