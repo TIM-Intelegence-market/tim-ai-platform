@@ -57,7 +57,7 @@ def test_session_borders():
 def _rows(prices):
     out = []
     for i, p in enumerate(prices):
-        out.append({"source": "coinbase_ticker", "recv_ms": NOW_MS + i, "ok": True, "data": {"price": str(p)}})
+        out.append({"source": "coinbase_ticker", "recv_ms": NOW_MS - (len(prices) - i), "ok": True, "data": {"price": str(p)}})
     for name in ("bybit_ticker", "okx_funding", "okx_oi", "deribit_dvol"):
         out.append({"source": name, "recv_ms": NOW_MS, "ok": True, "data": ANSWERS[name]})
     return out
@@ -137,3 +137,15 @@ def test_stale_gamma_is_dropped_with_gap(tmp_path):
                      for k in (40000, 45000, 50000, 55000) for t in ("C", "P")]}
     row = lage.build_row(NOW, [], snap)
     assert row["gamma"] is None and any("stale" in g for g in row["gaps"])
+
+
+def test_rows_received_after_the_evaluated_time_are_not_used():
+    later = NOW_MS + 60_000
+    rows = _rows([47000, 47100]) + [
+        {"source": "coinbase_ticker", "recv_ms": later, "ok": True, "data": {"price": "99999"}},
+        {"source": "deribit_dvol", "recv_ms": later, "ok": True, "data": {"result": {"data": [[1, 1, 1, 1, 123.0]]}}},
+        {"source": "okx_oi", "ok": True, "data": {"data": [{"oiUsd": "7"}]}},       # no receipt time: cannot be placed
+    ]
+    row = lage.build_row(NOW, rows, None)
+    assert row["price"] == 47100.0 and row["dvol"] == 66.4 and row["day_high"] == 47100.0
+    assert row["oi_usd_okx"] == 1.5e9

@@ -43,10 +43,11 @@ OPTION_GROUPS = ("gamma", "gamma_ob")
 
 def _since(drawing: Mapping[str, Any]) -> float | None:
     """Since when an option mark stands where it is (epoch), from the drawing's own start; None when it names none."""
-    from datetime import datetime
+    from datetime import datetime, timezone
     try:
         # ``price_since``: since when the level has this very price (a level keeps its ``start`` while it drifts a little)
-        return datetime.fromisoformat(str(drawing.get("price_since") or drawing["start"])).timestamp()
+        moment = datetime.fromisoformat(str(drawing.get("price_since") or drawing["start"]))
+        return (moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)).timestamp()   # no zone given = UTC
     except (KeyError, TypeError, ValueError):
         return None
 
@@ -141,6 +142,8 @@ def build(model: Mapping[str, Any], price: float, history: Sequence[Mapping[str,
             # option levels only: the zone as it is exists since its newest level; without a start nothing is counted
             starts = [m.get("since") for m in option]
             bounce = rejections(zone, [c for c in recent if float(c["time"]) >= max(starts)]) if all(s is not None for s in starts) else 0
+            if all(s is not None for s in starts):
+                zone["since"] = max(starts)     # the zone exists from here on: nothing before it can have broken it
         bonus = min(REACT_MAX, bounce * REACT_EACH)
         zone["rejections"] = bounce
         zone["strength"] = round(sum(m["weight"] for m in members) + bonus, 2)
