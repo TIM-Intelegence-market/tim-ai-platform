@@ -733,11 +733,12 @@ fn the_end_is_known_from_whatever_answer_came_last() {
         flush(&mut p, &world);
     }
     assert!(p.end_known());
-    (world.borrow_mut().happened, world.borrow_mut().now) = (1152, trades[1151].time_ms);
-    assert!(p.receive(&trades[1151]).unwrap() && !p.end_known());
     world.borrow_mut().source_down = true;
-    assert!(!p.refresh().unwrap() && !p.end_known()); // no answer
+    assert!(!p.refresh().unwrap() && !p.end_known()); // no answer: what the answer before it said holds no longer
     world.borrow_mut().source_down = false;
+    assert!(p.refresh().unwrap() && p.end_known());
+    (world.borrow_mut().happened, world.borrow_mut().now) = (1152, trades[1151].time_ms);
+    assert!(p.receive(&trades[1151]).unwrap() && !p.end_known()); // nobody has asked what follows this one
     assert!(p.refresh().unwrap() && p.end_known());
 }
 
@@ -819,6 +820,44 @@ fn a_repeat_does_not_drop_the_kept_trades() {
     (world.borrow_mut().happened, world.borrow_mut().now) = (351, at);
     assert!(p.receive(&Trade { available_ms: at, ..trades[350] }).unwrap());
     assert_eq!((p.waiting().last().map(|t| t.id), p.state(at).unwrap().overloaded), (Some(1350), false));
+}
+
+/// A trade is left out while overloaded and the one after it is kept. The exchange's history shows neither. Then the stream
+/// brings the first one after all: it follows the last known trade, so it goes in, and the kept one behind it. The same
+/// while there is no room yet: then both wait. (Review of the store, round 4, fourth reading: the fix for repeats in the
+/// reading before had made the pipeline drop such a trade, and the overload lasted until the history caught up)
+#[test]
+fn a_trade_that_was_missing_before_the_kept_ones_goes_in_when_it_comes_late() {
+    for room in [true, false] {
+        let world = world(14, 302);
+        world.borrow_mut().faults = false;
+        let trades = world.borrow().history.clone();
+        (world.borrow_mut().happened, world.borrow_mut().now) = (302, trades[301].time_ms);
+        let mut p = start(&world).unwrap();
+        world.borrow_mut().store_down = true;
+        for t in &trades[..300] {
+            p.receive(t).unwrap(); // the queue is full
+        }
+        assert!(!p.receive(&trades[301]).unwrap()); // kept, and the one before it is missing
+        world.borrow_mut().behind = 302; // the history stays behind for good
+        let late = |world: &Rc<RefCell<World>>| {
+            let at = trades[301].time_ms + 7;
+            world.borrow_mut().now = at;
+            Trade { available_ms: at, ..trades[300] }
+        };
+        if room {
+            world.borrow_mut().store_down = false;
+            flush(&mut p, &world);
+            assert!(p.receive(&late(&world)).unwrap());
+        } else {
+            assert!(!p.receive(&late(&world)).unwrap()); // no room: it waits right before the kept one
+            world.borrow_mut().store_down = false;
+            flush(&mut p, &world);
+            assert!(p.join(trades[301].time_ms + 8).unwrap());
+        }
+        let state = p.state(trades[301].time_ms + 8).unwrap();
+        assert_eq!((p.waiting().last().map(|t| t.id), state.overloaded, state.live.computed_through), (Some(trades[301].id), false, Some(trades[301].id)));
+    }
 }
 
 /// With a full queue there is no room to ask for anything.

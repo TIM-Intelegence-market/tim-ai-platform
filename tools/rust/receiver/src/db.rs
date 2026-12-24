@@ -760,7 +760,7 @@ mod tests {
     /// one. Before, it asked again every second for ever. A server that is starting or full is waited for as before.
     /// (Review of the store, round 4, third reading)
     #[test]
-    fn a_connection_that_is_refused_for_good_is_not_tried_again() {
+    fn what_refuses_a_connection_for_good_is_told_apart_from_what_passes() {
         for state in ["28P01", "28000", "3D000", "3F000", "42501"] {
             assert!(matches!(ask(&refusing(state)), Err(StoreError::Broken(why)) if why.ends_with(&format!("refused ({state})"))), "{state}");
         }

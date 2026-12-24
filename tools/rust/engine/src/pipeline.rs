@@ -75,6 +75,11 @@ impl Progress {
     pub fn durable_through(&self) -> Option<i64> {
         self.gaps.first().map(|g| g.0 - 1).or(self.last_id)
     }
+
+    /// The store has this trade for sure: it lies between its first and its last one and in none of the gaps.
+    pub fn has(&self, id: i64) -> bool {
+        self.last_id.is_some_and(|last| id <= last) && !self.lacks(id)
+    }
 }
 
 pub trait Store {
@@ -217,17 +222,26 @@ impl<S: Store, X: Source> Pipeline<S, X> {
         // go in first, because the new trade may push them out of what is kept.
         let before = self.last_id;
         self.join(t.available_ms)?;
-        if Some(t.id) > self.last_id && self.ahead.back().is_none_or(|newest| t.id > newest.id) {
-            if self.ahead.back().is_some_and(|newest| t.id != newest.id + 1) {
-                self.ahead.clear();
+        if Some(t.id) > self.last_id {
+            let (first, newest) = (self.ahead.front().map(|x| x.id), self.ahead.back().map(|x| x.id));
+            if Some(t.id - 1) == self.last_id && self.room() > 0 {
+                // It follows the last known trade itself, late or not: it goes in, and what is kept may follow it.
+                self.ahead.push_front(*t);
+            } else if newest.is_none_or(|newest| t.id > newest) {
+                if newest.is_some_and(|newest| t.id != newest + 1) {
+                    self.ahead.clear();
+                }
+                if self.ahead.len() == PAGE {
+                    self.ahead.pop_front();
+                }
+                self.ahead.push_back(*t);
+            } else if first == Some(t.id + 1) && self.ahead.len() < PAGE {
+                self.ahead.push_front(*t); // the one that was missing right before the kept ones; it waits with them
             }
-            if self.ahead.len() == PAGE {
-                self.ahead.pop_front();
-            }
-            self.ahead.push_back(*t);
+            // Anything else is a repeat of a kept trade, or has nothing known on either side of it: that is fetched later.
             self.join(t.available_ms)?;
         }
-        Ok(Some(t.id) > before && Some(t.id) == self.last_id)
+        Ok(Some(t.id) > before && Some(t.id) <= self.last_id)
     }
 
     /// The kept trades of the stream go on right behind the last known one, as far as there is room. They go in as of `at`,
@@ -394,6 +408,12 @@ impl<S: Store, X: Source> Pipeline<S, X> {
     /// none.
     pub fn end_known(&self) -> bool {
         self.end
+    }
+
+    /// The store has confirmed this trade. `State::durable_through` says less: it also waits for the durable state, and a
+    /// trade with an earlier time than the one before it is stored but never goes into a state.
+    pub fn stored(&self, id: i64) -> bool {
+        self.progress.has(id)
     }
 
     pub fn state(&mut self, now_ms: i64) -> Result<State, String> {

@@ -391,6 +391,35 @@ def test_a_trade_that_was_read_and_found_no_room_belongs_to_the_run(shown: bool,
     done = asyncio.run(_record(exchange, out, 6))
     summary = json.loads((out / "summary.json").read_text())
     newest = exchange.trades[-1]["a"]
-    assert summary["lost"][0] == "too many unprocessed messages" and summary["read_through"] == newest, summary
+    assert summary["lost"][0] == "too many unprocessed messages" and summary["left_out"] == [newest, newest], summary
     assert summary["complete"] is shown and done.returncode == (0 if shown else 2), done.stderr
     assert summary["last_id"] == (newest if shown else newest - 1) and summary["open_gaps"] == []
+
+
+class _LateLast(Exchange):
+    """The last trade of the stream has a higher id than the one before it and an earlier trade time. Nothing comes after it."""
+
+    def __init__(self) -> None:
+        super().__init__(0, False)
+
+    async def trade(self) -> None:
+        now = int(time.time() * 1000)
+        self.trades = [{"a": 1000 + i, "p": "60000.00", "q": "0.01000", "f": 1, "l": 1, "T": now - 1000 + i, "m": i % 2 == 0}
+                       for i in range(50)]
+        self.trades[-1]["T"] = now - 61_000
+        while not self.sockets:
+            await asyncio.sleep(0.01)
+        for trade in self.trades:
+            await self.send(trade)
+
+
+def test_a_run_whose_last_trade_came_too_late_for_the_states_is_whole(tmp_path: Path) -> None:
+    """That trade is stored, but no state ever shows it, so the states end before it. Nothing is missing, and the run says so.
+    Before, it compared what it had read with how far the states reach and ended as incomplete. (Review of the store, round 4,
+    fourth reading)"""
+    exchange, out = _LateLast(), tmp_path / "run"
+    done = asyncio.run(_record(exchange, out, 3))
+    summary = json.loads((out / "summary.json").read_text())
+    stored = [json.loads(line)[0] for line in (out / "trades.jsonl").read_text().splitlines()]
+    assert done.returncode == 0 and summary["complete"] is True and summary["left_out"] is None, (done.stderr, summary)
+    assert stored == [t["a"] for t in exchange.trades] and summary["last_id"] == exchange.trades[-1]["a"]

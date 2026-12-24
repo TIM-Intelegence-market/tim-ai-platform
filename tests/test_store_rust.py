@@ -539,7 +539,11 @@ def test_a_database_that_never_answers_again_ends_the_run_in_time(url: str, tmp_
 
     done = asyncio.run(run())
     assert done.returncode == 2 and done.stderr.count("database: no answer") >= 3, done.stderr
-    assert not (tmp_path / "run" / "summary.json").read_text()  # the store could not be read at the end
+    # The store could not be read at the end. The report is written all the same and says so; before, the run ended without
+    # one, also where the store was away only for that moment. (Found by Opus, 24.12.)
+    summary = json.loads((tmp_path / "run" / "summary.json").read_text())
+    assert summary["complete"] is False and summary["trades"] is None and summary["error"].startswith("store not readable at the end"), summary
+    assert "store not readable at the end" in done.stderr
 
 
 def test_a_writer_that_was_given_up_stores_nothing_later(url: str) -> None:
