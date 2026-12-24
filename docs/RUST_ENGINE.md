@@ -28,7 +28,7 @@ Eingabe: `T <verfügbar_ms> <aggTrade-JSON>` für einen Trade, `S <jetzt_ms>` f�
   lückenlosen Anfang des Stroms. Das gilt auch für Lücken und Zähler: Was später bekannt wird, ändert keine frühere Lage.
   Ausnahme ist `reader`, die Buchführung des Lesers. `held_back` daraus steht wie in Python im `snapshot_hash`.
 - **Späte Trades** werden gezählt, nie rückwirkend eingefügt, und verschieben die Nummerngrenze nicht.
-- **Lücken sind nie still:** `status` ist `OK` (alle 23 Minuten belegt), `LÜCKE`, `VERZUG` (letzter Trade älter als 120 s) oder
+- **Lücken sind nie still:** `status` ist `OK` (alle 23 Minuten belegt), `LÜCKE`, `VERZUG` (neuester Trade älter als 15 s) oder
   `UNBEKANNT`. Kerzen, Fenster, einzelne Minuten und der Tag tragen `complete`. Eine Lücken-Zeile kann eine schon ausgegebene Kerze
   zurücknehmen, denn eine Kerze sagt nur, was bei ihrem Schluss bekannt war: Wer Kerzen liest, muss sie anwenden. Annahme: Ein nie gelieferter Trade geschah zwischen seinen Nachbarn.
   Erkannt wird das an fortlaufenden Nummern, also bei Binance. Hyperliquid braucht eine eigene Regel.
@@ -163,8 +163,11 @@ Lauf über 24 Stunden (Mac, 23.12.2026 13:05 bis 24.12. 13:05, BTCUSDT Spot, Com
   0,97 ms, p95 2,2 ms, höchstens 91 ms. Spitze 1.177 Trades in einer Sekunde.
 - 847 Trades (0,08 %) kamen später als 2 s an, höchstens 44 s, in zwei Ereignissen: 23.12. 23:28 und 24.12. 04:19 bis 04:20. Es war
   jeweils ein Stau mit anschließender Nachlieferung. TIM sah das erste genauso (146 Trades über 2 s) und verlor beim zweiten die
-  Verbindung. Der Verzug lag also auf dem Weg von der Börse, nicht im Programm. **Der Status blieb dabei `OK`:** er meldet fehlende
-  Trades, aber keinen Verzug.
+  Verbindung. Der Verzug lag also auf dem Weg von der Börse, nicht im Programm. **Der Status blieb dabei `OK`,** weil
+  `VERZUG` erst ab 120 s galt. Seither gilt 15 s: außerhalb der zwei Ereignisse war der neueste Trade nie so alt (höchstens
+  10,5 s, echte Marktruhe), in beiden Ereignissen schon. Der Wert passt für BTCUSDT; selten gehandelte Coins brauchen einen eigenen.
+  Pythons `stale` bleibt bei 120 s. Derselbe Mitschnitt neu gerechnet: 5 von 8.641 Lagen wechseln auf `VERZUG`, alle in den zwei Ereignissen, sonst
+  ist jedes Feld gleich.
 - Nicht belegt: ein echter Abbruch der eigenen Verbindung, mehr als 24 Stunden, ein Sturmtag.
 
 ## Speicher (getrennter Test)
@@ -187,5 +190,12 @@ Prüfsummen, Cursor, Lücken, Zähler.
   `ingest_live_bundle` 11.100 bis 11.500. Einzeln gespeichert ist Rust langsamer (rund 400 gegen 490 Trades/s), auch wegen der
   zusätzlichen Tabelle. Das Speichern ist also kein Grund für Rust.
 - Ankunft bis bestätigt gespeichert mit nachgestellter Börse (Cloud, 5.897 Trades in 20 s): p50 4,6 ms, p95 8,2 ms, höchstens 30 ms.
-- Nicht belegt: am Mac, große gefüllte Tabellen, mehrere Schreiber gleichzeitig, volle Platte, Stromausfall. Beim Verbinden
+- Am Mac (24.12.2026, 13:43 bis 14:23, echte BTCUSDT-Trades, eigener Testserver mit PostgreSQL 16, Commit df6963d): 9 Minuten Lauf,
+  `SIGKILL`, 1 Minute Pause, 30 Minuten Lauf mit einem harten Datenbank-Ausfall von 1 Minute. Danach 34.169 Trades, alle wie bei der
+  Börse, keine Nummer fehlt oder ist doppelt, alle Prüfsummen wie Python, 181 von 181 Lagen stimmen mit den gespeicherten Trades überein.
+- Ankunft bis Schreiben der Arbeitszeile, kurz vor dem Bestätigen (Mac, 14.830 Trades nach dem Ausfall): p50 12,5 ms, p95 26 ms,
+  höchstens 512 ms. Trades aus dem Ausfall warteten bis zu 60 s.
+- Der Median je Minute stieg im Lauf von 4 auf 13 bis 19 ms, während die unbearbeiteten Arbeitszeilen auf 34.169 wuchsen (im Test
+  bearbeitet sie niemand). Vermutliche Ursache: Beide Fassungen zählen bei jedem Speichern die offenen Zeilen. Nicht einzeln gemessen.
+- Nicht belegt: große gefüllte Tabellen, mehrere Schreiber gleichzeitig, volle Platte, Stromausfall. Beim Verbinden
   werden alle Nummern des Symbols einmal gelesen; das reicht für Tests, nicht für Jahre an Daten.

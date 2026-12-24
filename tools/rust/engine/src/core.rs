@@ -9,6 +9,9 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 pub const SCALE: i64 = 100_000_000;
 pub const TIMEFRAMES: [(&str, i64); 4] = [("1m", 60), ("5m", 300), ("15m", 900), ("1h", 3600)];
 const WINDOWS: [(&str, i64); 3] = [("1m", 60), ("5m", 300), ("15m", 900)];
+/// Older than this the newest trade means that data are stuck on the way. BTCUSDT was never quiet for longer than 10.5 s in the
+/// 24 hours of 23/24.12.2026, while both real stalls passed 15 s. A rarely traded coin needs its own value.
+const DELAYED_MS: i64 = 15_000;
 const MINUTES: i64 = 23; // 20 baseline minutes plus the last three
 const KEEP_MS: i64 = 1_800_000;
 const DAY_MS: i64 = 86_400_000;
@@ -619,7 +622,7 @@ impl Engine {
         let state = last.or(self.carry.as_ref());
         let status = match state {
             None => "UNBEKANNT",
-            Some(e) if now_ms - e.trade.time_ms > 120_000 => "VERZUG",
+            Some(e) if now_ms - e.trade.time_ms > DELAYED_MS => "VERZUG",
             Some(_) if !whole_since(now_ms - MINUTES * 60_000) => "LÜCKE",
             Some(_) => "OK",
         };
