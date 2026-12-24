@@ -78,9 +78,18 @@ def _dvol(data: Any) -> float | None:
 def _gamma(snapshot: dict[str, Any] | None, now: datetime) -> dict[str, Any] | None:
     if snapshot is None:
         return None
-    built = build_gamma_snapshot(snapshot["rows"], float(snapshot["index_price"]), now)
+    taken = datetime.fromisoformat(str(snapshot["as_of"]))
+    if taken > now:
+        raise ValueError("options snapshot from after the evaluation time")  # it could not be known yet
+    built = build_gamma_snapshot(snapshot["rows"], float(snapshot["index_price"]), taken)  # computed for its own moment
     overall = built["all_expiries"]
-    return {"as_of": snapshot["as_of"], "flip": overall["gamma_flip"], "price_vs_flip": overall["price_vs_flip"],
+    stamps = [row.get("creation_timestamp") for row in snapshot["rows"] if isinstance(row, dict)]
+    numbers = [s for s in stamps if isinstance(s, (int, float)) and not isinstance(s, bool) and s > 0]
+    if numbers and max(numbers) / 1000 > taken.timestamp():
+        raise ValueError("options rows with a source time after their receipt")  # times that cannot be trusted
+    # the age of the data, not of its receipt (as the dashboard judges it); rows without a source time leave the receipt
+    data_as_of = datetime.fromtimestamp(min(numbers) / 1000, timezone.utc).isoformat() if numbers and len(numbers) == len(stamps) else snapshot["as_of"]
+    return {"as_of": snapshot["as_of"], "data_as_of": data_as_of, "flip": overall["gamma_flip"], "price_vs_flip": overall["price_vs_flip"],
             "regime": overall["regime"], "call_wall": overall["call_wall"], "put_wall": overall["put_wall"],
             "main_expiry": built["main_expiry"]["expiry"]}
 
@@ -107,7 +116,7 @@ def build_row(now: datetime, rows_today: list[dict[str, Any]], options_snapshot:
     except (ValueError, KeyError, TypeError) as exc:
         gaps.append(f"gamma: {type(exc).__name__} {exc}")
     if gamma is not None:
-        age = now - datetime.fromisoformat(gamma["as_of"])
+        age = now - datetime.fromisoformat(gamma["data_as_of"])
         if age > MAX_GAMMA_AGE:
             gaps.append(f"gamma: stale ({int(age.total_seconds() // 60)} min old), dropped")
             gamma = None

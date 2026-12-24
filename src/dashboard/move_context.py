@@ -30,15 +30,15 @@ and fired 388 times a year):
 - flagged candles closer than ``MERGE_GAP`` are one move; its window is the span of its 1h candles, or of its
   4h candles when no 1h candle was flagged.
 
-Every context value is taken only with a time stamp at or before the end of the move (no look-ahead), except the gamma snapshot (see below):
+Every context value is taken only with a time stamp at or before the end of the move (no look-ahead):
 
 - liquidations (S12 collector, Binance forceOrder + Bybit allLiquidation) from one hour before the move to its end,
 - open interest (Binance, hourly) before and after, funding rate in force at the start,
 - Coinbase premium before and after (an hour's value counts from the end of that hour),
 - taker delta of the perp (TIM's perp record) and of spot (TIM's footprint store) inside the move,
 - CPI/FOMC releases from two hours before the move to its end (``data/macro/calendar.json``),
-- gamma levels only from a snapshot within one hour of the move's end (Deribit keeps no history); levels move slowly,
-  so a snapshot shortly after the end is used, and the finding is only ever a VERMUTUNG,
+- gamma levels only from the newest snapshot TIM received in the hour before the move's end (Deribit keeps no
+  history; TIM keeps its own snapshots of the last hours), and the finding is only ever a VERMUTUNG,
 - volume of the move against the normal hourly volume.
 
 A missing source is "fehlt", never zero. Nothing here is a signal, a filter or advice; it changes no plan,
@@ -58,7 +58,9 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from src.dashboard.gamma_data import known_at
 from src.dashboard.helpers import _safe
+from src.options_gamma.gex import sign_at
 
 SCHEMA = "tim_move_event/1"
 MOVE_RULES = "move-context/0.2"
@@ -326,19 +328,36 @@ def _macro(event: Mapping[str, Any], calendar: Sequence[Mapping[str, Any]] | Non
     return {"status": OK, "events": hits, "source": "data/macro/calendar.json (CPI/FOMC)"}
 
 
-def _gamma(event: Mapping[str, Any], gamma: Mapping[str, Any] | None) -> dict[str, Any]:
-    inp = (gamma or {}).get("analysis_input") or {}
-    try:
-        as_of = datetime.fromisoformat(str(inp.get("as_of") or (gamma or {}).get("as_of")))
-    except ValueError:
-        return {"status": FEHLT, "note": "kein Gamma-Stand innerhalb 1 h um das Ende der Bewegung (Deribit hat keine Historie)"}
-    if as_of.tzinfo is None:
-        as_of = as_of.replace(tzinfo=timezone.utc)
-    if not (event["end"] - GAMMA_FRESH <= as_of <= event["end"] + GAMMA_FRESH):
-        return {"status": FEHLT, "note": "kein Gamma-Stand innerhalb 1 h um das Ende der Bewegung (Deribit hat keine Historie)"}
+def _gamma(event: Mapping[str, Any], gamma: Mapping[str, Any] | None,
+           recent: Sequence[Mapping[str, Any]] = (), market: str = "spot") -> dict[str, Any]:
+    """Gamma context from the newest snapshot received in the hour before the move ended, never from a later one.
+
+    ``market``: where the move's candles come from. TIM's own candles are spot, so that is the default; only a
+    perpetual's close is moved to the index scale."""
+    missing = {"status": FEHLT, "note": "kein Gamma-Stand aus der Stunde vor dem Ende der Bewegung (Deribit hat keine Historie)"}
+    usable = []
+    for snapshot in (*recent, gamma or {}):
+        # received before the move ended (a later one would be look-ahead) and its source data from that hour
+        as_of = known_at(snapshot, event["end"], GAMMA_FRESH)
+        if as_of is not None:
+            usable.append((as_of, snapshot.get("analysis_input") or {}))
+    if not usable:
+        return missing
+    as_of, inp = max(usable, key=lambda item: item[0])
     flip = inp.get("gamma_flip")
-    return {"status": OK, "as_of": _iso(as_of), "flip": flip, "call_wall": inp.get("call_wall"), "put_wall": inp.get("put_wall"),
-            "net_gex": inp.get("net_gex"), "below_flip": None if flip is None else float(event["close"]) < float(flip), "source": inp.get("source")}
+    # Every gamma level is a price of the Deribit index. A close of the perpetual is moved to the index scale with
+    # the ratio the snapshot saw; without one it is compared as it is and that is said. A spot close is not moved
+    # (the distance between spot and the index is not measured).
+    ratio = inp.get("perp_ratio")
+    perp = market == "perp"
+    known = (isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and 0.5 < ratio < 2.0) if perp else None
+    close = float(event["close"]) / ratio if known else float(event["close"])
+    sign = sign_at(close, inp.get("gamma_flips") or [], inp.get("net_gex"),
+                   inp.get("flip_search_low"), inp.get("flip_search_high"),
+                   inp.get("flip_unsettled") or (), inp.get("flip_sign_low"))
+    return {"status": OK, "as_of": _iso(as_of), "flip": flip, "sign_at_close": sign, "call_wall": inp.get("call_wall"), "put_wall": inp.get("put_wall"),
+            "net_gex": inp.get("net_gex"), "below_flip": None if flip is None else close < float(flip), "source": inp.get("source"),
+            "close_on_index": round(close, 2), "perp_basis_known": known, "price_market": market}
 
 
 NEWS_BEFORE = timedelta(hours=2)
@@ -451,7 +470,7 @@ def context(event: Mapping[str, Any], sources: Mapping[str, Any]) -> dict[str, A
         "perp_delta": _delta(event, sources.get("perp"), "Perp"),
         "spot_delta": _delta(event, sources.get("spot"), "Spot"),
         "macro": _macro(event, sources.get("calendar")),
-        "gamma": _gamma(event, sources.get("gamma")),
+        "gamma": _gamma(event, sources.get("gamma"), sources.get("gamma_recent") or ()),
         "stocks": _stocks(event, sources.get("stocks")),
         "news": _news(event, sources.get("headlines")),
     }
@@ -579,10 +598,12 @@ def explain(event: Mapping[str, Any], ctx: Mapping[str, Any]) -> list[dict[str, 
                             f"{len(news['items'])} headline(s) in the window, connection not shown.", titles, titles))
 
     gamma = ctx.get("gamma") or {}
-    if gamma.get("status") == OK and gamma.get("below_flip"):
-        out.append(_finding("gamma", "VERMUTUNG", "Der Kurs lag unter dem Gamma-Flip: Options-Händler verstärken dort eher Bewegungen.",
-                            "Price was below the gamma flip, where option dealers tend to amplify moves.",
-                            f"Flip {gamma['flip']} (Deribit-Stand {gamma['as_of']})", f"flip {gamma['flip']} (Deribit snapshot {gamma['as_of']})"))
+    if gamma.get("status") == OK and gamma.get("sign_at_close") == "NEGATIVE":
+        out.append(_finding("gamma", "VERMUTUNG",
+                            "Das Modell-GEX war am Kurs negativ: Falls die Annahme (Händler long Calls, short Puts) stimmt, kann Absicherung Bewegungen verstärken.",
+                            "Model GEX was negative at the price: if the assumption (dealers long calls, short puts) holds, hedging can amplify moves.",
+                            f"Flip {gamma['flip']} (Deribit-Stand {gamma['as_of']}){'' if gamma.get('perp_basis_known') is not False else '; Abstand Perp/Deribit-Index unbekannt, ohne Umrechnung verglichen'}",
+                            f"flip {gamma['flip']} (Deribit snapshot {gamma['as_of']}){'' if gamma.get('perp_basis_known') is not False else '; perpetual/index distance unknown, compared unadjusted'}"))
 
     vol = ctx.get("volume") or {}
     if vol.get("status") == OK and vol.get("ratio") and vol["ratio"] >= VOLUME_HIGH:
@@ -738,7 +759,8 @@ def sources_from_state(state: Any) -> dict[str, Any]:
         store, oi = perp_flow.chart_inputs(state, "BTCUSDT")
         spot = getattr(state, "footprint", None)
         gamma = (getattr(state, "gamma", None) or {}).get("BTCUSDT")
-    sources.update(perp=store or None, open_interest=oi or None, gamma=gamma,
+        gamma_recent = list((getattr(state, "gamma_recent", None) or {}).get("BTCUSDT") or ())
+    sources.update(perp=store or None, open_interest=oi or None, gamma=gamma, gamma_recent=gamma_recent,
                    spot=spot if spot and spot.get("symbol") in (None, "BTCUSDT") else None)
     if os.environ.get("TIM_RUNTIME_ENV") != "test":
         from src.dashboard.market_context import CACHE

@@ -27,6 +27,8 @@ class DashboardState:
     footprint: dict[str, Any] = field(default_factory=dict)
     # Options gamma snapshot per symbol from Deribit's public book (src/dashboard/gamma_data.py).
     gamma: dict[str, Any] = field(default_factory=dict)
+    # Analysis inputs of the snapshots of the last hours per symbol, so a later analysis can take the one of its time.
+    gamma_recent: dict[str, list] = field(default_factory=dict)
     # One line per gamma snapshot (walls, flip, regime) for later studies; Deribit keeps no history.
     gamma_log_path: Path | None = field(default_factory=lambda: Path("data/options/gamma_levels.jsonl"))
     # Gamma levels with a standing order book wall per symbol (src/dashboard/gamma_zones.py); display and shadow log.

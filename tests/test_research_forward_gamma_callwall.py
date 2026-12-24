@@ -55,9 +55,12 @@ def test_same_wall_counted_once():
 def test_distance_filter_and_verdicts():
     snaps = [{"_t": g.START, "spot": 100.0, "call_wall": 100.1}, {"_t": g.START, "spot": 100.0, "call_wall": 150.0}]
     assert g.evaluate(snaps, bars_from(flat(300)))["skipped"] == 2
-    assert g.summarize(["hold"] * 10, [], 1, 0)["verdict"] == "ZU_WENIG_DATEN"
-    assert g.summarize(["hold"] * 27 + ["break"] * 3, ["hold", "break"] * 15, 1, 0)["verdict"] == "BESTANDEN"
-    assert g.summarize(["hold"] * 18 + ["break"] * 12, ["hold", "break"] * 15, 1, 0)["verdict"] == "NICHT_BESTANDEN"
+    # S41 is locked as not validated: the frozen rule's own verdict is kept beside it, never as the verdict
+    for real, ctrl, frozen in ((["hold"] * 10, [], "ZU_WENIG_DATEN"),
+                               (["hold"] * 27 + ["break"] * 3, ["hold", "break"] * 15, "BESTANDEN"),
+                               (["hold"] * 18 + ["break"] * 12, ["hold", "break"] * 15, "NICHT_BESTANDEN")):
+        result = g.summarize(real, ctrl, 1, 0)
+        assert result["verdict"] == "NICHT_VALIDIERT" and result["verdict_frozen_rule"] == frozen
 
 
 def test_wilson_low():

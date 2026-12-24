@@ -125,7 +125,8 @@ def day_bias(candles: Sequence[Mapping[str, Any]]) -> str:
 def all_zones(model: Mapping[str, Any], candles: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Zones around the newest close (``zones.build``), each with its independent reasons."""
     price = float(candles[-1]["close"])
-    return [{**z, "reasons": reasons(z)} for z in zones.build(model, price, candles[:-1])]
+    # option levels that began after the judged candle closed are not part of its picture
+    return [{**z, "reasons": reasons(z)} for z in zones.build(model, price, candles[:-1], float(candles[-1]["time"]) + BAR_S)]
 
 
 def day_card(model: Mapping[str, Any], candles: Sequence[Mapping[str, Any]]) -> dict[str, Any]:

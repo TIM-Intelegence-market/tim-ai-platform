@@ -44,7 +44,13 @@ from src.research_lab.orderbook import walls as wall_rules
 # Rollback-safe: 1.2 writes its own file (``log_path``), the 1.1 log stays byte for byte as it was, so a revert to 1.1
 # sees only 1.1 visits and a return to 1.2 continues its own file. Visits beyond ``MAX_VISITS`` go to an archive
 # file next to it (append only), never lost.
-RULESET = "gamma-orderbuch/1.2"
+# 1.3 (23.12.2026, Gamma V2): a zone takes only a wall on the level's own side of the mid (asks above, bids below);
+# "wall pulled" is read from the standing walls, not from the zone list (a zone also ends when the gamma level moves);
+# walls rule 1.2 ends every standing time at an unobserved stretch. Open visits of 1.2 end as censored.
+# 1.4 (23.12.2026): levels are moved from the Deribit index to the perpetual's scale before they are compared with
+# the walls (``confirm``). "wall pulled" only says the wall is no longer standing: pulled or filled, the log cannot
+# tell which.
+RULESET = "gamma-orderbuch/1.4"
 SCHEMA = "tim_gamma_zone_watch/1"
 LEVEL_KEYS = ("flip", "call_wall", "put_wall", "oi_call", "oi_put")  # expected move and max pain are no gamma levels
 TOLERANCE_PCT = 0.003   # wall within 0.3 % of the gamma level
@@ -78,20 +84,29 @@ def archive_root() -> Path:
     return Path(os.environ.get(ROOT_ENV) or DEFAULT_ROOT).expanduser()
 
 
-def confirm(levels: Sequence[Mapping[str, Any]], walls: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Gamma levels with a standing wall close by. One zone per level, with the largest wall in tolerance."""
+def confirm(levels: Sequence[Mapping[str, Any]], walls: Sequence[Mapping[str, Any]],
+            mid: float | None = None, perp_ratio: float = 1.0) -> list[dict[str, Any]]:
+    """Gamma levels with a standing wall close by. One zone per level, with the largest wall in tolerance on the
+    level's own side of ``mid`` (sell orders at a level above the price, buy orders at one below).
+
+    A gamma level is a price of the Deribit index, walls and ``mid`` are prices of the Binance perpetual. With
+    ``perp_ratio`` (perpetual / index when the snapshot was taken) the level is moved to the perpetual's scale for
+    the comparison (1.4); the zone keeps the level's own price."""
     zones = []
     for level in levels:
         if level.get("key") not in LEVEL_KEYS:
             continue
         price = float(level["price"])
-        tolerance = price * TOLERANCE_PCT
-        near = [w for w in walls if w["low"] - tolerance <= price <= w["high"] + tolerance]
+        on_perp = price * perp_ratio
+        tolerance = on_perp * TOLERANCE_PCT
+        near = [w for w in walls if w["low"] - tolerance <= on_perp <= w["high"] + tolerance
+                and (mid is None or w["side"] == ("ask" if on_perp >= mid else "bid"))]
         if not near:
             continue
         wall = max(near, key=lambda w: w["qty"])
-        zones.append({"key": level["key"], "name": level["name"], "level": price, "side": wall["side"],
-                      "low": min(price, wall["low"]), "high": max(price, wall["high"]),
+        # the band lies on the chart's own scale (the perpetual), from the moved level to the wall
+        zones.append({"key": level["key"], "name": level["name"], "level": price, "level_on_perp": on_perp, "side": wall["side"],
+                      "low": min(on_perp, wall["low"]), "high": max(on_perp, wall["high"]),
                       "wall_low": wall["low"], "wall_high": wall["high"], "wall_qty": wall["qty"],
                       "wall_usd": wall["notional_usd"], "wall_ratio": wall["ratio"], "wall_since_ms": wall["since_ms"]})
     merged: list[dict[str, Any]] = []
@@ -131,17 +146,62 @@ def gamma_check(gamma: Mapping[str, Any] | None, now: datetime) -> tuple[str, st
     if moment is None:
         return "NO_GAMMA", "Gamma-Stand ohne gültige Zeit, Zonen ausgeblendet", times
     source = _parse_time(gamma.get("source_as_of"))
+    newest = _parse_time(gamma.get("source_as_of_newest")) if "source_as_of_newest" in gamma else source  # gamma_data.source_span
     age = now - (source or moment)
     times = {"gamma_as_of": moment.isoformat(), "gamma_age_seconds": int(age.total_seconds()) if source else None,
              "gamma_source_as_of": source.isoformat() if source else None,
              "gamma_clock_skew_suspect": now - moment < -FUTURE_SKEW or age < -FUTURE_SKEW}
-    if now - moment < timedelta(0) or (source is not None and source > moment) or age < timedelta(0):
+    if source is not None and (newest is None or newest < source):
+        return "UNKNOWN_GAMMA_TIME", "Gamma-Quellzeit widersprüchlich, Zonen ausgeblendet", times
+    if now - moment < timedelta(0) or (source is not None and (source > moment or newest > moment)) or age < timedelta(0):
         return "FUTURE_GAMMA", "Gamma-Stand liegt in der Zukunft, Zonen ausgeblendet", times
     if source is None:
         return "UNKNOWN_GAMMA_TIME", "Gamma-Quellzeit unbekannt (nur Empfangszeit), Zonen ausgeblendet", times
     if age > GAMMA_STALE_AFTER:
         return "STALE_GAMMA", "Gamma-Stand ist alt, Zonen ausgeblendet", times
     return "OK", None, times
+
+
+# One note per cause (Gamma V2, G-1): different technical failures never share a message. public_en.py translates each.
+BOOK_NOTES = {
+    "MISSING": "der Orderbuch-Leser hat noch nichts gemeldet",
+    "NO_ARCHIVE_FOLDER": "Ordner der Orderbuch-Aufzeichnung nicht gefunden",
+    "ARCHIVE_UNREADABLE": "Orderbuch-Aufzeichnung ist nicht lesbar (Rechte oder Dateifehler)",
+    "ARCHIVE_EMPTY": "Ordner der Orderbuch-Aufzeichnung enthält keine Datei",
+    "CATCHING_UP": "Orderbuch-Archiv wird noch eingelesen",
+    "ARCHIVE_DAMAGED": "Orderbuch-Aufzeichnung ist beschädigt und lässt sich nicht entpacken",
+    "NO_BOOK_EVENT": "Orderbuch-Archiv gelesen, aber ohne verwertbare Buchänderung",
+    "FUTURE_BOOK": "Orderbuch-Zeit liegt in der Zukunft",
+    "STALE": "Orderbuch-Stand ist alt, die Aufzeichnung liefert nichts Neues",
+    "UNSYNCED": "Orderbuch ohne Anschluss (Lücke in der Aufzeichnung, warte auf neuen Gesamtstand)",
+}
+READER_STOPPED_NOTE = "Zonen-Stand ist veraltet, der Zonen-Leser läuft nicht"
+
+
+def archive_status(root: Path, symbol: str, _retry: bool = True) -> str | None:
+    """Why the recording of ``symbol`` cannot be read at all, or None when there is something to read."""
+    folder = Path(root) / symbol
+    try:
+        if not folder.is_dir():
+            folder.stat()  # raises PermissionError when a parent may not be entered
+            return "NO_ARCHIVE_FOLDER"
+        list(folder.iterdir())  # glob() would silently give nothing for a folder we may not list
+        files = wall_rules.segments(root, symbol)
+        if not files:
+            return "ARCHIVE_EMPTY"
+        with files[-1].open("rb"):
+            pass
+    except FileNotFoundError:
+        # a segment rotated away between listing and opening: judge the folder as it is now
+        if _retry:
+            return archive_status(root, symbol, False)
+        try:
+            return None if folder.is_dir() else "NO_ARCHIVE_FOLDER"
+        except OSError:
+            return "ARCHIVE_UNREADABLE"
+    except OSError:
+        return "ARCHIVE_UNREADABLE"
+    return None
 
 
 def build(gamma: Mapping[str, Any] | None, walls_view: Mapping[str, Any] | None, now: datetime | None = None) -> dict[str, Any]:
@@ -155,25 +215,44 @@ def build(gamma: Mapping[str, Any] | None, walls_view: Mapping[str, Any] | None,
     out: dict[str, Any] = {"ruleset": RULESET, "walls_ruleset": wall_rules.RULESET, "as_of": now.isoformat(),
                            "status": "OK", "note": None, "walls": [], "zones": [], "mid": None,
                            "walls_as_of": None, "walls_clock_skew_suspect": False, **gamma_times}
-    if not walls_view or walls_view.get("last_event_ms") is None:
-        return {**out, "status": "MISSING", "note": "kein Orderbuch-Archiv gefunden oder noch kein Stand"}
+    def blocked(status: str) -> dict[str, Any]:
+        return {**out, "status": status, "note": BOOK_NOTES[status]}
+
+    if not walls_view:
+        return blocked("MISSING")
+    if walls_view.get("archive_status"):
+        return blocked(walls_view["archive_status"])
+    if walls_view.get("last_event_ms") is None:
+        # The reader works through the day file in small steps; before the first applied row there is no time yet.
+        return blocked("NO_BOOK_EVENT" if walls_view.get("caught_up") else "CATCHING_UP")
     out["mid"] = walls_view.get("mid")
+    mid_ms = walls_view.get("mid_ms")
+    out["mid_as_of"] = datetime.fromtimestamp(mid_ms / 1000, timezone.utc).isoformat() if isinstance(mid_ms, (int, float)) else None
     walls_at = datetime.fromtimestamp(walls_view["last_event_ms"] / 1000, timezone.utc)
     out["walls_as_of"] = walls_at.isoformat()
     out["walls_clock_skew_suspect"] = walls_at - now > FUTURE_SKEW
     if walls_at > now:
-        return {**out, "status": "FUTURE_BOOK", "note": "Orderbuch-Zeit liegt in der Zukunft, Zonen ausgeblendet"}
+        return blocked("FUTURE_BOOK")
     if not walls_view.get("caught_up"):
-        return {**out, "status": "CATCHING_UP", "note": "Orderbuch-Archiv wird noch eingelesen"}
-    if now - walls_at > STALE_AFTER or not walls_view.get("synced"):
-        return {**out, "status": "STALE", "note": "Orderbuch-Stand ist alt oder ohne Anschluss, Zonen ausgeblendet"}
+        return blocked("CATCHING_UP")
+    if now - walls_at > STALE_AFTER:
+        return blocked("STALE")
+    if not walls_view.get("synced"):
+        return blocked("UNSYNCED")
     out["walls"] = [dict(w) for w in walls_view.get("walls") or []]   # the largest per side, for the display
+    standing = walls_view.get("walls_all")
+    out["wall_keys"] = [[w["side"], w["low"]] for w in (standing if standing is not None else out["walls"])]
     if gamma_status != "OK":
         return {**out, "status": gamma_status, "note": gamma_note}
     # Offline check 22.11.2026 (5 h real book): with only the 5 largest walls per side a smaller wall right at the
     # put wall dropped out, zones were missing in 130 of 319 minutes and flickered. Zones look at every standing wall.
     every = walls_view.get("walls_all")
-    out["zones"] = confirm(gamma["levels"], [dict(w) for w in (every if every is not None else out["walls"])])
+    basis = gamma.get("perp_basis") or {}
+    known = basis.get("status") == "OK" and isinstance(basis.get("perp"), (int, float)) and isinstance(basis.get("index"), (int, float)) and basis["index"] > 0
+    out["perp_basis_pct"] = basis.get("basis_pct") if known else None  # None: levels compared on the index scale
+    out["perp_basis_known"] = bool(known)
+    out["zones"] = confirm(gamma["levels"], [dict(w) for w in (every if every is not None else out["walls"])], out["mid"],
+                           basis["perp"] / basis["index"] if known else 1.0)
     return out
 
 
@@ -183,14 +262,21 @@ def refresh(state: Any, symbol: str, root: Path | None = None, now: datetime | N
         return None
     root = Path(root) if root is not None else archive_root()
     key = (str(root), symbol)
-    tail = _TAILS.get(key)
-    if tail is None:
-        moment = now or datetime.now(timezone.utc)
-        tail = _TAILS[key] = wall_rules.Tail(root, symbol, int(moment.timestamp() * 1000) - wall_rules.LOOKBACK_SECONDS * 1000)
-    tail.advance()
+    unreadable = archive_status(root, symbol)
+    walls_view: Mapping[str, Any] = {"archive_status": unreadable}
+    if unreadable is None:
+        tail = _TAILS.get(key)
+        if tail is None:
+            moment = now or datetime.now(timezone.utc)
+            tail = _TAILS[key] = wall_rules.Tail(root, symbol, int(moment.timestamp() * 1000) - wall_rules.LOOKBACK_SECONDS * 1000)
+        try:
+            tail.advance()
+            walls_view = tail.view()
+        except OSError:
+            walls_view = {"archive_status": "ARCHIVE_UNREADABLE"}
     with state.lock:
         gamma = state.gamma.get(symbol)
-    view = build(gamma, tail.view(), now)
+    view = build(gamma, walls_view, now)
     with state.lock:
         state.gamma_zones = {**getattr(state, "gamma_zones", {}), symbol: view}
     history = getattr(state, "gamma_zone_history_path", None)
@@ -214,7 +300,7 @@ def record_history(path: Path, symbol: str, view: Mapping[str, Any], now: dateti
     Only ``ok`` views know the zones; any other status is written as ``ok: false`` (zones unknown, not gone)."""
     now = now or datetime.now(timezone.utc)
     ok = view.get("status") == "OK"
-    zones = [{k: z.get(k) for k in ("key", "name", "level", "low", "high", "side", "wall_qty")} for z in view.get("zones") or []] if ok else []
+    zones = [{k: z.get(k) for k in ("key", "name", "level", "level_on_perp", "low", "high", "side", "wall_qty")} for z in view.get("zones") or []] if ok else []
     signature = (ok, sorted(_zone_id(z) for z in zones))
     key = (str(path), symbol)
     last = _HISTORY_LAST.get(key)
@@ -273,7 +359,9 @@ def history_drawings(path: Path | None, symbol: str, window_start: float, now: d
         zone = run["zone"]
         until = datetime.fromtimestamp(run["end"], timezone.utc)
         out.append({"group": "gamma_ob", "tf": "Opt", "name": f"Zone {zone['name']}", "label": f"Gamma-Zone {zone['name']}",
-                    "price": float(zone["level"]), "band": [float(zone["low"]), float(zone["high"])], "past": True,
+                    # on the perpetual's scale like its band; history lines from before that field keep the index level
+                    "price": float(zone.get("level_on_perp") or zone["level"]), "index_level": float(zone["level"]),
+                    "band": [float(zone["low"]), float(zone["high"])], "past": True,
                     "start": datetime.fromtimestamp(run["start"], timezone.utc).isoformat(), "end": until.isoformat(),
                     "note": f"Früherer Stand bis {until.astimezone(LOCAL).strftime('%d.%m. %H:%M')} Uhr "
                             f"({SIDE_DE.get(zone.get('side'), 'Mauer')} im Orderbuch, TIMs Aufzeichnung)",
@@ -284,7 +372,7 @@ def history_drawings(path: Path | None, symbol: str, window_start: float, now: d
 
 def _runs(path: Path, symbol: str, now: datetime) -> tuple[list[dict[str, Any]], dict[tuple[Any, ...], dict[str, Any]]]:
     """(finished runs, runs still shown) of the zone history."""
-    records = sorted(_read_history(Path(path)).get(symbol) or [], key=lambda r: r["_t"])
+    records = sorted((r for r in _read_history(Path(path)).get(symbol) or [] if r["_t"] <= now.timestamp()), key=lambda r: r["_t"])  # nothing from after ``now``
     if not records:
         return [], {}
     gap = (HISTORY_HEARTBEAT + STALE_AFTER).total_seconds()
@@ -324,8 +412,17 @@ def chart_drawings(view: Mapping[str, Any] | None, watch: Mapping[str, Any] | No
     if not view:
         return [], []
     now = now or datetime.now(timezone.utc)
-    if now - datetime.fromisoformat(str(view["as_of"])) > STALE_AFTER:
+    age = now - datetime.fromisoformat(str(view["as_of"]))
+    if age < timedelta(0):  # a view from after ``now`` could not be known yet
         return [], []
+    if age > STALE_AFTER:
+        return [], [f"Gamma-Zonen: {READER_STOPPED_NOTE}."]
+    if view.get("status") == "OK":  # the book itself can have grown old since the view was built from it
+        try:
+            if not timedelta(0) <= now - datetime.fromisoformat(str(view["walls_as_of"])) <= STALE_AFTER:
+                return [], [f"Gamma-Zonen: {BOOK_NOTES['STALE']}."]
+        except (KeyError, TypeError, ValueError):
+            return [], []
     if view.get("status") == "OK":
         # P21-2-01: a gamma snapshot that expires between build and draw draws nothing; the age counts from the
         # source time (1.2), not from the receipt. Views that are not OK carry no zones, only their note.
@@ -343,21 +440,28 @@ def chart_drawings(view: Mapping[str, Any] | None, watch: Mapping[str, Any] | No
         if history:
             run = shown.get(_zone_id(zone))  # not in the history yet: first shown with this view
             known = max(known, datetime.fromtimestamp(run["start"], timezone.utc) if run else datetime.fromisoformat(str(view["as_of"])))
+        on_perp = float(zone.get("level_on_perp", zone["level"]))  # the line lies inside its band, on the chart's scale
         note = (f"Gamma-Level {zone['name']} bei {_de(zone['level'])} mit {SIDE_DE[zone['side']]} im Orderbuch: "
                 f"{_de(zone['wall_qty'])} BTC ({_usd(zone['wall_usd'])}), {_de(zone['wall_ratio'], 1)}-fach über üblich, "
                 f"steht seit {since.astimezone(LOCAL).strftime('%d.%m. %H:%M')} Uhr. Aufträge können jederzeit zurückgezogen werden.")
         drawings.append({"group": "gamma_ob", "tf": "Opt", "name": f"Zone {zone['name']}", "label": f"Gamma-Zone {zone['name']}",
-                         "price": float(zone["level"]), "band": [float(zone["low"]), float(zone["high"])],
+                         "price": on_perp, "index_level": float(zone["level"]), "band": [float(zone["low"]), float(zone["high"])],
                          "start": known.isoformat(), "note": note, "color": COLOR, "style": "solid"})
     notes = []
     counts = summary(watch) if watch else None
     if view.get("status") == "OK":
         text = f"Gamma-Level mit Orderbuch-Mauer: {len(drawings)}"
         if counts and counts["closed"]:
-            text += f", Berührungen {counts['closed']} ({counts['held']} gehalten, {counts['broken']} gebrochen), Urteil ab {VERDICT_FROM}"
+            text += (f", Berührungen {counts['closed']} ({counts['held']} gehalten, {counts['broken']} gebrochen), Urteil ab {VERDICT_FROM}"
+                     "; Zählung ohne Vergleichsgruppe, kein Beleg für Halt")
             if counts.get("censored"):
                 text += f", {counts['censored']} wegen Beobachtungslücke ohne Ergebnis"
         notes.append(text + ".")
+        if drawings and view.get("perp_basis_known") is False:
+            # the book is the perpetual's, the levels are index prices: without their distance "at the level" is uncertain
+            notes.append("Gamma-Zonen ohne bekannten Abstand zwischen Perp und Deribit-Index verglichen: Zuordnung unsicher.")
+            for item in drawings:
+                item["perp_basis_known"] = False
     elif view.get("note"):
         notes.append(f"Gamma-Zonen: {view['note']}.")
     return drawings, notes
@@ -455,7 +559,8 @@ def track(state: Mapping[str, Any] | None, view: Mapping[str, Any], price: float
                                   "observed_until": previous.get("updated_at")})
             continue
         pad = visit["pad"]
-        if zones is not None and not any(z["wall_low"] == visit["wall_low"] and z["side"] == visit["side"] for z in zones):
+        standing = view.get("wall_keys")  # None: nothing known about the book now
+        if standing is not None and [visit["side"], visit["wall_low"]] not in [list(key) for key in standing]:
             visit = {**visit, "wall_pulled": True}
         if price < visit["low"] - pad or price > visit["high"] + pad:
             left = "unten" if price < visit["low"] else "oben"

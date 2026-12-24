@@ -30,6 +30,7 @@ from urllib.parse import urlencode
 from urllib.request import urlopen
 
 from src.dashboard.chart_model import _nice_step, analytical_series, clean_candles, structure_events, swing_points
+from src.options_gamma.snapshot import PROFILE_COLUMNS
 
 # PAXGUSDT = tokenised gold (1 PAXG = 1 troy ounce), the gold market Binance offers with the
 # same public klines (Uzi 27.10.2026: gold into the analysis). It trades 24/7, real gold does not.
@@ -970,8 +971,17 @@ def place_drawings(drawings: Sequence[Mapping[str, Any]], times: Sequence[int]) 
             if item.get("end"):
                 continue  # a finished segment that lies before the shown window
             index = end_index - 1
+        # A gamma line snapped to a candle that opened before the level existed would lie over trading the level could
+        # not have influenced: it begins at the next candle. Where that leaves no length (the level is from the newest
+        # candles) it keeps the earlier candle, dashed, and the drawing says so.
+        early = item["group"] in ("gamma", "gamma_ob") and not item.get("past") and times[index] < start and start >= times[0]
+        if early and index + 1 < end_index:
+            index, early = index + 1, False
         color, style = GROUP_STYLE[item["group"]]
         color, style = item.get("color", color), item.get("style", style)
+        if early:
+            style = "dashed"
+            item = {**item, "starts_inside_candle": True}
         if item["group"] == "structure":
             color = "#35d39a" if item.get("direction") == "UP" else "#ff5c6c"
             if item["name"].startswith("MSS") or item.get("open"):
@@ -1332,13 +1342,16 @@ def _usdt_dominance_model(model: dict[str, Any], timeframe: str, context: Mappin
 
 def _gex_view(snapshot: Mapping[str, Any]) -> dict[str, Any] | None:
     """The part of a gamma snapshot the GEX bar profile needs; None when the snapshot has no profile."""
-    rows = (snapshot.get("gex_profile") or {}).get("strikes")
-    if not rows:
+    profile = snapshot.get("gex_profile") or {}
+    rows = profile.get("strikes")
+    if not rows or profile.get("columns") != PROFILE_COLUMNS:  # an older layout would be read as other quantities
         return None
     overall = snapshot.get("all_expiries") or {}
     return {"as_of": snapshot.get("as_of"), "spot": snapshot.get("spot"), "regime": overall.get("regime"),
             "net": overall.get("net_gex_usd_per_1pct"), "flip": overall.get("gamma_flip"),
-            "call_wall": overall.get("call_wall"), "put_wall": overall.get("put_wall"), "strikes": rows}
+            "call_wall": overall.get("call_wall"), "put_wall": overall.get("put_wall"), "strikes": rows,
+            "source_as_of": snapshot.get("source_as_of"), "oi_delay_hours": snapshot.get("open_interest_delay_hours"),
+            "currency": (profile.get("units") or {}).get("open_interest")}
 
 
 def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
@@ -1506,14 +1519,32 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
         past_gamma, open_since = gamma_history(gamma_log, symbol, window_start, now)
         drawings += past_gamma
     if gamma and gamma.get(symbol):
-        from src.dashboard.gamma_data import chart_drawings as gamma_drawings
+        from src.dashboard.gamma_data import _same_level as gamma_same_level, chart_drawings as gamma_drawings, with_age
 
         gamma_items, gamma_notes = gamma_drawings(gamma[symbol], now)
         for item in gamma_items:  # the level log knows the start of a level standing longer than the restart reach
-            since = open_since.get(item.get("key"))
-            if since and _epoch(since) < _epoch(item["start"]):
-                item["start"] = since
-        model["gex"] = _gex_view(gamma[symbol])
+            run = open_since.get(item.get("key"))  # only the run of this very price: a level that just moved starts now
+            same_expiry = item.get("key") != "max_pain" or run is None or run.get("expiry") == (gamma[symbol].get("main_expiry") or {}).get("expiry")
+            if run and same_expiry and gamma_same_level(item["price"], run["price"]):
+                if _epoch(run["since"]) < _epoch(item["start"]):
+                    item["start"] = run["since"]
+                if run["brief"]:
+                    gamma_notes.append(f"{item['label']}: geglättet, {run['brief']} kürzere Wechsel unter 15 Min nicht gezeichnet.")
+        if model.get("candle_market") == "perp" and gamma_items:
+            # Gamma levels are prices of the Deribit index. On a perpetual chart each line is drawn where that level
+            # lies on the perpetual (index level x the ratio the snapshot saw), so line and reading agree; without a
+            # ratio the lines stay on the index value and say so.
+            ratio = (gamma[symbol].get("analysis_input") or {}).get("perp_ratio")
+            if isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and 0.5 < ratio < 2.0:
+                for item in gamma_items:
+                    item.update(index_level=item["price"], price=round(float(item["price"]) * ratio, 2), chart_scale="perp")
+                gamma_notes.append("Gamma-Linien auf den Perp umgerechnet (Level gelten für den Deribit-Index).")
+            else:
+                for item in gamma_items:
+                    item["chart_scale"] = "perp_unknown"
+                gamma_notes.append("Gamma-Linien stehen auf dem Index-Wert: Abstand zwischen Perp und Deribit-Index unbekannt.")
+        current = with_age(gamma[symbol], now)  # stale lines are hidden, so are the bars
+        model["gex"] = None if current["stale"] else _gex_view(gamma[symbol])
         model["gamma_as_of"] = gamma[symbol].get("as_of")  # when TIM fetched the Deribit book summary (P14/P18)
         drawings += gamma_items
         model["notes"].extend(gamma_notes)

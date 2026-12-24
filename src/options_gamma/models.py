@@ -23,14 +23,13 @@ Standard library only. No data is fetched here.
 """
 from __future__ import annotations
 
-import itertools
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import Enum
 
-from src.options_gamma.gex import SECONDS_PER_YEAR, OptionQuote
+from src.options_gamma.gex import SECONDS_PER_YEAR, SETTLEMENT_WINDOW_SECONDS, FlipSearchIncomplete, OptionQuote, flips_of_terms, nearest_flip
 from src.options_gamma.greeks import bs_gamma
 
 FLIP_RANGE = 0.10   # flip search over spot * (1 +- 10 %)
@@ -158,9 +157,10 @@ def _quote_gamma_usd(q: OptionQuote, price: float, years: float, variant: str,
 
 def _live(chain: Sequence[OptionQuote], as_of: datetime, model: DealerModel, pos: Positioning):
     live, skipped = [], 0
+    limit = SETTLEMENT_WINDOW_SECONDS / SECONDS_PER_YEAR  # one rule with gex.live_quotes: no gamma once the price is being fixed
     for q in chain:
         years = _years(as_of, q.expiry)
-        ss = _sign_and_size(model, q, pos) if years > 0 else None
+        ss = _sign_and_size(model, q, pos) if years > limit else None
         if ss is None:
             skipped += 1
             continue
@@ -174,15 +174,19 @@ def _total(live, price: float, variant: str, forwards, spot_ref: float) -> float
 
 
 def _flip(live, spot: float, variant: str, forwards) -> float | None:
-    """Sign change of total GEX closest to spot within spot * (1 +- FLIP_RANGE); None if there is none."""
-    steps = round(FLIP_RANGE / FLIP_STEP)
-    grid = [spot * (1.0 + FLIP_STEP * i) for i in range(-steps, steps + 1)]
-    vals = [_total(live, s, variant, forwards, spot) for s in grid]
-    found: list[float] = [s for s, v in zip(grid, vals, strict=True) if v == 0]
-    for (s0, v0), (s1, v1) in itertools.pairwise(zip(grid, vals, strict=True)):
-        if v0 != 0 and v1 != 0 and (v0 < 0) != (v1 < 0):
-            found.append(s0 + (s1 - s0) * (-v0) / (v1 - v0))
-    return min(found, key=lambda s: abs(s - spot)) if found else None
+    """Sign change of total GEX closest to spot within spot * (1 +- FLIP_RANGE); None if there is none or if the
+    search could not be settled. Uses the certified search of ``gex.py`` (no sampling grid that can miss a change)."""
+    terms = []
+    for q, years, sign, size in live:
+        ratio = 1.0 if variant == "spot" else forwards[q.expiry] / spot
+        width = q.implied_vol * math.sqrt(years)
+        amount = sign * size * q.multiplier * 0.01 / (width * math.sqrt(2.0 * math.pi)) * ratio
+        if amount:
+            terms.append((math.log(q.strike / ratio), width, 0.5 * q.implied_vol * q.implied_vol * years / width, amount))
+    try:
+        return nearest_flip(flips_of_terms(terms, spot, FLIP_RANGE, round(2 * FLIP_RANGE / FLIP_STEP)), spot)
+    except FlipSearchIncomplete:
+        return None
 
 
 def model_profile(chain: Sequence[OptionQuote], spot: float, as_of: datetime, model: DealerModel, *,
@@ -208,13 +212,14 @@ def model_profile(chain: Sequence[OptionQuote], spot: float, as_of: datetime, mo
         charm_x += sign * size * charm(underlying, q.strike, years, q.implied_vol) / 365.0 * q.multiplier * underlying
     net = sum(c + p for c, p in per_strike.values())
     abs_gex = sum(abs(c) + abs(p) for c, p in per_strike.values())
-    calls = [(k, c) for k, (c, _) in per_strike.items() if c != 0]
-    puts = [(k, p) for k, (_, p) in per_strike.items() if p != 0]
+    # the registered wall definition (levels.py): calls at or above the price, puts at or below
+    calls = [(k, c) for k, (c, _) in per_strike.items() if c != 0 and k >= spot]
+    puts = [(k, p) for k, (_, p) in per_strike.items() if p != 0 and k <= spot]
     call_wall = max(calls, key=lambda kv: (abs(kv[1]), -kv[0]))[0] if calls else None
     put_wall = max(puts, key=lambda kv: (abs(kv[1]), kv[0]))[0] if puts else None
     varying = model in SIGN_VARYING
     regime = None
-    if varying:
+    if varying and live:  # a model that could place no contract at all knows nothing; that is not "neutral"
         regime = "POSITIVE_GAMMA" if net > 0 else "NEGATIVE_GAMMA" if net < 0 else "NEUTRAL_GAMMA"
     return ModelProfile(
         model=model, variant=variant, spot=spot, net_gex=net, abs_gex=abs_gex, regime=regime,

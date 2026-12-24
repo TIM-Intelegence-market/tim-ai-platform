@@ -30,9 +30,12 @@ Nur Daten bis zum Einstieg; ein Fehler in einem Punkt lässt nur diesen Punkt fe
 """
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
+
+from src.dashboard.gamma_data import known_at
 
 RULESET = "signal-kontext/1"
 PUNKTE = ("wand", "gamma", "termin", "delta", "hebel", "erschoepfung")
@@ -92,21 +95,32 @@ def wand(richtung: str, einstieg: float, stop: float, ziel_1: float, at: datetim
     return {"status": "GEMESSEN", "lage": "frei", "waende": len(waende)}
 
 
-def gamma(richtung: str, ziel_1: float, at: datetime, snapshot: Mapping[str, Any] | None) -> dict[str, Any]:
+def gamma(richtung: str, ziel_1: float, at: datetime, snapshot: Mapping[str, Any] | None, markt: str = "spot") -> dict[str, Any]:
     inp = (snapshot or {}).get("analysis_input") or {}
-    try:
-        stand = _zeit(inp.get("as_of") or (snapshot or {})["as_of"])
-    except (KeyError, TypeError, ValueError):
+    if not inp.get("as_of") and not (snapshot or {}).get("as_of"):
         return _fehlt("kein Gamma-Stand")
-    if at - stand > GAMMA_ALT or stand - at > GAMMA_ALT:
+    # received before the entry (a later one would be look-ahead) and its source data not older than GAMMA_ALT then
+    if known_at(snapshot or {}, at, GAMMA_ALT) is None:
         return _fehlt("Gamma-Stand nicht aus der Zeit des Einstiegs")
     short = richtung == "SHORT"
     wand_preis = inp.get("put_wall" if short else "call_wall")
     spanne = inp.get("expected_move_low" if short else "expected_move_high")
-    out = {"status": "GEMESSEN", "wand": wand_preis, "spanne_rand": spanne}
-    if isinstance(wand_preis, (int, float)) and (ziel_1 < wand_preis if short else ziel_1 > wand_preis):
+    def preis(v: Any) -> float | None:
+        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v > 0 else None
+
+    wand_preis, spanne = preis(wand_preis), preis(spanne)
+    if wand_preis is None and spanne is None:
+        return _fehlt("Gamma-Stand ohne Wand und ohne erwartete Spanne")  # nothing to measure the target against
+    # Wall and range are prices of the Deribit index. A target on the perpetual is moved to the index scale with the
+    # ratio the snapshot saw; without one it is compared as it is and that is said. TIM's plans are spot prices
+    # (``markt`` "spot", the default): those are not moved, the distance between spot and index is not measured.
+    ratio = inp.get("perp_ratio")
+    bekannt = (isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and 0.5 < ratio < 2.0) if markt == "perp" else None
+    ziel_1 = ziel_1 / ratio if bekannt else ziel_1
+    out = {"status": "GEMESSEN", "wand": wand_preis, "spanne_rand": spanne, "perp_abstand_bekannt": bekannt, "markt": markt}
+    if wand_preis is not None and (ziel_1 < wand_preis if short else ziel_1 > wand_preis):
         return {**out, "lage": "ziel_hinter_wand"}
-    if isinstance(spanne, (int, float)) and (ziel_1 < spanne if short else ziel_1 > spanne):
+    if spanne is not None and (ziel_1 < spanne if short else ziel_1 > spanne):
         return {**out, "lage": "ziel_ausserhalb_spanne"}
     return {**out, "lage": "frei"}
 
@@ -230,7 +244,7 @@ def vermerk(trade: Mapping[str, Any], at: Any, quellen: Mapping[str, Any] | None
     except (KeyError, TypeError, ValueError, IndexError):
         return {**out, **{p: _fehlt("Trade unlesbar") for p in PUNKTE}}
     schritte = {"wand": lambda: wand(richtung, einstieg, stop, ziel_1, moment, q.get("gamma_zones")),
-                "gamma": lambda: gamma(richtung, ziel_1, moment, q.get("gamma")),
+                "gamma": lambda: gamma(richtung, ziel_1, moment, q.get("gamma"), str(trade.get("market") or "spot")),
                 "termin": lambda: termin(moment, q.get("calendar")),
                 "delta": lambda: delta(richtung, moment, trades),
                 "hebel": lambda: hebel(moment, q.get("open_interest"), q.get("funding")),
@@ -285,5 +299,7 @@ def text_de(k: Mapping[str, Any] | None) -> list[str]:
     if not isinstance(k, Mapping):
         return []
     teile = [TEXT_DE[p].get((k.get(p) or {}).get("lage"), "") for p in PUNKTE]
+    if (k.get("gamma") or {}).get("perp_abstand_bekannt") is False and teile[PUNKTE.index("gamma")]:
+        teile[PUNKTE.index("gamma")] += " (Abstand Perp/Deribit-Index unbekannt, ohne Umrechnung)"
     teile = [t for t in teile if t]
     return [f"Kontext (nur Vermerk): {', '.join(teile)}"] if teile else []

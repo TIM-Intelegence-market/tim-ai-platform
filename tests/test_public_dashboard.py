@@ -300,7 +300,7 @@ def test_public_chart_carries_options_gamma_in_english(server):
     model = json.loads(_get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m")[2])
     gamma = [d for d in model["drawings"] if d["group"] == "gamma"]
     assert model["groups"]["gamma"] == "Options gamma (Deribit)" and "gamma" in model["default_groups"]
-    assert {"Opt Gamma Flip", "Opt Call Wall", "Opt Put Wall"} <= {d["label"] for d in gamma}
+    assert {"Opt Gamma Flip", "Opt Call Gamma Wall", "Opt Put Gamma Wall"} <= {d["label"] for d in gamma}
     text = json.dumps([(d["label"], d["note"]) for d in gamma], ensure_ascii=False)
     for word in ("hoch", "tief", "Händler", "Verfall", "größtes"):
         assert word not in text, word
