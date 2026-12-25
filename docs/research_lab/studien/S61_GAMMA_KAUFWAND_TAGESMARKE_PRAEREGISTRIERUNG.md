@@ -68,11 +68,11 @@ alt). Neu: Tageshoch und Tagestief aus `perp_flow` (Perp-Handel je 5 Minuten).
 - **Belegt**, wenn der Unterschied mindestens 0,30 % in die erwartete Richtung beträgt und p höchstens 2,5 % ist. Zusätzlich:
   - H1 darf nur „Gamma“ heißen, wenn die Fälle mit Put-Gamma-Marke (mindestens 10) dasselbe Vorzeichen zeigen, sonst „Options-Marke“.
   - H2 heißt nur dann „Options-Marke mit Tagesmarke“, wenn „mit“ auch gegen die verschobenen Marken mit Tagesmarke mindestens 0,30 %
-    besser ist (p höchstens 5 %, mindestens 40 verschobene Fälle, 10 je Seite). Sonst lautet das Urteil: **nur die Tagesmarke wirkt, ein
-    Beitrag der Options-Marke ist nicht belegt**.
+    besser ist (p höchstens 5 %, mindestens 40 verschobene Fälle, 10 je Seite). Sonst lautet das Urteil: **Unterschied
+    belegt, Beitrag der Options-Marke offen**.
 - **H2 wartet auf S60:** H2 enthält Kontakte der Verkaufsseite, die auch S60 misst. Das Programm rechnet H2 deshalb erst, wenn das Ergebnis
   von S60 vorliegt. Der Schnitt beim 80. Fall bleibt derselbe. H1 betrifft nur die Kaufseite und wartet nicht.
-- Das Ergebnis nennt Tage mit unter 23 Stunden Orderbuch, weil dort Fälle fehlen können.
+- Das Ergebnis nennt Tage mit unter 23 Stunden Orderbuch und Tage ohne Tagesmarken, weil dort Fälle fehlen können.
 - Auch „belegt“ ist keine Handelsregel und keine Freigabe.
 
 ## Zähllauf ohne Ergebnis

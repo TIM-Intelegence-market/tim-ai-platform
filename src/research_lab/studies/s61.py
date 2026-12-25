@@ -41,7 +41,7 @@ MIN_OTHER, MIN_CELL = 40, 10  # so viele Vergleichsfälle braucht ein Urteil, in
 EFFECT, LEVEL = -30.0, 0.025  # mindestens 0,30 % Unterschied; zwei Fragen, deshalb je 2,5 % statt 5 %
 CHECK_LEVEL = 0.05     # Gegenprobe H2
 SUFFIX = ".bids.min.gz"  # eigene Endung: Minutenstände der Verkaufsseite (S60) dürfen hier nie hineingeraten
-MIN_STRICT = 10
+SIDES = {"h1": (-1,), "h2": (1, -1)}  # 1 = Call-Marken von unten, -1 = Put-Marken und Kaufmauern von oben
 PAIR = {"h1": ("G04", "G03"), "h2": ("mit", "ohne")}
 KEYS = {1: (("call_wall", "main_call_wall"), "calls"), -1: (("put_wall", "main_put_wall"), "puts")}
 Finder = Callable[[Minutes, Gamma, int], list[Row]]
@@ -177,7 +177,7 @@ def collect(part: str, m: Minutes, gammas: Mapping[int, Gamma], days: Extremes, 
             shifts: Sequence[float] = (1.0,)) -> list[tuple[Minutes, int, Row]]:
     """Alle Fälle einer Frage, zeitlich geordnet, je mit dem Verlauf ihrer Seite. H1 kennt nur die Kaufseite."""
     out = []
-    for side in ((-1,) if part == "h1" else (1, -1)):
+    for side in SIDES[part]:
         view = m if side > 0 else mirrored(m)
         find = book_zones if part == "h1" else day_zones(days, side, shifts)
         out += [(view, side, e) for e in episodes(view, gammas[side], find, ("G04", "G02", "G03") if part == "h1" else (), start, end)]
@@ -190,6 +190,7 @@ def measured(cases: Sequence[tuple[Minutes, int, Row]]) -> list[Row]:
         r = s60.measure(view, e, {})
         center = e["center"] if side > 0 else MIRROR / e["center"]
         r["side"] = side
+        r["center"], r["entry"] = center, r["entry"] if side > 0 else MIRROR / r["entry"]  # echte Preise
         r["to_round_1000"] = 1e4 * abs(center / (round(center / 1000) * 1000) - 1)
         r["held"] = None if r["r240"] is None else float(r["break_depth"] <= 1e4 * s60.SPAN)  # nie über die Spanne hinaus
         out.append(r)
@@ -214,12 +215,11 @@ def table(rows: Sequence[Row]) -> Row:
     return out
 
 
-def contrast(rows: Sequence[Row], a: str, b: str) -> Row:
+def contrast(rows: Sequence[Row], a: str, b: str, sides: Sequence[int]) -> Row:
     """Mittel(a) - Mittel(b) der Vierstundenwerte, je Seite gerechnet und dann zu gleichen Teilen gemittelt.
 
     Sonst sähe eine verschiedene Mischung von Kauf- und Verkaufsseite im Trend wie ein Effekt aus. Tages-Bootstrap wie S60."""
     use = [r for r in rows if r["r240"] is not None and r["group"] in (a, b)]
-    sides = sorted({r["side"] for r in use})
 
     def diff(rs: Sequence[Row]) -> float | None:
         cells: dict[tuple[int, str], list[float]] = defaultdict(list)
@@ -230,8 +230,8 @@ def contrast(rows: Sequence[Row], a: str, b: str) -> Row:
         return fmean(fmean(cells[s, a]) - fmean(cells[s, b]) for s in sides)
 
     n = [sum(r["group"] == g for r in use) for g in (a, b)]
-    cell = min((sum(r["side"] == s and r["group"] == g for r in use) for s in sides for g in (a, b)), default=0)
-    out: Row = {"diff": diff(use) if use else None, "n": n, "smallest_cell": cell, "p": None}
+    cell = min(sum(r["side"] == s and r["group"] == g for r in use) for s in sides for g in (a, b))
+    out: Row = {"diff": diff(use), "n": n, "smallest_cell": cell, "p": None}
     if out["diff"] is None:
         return out
     days: dict[int, list[Row]] = defaultdict(list)
@@ -255,8 +255,8 @@ def verdict(part: str, judgeable: bool, primary: Row, check: Row) -> str:
         return "NICHT_BELEGT"
     if part == "h1":
         return "BELEGT_GAMMA" if check["diff"] is not None and check["diff"] < 0 and check["n"][0] >= MIN_CELL else "BELEGT_NUR_OPTIONSMARKE"
-    # Wirkt an verschobenen Marken dieselbe Tagesmarke genauso, trägt die Options-Marke nichts Belegtes bei
-    return "BELEGT" if enough(check) and check["diff"] <= EFFECT and check["p"] <= CHECK_LEVEL else "BELEGT_NUR_TAGESMARKE"
+    # Schneiden verschobene Marken an einer Tagesmarke ähnlich ab (oder gibt es zu wenige), bleibt der Beitrag der Options-Marke offen
+    return "BELEGT" if enough(check) and check["diff"] <= EFFECT and check["p"] <= CHECK_LEVEL else "BELEGT_OPTIONSMARKE_OFFEN"
 
 
 def evaluate(part: str, m: Minutes, gammas: Mapping[int, Gamma], days: Extremes) -> Row:
@@ -265,21 +265,25 @@ def evaluate(part: str, m: Minutes, gammas: Mapping[int, Gamma], days: Extremes)
     if not judgeable and m.t[-1] < DEADLINE.timestamp() * 1000 + s60.HORIZON:
         raise SystemExit("Noch nicht auswerten: zu wenige Fälle")
     a, b = PAIR[part]
-    out: Row = {"judgeable": judgeable, "primary": contrast(rows, a, b), "table": table(rows), "cases": rows}
+    out: Row = {"judgeable": judgeable, "primary": contrast(rows, a, b, SIDES[part]), "table": table(rows), "cases": rows}
     if part == "h1":
-        check = contrast([r for r in rows if r["group"] != "G04" or r["strict"]], a, b)
+        check = contrast([r for r in rows if r["group"] != "G04" or r["strict"]], a, b, SIDES[part])
     else:
         end = rows[-1]["t"] + 1 if judgeable else int(DEADLINE.timestamp() * 1000)
         moved = measured(collect(part, m, gammas, days, start, end, SHIFTS))
-        check = contrast([r for r in rows if r["group"] == "mit"] + [{**r, "group": "verschoben"} for r in moved if r["group"] == "mit"], "mit", "verschoben")
+        check = contrast([r for r in rows if r["group"] == "mit"] + [{**r, "group": "verschoben"} for r in moved if r["group"] == "mit"], "mit", "verschoben", SIDES[part])
         out["shifted_table"] = table(moved)
     return out | {"check": check, "verdict": verdict(part, judgeable, out["primary"], check)}
+
+
+def _date(day: int) -> str:
+    return datetime.fromtimestamp(day * DAY / 1000, timezone.utc).date().isoformat()
 
 
 def thin_days(m: Minutes, start: int) -> list[str]:
     """Tage ab ``start`` mit unter 23 Stunden Orderbuch: hier können Fälle fehlen."""
     n = Counter(t // DAY for t in m.t)
-    return [datetime.fromtimestamp(d * DAY / 1000, timezone.utc).date().isoformat() for d in range(start // DAY, m.t[-1] // DAY) if n[d] < 23 * 60]
+    return [_date(d) for d in range(start // DAY, m.t[-1] // DAY) if n[d] < 23 * 60]
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -297,14 +301,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if a.out.exists():
         raise SystemExit("Die Ausgabedatei gibt es schon: ausgewertet wird nur einmal")
-    if a.phase == "h2" and not (a.s60 and a.s60.is_file() and json.loads(a.s60.read_text()).get("phase") == "result"):
+    if a.phase == "h2" and not (a.s60 and a.s60.is_file() and json.loads(a.s60.read_text()).items() >= {"study": "S60", "phase": "result"}.items()):
         raise SystemExit("H2 enthält Fälle der Verkaufsseite: erst S60 auswerten")
     only_bids(a.digest)
     m = s60.load_minutes(a.digest)
     gammas = {side: load_gamma(a.gamma, m, side) for side in (1, -1)}
     days = extremes(s60.load_flow(a.flow))
     start = int(START.timestamp() * 1000)
-    out: Row = {"study": "S61", "phase": a.phase, "minutes": len(m.t), "from": m.t[0], "to": m.t[-1], "thin_days": thin_days(m, start)}
+    out: Row = {"study": "S61", "phase": a.phase, "minutes": len(m.t), "from": m.t[0], "to": m.t[-1], "thin_days": thin_days(m, start),
+                "days_without_marks": [_date(d) for d in range(start // DAY - DAYS_BACK, m.t[-1] // DAY) if d not in days]}
     if a.phase == "count":
         for part in TARGET:
             out[part] = {name: Counter(e["group"] for _, _, e in collect(part, m, gammas, days, since, m.t[-1]))

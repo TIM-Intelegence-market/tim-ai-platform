@@ -54,6 +54,7 @@ def test_a_bounce_off_the_buy_wall_is_negative(tmp_path):
     r = s61.measured(s61.collect("h1", m, levels(tmp_path, m, put_wall=49_950.0), {}, 0, m.t[-1]))[0]
     i = m.t.index(r["t"])
     assert r["r240"] == pytest.approx(1e4 * (m.mid[i] / m.mid[i + 240] - 1))
+    assert (r["center"], r["entry"]) == (pytest.approx(50_000), pytest.approx(m.mid[i]))
     assert r["held"] == 1.0 and r["to_round_1000"] == pytest.approx(0)
     deep = minutes(FALL[:60] + [49_700.0] * 300, [49_975])
     r = s61.measured(s61.collect("h1", deep, levels(tmp_path, deep, put_wall=49_950.0), {}, 0, deep.t[-1]))[0]
@@ -117,12 +118,14 @@ def test_a_different_mix_of_sides_is_no_effect():
     trend = {1: 50.0, -1: -50.0}
     rows = [{"group": g, "side": s, "day": d, "r240": trend[s] + d % 5 - 2} for g, s, n in
             (("mit", 1, 1), ("mit", -1, 3), ("ohne", 1, 3), ("ohne", -1, 1)) for d in range(40) for _ in range(n)]
-    c = s61.contrast(rows, "mit", "ohne")
+    c = s61.contrast(rows, "mit", "ohne", (1, -1))
     assert c["diff"] == pytest.approx(0) and c["n"] == [160, 160] and c["smallest_cell"] == 40
     down = [{**r, "r240": r["r240"] - 60 * (r["group"] == "mit")} for r in rows]
-    c = s61.contrast(down, "mit", "ohne")
+    c = s61.contrast(down, "mit", "ohne", (1, -1))
     assert c["diff"] == pytest.approx(-60) and c["p"] < 0.001
-    assert s61.contrast([r for r in rows if r["group"] == "mit"], "mit", "ohne")["diff"] is None
+    assert s61.contrast([r for r in rows if r["group"] == "mit"], "mit", "ohne", (1, -1))["diff"] is None
+    one_side = s61.contrast([r for r in down if r["side"] == 1], "mit", "ohne", (1, -1))
+    assert one_side["diff"] is None and s61.verdict("h2", True, one_side, one_side) == "KEIN_URTEIL"  # eine Seite fehlt ganz
 
 
 def test_results_stay_closed(tmp_path, monkeypatch):
@@ -142,7 +145,7 @@ def test_results_stay_closed(tmp_path, monkeypatch):
     assert out["verdict"] == "KEIN_URTEIL" and out["table"]["mit"]["n"] == 1
 
 
-@pytest.mark.parametrize(("check", "expected"), [(-80.0, "BELEGT"), (0.0, "BELEGT_NUR_TAGESMARKE")])
+@pytest.mark.parametrize(("check", "expected"), [(-80.0, "BELEGT"), (0.0, "BELEGT_OPTIONSMARKE_OFFEN")])
 def test_full_run_to_a_verdict(monkeypatch, check, expected):
     """Tagesmarke wirkt; ob daneben gelegte Marken gleich gut abschneiden, entscheidet über den Beitrag der Options-Marke."""
     start = int(s61.START.timestamp() * 1000)
@@ -175,7 +178,7 @@ def test_verdict_rules():
     good = {"diff": -50.0, "p": 0.01, "n": [80, 60], "smallest_cell": 20}
     assert s61.verdict("h2", True, good, good) == "BELEGT"
     for weak in ({"diff": -5.0}, {"p": 0.06}, {"n": [80, 39]}, {"diff": None, "p": None}):
-        assert s61.verdict("h2", True, good, good | weak) == "BELEGT_NUR_TAGESMARKE"
+        assert s61.verdict("h2", True, good, good | weak) == "BELEGT_OPTIONSMARKE_OFFEN"
     assert s61.verdict("h2", True, good | {"p": 0.04}, good) == s61.verdict("h2", True, good | {"diff": -20.0}, good) == "NICHT_BELEGT"
     for thin in ({"n": [80, 39]}, {"smallest_cell": 9}):
         assert s61.verdict("h2", True, good | thin, good) == "KEIN_URTEIL"
@@ -208,7 +211,7 @@ def test_count_shows_only_numbers(tmp_path, monkeypatch, capsys):
     levels(tmp_path, m)
     out = tmp_path / "c.json"
     assert s61.main(["count", "--digest", "x", "--gamma", str(tmp_path / "g.jsonl"), "--flow", "x", "--out", str(out)]) == 0
-    assert set(json.loads(out.read_text())) == {"study", "phase", "minutes", "from", "to", "thin_days", "h1", "h2"}
+    assert set(json.loads(out.read_text())) == {"study", "phase", "minutes", "from", "to", "thin_days", "days_without_marks", "h1", "h2"}
     capsys.readouterr()
     with pytest.raises(SystemExit, match="gibt es schon"):
         s61.main(["h1", "--digest", "x", "--gamma", "x", "--flow", "x", "--out", str(out)])
