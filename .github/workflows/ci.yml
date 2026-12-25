@@ -121,7 +121,8 @@ jobs:
         run: |
           pip install "coverage>=7.4,<8"
           python -m coverage combine shards/*/coverage.*
-          python -m coverage xml -o coverage.xml
+          # src/ of this repository only: tests also import small copies of src/ from their temporary folders.
+          python -m coverage xml --include="src/*" -o coverage.xml
       # Line coverage of src/ as one number in the run summary (Grün-Plan T3): the artifact holds the detail.
       - name: Coverage summary
         if: always()

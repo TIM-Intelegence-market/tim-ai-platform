@@ -49,6 +49,14 @@ def counts(junit_files: list[Path]) -> tuple[Counter, float]:
     return result, seconds
 
 
+def slowest(junit_file: Path, limit: int = 6) -> str:
+    """Seconds per module on one machine: the numbers for _MODULE_SECONDS in tests/conftest.py."""
+    modules: Counter = Counter()
+    for case in ET.parse(junit_file).getroot().iter("testcase"):
+        modules[case.get("classname") or "collection"] += float(case.get("time") or 0)
+    return ", ".join(f"{name} {seconds:.0f}s" for name, seconds in modules.most_common(limit)) + f" (all: {modules.total():.0f}s)"
+
+
 def main(folder: str, shards: list[str]) -> int:
     root = Path(folder)
     reports = [json.loads(path.read_text(encoding="utf-8")) for path in sorted(root.rglob("shard.json"))]
@@ -58,6 +66,8 @@ def main(folder: str, shards: list[str]) -> int:
         problems.append(f"{len(junit)} result files for {len(shards)} machines")
     for problem in problems:
         print(f"::error::{problem}")
+    for file in junit:
+        print(f"{file.parent.name}: {slowest(file)}")
     total, seconds = counts(junit)
     parts = [f"{total[kind]} {kind}" for kind in ("failed", "passed", "skipped") if total[kind]]
     print(f"{', '.join(parts) or 'no tests ran'} in {seconds:.2f}s")
