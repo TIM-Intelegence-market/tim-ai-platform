@@ -46,6 +46,15 @@ struct World {
     unreadable: Option<String>,
     /// The store's progress begins here although it holds older trades.
     anchor: Option<i64>,
+    /// The store takes commits, but for now it does not tell its progress, or does not hand out its trades.
+    progress_down: bool,
+    load_down: bool,
+    /// The store goes down when it is given this trade.
+    down_at: Option<i64>,
+    /// What the exchange was asked for and answered: the first id and how many trades. And the ids of every commit the
+    /// store took, in order: a trade it was given twice stands there twice.
+    asked: Vec<(i64, usize)>,
+    taken: Vec<i64>,
     seen: BTreeMap<&'static str, u32>,
 }
 
@@ -72,6 +81,7 @@ impl Store for Db {
         if let Some(why) = &w.refuse {
             return Err(StoreError::Broken(why.clone()));
         }
+        w.store_down |= batch.iter().any(|t| Some(t.id) == w.down_at);
         let fault = if w.faults { w.rng.next(100) } else { 99 };
         if w.store_down || fault < 4 {
             w.crash |= fault < 2;
@@ -86,6 +96,7 @@ impl Store for Db {
         for t in batch {
             w.rows.entry(t.id).or_insert(*t);
         }
+        w.taken.extend(batch.iter().map(|t| t.id));
         if fault < 8 {
             w.crash |= fault < 6;
             w.note(if fault < 6 { "crash after commit" } else { "confirmation lost" });
@@ -102,7 +113,7 @@ impl Store for Db {
         if let Some(why) = &w.refuse {
             return Err(StoreError::Broken(why.clone()));
         }
-        if w.store_down {
+        if w.store_down || w.progress_down {
             return Err(StoreError::Unavailable);
         }
         if w.faults && w.rng.chance(20) {
@@ -117,7 +128,7 @@ impl Store for Db {
         if let Some(why) = &w.unreadable {
             return Err(StoreError::Broken(why.clone()));
         }
-        if w.store_down {
+        if w.store_down || w.load_down {
             return Err(StoreError::Unavailable);
         }
         w.confirmed = w.rows.keys().copied().collect(); // whoever reads the store knows what is in it
@@ -135,6 +146,7 @@ impl Source for Exchange {
             return Err("no answer".into());
         }
         assert!(limit > 0, "asked for nothing");
+        w.asked.push((first, limit));
         let now = w.now;
         Ok(w.history[..w.happened - w.behind.min(w.happened)].iter().filter(|t| t.id >= first).take(limit).map(|t| Trade { available_ms: now, ..*t }).collect())
     }
@@ -246,7 +258,8 @@ fn check(p: &mut Pipeline<Db, Exchange>, world: &Rc<RefCell<World>>) {
 fn world(seed: u64, count: usize) -> Rc<RefCell<World>> {
     Rc::new(RefCell::new(World {
         history: history(&mut Rng(seed), count), happened: 0, now: START, rows: BTreeMap::new(), confirmed: BTreeSet::new(),
-        answered: vec![], rng: Rng(seed ^ 0x5eed), store_down: false, source_down: false, faults: true, crash: false, lose_answer: false, behind: 0, refuse: None, unreadable: None, anchor: None, seen: BTreeMap::new(),
+        answered: vec![], rng: Rng(seed ^ 0x5eed), store_down: false, source_down: false, faults: true, crash: false, lose_answer: false, behind: 0, refuse: None, unreadable: None, anchor: None,
+        progress_down: false, load_down: false, down_at: None, asked: vec![], taken: vec![], seen: BTreeMap::new(),
     }))
 }
 
@@ -597,6 +610,8 @@ fn an_old_repeat_opens_no_gap_before_the_anchor() {
     p.heal(now).unwrap();
     let state = p.state(now).unwrap();
     assert_eq!((state.open_gaps.len(), state.repair_pending, state.durable_through), (0, false, Some(1009)));
+    // The store has confirmed it, so the repair did not ask the exchange for it. (Round 6: it did, and stored it again)
+    assert!(world.borrow().asked.iter().all(|asked| asked.0 > 1009), "{:?}", world.borrow().asked);
 }
 
 /// The exchange answers a refill with a trade that no state would take. It is refused before the store gets it: once
@@ -1009,6 +1024,132 @@ fn what_the_store_confirmed_does_not_stay_open_before_its_first_trade() {
     p.heal(now).unwrap();
     let state = p.state(now).unwrap();
     assert_eq!((state.open_gaps, state.repair_pending, state.durable_through), (vec![], false, Some(1009)));
+}
+
+/// A gap of 1500 trades lies before the store's first trade by now, so only what the store confirms closes it. The repair
+/// fetches a page of it and stores that in bundles. The store goes down in the middle of the page, and when it is back it
+/// does not hand out its trades for a while, so the states cannot be rebuilt. What the store has confirmed is not asked
+/// for again meanwhile, and not stored again: each repair goes on behind it, also past the first page, and when all is
+/// confirmed it asks for nothing. The gap stays one of the states until they are rebuilt. (Review of the store, round 6:
+/// while the rebuild failed, every repair began the gap at its first trade again, stored the same trades again and noted
+/// them as confirmed again, without an end)
+#[test]
+fn what_a_repair_stored_is_not_fetched_again_while_the_rebuild_fails() {
+    let world = world(15, 1506);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    let now = trades[1505].time_ms + 1000;
+    {
+        let w = &mut *world.borrow_mut();
+        (w.happened, w.now, w.source_down) = (1505, now, true);
+        w.rows = trades[..1505].iter().filter(|t| !(1001..=2500).contains(&t.id)).map(|t| (t.id, *t)).collect();
+    }
+    let mut p = start(&world).unwrap(); // the first repair gets no answer
+    // A newer trade is stored, and from now on the store's progress begins at 2501.
+    (world.borrow_mut().happened, world.borrow_mut().anchor) = (1506, Some(2501));
+    assert!(p.receive(&trades[1505]).unwrap());
+    flush(&mut p, &world);
+    assert_eq!(p.state(now).unwrap().open_gaps, vec![(1001, 2500)]);
+    // The exchange answers. The store goes down with the third bundle, and afterwards it does not hand out its trades.
+    {
+        let w = &mut *world.borrow_mut();
+        (w.source_down, w.load_down, w.down_at) = (false, true, Some(1401));
+        w.taken.clear();
+    }
+    p.heal(now).unwrap();
+    (world.borrow_mut().store_down, world.borrow_mut().down_at) = (false, None);
+    for _ in 0..3 {
+        p.heal(now).unwrap(); // the rest of the first page with the second one, then the last 100, then nothing
+    }
+    assert_eq!(world.borrow().asked, [(1001, 1000), (1401, 1000), (2401, 100)]);
+    assert!(world.borrow().taken.iter().copied().eq(1001..=2500), "not each trade once: {:?}", world.borrow().taken);
+    let state = p.state(now).unwrap();
+    assert_eq!((state.open_gaps, state.repair_pending, state.durable_through), (vec![(1001, 2500)], true, Some(1000)));
+    // The store hands out its trades again: both states are rebuilt, and nothing is open.
+    world.borrow_mut().load_down = false;
+    p.heal(now).unwrap();
+    let state = p.state(now).unwrap();
+    assert_eq!((state.open_gaps, state.repair_pending, state.durable_through), (vec![], false, Some(2505)));
+    assert_eq!(world.borrow().asked.len(), 3);
+}
+
+/// A repair stored the missing trade, and the store said so. Then it did not tell how far it reaches. Its word about the
+/// trade counts all the same: the gap is closed with the next rebuild, also when the store's progress begins behind it by
+/// then and the exchange never delivers the trade again. (Review of the store, round 6: a repair took a commit as
+/// confirmed only together with the progress it asked for afterwards. Without that answer the trade stayed owed for good
+/// although it was stored, and the run could not end as whole)
+#[test]
+fn a_repair_the_store_confirmed_counts_without_its_progress() {
+    let world = world(14, 5);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    let now = trades[4].time_ms + 1000;
+    {
+        let w = &mut *world.borrow_mut();
+        (w.happened, w.now, w.source_down) = (4, now, true);
+        w.rows = trades[..4].iter().filter(|t| t.id != 1001).map(|t| (t.id, *t)).collect();
+    }
+    let mut p = start(&world).unwrap(); // the first repair gets no answer
+    assert_eq!(p.state(now).unwrap().open_gaps, vec![(1001, 1001)]);
+    // The exchange delivers the missing trade and the store takes it, but does not tell its progress.
+    (world.borrow_mut().source_down, world.borrow_mut().progress_down) = (false, true);
+    p.heal(now).unwrap();
+    let state = p.state(now).unwrap();
+    assert_eq!((state.open_gaps, state.repair_pending), (vec![(1001, 1001)], true)); // the states are not rebuilt yet
+    assert_eq!(world.borrow().taken, [1001]);
+    // The store tells its progress again, and it begins at 1003 now. The exchange does not answer any more.
+    {
+        let w = &mut *world.borrow_mut();
+        (w.source_down, w.progress_down, w.anchor) = (true, false, Some(1003));
+    }
+    p.heal(now).unwrap();
+    let state = p.state(now).unwrap();
+    assert_eq!((state.open_gaps, state.repair_pending, state.durable_through), (vec![], false, Some(1003)));
+}
+
+/// Three trades of a gap come late over the stream, at its two ends and in the middle, and the store confirms them. They
+/// are cut out of what stays open before the store's first trade. Then one more comes late, in the middle of what is
+/// left: the repair fetches around it and does not store it again. And when the rest is confirmed while the rebuild
+/// fails, the next repair asks for nothing. (Review of the store, round 6: such a case had no test, and the repair asked
+/// again for all it had stored)
+#[test]
+fn what_the_stream_filled_of_a_gap_is_cut_out_at_its_ends_and_inside() {
+    let world = world(16, 12);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    let now = trades[11].time_ms + 1000;
+    {
+        let w = &mut *world.borrow_mut();
+        (w.happened, w.now, w.source_down) = (12, now, true);
+        w.rows = [trades[0], trades[11]].iter().map(|t| (t.id, *t)).collect();
+    }
+    let mut p = start(&world).unwrap(); // the first repair gets no answer
+    for late in [1, 5, 10] {
+        assert!(p.receive(&trades[late]).unwrap());
+    }
+    world.borrow_mut().anchor = Some(1011); // from now on the store's progress begins behind the gap
+    flush(&mut p, &world);
+    assert_eq!(p.state(now).unwrap().open_gaps, vec![(1001, 1010)]); // until the rebuild the states lack all ten
+    p.heal(now).unwrap();
+    let state = p.state(now).unwrap();
+    assert_eq!((state.open_gaps, state.repair_pending, state.durable_through), (vec![(1002, 1004), (1006, 1009)], false, Some(1001)));
+    // One more comes late. Then the exchange answers, and the store takes what it is given but does not hand out its trades.
+    assert!(p.receive(&trades[3]).unwrap());
+    flush(&mut p, &world);
+    {
+        let w = &mut *world.borrow_mut();
+        (w.source_down, w.load_down) = (false, true);
+        w.taken.clear();
+    }
+    p.heal(now).unwrap();
+    p.heal(now).unwrap(); // nothing is left to ask for
+    assert_eq!(world.borrow().asked, [(1002, 3), (1006, 4)]);
+    assert_eq!(world.borrow().taken, [1002, 1004, 1006, 1007, 1008, 1009]);
+    assert!(p.state(now).unwrap().repair_pending);
+    world.borrow_mut().load_down = false;
+    p.heal(now).unwrap();
+    let state = p.state(now).unwrap();
+    assert_eq!((state.open_gaps, state.repair_pending, state.durable_through), (vec![], false, Some(1011)));
 }
 
 /// With a full queue there is no room to ask for anything.
