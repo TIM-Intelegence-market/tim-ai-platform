@@ -45,6 +45,10 @@ Pflicht-Checks sind `test` (`.github/workflows/ci.yml`) und `PR gate` (`.github/
 selbst gehosteten Runner `mac-mini-tim`. `TIM full suite` und der Auto-Merge-Controller laufen nur von Hand
 (`workflow_dispatch`) und sind keine Pflicht.
 
+Seit 25.12.2026 verteilt `ci.yml` die Suite auf vier Rechner (`tests (1)` bis `tests (3)` und `tests (serial)`). Der Pflicht-Check
+`test` führt sie zusammen und ist nur grün, wenn alle vier grün sind und jeder Test genau einem Rechner zugeteilt war
+(`.github/scripts/ci_summary.py`). Bei Rot steht der Fehler im Log des roten Rechners.
+
 Zwei Schalter sind bewusst **aus**, beide auf Uzis Entscheidung:
 
 - **Review-Pflicht aus.** Ein grüner PR kann technisch ohne zweites Augenpaar gemergt werden. Die Schranke ist Uzis
