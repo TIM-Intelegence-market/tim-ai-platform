@@ -154,6 +154,21 @@ def test_journals_are_read_again_only_after_a_change(tmp_path: Path, monkeypatch
     assert chart_live.load_plan_journals({key: path})[key] == []
 
 
+def test_an_edited_log_of_the_same_size_locks_the_journal(tmp_path: Path) -> None:
+    from src.dashboard import journal_log
+
+    path = tmp_path / "journal.json"
+    events = plan_journal.events_path_for(path)
+    journal_log.append(events, [{"event_id": "1", "kind": "TEST", "note": "aaaa"}])
+    plan_journal.save({**plan_journal.empty_journal(), "entries": [{"id": "a", "status": "CLOSED"}]}, path)
+    key = next(k for k in chart_live.PLAN_JOURNALS if k not in chart_live.PLAIN_JOURNALS)
+    known = plan_journal.load_view(path).get("entries") or []
+    assert chart_live.load_plan_journals({key: path})[key] == known
+    events.write_bytes(events.read_bytes().replace(b"aaaa", b"bbbb"))
+    assert str(plan_journal.load_view(path).get("integrity")).startswith("LOG_BROKEN")
+    assert chart_live.load_plan_journals({key: path})[key] == []
+
+
 def test_day_profile_is_computed_once_per_rows_list(monkeypatch) -> None:
     calls = []
     original = footprint_data.profile_from_rows
@@ -167,6 +182,34 @@ def test_day_profile_is_computed_once_per_rows_list(monkeypatch) -> None:
     store["days"] = {"2026-12-24": rows + [[0, 102.0, 9.0, 9.0]]}
     assert footprint_data._day_profile(store, "2026-12-24", 60) == original(store["days"]["2026-12-24"], 1.0, 60)
     assert len(calls) == 2
+    store["days"] = {"2026-12-25": rows}  # the old day left the store: its rows are not kept in memory
+    footprint_data._day_profile(store, "2026-12-25", 60)
+    assert [list(days) for slot, days in footprint_data._PROFILES.items() if "SPEEDTEST" in slot] == [["2026-12-25"]]
+
+
+def test_a_failure_next_to_a_success_keeps_the_pause(monkeypatch) -> None:
+    asked = []
+
+    def fetch(symbol: str, interval: str, limit: int) -> list[dict]:
+        asked.append(interval)
+        if interval == "15m":
+            raise TimeoutError
+        time.sleep(0.05)  # answers after the failure
+        return _rows(symbol, interval, limit)
+
+    cache = chart_live.KlineCache(fetch)
+    monkeypatch.setattr(chart_live, "CACHE", cache)
+    monkeypatch.setattr(chart_live, "PERP_CACHE", chart_live.KlineCache(fetch))
+    chart_live.prefetch_candles("ETHUSDT", ("15m",), None)
+    assert asked.count("15m") == 1 and cache.failed_at is not None
+    asked.clear()
+    assert cache.get("ETHUSDT", "15m", chart_live.VIEW_LIMIT)[1] is not None  # no second wait for the same timeout
+    cache.rows.clear()
+    chart_live.prefetch_candles("ETHUSDT", ("15m",), None)
+    assert asked == []  # no burst after a failure
+    cache.failed_at -= chart_live.FAIL_PAUSE
+    cache.get("ETHUSDT", "30m", 500)
+    assert cache.failed_at is None
 
 
 def test_control_center_chart_is_built_once_reused_and_packed(monkeypatch) -> None:

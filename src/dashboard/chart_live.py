@@ -318,13 +318,15 @@ class KlineCache:
         if self.failed_at is not None and time.monotonic() - self.failed_at < FAIL_PAUSE:
             error = "Börse nicht erreichbar, neuer Versuch in Kürze."
         else:
+            started = time.monotonic()
             try:
                 rows = self.fetch(symbol, interval, limit)
             except Exception as exc:  # noqa: BLE001 - network trouble must not break the page
                 self.failed_at = time.monotonic()
                 error = f"Börse nicht erreichbar ({type(exc).__name__})."
             else:
-                self.failed_at = None
+                if self.failed_at is not None and self.failed_at < started:  # not a failure next to this request (prefetch)
+                    self.failed_at = None
                 with self.lock:
                     self.rows[key] = (time.monotonic(), rows)
                 return [dict(r) for r in rows], None
@@ -368,7 +370,8 @@ def prefetch_candles(symbol: str | None, timeframes: Sequence[str | None], marke
         wanted[(False, "4h", VIEW_LIMIT)] = None
     missing = [(PERP_CACHE if on_perp else CACHE, tf, limit) for on_perp, tf, limit in wanted
                if not (PERP_CACHE if on_perp else CACHE).fresh(symbol, tf, limit)]
-    if len(missing) > 1:
+    # After a failure the build asks one request at a time, as before: no burst at an exchange that just refused.
+    if len(missing) > 1 and CACHE.failed_at is None and PERP_CACHE.failed_at is None:
         with ThreadPoolExecutor(max_workers=PREFETCH_WORKERS) as pool:
             list(pool.map(lambda item: item[0].get(symbol, item[1], item[2]), missing))
 

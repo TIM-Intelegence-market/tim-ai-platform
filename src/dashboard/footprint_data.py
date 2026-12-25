@@ -260,25 +260,22 @@ def profile_from_rows(rows: Sequence[Sequence[float]], tick: float, bins: int = 
 
 
 # The last profile per store and day. A day's rows are replaced, never changed in place, so the same list means the same
-# profile (it is compared by identity). One slot per day: an older rows list is not kept once a newer one was read.
-_PROFILES: dict[tuple[Any, ...], tuple[Any, dict[str, Any] | None]] = {}
+# profile (it is compared by identity). Only days still in the store are kept: an old day's rows must not stay in memory.
+_PROFILES: dict[tuple[Any, ...], dict[str, tuple[Any, dict[str, Any] | None]]] = {}
 _PROFILES_LOCK = threading.Lock()
-_PROFILES_MAX = 256
 
 
 def _day_profile(store: Mapping[str, Any], day: str, bins: int) -> dict[str, Any] | None:
     """``profile_from_rows`` for one day of a store, computed once per rows list; every caller gets its own copy."""
     rows, tick = store["days"][day], float(store["tick"])
-    slot = (store.get("source"), store.get("symbol"), day, tick, bins)
+    slot = (store.get("source"), store.get("symbol"), tick, bins)
     with _PROFILES_LOCK:
-        found = _PROFILES.get(slot)
+        found = _PROFILES.get(slot, {}).get(day)
     if found is None or found[0] is not rows:
         found = (rows, profile_from_rows(rows, tick, bins))
         with _PROFILES_LOCK:
-            _PROFILES.pop(slot, None)
-            _PROFILES[slot] = found  # newest last
-            while len(_PROFILES) > _PROFILES_MAX:
-                del _PROFILES[next(iter(_PROFILES))]
+            kept = {key: item for key, item in _PROFILES.get(slot, {}).items() if key in store["days"]}
+            _PROFILES[slot] = {**kept, day: found}
     profile = found[1]
     return None if profile is None else {**profile, "rows": [dict(row) for row in profile["rows"]]}
 
