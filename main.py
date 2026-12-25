@@ -31,6 +31,7 @@ from src.data_ingestion.durable import (
 from src.data_ingestion.ingress import DurableIngress
 from src.data_ingestion.latency import LatencyLog
 from src.data_ingestion.recovery import PersistedTradeReplayService
+from src.data_ingestion.rust_receiver import RustReceiver
 from src.dashboard.app import DashboardServer, DashboardState
 from src.dashboard.constants import CHART_CANDLE_LIMIT
 from src.database.connection import Database
@@ -172,6 +173,17 @@ class TIMApplication:
             recovery_handler=self.durable_ingress.recover_before_resume,
             recovery_on_connect=True,
         )
+        # TIM_TRADE_RECEIVER: the built tim-receiver file (tools/rust/receiver). Set, that program stores the live trades,
+        # started and watched by rust_receiver.py, and self.stream takes over only when it gives up. Not set: as before.
+        self.rust_receiver = None
+        if os.environ.get("TIM_TRADE_RECEIVER"):
+            if self.gap_filler is None:
+                log.warning("TIM_TRADE_RECEIVER ignored: the program leaves gaps to the background gap filler, which is off")
+            else:
+                self.rust_receiver = RustReceiver(
+                    os.environ["TIM_TRADE_RECEIVER"], settings.symbol, settings.database_name, settings.database_url,
+                    self.durable_store, self._publish_cursor, self.ingest_latency.write,
+                )
 
     def _gap_filler_status(self, status: dict) -> None:
         with self.dashboard_state.lock:
@@ -225,6 +237,29 @@ class TIMApplication:
                 result.cursor.last_persisted_at.isoformat()
                 if result.cursor.last_persisted_at else None
             )
+
+    def _publish_cursor(self, cursor) -> None:
+        """What _publish_ingest tells about the cursor, read from the database while the Rust receiver stores the trades.
+        The queue depth comes from the health sample of the worker loop."""
+        with self.dashboard_state.lock:
+            self.dashboard_state.system_health["cursor_trade_id"] = cursor.last_aggregate_trade_id
+            self.dashboard_state.system_health["recovery_state"] = cursor.recovery_state
+            self.dashboard_state.system_health["last_raw_persisted_at"] = (
+                cursor.last_persisted_at.isoformat() if cursor.last_persisted_at else None
+            )
+
+    async def _receive_trades(self) -> None:
+        """The live trades until TIM stops: through the Rust receiver where it is switched on, through self.stream
+        where it is not, and from the moment the Rust receiver has given up."""
+        if self.rust_receiver is not None:
+            with self.dashboard_state.lock:
+                self.dashboard_state.system_health["trade_receiver"] = "rust"
+            reason = await self.rust_receiver.run()
+            if reason is None:
+                return  # stop requested
+            with self.dashboard_state.lock:
+                self.dashboard_state.system_health["trade_receiver"] = f"python ({reason})"
+        await self.stream.run()
 
     async def on_trade(self, trade: Trade) -> None:
         """Compatibility alias: live ingress is persistence-only."""
@@ -653,6 +688,8 @@ class TIMApplication:
     def request_stop(self) -> None:
         """SIGTERM/SIGINT: end the stream (even mid-catch-up) and the worker."""
         self.stream.stop()
+        if self.rust_receiver is not None:
+            self.rust_receiver.stop()
         self.worker_stop.set()
 
     async def _recover_transient_blocker(self, blocker: dict) -> dict | None:
@@ -1199,7 +1236,7 @@ class TIMApplication:
         try:
             with self.dashboard_state.lock:
                 self.dashboard_state.system_health["stream"] = "running"
-            await self.stream.run()
+            await self._receive_trades()
         finally:
             self.ingest_latency.flush()
             if sampler is not None:

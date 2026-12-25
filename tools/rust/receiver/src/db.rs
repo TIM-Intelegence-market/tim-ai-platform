@@ -4,7 +4,9 @@
 //! outbox, cursor, gap incidents and counters. Two things are added: a filled gap is resolved in the same transaction, and
 //! the time a trade became available is kept in a table of its own, because TIM's tables have no place for it.
 //!
-//! Only for a local test database: `Postgres::open` refuses any other.
+//! Only for a database on this computer: a test database, or with its exact name the one TIM writes to. For that one the two
+//! additions are off, and so is everything else Python's store does not do: no table is created, no incident is closed and
+//! no stored trade is read back. `Postgres::open` refuses any other database.
 use postgres::error::SqlState;
 use postgres::{Client, Config, GenericClient, IsolationLevel, NoTls, Transaction};
 use sha2::{Digest, Sha256};
@@ -34,6 +36,7 @@ const COMMITTING: u8 = 1;
 const LEFT: u8 = 2;
 const REACH_MS: i64 = 2 * 86_400_000;
 const DATABASE_PREFIX: &str = "tim_engine_test";
+const QUARANTINED_FOR: Duration = Duration::from_secs(30); // QUARANTINE_COUNT_TTL_SECONDS in durable.py
 const LOCAL: [&str; 3] = ["127.0.0.1", "localhost", "::1"];
 /// Exact, unlike `to_timestamp`, which goes through a float.
 const FROM_MS: &str = "'epoch'::timestamptz + $1 * interval '1 millisecond'";
@@ -75,6 +78,11 @@ fn iso(us: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}{fraction}+00:00", rest / 3600, rest / 60 % 60, rest % 60)
 }
 
+/// The key of the work on a trade, as Python's `outbox_identity` builds it.
+fn work_key(symbol: &str, id: i64) -> String {
+    sha(&format!(r#"{{"aggregate_trade_id":{id},"data_type":"AGG_TRADE","market":"SPOT","source":"BINANCE","symbol":"{symbol}"}}"#))
+}
+
 #[derive(Clone)]
 struct Cursor {
     id: i64,
@@ -91,6 +99,8 @@ struct Connection {
     older: bool,
     /// Where the cursor stood when we last saw it. Trades may reach further: somebody may store them without moving it.
     cursor: Option<i64>,
+    /// The rows in quarantine and when they were counted, for TIM's own database.
+    quarantined: Option<(Instant, i64)>,
 }
 
 enum Failure {
@@ -115,11 +125,14 @@ struct Direct {
     not_before: RefCell<Option<Instant>>,
     /// `LEFT` once nobody waits for the answer any more: then no further commit begins.
     left: Arc<AtomicU8>,
+    /// TIM's own database: nothing but what Python's store does.
+    production: bool,
 }
 
 impl Direct {
-    /// Checks the address only; the database is reached with the first question or by `reach` and `read`.
-    fn open(url: &str, symbol: &str, queue_capacity: i64, historical_capacity: i64, left: Arc<AtomicU8>) -> Result<Self, String> {
+    /// Checks the address only; the database is reached with the first question or by `reach` and `read`. `production` is
+    /// the name of the one database that is not a test database and may be written all the same.
+    fn open(url: &str, symbol: &str, queue_capacity: i64, historical_capacity: i64, left: Arc<AtomicU8>, production: Option<&str>) -> Result<Self, String> {
         let mut config: Config = url.parse().map_err(|_| "not a PostgreSQL address")?;
         let local = config.get_hosts().iter().all(|h| match h {
             postgres::config::Host::Tcp(name) => LOCAL.contains(&name.as_str()),
@@ -128,13 +141,20 @@ impl Direct {
         if !local || !config.get_hostaddrs().iter().all(|a| a.is_loopback()) {
             return Err("only a database on this computer is allowed".into());
         }
-        if !config.get_dbname().is_some_and(|name| name.starts_with(DATABASE_PREFIX)) {
-            return Err(format!("only a database whose name begins with {DATABASE_PREFIX} is allowed"));
+        match production {
+            Some(name) if config.get_dbname() != Some(name) => return Err(format!("only a database with the name {name} is allowed")),
+            None if !config.get_dbname().is_some_and(|name| name.starts_with(DATABASE_PREFIX)) => {
+                return Err(format!("only a database whose name begins with {DATABASE_PREFIX} is allowed"));
+            }
+            _ => {}
         }
         config.connect_timeout(Duration::from_secs(3)).tcp_user_timeout(Duration::from_secs(5));
         // Whoever stops in the middle of a transaction holds TIM's lock; the server ends that after 10 s.
         config.options("-c statement_timeout=5000 -c idle_in_transaction_session_timeout=10000 -c timezone=UTC").application_name("tim-receiver");
-        Ok(Self { config, symbol: symbol.into(), queue_capacity, historical_capacity, connection: RefCell::new(None), not_before: RefCell::new(None), left })
+        Ok(Self {
+            config, symbol: symbol.into(), queue_capacity, historical_capacity, connection: RefCell::new(None), not_before: RefCell::new(None), left,
+            production: production.is_some(),
+        })
     }
 
     /// Reaches the database. No trade is read for that.
@@ -144,9 +164,11 @@ impl Direct {
 
     /// Reads where the store stands: on a large table the slow part of connecting.
     fn read(&self, mut client: Client) -> Result<(), postgres::Error> {
-        client.batch_execute(AVAILABILITY)?;
+        if !self.production {
+            client.batch_execute(AVAILABILITY)?;
+        }
         let (progress, older, cursor) = progress(&mut client, &self.symbol)?;
-        *self.connection.borrow_mut() = Some(Connection { client, progress, older, cursor });
+        *self.connection.borrow_mut() = Some(Connection { client, progress, older, cursor, quarantined: None });
         Ok(())
     }
 
@@ -360,19 +382,35 @@ impl Direct {
                     return Err(Failure::Conflict(t.id));
                 }
             }
-            let rows = tx.query("SELECT aggregate_trade_id FROM ingestion_outbox WHERE worker_name=$1 AND symbol=$2 AND aggregate_trade_id=ANY($3)", &[&WORKER, &symbol, &ids])?;
+            // By the key, as Python asks: TIM's table has an index for that and none for the number of the trade.
+            let keys: Vec<String> = ids.iter().map(|id| work_key(symbol, *id)).collect();
+            let rows = tx.query("SELECT aggregate_trade_id FROM ingestion_outbox WHERE worker_name=$1 AND idempotency_key=ANY($2)", &[&WORKER, &keys])?;
             worked = rows.iter().map(|r| r.get::<_, i64>(0)).collect();
         }
-        // Only for new rows: one that Python stored was available then, not now.
-        let (arrived, available): (Vec<i64>, Vec<i64>) = batch.iter().filter(|t| new.contains_key(&t.id)).map(|t| (t.id, t.available_ms)).unzip();
-        tx.execute(
-            "INSERT INTO engine_trade_availability(symbol,aggregate_trade_id,available_ms)
-             SELECT $1,t.id,t.ms FROM unnest($2::bigint[],$3::bigint[]) AS t(id,ms) ON CONFLICT DO NOTHING",
-            &[&symbol, &arrived, &available])?;
+        if !self.production {
+            // Only for new rows: one that Python stored was available then, not now.
+            let (arrived, available): (Vec<i64>, Vec<i64>) = batch.iter().filter(|t| new.contains_key(&t.id)).map(|t| (t.id, t.available_ms)).unzip();
+            tx.execute(
+                "INSERT INTO engine_trade_availability(symbol,aggregate_trade_id,available_ms)
+                 SELECT $1,t.id,t.ms FROM unnest($2::bigint[],$3::bigint[]) AS t(id,ms) ON CONFLICT DO NOTHING",
+                &[&symbol, &arrived, &available])?;
+        }
 
         // From here on trade by trade what `ingest_trade` decides, written at the end.
         // Counted anew each time, as in Python: a worker and the writers of other symbols change it, too.
-        let mut depth: i64 = tx.query_one("SELECT count(*) FROM ingestion_outbox WHERE status IN ('PENDING','RETRY','PROCESSING','QUARANTINED')", &[])?.get(0);
+        // In two parts, as Python's `_active_depth` counts: the first has a small index of its own. The rows in quarantine
+        // are only in an index that also holds every DEFERRED row, millions in TIM's own database, and change rarely:
+        // there the number is kept for as long as Python keeps it.
+        let claimable: i64 = tx.query_one("SELECT count(*) FROM ingestion_outbox WHERE status IN ('PENDING','RETRY','PROCESSING')", &[])?.get(0);
+        let quarantined = match connection.quarantined.filter(|(at, _)| self.production && at.elapsed() < QUARANTINED_FOR) {
+            Some((_, rows)) => rows,
+            None => {
+                let rows: i64 = tx.query_one("SELECT count(*) FROM ingestion_outbox WHERE status='QUARANTINED'", &[])?.get(0);
+                connection.quarantined = Some((Instant::now(), rows));
+                rows
+            }
+        };
+        let mut depth = claimable + quarantined;
         let mut counts: Vec<(&str, f64)> = ["received_total", "raw_persisted_total", "duplicate_total", "out_of_order_total", "late_total",
             "gap_total", "outbox_deferred_total", "outbox_historical_deferred_total"].map(|n| (n, 0.0)).to_vec();
         let mut count = |name: &str| counts.iter_mut().filter(|c| c.0 == name).for_each(|c| c.1 += 1.0);
@@ -416,7 +454,9 @@ impl Direct {
             }
         }
         self.outbox(&mut tx, &work)?;
-        if !late.is_empty() {
+        // In TIM's own database an incident is closed by TIM's gap filler alone: it checks the whole range and then has
+        // the candles of those minutes built anew, which nobody would do for an incident closed here.
+        if !late.is_empty() && !self.production {
             // Closing incidents counts trades, which takes long for an old, wide gap. It gets a short limit of its own and is
             // left undone when that is not enough: the trades of this bundle are stored either way.
             let mut part = tx.savepoint("incidents")?;
@@ -469,7 +509,7 @@ impl Direct {
         let symbol = &self.symbol;
         let (mut boxes, mut keys, mut inputs) = (vec![], vec![], vec![]);
         for (t, _) in work {
-            let key = sha(&format!(r#"{{"aggregate_trade_id":{},"data_type":"AGG_TRADE","market":"SPOT","source":"BINANCE","symbol":"{symbol}"}}"#, t.id));
+            let key = work_key(symbol, t.id);
             boxes.push(sha(&format!(r#"{{"idempotency_key":"{key}","worker_name":"{WORKER}"}}"#)));
             keys.push(key);
             inputs.push(sha(&format!(
@@ -494,6 +534,11 @@ impl Store for Direct {
         self.with(|c| Ok(c.progress.clone()))
     }
     fn load(&self, since_ms: i64) -> Result<Vec<Trade>, StoreError> {
+        if self.production {
+            // Nothing is read back there: the states begin anew with every start and are shown to nobody, and a day of
+            // trades read from TIM's large table at every start and every rebuild would be work for nothing.
+            return Ok(vec![]);
+        }
         self.with(|c| {
             c.client.batch_execute("SET statement_timeout=60000")?; // up to a day of trades, and a first question that may wait
             // The time index is not in id order, so: the first id of that time, then everything from the id before it on.
@@ -551,6 +596,7 @@ pub struct Postgres {
     url: String,
     symbol: String,
     capacities: (i64, i64),
+    production: Option<String>,
     worker: RefCell<Option<Worker>>,
     not_before: RefCell<Option<Instant>>,
     threads: Arc<AtomicUsize>,
@@ -562,10 +608,11 @@ pub struct Postgres {
 }
 
 impl Postgres {
-    /// The capacities decide, as in Python, which outbox rows wait as DEFERRED (there 50,000 and 1,000).
-    pub fn open(url: &str, symbol: &str, queue_capacity: i64, historical_capacity: i64) -> Result<Self, String> {
+    /// The capacities decide, as in Python, which outbox rows wait as DEFERRED (there 50,000 and 1,000). `production` is the
+    /// exact name of TIM's own database, for the one use that is not a test; without it only a test database is taken.
+    pub fn open(url: &str, symbol: &str, queue_capacity: i64, historical_capacity: i64, production: Option<&str>) -> Result<Self, String> {
         let store = Self {
-            url: url.into(), symbol: symbol.into(), capacities: (queue_capacity, historical_capacity), worker: RefCell::new(None),
+            url: url.into(), symbol: symbol.into(), capacities: (queue_capacity, historical_capacity), production: production.map(String::from), worker: RefCell::new(None),
             not_before: RefCell::new(None), threads: Arc::default(), wait: ANSWER, long: LONG_ANSWER, full_since: RefCell::new(None),
         };
         *store.worker.borrow_mut() = Some(store.start().map_err(|(why, _)| why)?);
@@ -575,14 +622,14 @@ impl Postgres {
     /// A thread with a connection that knows where the store stands. Otherwise why not, and whether that stays so.
     fn start(&self) -> Result<Worker, (String, bool)> {
         let ((jobs, todo), (done, answers), (tell, told)) = (channel(), channel(), channel());
-        let (url, symbol, (queue, historical)) = (self.url.clone(), self.symbol.clone(), self.capacities);
+        let (url, symbol, (queue, historical), production) = (self.url.clone(), self.symbol.clone(), self.capacities, self.production.clone());
         let (left, alive) = (Arc::new(AtomicU8::new(WAITED_FOR)), Alive(self.threads.clone()));
         self.threads.fetch_add(1, Ordering::Relaxed);
         let gone = left.clone();
         std::thread::spawn(move || {
             let _alive = alive;
             let said = |e: postgres::Error| (format!("database: {}", explain(&e)), lasting(&e));
-            let reached = Direct::open(&url, &symbol, queue, historical, gone).map_err(|why| (why, true))
+            let reached = Direct::open(&url, &symbol, queue, historical, gone, production.as_deref()).map_err(|why| (why, true))
                 .and_then(|store| store.reach().map(|client| (store, client)).map_err(said));
             let (mut store, client) = match reached {
                 Ok(both) => both,
@@ -702,7 +749,7 @@ mod tests {
         let keep = kept.clone();
         std::thread::spawn(move || listener.incoming().flatten().for_each(|socket| keep.lock().unwrap().push(socket)));
         let store = Postgres {
-            url, symbol: "BTCUSDT".into(), capacities: (1, 1), worker: RefCell::new(None), not_before: RefCell::new(None), threads: Arc::default(),
+            url, symbol: "BTCUSDT".into(), capacities: (1, 1), production: None, worker: RefCell::new(None), not_before: RefCell::new(None), threads: Arc::default(),
             wait: Duration::from_millis(100), long: Duration::from_millis(700), full_since: RefCell::new(None),
         };
         (store, kept)
@@ -751,7 +798,7 @@ mod tests {
             }
         });
         Postgres {
-            url, symbol: "BTCUSDT".into(), capacities: (1, 1), worker: RefCell::new(None), not_before: RefCell::new(None), threads: Arc::default(),
+            url, symbol: "BTCUSDT".into(), capacities: (1, 1), production: None, worker: RefCell::new(None), not_before: RefCell::new(None), threads: Arc::default(),
             wait: Duration::from_secs(5), long: Duration::from_secs(5), full_since: RefCell::new(None),
         }
     }
@@ -772,7 +819,20 @@ mod tests {
     #[test]
     fn only_a_local_test_database() {
         for url in ["postgresql://127.0.0.1/tim", "postgresql://example.com/tim_engine_test", "postgresql://127.0.0.1", "host=127.0.0.1 hostaddr=10.0.0.1 dbname=tim_engine_test"] {
-            assert!(Postgres::open(url, "BTCUSDT", 1, 1).is_err_and(|e| e.starts_with("only a database")), "{url}");
+            assert!(Postgres::open(url, "BTCUSDT", 1, 1, None).is_err_and(|e| e.starts_with("only a database")), "{url}");
+        }
+    }
+
+    /// TIM's own database is taken only by its exact name, and only on this computer. A test database is none of that
+    /// name. Port 1: nobody listens there, so the one address that passes is refused by the computer and not by the store.
+    #[test]
+    fn the_production_database_only_by_its_exact_name() {
+        for url in ["postgresql://127.0.0.1:1/tim2", "postgresql://127.0.0.1:1/tim_engine_test", "postgresql://127.0.0.1:1", "postgresql://example.com/tim",
+            "host=127.0.0.1 hostaddr=10.0.0.1 dbname=tim"] {
+            assert!(Postgres::open(url, "BTCUSDT", 1, 1, Some("tim")).is_err_and(|e| e.starts_with("only a database")), "{url}");
+        }
+        for url in ["postgresql://127.0.0.1:1/tim", "host=127.0.0.1 port=1 user=tim password='a b\\\'c' dbname=tim"] {
+            assert!(Postgres::open(url, "BTCUSDT", 1, 1, Some("tim")).is_err_and(|e| e.starts_with("database: ")), "{url}");
         }
     }
 }

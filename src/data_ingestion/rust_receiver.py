@@ -1,0 +1,205 @@
+"""TIM's live trades through the Rust receiver (tools/rust/receiver), started and watched from here (25.12.2026).
+
+With ``TIM_TRADE_RECEIVER`` set to the built ``tim-receiver`` file the runtime starts that program in place of its own
+stream client. The program reads Binance's public aggTrade stream and stores the trades in TIM's tables by the rules
+of ``DurableIngestionStore``. Everything behind the raw trade stays Python: outbox worker, gap filler, candles.
+
+The program is believed nothing it does not show. Once a second this module reads the durable cursor, and the cursor
+alone says whether trades arrive. A cursor that cannot be read says nothing: TIM's own pool may be busy while the
+program stores, and after such a time the program gets the whole time again. A program that ends by itself is started again after a pause. When it cannot be started, keeps ending,
+lets the cursor stand still or would begin too far behind, ``run`` returns the reason and the caller's own stream takes
+over for the rest of the process. Never both at once: ``run`` returns only after the program has ended and was
+collected.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+import time
+from collections import deque
+from collections.abc import Callable
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from src.data_ingestion.durable import CursorState, DurableIngestionStore
+
+log = logging.getLogger(__name__)
+ADDRESS = "TIM_ENGINE_DATABASE_URL"  # the only thing the program is given besides its arguments
+STALL_SECONDS = 120.0  # no new trade stored for this long: the dashboard calls the stream stale at the same age
+RESTART_PAUSE_SECONDS = 2.0  # before the first restart, twice as long before each further one
+# An older cursor is a longer outage. Python's catch-up and the background gap filler are built for that; the program
+# would fetch it all in order and overrun the outbox capacity.
+MAX_BEHIND_SECONDS = 300.0
+MAX_STARTS = 5  # within START_WINDOW_SECONDS, then Python takes over
+START_WINDOW_SECONDS = 600.0
+POLL_SECONDS = 1.0
+CURSOR_SECONDS = 5.0  # one read of the cursor; a busy pool must not hold a stop back for long
+END_SECONDS = 5.0  # between asking the program to end and killing it
+CURSOR_TRIES = 6  # before a start: a database that does not answer is asked again, a second apart
+_NO_ANSWER = object()
+
+
+class RustReceiver:
+    def __init__(self, binary: str, symbol: str, database: str, database_url: str, store: DurableIngestionStore,
+                 on_cursor: Callable[[CursorState], None], on_minute: Callable[[dict[str, Any]], None]) -> None:
+        """``database`` is the exact name of TIM's database: the program refuses any other one that is no test
+        database. ``database_url`` reaches the program through its environment only, never through its arguments.
+        ``on_cursor`` gets the durable cursor once a second, ``on_minute`` the program's latency line of a minute."""
+        self.binary = Path(binary)
+        self.symbol = symbol.upper()
+        self.database = database
+        self.database_url = database_url
+        self.store = store
+        self.on_cursor = on_cursor
+        self.on_minute = on_minute
+        self._stop = asyncio.Event()
+        self._starts: deque[float] = deque()
+
+    def stop(self) -> None:
+        """Request shutdown; run() ends the program and returns None."""
+        self._stop.set()
+
+    async def run(self) -> str | None:
+        """Keep the program running until stop() (None) or until Python has to take over (the reason)."""
+        try:
+            reason = await self._run()
+        except Exception as error:  # noqa: BLE001 - whatever fails here, the trades go on through Python
+            log.exception("Rust trade receiver: the supervision failed")
+            reason = f"supervision failed: {type(error).__name__}"
+        if reason is not None:
+            log.warning("Rust trade receiver given up (%s); TIM's own stream takes over until the next restart", reason)
+        return reason
+
+    async def _run(self) -> str | None:
+        ended = None
+        while not self._stop.is_set():
+            now = time.monotonic()
+            while self._starts and now - self._starts[0] > START_WINDOW_SECONDS:
+                self._starts.popleft()
+            # Not at once again: a database that was away for a moment is back after the pause.
+            if ended is not None and await self._stopped_within(RESTART_PAUSE_SECONDS * 2 ** max(0, len(self._starts) - 1)):
+                break
+            refused = await self._refused(ended or "never started")
+            if refused is not None:
+                return refused
+            if self._stop.is_set():
+                break
+            self._starts.append(time.monotonic())
+            try:
+                process = await asyncio.create_subprocess_exec(
+                    str(self.binary), f"symbol={self.symbol}", "store=postgres", f"database={self.database}", "service=1",
+                    stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, env={ADDRESS: self.database_url})
+            except OSError as error:
+                return f"the program does not start: {type(error).__name__}"
+            log.info("Rust trade receiver started (pid %s)", process.pid)
+            lines = asyncio.create_task(self._lines(process.stdout), name="tim-rust-receiver-lines")
+            try:
+                ended, stalled = await self._watch(process)
+            finally:
+                await self._end(process)
+                await asyncio.wait({lines}, timeout=END_SECONDS)  # its last line, written while it ended
+                lines.cancel()
+            if stalled:
+                return ended  # it ran and stored nothing: starting it again would only cost more time
+            if not self._stop.is_set():
+                log.warning("Rust trade receiver ended (%s)", ended)
+        return None
+
+    async def _stopped_within(self, seconds: float) -> bool:
+        try:
+            await asyncio.wait_for(self._stop.wait(), timeout=seconds)
+        except TimeoutError:
+            pass
+        return self._stop.is_set()
+
+    async def _refused(self, ended: str) -> str | None:
+        """Why the program is not started (again); None when it may be."""
+        if not (self.binary.is_absolute() and self.binary.is_file() and os.access(self.binary, os.X_OK)):
+            return "TIM_TRADE_RECEIVER does not name a program that can be run"
+        if len(self._starts) >= MAX_STARTS:
+            return f"{MAX_STARTS} starts within {START_WINDOW_SECONDS:.0f} s, last end: {ended}"
+        for _ in range(CURSOR_TRIES):
+            cursor = await self._cursor()
+            if cursor is not _NO_ANSWER or await self._stopped_within(POLL_SECONDS):
+                break
+        if cursor is _NO_ANSWER:
+            return None if self._stop.is_set() else f"the cursor cannot be read, last end: {ended}"
+        if cursor is None or cursor.last_aggregate_trade_id is None or cursor.last_persisted_at is None:
+            return "no durable cursor to continue from"
+        behind = (datetime.now(timezone.utc) - cursor.last_persisted_at).total_seconds()
+        if behind > MAX_BEHIND_SECONDS:
+            return f"the cursor is {behind:.0f} s old, last end: {ended}"
+        return None
+
+    async def _cursor(self) -> Any:
+        """The cursor, None where there is none, _NO_ANSWER without an answer."""
+        try:
+            async with asyncio.timeout(CURSOR_SECONDS):
+                return await self.store.get_cursor(self.symbol)
+        except Exception as error:  # noqa: BLE001 - asked again a second later
+            log.debug("Rust trade receiver: cursor not read (%s)", type(error).__name__)
+            return _NO_ANSWER
+
+    async def _watch(self, process: asyncio.subprocess.Process) -> tuple[str, bool]:
+        """Until the program has ended, stop() was called or its cursor stands still: what happened, and whether it
+        was the cursor."""
+        moved, last_id, blind = time.monotonic(), None, False
+        ended = asyncio.create_task(process.wait())
+        stopped = asyncio.create_task(self._stop.wait())
+        try:
+            while True:
+                done, _ = await asyncio.wait({ended, stopped}, timeout=POLL_SECONDS, return_when=asyncio.FIRST_COMPLETED)
+                if stopped in done:
+                    return "stop requested", False
+                if ended in done:
+                    return f"exit code {process.returncode}", False
+                cursor = await self._cursor()
+                if cursor is _NO_ANSWER or cursor is None:
+                    blind = True
+                    continue  # nothing seen, nothing judged: handing over to a Python that cannot reach it would not help
+                self.on_cursor(cursor)
+                if cursor.last_aggregate_trade_id != last_id or blind:
+                    # After a time without an answer the program gets the whole time again: it was cut off as well.
+                    moved, last_id, blind = time.monotonic(), cursor.last_aggregate_trade_id, False
+                elif time.monotonic() - moved > STALL_SECONDS:
+                    return f"no trade stored for {STALL_SECONDS:.0f} s", True
+        finally:
+            ended.cancel()
+            stopped.cancel()
+
+    @staticmethod
+    async def _end(process: asyncio.subprocess.Process) -> None:
+        """The program is gone when this returns: nobody else may store trades before that."""
+        if process.returncode is None:
+            try:
+                process.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                await asyncio.wait_for(process.wait(), END_SECONDS)
+            except TimeoutError:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+        await process.wait()
+
+    async def _lines(self, stream: asyncio.StreamReader) -> None:
+        """The program's line of each minute goes where Python's own latency lines go."""
+        try:
+            async for raw in stream:
+                try:
+                    line = json.loads(raw)
+                except ValueError:
+                    line = None
+                if isinstance(line, dict) and line.get("writer") == "rust" and isinstance(line.get("minute"), int):
+                    self.on_minute(line)
+                else:
+                    log.warning("Rust trade receiver: unexpected output ignored")
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # noqa: BLE001 - the measurement never stops the ingestion
+            log.warning("Rust trade receiver: latency lines no longer read (%s)", type(error).__name__)

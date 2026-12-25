@@ -51,6 +51,13 @@ def url() -> str:
     return URL
 
 
+TIMS_OWN = "?application_name=tim_observe_runtime"  # what settings.database_url puts behind the name of the database
+
+
+def _name(url: str) -> str:
+    return urlsplit(url).path.lstrip("/")
+
+
 def _raw(rng: random.Random, number: int) -> dict:
     price = rng.choice((f"{rng.randint(100, 9_999_999) / 100:.2f}", "60000", "0.00001000", "100000.1"))
     qty = rng.choice((f"{rng.randint(1, 900_000) / 1e5:.5f}", "0.00001", "0.00010", "1", "0.00000001", "123.45678901"))
@@ -106,6 +113,17 @@ def _batches(rng: random.Random) -> list[list[dict]]:
 
 @pytest.mark.parametrize("seed", range(24))
 def test_the_same_rows_as_python(seed: int, url: str) -> None:
+    _same_rows(seed, url, production=False)
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_on_tims_own_database_only_what_python_does(seed: int, url: str) -> None:
+    """Named exactly, the database is treated as TIM's own: the store leaves what `ingest_trade` leaves and nothing else.
+    No incident is closed, no table is added and no trade is read back. (Production use)"""
+    _same_rows(seed, url, production=True)
+
+
+def _same_rows(seed: int, url: str, production: bool) -> None:
     rng = random.Random(seed)
     batches = _batches(rng)
     queue, historical = rng.choice(((50_000, 1_000), (60, 20), (200, 0), (30, 30)))
@@ -122,16 +140,19 @@ def test_the_same_rows_as_python(seed: int, url: str) -> None:
             for batch in batches:
                 for t in sorted(batch, key=lambda t: t["a"]):
                     await store.ingest_trade(Trade("BTCUSDT", float(t["p"]), float(t["q"]), _time(t["T"]), t["a"], t["m"]))
-                for gap in await connection.fetch("SELECT gap_id FROM ingestion_gap_incidents WHERE status='OPEN'"):
+                # The store closes a filled gap itself, except on TIM's own database: there TIM's gap filler does.
+                for gap in await connection.fetch("SELECT gap_id FROM ingestion_gap_incidents WHERE status='OPEN' AND NOT $1", production):
                     await store.resolve_gap(gap["gap_id"])
                 have = {r[0] for r in await connection.fetch("SELECT aggregate_trade_id FROM agg_trades")}
                 progress.append((min(have), max(have), set(range(min(have), max(have))) - have))
             python = await _picture(connection)
             await connection.execute(f"TRUNCATE {TABLES} CASCADE")
-            done = subprocess.run([str(STORE), "BTCUSDT", str(queue), str(historical)], input="\n".join(lines) + "\nL 0\n",
-                                  capture_output=True, text=True, timeout=60, env={"TIM_ENGINE_TEST_DATABASE_URL": url})
+            named, address = ([_name(url)], {"TIM_ENGINE_DATABASE_URL": url + TIMS_OWN}) if production else ([], {"TIM_ENGINE_TEST_DATABASE_URL": url})
+            done = subprocess.run([str(STORE), "BTCUSDT", str(queue), str(historical), *named], input="\n".join(lines) + "\nL 0\n",
+                                  capture_output=True, text=True, timeout=60, env=address)
             assert done.returncode == 0 and done.stderr == "", done.stderr
             rust = await _picture(connection)
+            added = await connection.fetchval("SELECT to_regclass('engine_trade_availability') IS NOT NULL")
         await database.close()
         for part in python:
             assert rust[part] == python[part], part
@@ -139,6 +160,10 @@ def test_the_same_rows_as_python(seed: int, url: str) -> None:
         assert out[:-1:2] == ["Ok(())"] * len(batches)
         shown = [json.loads(line) for line in out[1:-1:2]]
         assert [(p["first_id"], p["last_id"], {i for a, b in p["gaps"] for i in range(a, b + 1)}) for p in shown] == progress
+        assert added != production
+        if production:
+            assert out[-1] == "[]" and all(gap[10] == "OPEN" for gap in rust["gaps"])
+            return
         first: dict = {}
         for number, batch in enumerate(batches):
             for t in batch:
@@ -1011,3 +1036,222 @@ def test_the_run_writes_down_its_own_days_only(url: str, tmp_path: Path, monkeyp
     assert done.returncode == 0, done.stderr
     stored = [json.loads(line)[0] for line in (tmp_path / "run" / "trades.jsonl").read_text().splitlines()]
     assert stored[:2] == [999, 1000] and len(stored) > 100  # with the last one before
+
+
+async def _service(exchange: Exchange, url: str, seconds: int, folder: Path, before=None, during=None,
+                   moments: list[float] | None = None) -> subprocess.CompletedProcess:
+    """The receiver as TIM starts it: for the database named exactly, as a service, given nothing but the address in the
+    form TIM builds it. `before` runs ahead of the start and `during` beside the run; `moments` takes when each line came."""
+    from websockets.asyncio.server import serve
+
+    async with serve(exchange.socket, "127.0.0.1", 0) as sockets, await asyncio.start_server(exchange.http, "127.0.0.1", 0) as pages:
+        ws, http = (s.sockets[0].getsockname()[1] for s in (sockets, pages))
+        market = asyncio.create_task(exchange.trade())
+        if before is not None:
+            await before()
+        process = await asyncio.create_subprocess_exec(
+            str(BINARY), "symbol=BTCUSDT", "store=postgres", f"database={_name(url)}", "service=1", f"seconds={seconds}",
+            f"ws=ws://127.0.0.1:{ws}", f"http=http://127.0.0.1:{http}", "stale_ms=800", "backoff_ms=50",
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=folder, env={"TIM_ENGINE_DATABASE_URL": url + TIMS_OWN})
+        beside = asyncio.create_task(during()) if during is not None else None
+
+        async def lines() -> str:
+            text = ""
+            async for line in process.stdout:
+                text += line.decode()
+                if moments is not None:
+                    moments.append(time.time())
+            return text
+
+        out, err, _ = await asyncio.wait_for(asyncio.gather(lines(), process.stderr.read(), process.wait()), seconds + 30)
+        if beside is not None:
+            await asyncio.wait_for(beside, 30)
+        market.cancel()
+        return subprocess.CompletedProcess([], process.returncode, out, err.decode())
+
+
+def _python_trade(t: dict) -> Trade:
+    return Trade("BTCUSDT", float(t["p"]), float(t["q"]), _time(t["T"]), t["a"], t["m"])
+
+
+def test_as_a_service_it_goes_on_behind_pythons_cursor_and_leaves_what_python_would(url: str, tmp_path: Path) -> None:
+    """TIM's own stream stored the first trade and is gone. The service fetches what happened since, in order, goes on with
+    the stream and tells after every minute how long its trades took. In the tables it leaves what Python leaves for the
+    same trades, and on disk nothing. (Production use)"""
+    exchange, folder, moments = Exchange(0, False), tmp_path / "empty", []
+    folder.mkdir()
+
+    async def run() -> tuple[subprocess.CompletedProcess, dict, dict]:
+        database = Database(url, min_size=1, max_size=2)
+        await database.connect()
+        store = DurableIngestionStore(database)
+
+        async def python_first() -> None:
+            while len(exchange.trades) < 150:
+                await asyncio.sleep(0.05)
+            await store.ingest_trade(_python_trade(exchange.trades[0]))
+
+        # The line of a minute comes when that minute is over, so the run begins five seconds before one ends.
+        await asyncio.sleep((55 - time.time()) % 60)
+        done = await _service(exchange, url, 9, folder, python_first, moments=moments)
+        async with database.acquire() as connection:
+            rust = await _picture(connection)
+            added = await connection.fetchval("SELECT to_regclass('engine_trade_availability') IS NOT NULL")
+            assert not added
+            await connection.execute(f"TRUNCATE {TABLES} CASCADE")
+            for t in exchange.trades[: len(rust["raw"])]:
+                await store.ingest_trade(_python_trade(t))
+            python = await _picture(connection)
+        await database.close()
+        return done, rust, python
+
+    done, rust, python = asyncio.run(run())
+    assert done.returncode == 0 and done.stderr == "", done.stderr
+    assert len(rust["raw"]) > 500 and rust["gaps"] == []
+    for part in python:
+        assert rust[part] == python[part], part
+    assert list(folder.iterdir()) == []
+    first, second = (json.loads(line) for line in done.stdout.splitlines())  # nothing but one line a minute
+    assert first["writer"] == second["writer"] == "rust" and first["minute"] % 60 == 0 and second["minute"] == first["minute"] + 60
+    # The first one came when its minute was over and not with the end of the run, four seconds later.
+    assert 0 <= moments[0] - second["minute"] < 2.5 and moments[1] - moments[0] > 1.5, (moments, second["minute"])
+    # Every trade the service stored is in one line: brought by the stream with its times, or fetched and only counted.
+    assert sum(line["trades"] + line["fetched_trades"] for line in (first, second)) == len(rust["raw"]) - 1
+    assert first["fetched_trades"] >= 149 and second["fetched_trades"] == 0 and min(first["trades"], second["trades"]) > 150
+    for line in (first, second):
+        assert 0 <= line["exchange_to_commit"]["p50"] <= line["exchange_to_commit"]["max"] < 5
+        assert line["over_2s"] == 0 and line["receive_to_start"] is None and line["bundles"] >= 1
+
+
+class _Skipping(Exchange):
+    """The stream leaves three trades out, and whoever asks for them gets no answer."""
+
+    hole = (1300, 1301, 1302)
+
+    def __init__(self) -> None:
+        super().__init__(0, False)
+        self.asked = 0
+
+    async def send(self, trade: dict) -> None:
+        if trade["a"] not in self.hole:
+            await super().send(trade)
+
+    async def http(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        request = await reader.readuntil(b"\r\n\r\n")
+        if f"fromId={self.hole[0]}&".encode() in request:
+            self.asked += 1
+            writer.write(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            await writer.drain()
+            writer.close()
+            return
+        again = asyncio.StreamReader()
+        again.feed_data(request)
+        await super().http(again, writer)
+
+
+def test_on_tims_own_database_a_gap_is_left_to_the_gap_filler(url: str, tmp_path: Path) -> None:
+    """The stream leaves trades out and the one question before the next trade gets no answer. The trade goes in, the gap is
+    on record as Python records it, and the service never asks for it again: not in its repairs, and not when it is started
+    anew with the gap still open. On TIM's own database that is the gap filler's work, which then has the candles built
+    anew. While the service stores, Python's own functions fill and close the gap, and the service goes on with the cursor
+    as they left it. (Production use)"""
+    exchange = _Skipping()
+    first, last = exchange.hole[0], exchange.hole[-1]
+
+    async def run() -> None:
+        database = Database(url, min_size=1, max_size=2)
+        await database.connect()
+        store = DurableIngestionStore(database)
+
+        async def value(query: str):
+            async with database.acquire() as connection:
+                return await connection.fetchval(query)
+
+        done = await _service(exchange, url, 8, tmp_path)  # longer than to the next of the repairs a test database would get
+        assert done.returncode == 0 and done.stderr.count("\n") == 1 and f"older trades from {first}: " in done.stderr, done.stderr
+        assert exchange.asked == 1
+        async with database.acquire() as connection:
+            stored = [r[0] for r in await connection.fetch("SELECT aggregate_trade_id FROM agg_trades ORDER BY 1")]
+            (gap,) = await connection.fetch("SELECT gap_id,missing_from_id,missing_to_id,status FROM ingestion_gap_incidents")
+        assert stored[0] < first - 100 and stored == [n for n in range(stored[0], stored[-1] + 1) if n not in exchange.hole]
+        assert stored[-1] > last + 1000 and tuple(gap)[1:] == (first, last, "OPEN")
+        assert await value("SELECT recovery_state FROM ingestion_cursors") == "GAP_DETECTED"
+        filled_at = []
+
+        async def gap_filler() -> None:
+            """What TIM's gap filler does with the gap, once the service that began with it open stores again."""
+            while await value("SELECT last_aggregate_trade_id FROM ingestion_cursors") < stored[-1] + 300:
+                await asyncio.sleep(0.05)
+            filled = await store.ingest_historical_batch([_python_trade(exchange.trades[n - 1000]) for n in exchange.hole])
+            assert (filled.raw_inserted, filled.duplicates) == (3, 0)
+            assert await store.resolve_gap(gap["gap_id"])
+            filled_at.append(await value("SELECT last_aggregate_trade_id FROM ingestion_cursors"))
+
+        again = await _service(exchange, url, 8, tmp_path, during=gap_filler)
+        assert again.returncode == 0 and again.stderr == "", again.stderr
+        assert exchange.asked == 1
+        async with database.acquire() as connection:
+            after = [r[0] for r in await connection.fetch("SELECT aggregate_trade_id FROM agg_trades ORDER BY 1")]
+            assert after == list(range(stored[0], after[-1] + 1)) and after[-1] > filled_at[0] + 1000  # it went on for seconds
+            assert [tuple(r) for r in await connection.fetch("SELECT status,count(*) FROM ingestion_gap_incidents GROUP BY 1")] == [("RESOLVED", 1)]
+            # Every bundle since has written the cursor, and none of them the state the service began with.
+            assert tuple(await connection.fetchrow("SELECT last_aggregate_trade_id,recovery_state FROM ingestion_cursors")) == (after[-1], "NORMAL")
+            assert await connection.fetchval("SELECT count(*) FROM ingestion_outbox WHERE status='DEFERRED'") == 3  # the filler's
+            assert await connection.fetchval("SELECT count(*) FROM ingestion_outbox") == len(after)
+        await database.close()
+
+    asyncio.run(run())
+
+
+def test_a_service_ends_when_the_process_that_started_it_is_gone(url: str, tmp_path: Path) -> None:
+    """A service has no end of its own. Its parent is its only way to be stopped, and without that one it must not go on
+    storing next to whoever stores then. (Production use)"""
+    from websockets.asyncio.server import serve
+
+    exchange, said = Exchange(0, False), tmp_path / "said.txt"
+    mine = "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND application_name='tim-receiver'"
+
+    async def run() -> None:
+        async with serve(exchange.socket, "127.0.0.1", 0) as sockets, await asyncio.start_server(exchange.http, "127.0.0.1", 0) as pages:
+            ws, http = (s.sockets[0].getsockname()[1] for s in (sockets, pages))
+            market = asyncio.create_task(exchange.trade())
+            connection = await asyncpg.connect(url)
+            # No seconds=: left alone it would run for years. The shell that started it ends after three seconds.
+            command = (f'"{BINARY}" store=postgres database={_name(url)} service=1 ws=ws://127.0.0.1:{ws} http=http://127.0.0.1:{http} '
+                       f'stale_ms=800 backoff_ms=50 > /dev/null 2> "{said}" & sleep 3')
+            shell = await asyncio.create_subprocess_exec("/bin/sh", "-c", command, env={"TIM_ENGINE_DATABASE_URL": url + TIMS_OWN})
+            # It runs, and under its own name, whatever name the address asks for.
+            while not (await connection.fetchval(mine) and await connection.fetchval("SELECT count(*) FROM agg_trades") > 100):
+                assert shell.returncode is None, said.read_text()
+                await asyncio.sleep(0.05)
+            assert await asyncio.wait_for(shell.wait(), 20) == 0
+            for _ in range(100):
+                if "the process that started this one is gone" in said.read_text() and not await connection.fetchval(mine):
+                    break
+                await asyncio.sleep(0.05)
+            assert said.read_text() == "tim-receiver: the process that started this one is gone\n"
+            assert await connection.fetchval(mine) == 0
+            stored = await connection.fetchval("SELECT count(*) FROM agg_trades")
+            await asyncio.sleep(1)
+            assert await connection.fetchval("SELECT count(*) FROM agg_trades") == stored and len(exchange.trades) > stored + 50
+            await connection.close()
+            market.cancel()
+
+    asyncio.run(run())
+
+
+LOCAL = ["ws=ws://127.0.0.1:1", "http=http://127.0.0.1:1"]  # nobody there: a refusal must not ask the real exchange first
+
+
+def test_tims_own_database_is_taken_by_its_exact_name_only(url: str) -> None:
+    """And never through the address of the test database. Nothing is written, nothing is even asked. (Production use)"""
+    name = _name(url)
+    for wrong in ("tim_engine_test", name[:-1], name + "x"):
+        for program in ([str(STORE), "BTCUSDT", "50000", "1000", wrong], [str(BINARY), "store=postgres", f"database={wrong}", "service=1", *LOCAL]):
+            done = subprocess.run(program, input="P\n", capture_output=True, text=True, timeout=30, env={"TIM_ENGINE_DATABASE_URL": url})
+            assert done.returncode != 0 and f"only a database with the name {wrong} is allowed" in done.stderr, done.stderr
+    for program in ([str(STORE), "BTCUSDT", "50000", "1000", name], [str(BINARY), "store=postgres", f"database={name}", "service=1", *LOCAL]):
+        done = subprocess.run(program, input="P\n", capture_output=True, text=True, timeout=30, env={"TIM_ENGINE_TEST_DATABASE_URL": url})
+        assert done.returncode != 0 and ("TIM_ENGINE_DATABASE_URL is missing" in done.stderr or done.stderr == "Error: NotPresent\n"), done.stderr
+    assert _query(url, "SELECT count(*) FROM agg_trades") == [(0,)]
+    assert _query(url, "SELECT to_regclass('engine_trade_availability') IS NULL") == [(True,)]
