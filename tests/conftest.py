@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import json
+import os
+from collections import Counter
 from pathlib import Path
 
 import asyncpg
@@ -119,3 +122,107 @@ def pytest_collection_modifyitems(config, items):
             parts = ()
         if (parts and parts[0] in _SERIAL_DIRS) or any(hint in text for hint in _SERIAL_HINTS):
             item.add_marker(pytest.mark.serial)
+    shard = os.environ.get("TIM_TEST_SHARD")
+    if shard:
+        _keep_shard(config, items, shard)
+
+
+# CI spreads the suite over several machines (.github/workflows/ci.yml): TIM_TEST_SHARD is "serial" or "1/3", "2/3", "3/3".
+# Whole modules stay together, heavy ones are placed first. Every machine computes the same plan from the same collection
+# and writes it to TIM_TEST_SHARD_REPORT; .github/scripts/ci_summary.py fails unless each test was given to exactly one.
+# Seconds on a GitHub machine (25.12.2026, printed by the job `test`); a missing or old number only makes the machines less even, never drops a test.
+_MODULE_SECONDS: dict[str, float] = {
+    "tests/test_research_lab_of2.py": 285,
+    "tests/test_gap_filler.py": 260,
+    "tests/test_research_lab_guard.py": 214,
+    "tests/test_research_forward_s7b.py": 107,
+    "tests/test_task_engine_fixed_gate.py": 76,
+    "tests/test_research_lab_s27.py": 74,
+    "tests/test_research_lab_orderbook_audit.py": 70,
+    "tests/test_research_lab_s24.py": 58,
+    "tests/test_hyperliquid_recorder.py": 55,
+    "tests/test_research_lab_s22.py": 52,
+    "tests/test_research_lab_s7_train.py": 49,
+    "tests/test_research_lab_s7b.py": 46,
+    "tests/test_public_dashboard.py": 43,
+    "tests/test_research_lab_hypotheses.py": 43,
+    "tests/test_research_forward_of_paper.py": 42,
+    "tests/test_task_engine_self_heal.py": 37,
+    "tests/test_dashboard_refresh.py": 29,
+    "tests/test_research_forward_of_live.py": 19,
+    "tests/test_research_workshop_rules.py": 19,
+    "tests/task_governance/test_task_governance.py": 15,
+    "tests/bugfixer/test_diagnosis.py": 14,
+    "tests/test_s40.py": 14,
+    "tests/test_local_qwen_developer.py": 13,
+    "tests/task_governance/test_github_gateway.py": 12,
+    "tests/test_binance_ws_watchdog.py": 12,
+    "tests/test_control_portal.py": 12,
+    "tests/test_dashboard_v3.py": 12,
+    "tests/test_move_calibration.py": 12,
+    "tests/test_research_lab_s2.py": 12,
+    "tests/test_chart_footprint.py": 10,
+    "tests/test_dashboard_cockpit_p2.py": 10,
+    "tests/test_github_issue_pipeline_identity.py": 10,
+    "tests/test_research_lab_s13_random.py": 10,
+    "tests/test_research_lab_s13_run.py": 10,
+    "tests/obsidian/test_auto_refresh.py": 8,
+    "tests/test_analysis_card.py": 8,
+    "tests/test_chart_bubbles.py": 8,
+    "tests/test_dashboard_cockpit.py": 8,
+    "tests/test_outbox_autovacuum_settings.py": 8,
+    "tests/test_pr_gate.py": 8,
+    "tests/test_repo_quellen_namen.py": 8,
+    "tests/test_research_lab_s14_run.py": 8,
+    "tests/test_research_s51.py": 8,
+    "tests/test_task_engine_evidence_collector.py": 8,
+    "tests/test_ingestion_health_efficiency.py": 7,
+    "tests/test_p1_log_lines.py": 7,
+    "tests/test_research_lab_s19.py": 7,
+    "tests/test_s39.py": 7,
+    "tests/test_strict_batch_claims.py": 7,
+    "tests/test_auto_merge_controller.py": 2,
+    "tests/test_engine_rust.py": 2,
+    "tests/test_orderflow_live_state.py": 2,
+    "tests/test_qwen_tools.py": 2,
+    "tests/test_research_lab_external_v1_1.py": 2,
+    "tests/test_task_engine_state_machine.py": 2,
+    "tests/test_tim_incident_policy.py": 2,
+    "tests/test_tim_incident_protocol.py": 2,
+}
+_DEFAULT_TEST_SECONDS = 0.05
+
+
+def _shard_plan(tests: dict[str, int], count: int) -> dict[str, int]:
+    """Module -> machine (1-based): the heaviest module first, each to the machine with the least work so far."""
+    load = [0.0] * count
+    plan = {}
+    for module, seconds in sorted(((m, _MODULE_SECONDS.get(m, n * _DEFAULT_TEST_SECONDS)) for m, n in tests.items()),
+                                  key=lambda pair: (-pair[1], pair[0])):
+        target = load.index(min(load))
+        load[target] += seconds
+        plan[module] = target + 1
+    return plan
+
+
+def _keep_shard(config, items, shard: str) -> None:
+    def module(item) -> str:
+        return item.nodeid.split("::", 1)[0]
+
+    wanted = [item for item in items if item.get_closest_marker("local_env") is None]
+    parallel = [item for item in wanted if item.get_closest_marker("serial") is None]
+    if shard == "serial":
+        chosen = {id(item) for item in wanted} - {id(item) for item in parallel}
+    else:
+        number, count = (int(part) for part in shard.split("/"))
+        if not 1 <= number <= count:
+            raise pytest.UsageError(f"TIM_TEST_SHARD {shard!r} is not i/n")
+        plan = _shard_plan(Counter(module(item) for item in parallel), count)
+        chosen = {id(item) for item in parallel if plan[module(item)] == number}
+    report = os.environ.get("TIM_TEST_SHARD_REPORT")
+    if report and os.environ.get("PYTEST_XDIST_WORKER", "gw0") == "gw0":
+        Path(report).parent.mkdir(parents=True, exist_ok=True)
+        Path(report).write_text(json.dumps({"shard": shard, "all": sorted(item.nodeid for item in wanted),
+                                            "chosen": sorted(item.nodeid for item in wanted if id(item) in chosen)}), encoding="utf-8")
+    config.hook.pytest_deselected(items=[item for item in items if id(item) not in chosen])
+    items[:] = [item for item in items if id(item) in chosen]

@@ -55,7 +55,7 @@ REASON_TEXT = {
     "busy_deferred": "CI-Testjob läuft, Neustart wird kurz verschoben.",
     "local_changes": "Lokale Änderungen in ~/TIM-live.",
     "busy": "CI-Testjob oder Backup läuft gerade.",
-    "restart_interval": "Letzter Neustart ist zu kurz her.",
+    "restart_interval": "Updates werden gesammelt, der letzte Neustart ist zu kurz her.",
     "deploy": "Neuer Stand wird eingespielt.",
 }
 
@@ -538,6 +538,17 @@ class DashboardRefresh:
                           timeout=120)
         return pytest_counts(result.stdout) if result.returncode == 0 else {}
 
+    def marked_urgent(self, deployed: str, target: str, failed: Iterable[str] = ()) -> bool:
+        """True when a merge that is not live yet carries the policy's urgent marker as a line of its own.
+
+        A marker that was already in a rolled-back deploy is used up: the next fix needs its own, or it waits."""
+        marker = self.policy.get("urgent_marker")
+        if not marker:
+            return False
+        used = [sha for sha in failed if self.git("cat-file", "-e", f"{sha}^{{commit}}").returncode == 0]
+        result = self.git("log", "--first-parent", "--format=%B", target, "--not", deployed, *used)
+        return result.returncode == 0 and any(line.strip() == marker for line in result.stdout.splitlines())
+
     # ---------- one run ----------
     def run_once(self, *, dry_run: bool = False) -> dict[str, Any]:
         now = self.clock()
@@ -583,6 +594,10 @@ class DashboardRefresh:
         interval_key = ("min_minutes_between_runtime_restarts_display_only"
                         if changed and display_only(self.policy, changed) else "min_minutes_between_runtime_restarts")
         min_minutes = float(self.policy.get(interval_key, self.policy.get("min_minutes_between_runtime_restarts", 60)))
+        # Updates are collected (few restarts a day); a commit marked as urgent takes the short interval instead.
+        urgent = bool(fast_forward and not blockers and self.marked_urgent(deployed, chosen, state.get("failed_targets", [])))
+        if urgent:
+            min_minutes = min(min_minutes, float(self.policy.get("min_minutes_between_urgent_restarts", min_minutes)))
         deferral = state.get("deferral") if isinstance(state.get("deferral"), dict) else {}
         # The clock starts with the first green commit that is still not live. A newer green commit
         # keeps it running, so frequent merges (each starting a CI job) cannot postpone a deploy forever.
@@ -620,6 +635,7 @@ class DashboardRefresh:
             "deploy_target": chosen,
             "held_back": held_back,
             "restart_interval_minutes": min_minutes,
+            "urgent": urgent,
             "decision": decision.to_dict(),
             "ci": ci,
             "active_studies": [study["id"] for study in studies],

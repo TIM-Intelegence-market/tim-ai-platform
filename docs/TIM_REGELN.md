@@ -45,7 +45,9 @@ Zu Uzi kommen nur fertige, geprüfte Ergebnisse, Blocker und die Entscheidungen 
   Das ist kein Regelverstoß, sondern eine technische Sperre.
 - **TIM 2.0:** siehe Abschnitt 2, Punkt 4.
 - **Worker-PRs und gesperrte Pfade:** siehe [CI.md](../CI.md).
-- **Nach jedem Merge:** prüfen, dass `~/TIM-live` den Stand hat und der Chart lädt.
+- **Updates werden gesammelt (Uzi 25.12.2026):** TIM startet höchstens alle 6 Stunden für neue Stände neu. Dringende
+  Fehlerbehebung: die Zeile `TIM-Deploy: sofort` allein in die Commit-Nachricht des Merges, dann nach höchstens 5 Minuten.
+- **Nach dem Einspielen:** prüfen, dass `~/TIM-live` den Stand hat und der Chart lädt.
 - Commits mit `Signed-off-by` (DCO).
 
 ## 4. Wo was liegt

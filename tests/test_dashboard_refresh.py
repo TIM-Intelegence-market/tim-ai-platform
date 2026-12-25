@@ -476,6 +476,39 @@ def test_ci_job_defers_then_deploys_and_display_only_shortens_the_interval(live)
     assert (status["decision"]["reason"], status["restart_interval_minutes"]) == ("restart_interval", 60)
 
 
+def test_updates_are_collected_and_an_urgent_one_goes_out_at_once(live):
+    origin, root, mac, agent = live
+
+    def at(minutes):
+        return dr.DashboardRefresh(root, agent.home, LIVE_POLICY | {"health_checks": agent.policy["health_checks"]}, runner=mac,
+                                   probe=mac.probe, clock=lambda: NOW + timedelta(minutes=minutes), sleep=lambda seconds: None, uid=501)
+
+    new_commit(origin, "src/dashboard/page.py", "1\n")
+    assert at(0).run_once()["decision"]["action"] == "DEPLOY"
+    new_commit(origin, "src/dashboard/page.py", "2\n")
+    git(origin, "commit", "--allow-empty", "-m", "Doku", "-m", "Der Vermerk TIM-Deploy: sofort steht hier nur im Satz.")
+    waiting = at(300).run_once()
+    assert (waiting["decision"]["reason"], waiting["urgent"], waiting["restart_interval_minutes"]) == ("restart_interval", False, 360)
+    new_commit(origin, "src/dashboard/page.py", "3\n")
+    assert at(361).run_once()["decision"]["action"] == "DEPLOY"  # both waiting updates with one restart
+    git(origin, "commit", "--allow-empty", "-m", "Fehler behoben", "-m", "TIM-Deploy: sofort")
+    new_commit(origin, "src/dashboard/page.py", "4\n")  # a later normal update does not hide the marker
+    soon = at(364).run_once()
+    assert (soon["decision"]["reason"], soon["urgent"]) == ("restart_interval", True)
+    assert at(367).run_once()["decision"]["action"] == "DEPLOY"
+    new_commit(origin, "src/dashboard/page.py", "5\n")
+    assert at(380).run_once()["urgent"] is False  # the marker is live now and speeds nothing up any more
+
+    git(origin, "commit", "--allow-empty", "-m", "Fehler behoben", "-m", "TIM-Deploy: sofort")
+    failed = git(origin, "rev-parse", "HEAD")
+    state = json.loads(agent.state_path.read_text())
+    agent.state_path.write_text(json.dumps(state | {"failed_targets": ["0" * 40, failed]}))  # rolled back; one commit is unknown here
+    new_commit(origin, "src/dashboard/page.py", "6\n")
+    assert at(390).run_once()["urgent"] is False  # no restart loop on a marker that already had its try
+    git(origin, "commit", "--allow-empty", "-m", "Wirklich behoben", "-m", "TIM-Deploy: sofort")
+    assert at(391).run_once()["urgent"] is True
+
+
 def test_pause_and_dry_run_change_nothing(live):
     origin, root, mac, agent = live
     before = git(root, "rev-parse", "HEAD")
@@ -719,9 +752,11 @@ def test_red_or_diverged_target_is_not_loaded(live):
 
 
 def test_live_policy_intervals():
-    # Uzi 27.10.2026: the runtime may restart after 5 minutes; 08.11.2026: "der nachzug soll minutenweise geschehen".
-    assert LIVE_POLICY["min_minutes_between_runtime_restarts"] == 5
-    assert LIVE_POLICY["min_minutes_between_runtime_restarts_display_only"] == 5
+    # Uzi 25.12.2026: collect updates (at most every 6 hours), urgent fixes after 5 minutes; the agent still looks every minute.
+    assert LIVE_POLICY["min_minutes_between_runtime_restarts"] == 360
+    assert LIVE_POLICY["min_minutes_between_runtime_restarts_display_only"] == 360
+    assert LIVE_POLICY["min_minutes_between_urgent_restarts"] == 5
+    assert LIVE_POLICY["urgent_marker"] == "TIM-Deploy: sofort"
     plist = plistlib.loads((ROOT / "ops/launchd/com.tim.dashboard-refresh.plist").read_bytes())
     assert plist["StartInterval"] == 60
 
