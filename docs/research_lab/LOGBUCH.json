@@ -1,8 +1,18 @@
 {
   "schema": "tim_research_logbook/1",
   "purpose": "Ein Eintrag je Studie: was geprüft wurde, was herauskam und warum sie beendet ist. Damit keine tote Idee unbemerkt zweimal getestet wird. Quelle der Wahrheit bleiben Präregistrierung und Bericht; dieses Logbuch fasst sie nur zusammen.",
-  "updated": "2026-12-24",
+  "updated": "2026-12-25",
   "entries": [
+    {
+      "id": "S61",
+      "title": "Gamma-Wände mit Kaufmauer und mit Tagesmarken, BTC, Vorwärtsbeobachtung",
+      "started": "2026-12-28",
+      "status": "running",
+      "result": "Läuft: nur vorwärts ab 28.12.2026, vorher werden nur Fallzahlen gezeigt. Urteil nach 40 (Kaufmauer) und 80 Fällen (Tagesmarken), spätestens 30.06.2027.",
+      "lesson": "",
+      "doc": "docs/research_lab/studien/S61_GAMMA_KAUFWAND_TAGESMARKE_PRAEREGISTRIERUNG.md",
+      "verdict_en": "Option walls together with resting buy orders and daily levels: watched going forward only."
+    },
     {
       "id": "S59",
       "title": "Schwankung verkaufen: BTC-Optionen mit einem Tag Laufzeit gegen TIMs GARCH-Prognose",
