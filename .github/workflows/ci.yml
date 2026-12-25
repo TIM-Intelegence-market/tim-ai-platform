@@ -141,6 +141,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: pytest-junit
+          overwrite: true
           path: |
             shards/*/pytest.junit.xml
             coverage.xml
@@ -150,7 +151,7 @@ jobs:
         env:
           MACHINES: ${{ needs.tests.result }}
       # Last: the deploy agent reads the counts from the last summary line of this job's log.
-      - name: Every test ran exactly once
+      - name: Every test was given to exactly one machine
         if: always()
         run: python .github/scripts/ci_summary.py shards 1/3 2/3 3/3 serial
 

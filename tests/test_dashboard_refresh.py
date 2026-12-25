@@ -499,6 +499,15 @@ def test_updates_are_collected_and_an_urgent_one_goes_out_at_once(live):
     new_commit(origin, "src/dashboard/page.py", "5\n")
     assert at(380).run_once()["urgent"] is False  # the marker is live now and speeds nothing up any more
 
+    git(origin, "commit", "--allow-empty", "-m", "Fehler behoben", "-m", "TIM-Deploy: sofort")
+    failed = git(origin, "rev-parse", "HEAD")
+    state = json.loads(agent.state_path.read_text())
+    agent.state_path.write_text(json.dumps(state | {"failed_targets": ["0" * 40, failed]}))  # rolled back; one commit is unknown here
+    new_commit(origin, "src/dashboard/page.py", "6\n")
+    assert at(390).run_once()["urgent"] is False  # no restart loop on a marker that already had its try
+    git(origin, "commit", "--allow-empty", "-m", "Wirklich behoben", "-m", "TIM-Deploy: sofort")
+    assert at(391).run_once()["urgent"] is True
+
 
 def test_pause_and_dry_run_change_nothing(live):
     origin, root, mac, agent = live

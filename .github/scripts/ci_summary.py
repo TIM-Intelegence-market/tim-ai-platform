@@ -29,7 +29,7 @@ def check_plan(reports: list[dict], shards: list[str]) -> list[str]:
     given = Counter(test for report in reports for test in report["chosen"])
     expected = Counter(every)
     if given != expected:
-        problems.append(f"not given to exactly one machine: {sorted(((given - expected) + (expected - given)))[:10]}")
+        problems.append(f"not given to exactly one machine: {sorted((given - expected) + (expected - given))[:10]}")
     return problems
 
 
