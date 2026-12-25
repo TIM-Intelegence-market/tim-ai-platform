@@ -5,7 +5,7 @@
 //! are in tests/recovery.rs, real ones in tools/rust/receiver.
 use crate::core::{Engine, Snapshot, Trade};
 use serde::Serialize;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 
 const BATCH: usize = 200;
 const PAGE: usize = 1000;
@@ -166,8 +166,9 @@ pub struct Pipeline<S, X> {
     /// tells one no longer does not close it: each stays open, and is asked for, until its trades are confirmed as stored.
     owed: Vec<(i64, i64)>,
     /// Ids the store has confirmed since the last rebuild although a gap known here holds them. Until both states are
-    /// rebuilt they are gaps of the states, no longer of the store.
-    filled: Vec<i64>,
+    /// rebuilt they are gaps of the states, no longer of the store: a repair begins at the first trade of a gap that is
+    /// not among them, and stores none of them again.
+    filled: BTreeSet<i64>,
 }
 
 impl<S: Store, X: Source> Pipeline<S, X> {
@@ -176,7 +177,7 @@ impl<S: Store, X: Source> Pipeline<S, X> {
         let mut p = Self {
             store, source, level, capacity: capacity.max(1), live: Engine::new(level)?, durable: Engine::new(level)?,
             queue: VecDeque::new(), progress: Progress::default(), last_id: None, seen: None, ahead: VecDeque::new(), overloaded: false, end: false,
-            stale: false, left_out: None, owed: vec![], filled: vec![],
+            stale: false, left_out: None, owed: vec![], filled: BTreeSet::new(),
         };
         if !p.rebuild(now_ms)? {
             return Err("store not readable".into());
@@ -210,7 +211,7 @@ impl<S: Store, X: Source> Pipeline<S, X> {
         // From its first trade on the store tells its gaps itself. About what lies before that one it says nothing, so a
         // gap that was known there is closed only by what the store has confirmed of it.
         let mut open = self.gaps();
-        for id in self.filled.drain(..) {
+        for id in std::mem::take(&mut self.filled) {
             without(&mut open, id);
         }
         self.owed = open.into_iter().map(|g| (g.0, progress.first_id.map_or(g.1, |first| g.1.min(first - 1)))).filter(|g| g.0 <= g.1).collect();
@@ -364,7 +365,8 @@ impl<S: Store, X: Source> Pipeline<S, X> {
         }
     }
 
-    /// Confirmed only when the progress after it is known as well.
+    /// For waiting trades: confirmed only when the progress after it is known as well. Until then they wait on, and go to
+    /// the store once more.
     fn commit(&mut self, batch: &[Trade]) -> Result<Option<Progress>, String> {
         answered(self.store.commit(batch).and_then(|()| self.store.progress()))
     }
@@ -373,9 +375,12 @@ impl<S: Store, X: Source> Pipeline<S, X> {
     /// The gaps the store no longer tells are fetched as well.
     pub fn heal(&mut self, now_ms: i64) -> Result<(), String> {
         for (first, last) in self.gaps() {
+            // What the store has confirmed of a gap is a gap of the states only, however often their rebuild fails: the
+            // question begins at the first trade of it that is not confirmed, and no confirmed one is stored again.
+            let Some(first) = (first..=last).find(|id| !self.filled.contains(id)) else { continue };
             let limit = ((last - first + 1) as usize).min(PAGE);
             let mut found = self.source.fetch(first, limit).unwrap_or_default();
-            found.retain(|t| t.id <= last);
+            found.retain(|t| t.id <= last && !self.filled.contains(&t.id));
             // What already waits here arrived first, and that arrival is the one to store.
             for t in &mut found {
                 t.check()?; // these go to the store without passing a state first
@@ -388,7 +393,9 @@ impl<S: Store, X: Source> Pipeline<S, X> {
             }
             for part in found.chunks(BATCH) {
                 self.stale = true; // also without an answer: the store may have taken them
-                if self.commit(part)?.is_none() {
+                // The store's word that it took them counts by itself; how far it reaches, the rebuild below asks. If
+                // it counted only together with that answer, a trade could stay owed for good although it is stored.
+                if answered(self.store.commit(part))?.is_none() {
                     break;
                 }
                 self.filled.extend(part.iter().map(|t| t.id));

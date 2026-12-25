@@ -970,7 +970,8 @@ mod tests {
     fn the_reader_stops_by_itself_when_the_run_ends() {
         // When the reader ended is told by the reader itself. Not before the end, and soon after it: without the end it
         // would wait five seconds for the next message, and ten for the server below. (Round 5: the test took the moment
-        // it noticed the end, which is later, and for the second server it did not ask whether that was before the end)
+        // it noticed the end, which is later, and for the second server it did not ask whether that was before the end.
+        // Round 6: soon was 300 ms, which a busy machine may not keep; two seconds still tell it from the five)
         let ended = |reader: JoinHandle<Instant>, end: Instant| {
             while !reader.is_finished() && Instant::now() < end + Duration::from_secs(4) {
                 std::thread::sleep(Duration::from_millis(5));
@@ -978,7 +979,7 @@ mod tests {
             assert!(reader.is_finished(), "the reader did not end");
             let ended = reader.join().unwrap();
             assert!(ended >= end, "ended {:?} before the end", end.duration_since(ended));
-            assert!(ended.duration_since(end) < Duration::from_millis(300), "ended {:?} after the end", ended.duration_since(end));
+            assert!(ended.duration_since(end) < Duration::from_secs(2), "ended {:?} after the end", ended.duration_since(end));
         };
         let args = ["out=unused".to_string(), format!("ws={}", stream(&[7])), "stale_ms=20000".into(), "backoff_ms=50".into()];
         let c = Config::read(args.into_iter()).unwrap();
@@ -1006,24 +1007,37 @@ mod tests {
         });
         ended(reader, end);
         assert!(matches!(news.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
-        drop(silent);
+        // It had reached that server and greeted it, so the answer is what it waited for. (Round 6: nothing showed that)
+        silent.set_nonblocking(true).unwrap();
+        let (mut reached, _) = silent.accept().expect("the reader never connected");
+        reached.set_nonblocking(false).unwrap();
+        reached.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut greeting = [0; 4];
+        assert!(reached.read_exact(&mut greeting).is_ok() && &greeting == b"GET ", "the reader never greeted");
     }
 
     /// A read that began before the end of the run can come back after it. Here the first half of a message arrives
     /// before the end and the second half after it, so the read that brings it is under way across the end. That message
     /// is not handed over: it was read after the end, and the moment the reader notes right after a read decides what
     /// belongs to the run. (Review of the store, round 4, fifth reading: the end was only asked before a read. Round 5:
-    /// the test sent without a pause and hoped that a read would be under way at the end; now it makes that read)
+    /// the test sent without a pause and hoped that a read would be under way at the end; now it makes that read. Round 6:
+    /// nothing showed that the reader was in that read early enough; now it answers a ping first)
     #[test]
     fn nothing_read_after_the_end_is_handed_over() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let args = ["out=unused".to_string(), format!("ws=ws://{}", listener.local_addr().unwrap()), "stale_ms=20000".into(), "backoff_ms=50".into()];
         let c = Config::read(args.into_iter()).unwrap();
         let (sender, news) = sync_channel(10);
-        let end = Instant::now() + Duration::from_millis(1000);
+        let end = Instant::now() + Duration::from_millis(2000);
         let server = std::thread::spawn(move || {
             let mut socket = tungstenite::accept(listener.accept().unwrap().0).unwrap();
             socket.send(Message::text(trade(1))).unwrap();
+            // The reader answers a ping with its next read. Once the answer is here that read is under way, and it waits
+            // for each part of a message as long as was left of the run when it began.
+            socket.send(Message::Ping(Default::default())).unwrap();
+            socket.get_mut().set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            assert!(matches!(socket.read(), Ok(Message::Pong(_))), "no answer to the ping");
+            let reading = Instant::now();
             // The second message by hand, as a server frames a short text, in two halves.
             let text = trade(2);
             let frame = [&[0x81, u8::try_from(text.len()).ok().filter(|length| *length < 126).unwrap()], text.as_bytes()].concat();
@@ -1033,7 +1047,7 @@ mod tests {
             std::thread::sleep(end.saturating_duration_since(Instant::now()) + Duration::from_millis(150));
             socket.get_mut().write_all(&frame[frame.len() / 2..]).unwrap();
             std::thread::sleep(Duration::from_millis(300)); // the connection stays open while the reader ends
-            first_half
+            (reading, first_half)
         });
         let reader = std::thread::spawn(move || listen(&c, &sender, &LeftOut::new(), end));
         let mut read = vec![];
@@ -1046,7 +1060,10 @@ mod tests {
             }
         }
         reader.join().unwrap();
-        assert!(server.join().unwrap() < end, "the first half went out too late for this test");
+        // The read began with at least 700 ms of the run left: it got the first half 300 ms before the end and waited for
+        // the second one, which came 150 ms after the end, up to that long again.
+        let (reading, first_half) = server.join().unwrap();
+        assert!(reading + Duration::from_millis(700) < end && first_half < end, "the reader or the first half was too late for this test");
         assert_eq!(read, [(true, 1)]);
     }
 

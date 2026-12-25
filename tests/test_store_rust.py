@@ -544,7 +544,8 @@ def test_a_gap_stays_open_when_the_store_begins_behind_it_after_a_failed_repair(
     because TIM's lock is taken. The connection is given up, and read anew the progress begins behind the gap, because the
     newest trade has moved on. The gap is not closed by that. The run asks for the trade until it is stored, and is not
     whole before. (Review of the store, round 5: the gap was gone with the new progress, and the run ended as whole without
-    a trade the exchange had already delivered)"""
+    a trade the exchange had already delivered. Round 6: the test could wait for ever when the run ended early, it held the
+    lock by the clock with half a second to spare, and with `again` nothing showed that the progress had moved)"""
     monkeypatch.setenv("TIM_ENGINE_TEST_DATABASE_URL", url)
     exchange = _GapAtTheEdge(again)
 
@@ -560,14 +561,28 @@ def test_a_gap_stays_open_when_the_store_begins_behind_it_after_a_failed_repair(
 
     async def run() -> subprocess.CompletedProcess:
         connection = await asyncpg.connect(url)
+        waiting = ("SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted"
+                   " AND database=(SELECT oid FROM pg_database WHERE datname=current_database())")
+
+        async def until(question: str, answer: int) -> None:
+            """Not for ever: a run that ended early never gets there."""
+            async def ask() -> None:
+                while await connection.fetchval(question) != answer:
+                    await asyncio.sleep(0.05)
+
+            await asyncio.wait_for(ask(), 30)
 
         async def block() -> None:
-            while await connection.fetchval("SELECT max(aggregate_trade_id) FROM agg_trades") != 1004:
-                await asyncio.sleep(0.05)
+            await until("SELECT max(aggregate_trade_id) FROM agg_trades", 1004)
+            # Whoever connects from now on finds the store's progress behind the gap: so will the run after its commit failed.
+            assert json.loads((await asyncio.to_thread(store, "P"))[0]) == {"first_id": 1003, "last_id": 1004, "gaps": []}
             async with connection.transaction():
                 await connection.execute("SELECT pg_advisory_xact_lock($1)", DurableIngestionStore._QUEUE_LOCK_KEY)
                 await asyncio.wait_for(exchange.delivered.wait(), 60)
-                await asyncio.sleep(5.5)  # the commit of the repair waits for the lock, and after 5 s the database ends it
+                # The commit of the repair waits for the lock, and after 5 s the database ends it. The lock is held until
+                # that has happened, however long the program took to get there.
+                await until(waiting, 1)
+                await until(waiting, 0)
 
         done, _ = await asyncio.gather(_record(exchange, tmp_path / "run", 19, "store=postgres", "stale_ms=60000"), block())
         await connection.close()
