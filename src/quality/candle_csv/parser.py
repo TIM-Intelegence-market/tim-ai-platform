@@ -17,6 +17,9 @@ NUMERIC_FIELDS = ("open", "high", "low", "close", "volume")
 PRICE_FIELDS = ("open", "high", "low", "close")
 
 TIMESTAMP_ALIASES = {
+    "zeit",
+    "datum",
+    "zeitstempel",
     "timestamp",
     "time",
     "datetime",

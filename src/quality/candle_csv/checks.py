@@ -145,7 +145,8 @@ def analyze(
         weekly = explicit_interval.unit == "w"
     else:
         inferred = infer_interval(valid_timestamps)
-        if inferred is None:
+        monthly = inferred is not None and 28 * 86400 <= inferred <= 31 * 86400 and inferred != 4 * WEEK_SECONDS
+        if inferred is None or monthly:
             interval_seconds = None
             interval_source = "unknown"
             weekly = False
@@ -153,7 +154,7 @@ def analyze(
                 code="interval_unknown",
                 severity="warning",
                 line=None,
-                message=(
+                message="Monatskerzen: Raster und Lücken werden nicht geprüft" if monthly else (
                     "Intervall konnte nicht erkannt werden "
                     "(weniger als zwei gültige Zeitstempel)"
                 ),
@@ -224,11 +225,15 @@ def analyze(
         findings.extend(row_findings)
 
     if interval_seconds is not None:
-        for previous, current in zip(unique_sorted, unique_sorted[1:]):
+        # Stamps beside the grid are reported above and must not hide a missing candle. Only when most of the file sits
+        # beside the grid (e.g. days that start at 16:00) are the raw distances used.
+        on_grid = [ts for ts in unique_sorted if is_on_grid(ts, interval_seconds, weekly)]
+        stamps = on_grid if 2 * len(on_grid) > len(unique_sorted) else unique_sorted
+        for previous, current in zip(stamps, stamps[1:]):
             difference = current - previous
             if difference > interval_seconds:
                 missing = difference // interval_seconds - 1
-                if missing < 1:  # an off-grid stamp, already reported above; no whole candle is missing
+                if missing < 1:
                     continue
                 first_missing = previous + interval_seconds
                 last_missing = current - interval_seconds

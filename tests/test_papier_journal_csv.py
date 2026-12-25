@@ -458,7 +458,7 @@ class TestBand(unittest.TestCase):
         self.assertGreater(band[0], 0)
         self.assertEqual(pja.fazit(band, 30),
                          "Fazit: Das 95 %-Band für den Mittelwert netto {} R liegt vollständig "
-                         "über der Null: Vorteil belegt (30 Trades).".format(pja.format_band(band)))
+                         "über der Null: Hinweis auf einen Vorteil, kein Beweis (30 Trades).".format(pja.format_band(band)))
 
     def test_kein_vorteil_belegt(self):
         _, band = pja.bootstrap_band([1.0, -1.0], [1.0, -1.0], 42, 10000)
@@ -489,7 +489,7 @@ class TestBand(unittest.TestCase):
         _, out30, _ = run(journal(*(zeilen + ["2026-01-06,AAPL,LONG,100,99,110,101"])),
                           "--bootstrap", "100")
         self.assertNotIn("Achtung", out30)
-        self.assertIn("Vorteil belegt (30 Trades)", out30)
+        self.assertIn("Hinweis auf einen Vorteil, kein Beweis (30 Trades)", out30)
 
     def test_netto_band_weicht_erst_mit_kosten_ab(self):
         _, ohne, _ = run(journal(*BEISPIEL_ZEILEN), "--bootstrap", "500")
@@ -552,6 +552,10 @@ class TestFormat(unittest.TestCase):
         code, out, err = run(text, "--bootstrap", "100")
         self.assertEqual((code, err), (0, ""))
         self.assertEqual(zellen(out, "Anzahl Trades:"), ["2"])
+
+    def test_fazit_nennt_verworfene_zeilen(self):
+        _, out, _ = run(journal(*BEISPIEL_ZEILEN, "2026-01-13,X,LONG,100,95,110,abc"), "--bootstrap", "100")
+        self.assertIn("Achtung: 1 fehlerhafte Zeile(n) fehlen in diesem Ergebnis", out)
 
     def test_deutsche_zeichen(self):
         bericht = pja.render_report("x", 0, 0, 42, 100, [], [], False)

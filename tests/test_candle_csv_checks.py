@@ -375,7 +375,24 @@ def test_finding_order_row_gap_unknown():
     assert result.findings[0].line == 3
 
 
-def test_off_grid_stamp_does_not_report_a_gap_of_zero_candles():
+def test_off_grid_stamp_does_not_hide_the_missing_candle():
     rows = [candle(BASE_TS), candle(BASE_TS + 3600), candle(BASE_TS + 7200 + 600), candle(BASE_TS + 10800), candle(BASE_TS + 14400)]
     result = analyze_text(make_csv(rows), interval=H)
-    assert codes(result) == ["timestamp_off_grid"]
+    assert codes(result) == ["timestamp_off_grid", "gap"]
+    assert result.findings[-1].details == {"first_missing": iso(BASE_TS + 7200), "last_missing": iso(BASE_TS + 7200), "missing_bars": 1}
+
+
+def test_shifted_daily_candles_still_show_their_gap():
+    days = [candle(BASE_TS + 16 * 3600 + day * 86400) for day in (0, 1, 3)]
+    gaps = findings_by_code(analyze_text(make_csv(days), interval=parse_interval("1d")), "gap")
+    assert [gap.details["missing_bars"] for gap in gaps] == [1]
+
+
+def test_monthly_candles_are_named_as_not_checked():
+    months = [candle(int(datetime(2026, month, 1, tzinfo=timezone.utc).timestamp())) for month in range(1, 8)]
+    result = analyze_text(make_csv(months))
+    assert codes(result) == ["interval_unknown"] and "Monatskerzen" in result.findings[0].message
+
+
+def test_german_time_column():
+    assert analyze_text(make_csv(valid_rows(3)).replace("timestamp", "Zeit", 1)).ok

@@ -179,9 +179,9 @@ def evaluate(trade, gebuehr, slippage):
 
 
 def max_drawdown(rs):
-    hoehepunkt, groesster = 0.0, 0.0
-    for k in range(1, len(rs) + 1):
-        kumuliert = math.fsum(rs[:k])
+    hoehepunkt, groesster, kumuliert = 0.0, 0.0, 0.0
+    for r in rs:
+        kumuliert += r
         hoehepunkt = max(hoehepunkt, kumuliert)
         groesster = max(groesster, hoehepunkt - kumuliert)
     return groesster
@@ -265,7 +265,7 @@ def fazit(band, anzahl):
     if lo <= 0 <= hi:
         return anfang + " schließt die Null ein: kein Vorteil belegt."
     if lo > 0:
-        return anfang + " liegt vollständig über der Null: Vorteil belegt ({} Trades).".format(anzahl)
+        return anfang + " liegt vollständig über der Null: Hinweis auf einen Vorteil, kein Beweis ({} Trades).".format(anzahl)
     return anfang + " liegt vollständig unter der Null: Nachteil belegt ({} Trades).".format(anzahl)
 
 
@@ -351,6 +351,9 @@ def render_report(pfad, gebuehr, slippage, seed, wiederholungen, bewertet, fehle
             "",
             fazit(band_netto, zb["anzahl"]),
         ])
+        if fehler:
+            zeilen.append("Achtung: {} fehlerhafte Zeile(n) fehlen in diesem Ergebnis – erst berichtigen, dann "
+                          "neu auswerten.".format(len(fehler)))
         if zb["anzahl"] < KLEINE_STICHPROBE:
             zeilen.append("Achtung: Bei wenigen Trades (hier {}) fällt das Band "
                           "erfahrungsgemäß zu schmal aus – die Aussage ist mit Vorsicht "

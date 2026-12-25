@@ -12,7 +12,8 @@ python -m src.quality.candle_csv datei.csv --interval 1h
 
 Findet fehlende Kerzen, doppelte oder falsch sortierte Zeiten, Zeiten neben dem Raster, unmögliche Hoch/Tief-Werte,
 leere oder ungültige Zahlen. Pflichtspalten: Zeit, Open, High, Low, Close, Volume; Binance-Dateien ohne Kopfzeile gehen auch.
-Zeiten brauchen eine Zeitzone (`Z`, Versatz oder Unix-Zeit). Ohne `--interval` gilt der häufigste Abstand; bei
+Uhrzeiten brauchen eine Zeitzone (`Z`, Versatz oder Unix-Zeit); ein reines Datum gilt als 00:00 UTC.
+Monatskerzen: Raster und Lücken werden nicht geprüft. Ohne `--interval` gilt der häufigste Abstand; bei
 Dateien mit vielen Lücken das Intervall immer angeben. Lücken vor der ersten und nach der letzten Kerze sieht das
 Werkzeug nicht. `--format json` für Skripte. Rückgabe: 0 sauber, 1 Befunde, 2 Datei nicht lesbar.
 
