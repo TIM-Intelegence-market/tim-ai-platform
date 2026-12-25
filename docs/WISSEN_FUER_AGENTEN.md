@@ -31,6 +31,8 @@ beiden Einstiege nicht auseinander.
 | Kontext vor dem Coden (Graph, Serena) | `docs/tooling/agent-context-preflight.md`, `docs/tooling/tool-router.md`, `docs/tooling/serena.md` |
 | Forschung und Studien | `docs/research_lab/` (Register, Logbuch, Protokolle) |
 | Datenqualität | `docs/DATA_QUALITY.md` |
+| Freie Datenquellen ohne Schlüssel (Funding, Open Interest, Liquidationen) | `docs/KRYPTO_DATENQUELLEN_OHNE_SCHLUESSEL.md` |
+| Kerzen-CSV prüfen, eigenes Journal auswerten | `docs/CSV_PRUEFER.md` |
 | Projektchat-Wissen | `docs/TIM_CHAT_KNOWLEDGE_INDEX.md` (Stand 27.09.2026, veraltet) |
 | Gemeinsame KI-Ressourcen, Playbooks | `ai-resources/KI-Ressourcen.md` |
 

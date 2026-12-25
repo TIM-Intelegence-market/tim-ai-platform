@@ -232,6 +232,87 @@ TEXT = {
 }
 
 
+# Made-up example for the volume profile section: (price, volume), highest price first.
+VP_ROWS: tuple[tuple[int, int], ...] = ((110, 30), (109, 50), (108, 90), (107, 130), (106, 190), (105, 150), (104, 110),
+                                        (103, 100), (102, 70), (101, 50), (100, 30))
+
+VP_TEXT: dict[str, dict] = {
+    "en": {
+        "h": "Volume profile, POC and value area explained",
+        "p": ["A candle shows how the price moved over time. A <b>volume profile</b> sorts the same trading by price: one "
+              "bar per price, and the longer the bar, the more was traded there.",
+              "<b>POC</b> (point of control) is the price with the most trading. The <b>value area</b> is the range around "
+              "it that holds about 70 % of the trading. Its upper edge is called <b>VAH</b>, its lower edge <b>VAL</b>."],
+        "svg": "Made-up volume profile for the prices 100 to 110: POC at 106, value area from 103 to 108",
+        "cap": "Made-up example with 1000 units: yellow = POC, blue = value area, grey = outside.",
+        "steps_h": "How TIM works out the value area",
+        "steps": ["Start at the POC: 106 with 190 of 1000. The target is 70 %, so 700.",
+                  "Look at the next price above and the next price below, and add the one with more trading. If both are "
+                  "equal, TIM takes the upper one.",
+                  "Here that adds 105, 107, 104, 103 and 108, one after the other. That makes 770, the target is reached.",
+                  "The last bar always counts in full, so the share can end a little above 70 % (here 77 %)."],
+        "note": "<b>Not a buy or sell signal.</b> It only shows where trading took place in the past. The 70 % are a "
+                "convention, and other programs may put the edges a little differently."},
+    "de": {
+        "h": "Volume Profile, POC und Value Area einfach erklärt",
+        "p": ["Eine Kerze zeigt, wie sich der Preis über die Zeit bewegt hat. Ein <b>Volume Profile</b> sortiert denselben "
+              "Handel nach dem Preis: ein Balken je Preis, und je länger der Balken, desto mehr wurde dort gehandelt.",
+              "<b>POC</b> (Point of Control) ist der Preis mit dem meisten Handel. Die <b>Value Area</b> ist der Bereich "
+              "darum herum, in dem etwa 70 % des Handels lagen. Ihr oberer Rand heißt <b>VAH</b>, ihr unterer <b>VAL</b>."],
+        "svg": "Erfundenes Volume Profile für die Preise 100 bis 110: POC bei 106, Value Area von 103 bis 108",
+        "cap": "Erfundenes Beispiel mit 1000 Stück: gelb = POC, blau = Value Area, grau = außerhalb.",
+        "steps_h": "So rechnet TIM die Value Area aus",
+        "steps": ["Start beim POC: 106 mit 190 von 1000. Das Ziel sind 70 %, also 700.",
+                  "Den nächsten Preis darüber und den nächsten darunter ansehen und den mit mehr Handel dazunehmen. Bei "
+                  "Gleichstand nimmt TIM den oberen.",
+                  "Hier kommen so nacheinander 105, 107, 104, 103 und 108 dazu. Das sind 770, das Ziel ist erreicht.",
+                  "Der letzte Balken zählt immer ganz mit, deshalb kann der Anteil etwas über 70 % liegen (hier 77 %)."],
+        "note": "<b>Kein Kauf- oder Verkaufssignal.</b> Es zeigt nur, wo in der Vergangenheit gehandelt wurde. Die 70 % sind "
+                "eine Gewohnheit, andere Programme setzen die Ränder manchmal etwas anders."},
+}
+
+
+def value_area(rows: tuple[tuple[int, int], ...], share: float = 0.70) -> tuple[int, int, int, list[int]]:
+    """(POC, VAH, VAL, prices in the order they were added) for rows sorted from high to low; same rule as the chart."""
+    top = bottom = max(range(len(rows)), key=lambda i: rows[i][1])
+    poc, inside, added = rows[top][0], rows[top][1], []
+    while inside < share * sum(volume for _, volume in rows):
+        above = rows[top - 1][1] if top > 0 else -1
+        below = rows[bottom + 1][1] if bottom < len(rows) - 1 else -1
+        if above >= below:
+            top -= 1
+            index = top
+        else:
+            bottom += 1
+            index = bottom
+        inside += rows[index][1]
+        added.append(rows[index][0])
+    return poc, rows[top][0], rows[bottom][0], added
+
+
+def _profile_svg(title: str) -> str:
+    poc, vah, val, _ = value_area(VP_ROWS)
+    widest = max(volume for _, volume in VP_ROWS)
+    parts = []
+    for i, (price, volume) in enumerate(VP_ROWS):
+        y = 6 + i * 24
+        color = "#e0b23a" if price == poc else "#4c8dff" if val <= price <= vah else "#5d6878"
+        tag = {poc: "POC", vah: "VAH", val: "VAL"}.get(price, "")
+        parts.append(f"<text x='38' y='{y + 14}' text-anchor='end'>{price}</text>"
+                     f"<rect x='46' y='{y}' width='{round(volume / widest * 220)}' height='18' rx='2' fill='{color}'/>"
+                     + (f"<text x='{54 + round(volume / widest * 220)}' y='{y + 14}'>{tag}</text>" if tag else ""))
+    return (f"<svg viewBox='0 0 320 {len(VP_ROWS) * 24 + 8}' role='img' aria-label='{_safe(title)}' "
+            f"width='100%' height='280' fill='#c3cad6' font-size='13'>{''.join(parts)}</svg>")
+
+
+def profile_section(lang: str) -> str:
+    """Volume profile, POC and value area in plain words with a made-up example (Uzi 25.12.2026)."""
+    t = VP_TEXT["de" if lang == "de" else "en"]
+    return (f"<section class='cc-section' id='volume-profile'><h2>{t['h']}</h2>" + "".join(f"<p>{p}</p>" for p in t["p"])
+            + f"{_profile_svg(t['svg'])}<p>{t['cap']}</p><p><b>{t['steps_h']}</b></p><ol>"
+            + "".join(f"<li>{step}</li>" for step in t["steps"]) + f"</ol><p>{t['note']}</p></section>")
+
+
 def guide_body(lang: str) -> str:
     """The page body (without the frame) in English or German; any other value gives English."""
     de = lang == "de"
@@ -263,5 +344,6 @@ def guide_body(lang: str) -> str:
         f"<section class='cc-section'><h2>{t['own_h']}</h2>{items(t['own'])}</section>"
         f"<section class='cc-section'><h2>{t['base_h']}</h2><p>{t['base_intro']}</p>{items(t['base'])}<p>{t['base_note']}</p></section>"
         f"<section class='cc-section'><h2>{t['table_h']}</h2><div class='detail-grid'>{cards}</div></section>"
+        + profile_section(lang) +
         f"<section class='cc-section'><h2>{t['know_h']}</h2>{items(t['know'])}</section>"
     )

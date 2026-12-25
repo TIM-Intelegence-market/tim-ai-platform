@@ -8,7 +8,8 @@ import re
 from pathlib import Path
 from urllib.request import Request, urlopen
 
-from src.dashboard.layout_guide import LAYOUTS, guide_body
+from src.dashboard.footprint_data import _value_area
+from src.dashboard.layout_guide import LAYOUTS, VP_ROWS, guide_body, value_area
 from src.dashboard.public_en import NAV
 from tests.test_public_dashboard import server  # noqa: F401 - fixture
 
@@ -48,3 +49,16 @@ def test_german_body_names_both_and_english_stays_english():
     assert "Gamma zones" in en and "Gamma-Zonen" not in en and "No layout is a buy or sell signal" in en
     assert en.count("<h3>") == de.count("<h3>") == len(LAYOUTS)
     assert "Volume Profile (Volume profile)" not in de
+
+
+def test_volume_profile_section_matches_the_rule_of_the_chart():
+    poc, vah, val, added = value_area(VP_ROWS)
+    assert (poc, vah, val, added) == (106, 108, 103, [105, 107, 104, 103, 108])
+    volumes = dict(VP_ROWS)
+    assert sum(volumes.values()) == 1000 and sum(volumes[p] for p in range(val, vah + 1)) == 770
+    assert value_area(((3, 20), (2, 50), (1, 20)))[3] == [3]  # equal neighbours: the upper one, like tim_chart.js
+    low_to_high = [float(volume) for _, volume in reversed(VP_ROWS)]  # the rule TIM really uses for its day profiles
+    assert _value_area(dict(enumerate(low_to_high)), low_to_high.index(190.0)) == (3, 8)
+    for lang, word in (("en", "Not a buy or sell signal"), ("de", "Kein Kauf- oder Verkaufssignal")):
+        body = guide_body(lang)
+        assert body.count("id='volume-profile'") == 1 and word in body and "<svg" in body and "style=" not in body
