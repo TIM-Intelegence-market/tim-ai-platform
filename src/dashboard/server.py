@@ -27,10 +27,13 @@ from src.dashboard.security import _is_loopback_request_host, _is_remote_view_re
 from src.dashboard.pages.chart import CHART_SCRIPTS, render_chart_page
 from src.dashboard.pages.pilot import PILOT_CSP, render_pilot
 from src.dashboard.state import DashboardState, plan_journal_paths
+from src.dashboard.ttl_cache import TTLCache, gzip_json
 from src.dashboard.views import render
 
 JOURNAL_PAGES = {"/journal": "Plan Journal", "/journal/struct": "Plan Journal Struct", "/journal/level": "Plan Journal Level",
                  "/journal/xmr-15m": "Plan Journal XMR 15m", "/journal/xmr-1h": "Plan Journal XMR 1h"}
+CHART_TTL = 4.0  # seconds a chart answer is reused: below the page's 5 s refresh, so every refresh is a new one
+READING_TTL = 15.0  # seconds the 30m/4h charts behind the reading are reused (they were rebuilt on every refresh)
 
 
 class DashboardServer:
@@ -39,6 +42,7 @@ class DashboardServer:
         self.state, self.host, self.port = state, host, port
         self.research_router = research_router or ResearchRouter()
         self.research_lock = threading.Lock()
+        self.chart_cache = TTLCache()
         from src.dashboard.shell import use_state
 
         use_state(state)  # header facts (price, system light, next blocked window) for every page
@@ -55,6 +59,12 @@ class DashboardServer:
                     content_type = "application/json"
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
+                packed = gzip_json(payload, content_type, self.headers.get("Accept-Encoding"))
+                if packed is not None:
+                    payload = packed
+                    self.send_header("Content-Encoding", "gzip")
+                if content_type.startswith("application/json"):
+                    self.send_header("Vary", "Accept-Encoding")
                 self.send_header("Content-Length", str(len(payload)))
                 self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
                 self.send_header("Pragma", "no-cache")
@@ -166,41 +176,13 @@ class DashboardServer:
                     tick = latest_candle(query.get("symbol", [None])[0], query.get("tf", [None])[0], query.get("market", [None])[0])
                     return self.respond(200, json.dumps(tick, default=str).encode(), "application/json")
                 if path == "/api/chart/live":
-                    from src.dashboard.chart_live import build_live_chart
-                    from src.dashboard.market_context import chart_context
-                    from src.dashboard.perp_flow import chart_inputs as perp_chart_inputs
-
                     try:
-                        with outer.state.lock:
-                            footprint = dict(outer.state.footprint)
-                            gamma = dict(outer.state.gamma)
-                            gamma_zones = dict(outer.state.gamma_zones)
-                            liquidation = dict(outer.state.liquidation)
-                            perp, open_interest = perp_chart_inputs(outer.state, query.get("symbol", [None])[0])
-                            bybit = dict(getattr(outer.state, "bybit_flow", None) or {})
-                        from src.dashboard.chart_live import load_plan_journals, market_picture
-                        from src.dashboard.gamma_zones import load as load_zone_watch
-
-                        def build(tf):
-                            return build_live_chart(query.get("symbol", [None])[0], tf, outer.state.chart_series(), footprint=footprint,
-                                                    plan_journals=load_plan_journals(plan_journal_paths(outer.state)), gamma=gamma,
-                                                    market_picture=market_picture(plan_journal_paths(outer.state)),
-                                                    gamma_zones=gamma_zones, gamma_zone_watch=load_zone_watch(outer.state.gamma_zone_watch_path),
-                                                    gamma_log=getattr(outer.state, "gamma_log_path", None),
-                                                    gamma_zone_history=getattr(outer.state, "gamma_zone_history_path", None),
-                                                    liquidation=liquidation, perp=perp, open_interest=open_interest, bybit=bybit,
-                                                    market=query.get("market", [None])[0],
-                                                    context=chart_context(query.get("symbol", [None])[0]))
-
-                        model = build(query.get("tf", [None])[0])
-                        from src.dashboard.chart_reading import unified_overlay
-                        from src.dashboard.pages.chart import APP_VERSION
-                        # Control Center = Uzi's own machine. One reading on every timeframe (30m details, 4h big picture).
-                        model["reading"] = unified_overlay(model, build)
-                        model["app_version"] = APP_VERSION
+                        symbol, tf, market = (query.get(name, [None])[0] for name in ("symbol", "tf", "market"))
+                        payload = outer.chart_cache.get(f"live|{symbol}|{tf}|{market}", CHART_TTL,
+                                                        lambda: outer.live_chart_payload(symbol, tf, market))
                     except Exception as exc:  # noqa: BLE001 - malformed data must not drop the connection
                         return self.respond(500, json.dumps({"error": type(exc).__name__}).encode(), "application/json")
-                    return self.respond(200, json.dumps(model, default=str).encode(), "application/json")
+                    return self.respond(200, payload, "application/json")
                 if path == "/api/chart":
                     try:
                         from src.dashboard.analysis_card import with_journal_check
@@ -695,6 +677,44 @@ class DashboardServer:
 
         self.server = ThreadingHTTPServer((host, port), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, name="tim-dashboard", daemon=True)
+
+    def live_chart_payload(self, symbol: str | None, tf: str | None, market: str | None) -> bytes:
+        """The Control Center's interactive chart as JSON, with TIM's reading (30m details, 4h big picture) on it."""
+        from src.dashboard.chart_live import build_live_chart, load_plan_journals, market_picture, prefetch_candles
+        from src.dashboard.chart_reading import BASE_TF, BIG_TF, unified_overlay
+        from src.dashboard.gamma_zones import load as load_zone_watch
+        from src.dashboard.market_context import chart_context
+        from src.dashboard.pages.chart import APP_VERSION
+        from src.dashboard.perp_flow import chart_inputs as perp_chart_inputs
+
+        state = self.state
+        with state.lock:
+            footprint = dict(state.footprint)
+            gamma = dict(state.gamma)
+            gamma_zones = dict(state.gamma_zones)
+            liquidation = dict(state.liquidation)
+            perp, open_interest = perp_chart_inputs(state, symbol)
+            bybit = dict(getattr(state, "bybit_flow", None) or {})
+        paths = plan_journal_paths(state)
+        # Read once per answer: the reading below builds up to two more charts from the same inputs.
+        inputs = dict(footprint=footprint, plan_journals=load_plan_journals(paths), gamma=gamma, market_picture=market_picture(paths),
+                      gamma_zones=gamma_zones, gamma_zone_watch=load_zone_watch(state.gamma_zone_watch_path),
+                      gamma_log=getattr(state, "gamma_log_path", None),
+                      gamma_zone_history=getattr(state, "gamma_zone_history_path", None),
+                      liquidation=liquidation, perp=perp, open_interest=open_interest, bybit=bybit, market=market,
+                      context=chart_context(symbol))
+        series = state.chart_series()
+        prefetch_candles(symbol, (tf, BASE_TF, BIG_TF), market, series, footprint, perp)
+
+        def reading_chart(timeframe: str):
+            return self.chart_cache.get(f"reading|{symbol}|{timeframe}|{market}", READING_TTL,
+                                        lambda: build_live_chart(symbol, timeframe, series, **inputs))
+
+        model = build_live_chart(symbol, tf, series, **inputs)
+        # Control Center = Uzi's own machine. One reading on every timeframe (30m details, 4h big picture).
+        model["reading"] = unified_overlay(model, reading_chart)
+        model["app_version"] = APP_VERSION
+        return json.dumps(model, default=str).encode()
 
     def start(self) -> None:
         self.thread.start()
