@@ -28,6 +28,7 @@ from src.dashboard.constants import MAX_RESPONSE_BYTES
 from src.dashboard import public_auth
 from src.dashboard.layout import _content_security_policy
 from src.dashboard.security import _require_loopback_host
+from src.dashboard.ttl_cache import TTLCache, gzip_json
 
 DEFAULT_PORT = 8780
 PLAN_PATHS = frozenset({"/chart", "/api/chart/live"})
@@ -39,6 +40,7 @@ PAGE_TTL = 10.0        # seconds a rendered public page is reused
 DESK_EVERY = 300.0     # the market read (/desk) is recomputed in the background this often, never per click
 DESK_TICK = 15.0       # between two full reads: a cheap price look this often; a crossed line redoes the read
 API_TTL = 5.0          # seconds a data answer is reused
+READING_TTL = 15.0     # seconds the 30m/4h charts behind the reading are reused (the open chart asks every 5 s)
 # The live price and the order book are asked every second (Uzi 10.12.2026, "kurs live"): kept one second only.
 FAST_API_TTL = {"/api/chart/tick": 1.0, "/api/chart/depth": 1.0}
 RATE_PER_MINUTE = 600  # requests per client and minute: two charts asking price and book every second
@@ -111,25 +113,6 @@ class RateLimiter:
             return True
 
 
-class TTLCache:
-    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
-        self.clock = clock
-        self.lock = threading.Lock()
-        self.items: dict[str, tuple[float, Any]] = {}
-
-    def get(self, key: str, ttl: float, build: Callable[[], Any]) -> Any:
-        with self.lock:
-            hit = self.items.get(key)
-        if hit and self.clock() - hit[0] < ttl:
-            return hit[1]
-        value = build()
-        with self.lock:
-            if len(self.items) > 256:
-                self.items.clear()
-            self.items[key] = (self.clock(), value)
-        return value
-
-
 class PublicDashboardServer:
     """Allowlisted, GET-only view; binds loopback only, the tunnel reaches it from the same machine."""
 
@@ -172,6 +155,12 @@ class PublicDashboardServer:
                     status, payload, content_type = 413, b'{"error":"too large"}', "application/json"
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
+                packed = gzip_json(payload, content_type, self.headers.get("Accept-Encoding"))
+                if packed is not None:
+                    payload = packed
+                    self.send_header("Content-Encoding", "gzip")
+                if content_type.startswith("application/json"):
+                    self.send_header("Vary", "Accept-Encoding")
                 self.send_header("Content-Length", str(len(payload)))
                 self.send_header("Cache-Control", "no-store" if private or path_is_private(self.path) else max_age(self.path) if status == 200 else "no-store")
                 if challenge:
@@ -479,12 +468,15 @@ class PublicDashboardServer:
             liquidation = dict(self.state.liquidation)
             perp, open_interest = perp_chart_inputs(self.state, query.get("symbol"))
             bybit = dict(getattr(self.state, "bybit_flow", None) or {})
-        from src.dashboard.chart_live import load_plan_journals, market_picture
+        from src.dashboard.chart_live import load_plan_journals, market_picture, prefetch_candles
+        from src.dashboard.chart_reading import BASE_TF, BIG_TF
         from src.dashboard.gamma_zones import load as load_zone_watch
 
         # Uzi 22.11.2026 "öffentlich": the yellow gamma zones (order book wall at a gamma level) on the public chart too.
         zone_watch_path = getattr(self.state, "gamma_zone_watch_path", None)
-        model = build_live_chart(query.get("symbol"), query.get("tf"), self.state.chart_series(), footprint=footprint,
+        series = self.state.chart_series()
+        prefetch_candles(query.get("symbol"), (query.get("tf"), *((BASE_TF, BIG_TF) if member else ())), query.get("market"), series, footprint, perp)
+        model = build_live_chart(query.get("symbol"), query.get("tf"), series, footprint=footprint,
                                  plan_journals=load_plan_journals(self.journal_paths()) if member else None, gamma=gamma,
                                  market_picture=market_picture(self.journal_paths()) if member else None,
                                  gamma_zones=gamma_zones, gamma_zone_watch=load_zone_watch(zone_watch_path) if zone_watch_path else None,
@@ -500,7 +492,7 @@ class PublicDashboardServer:
         from src.dashboard.public_en import english_chart_model
 
         key = f"reading-model|{symbol}|{tf}|{market}|{member}"
-        return self.cache.get(key, API_TTL, lambda: english_chart_model(
+        return self.cache.get(key, READING_TTL, lambda: english_chart_model(
             self.chart_model({"symbol": symbol, "tf": tf, "market": market}, member)))
 
     def reading_overlay(self, query: dict[str, str], shown: dict[str, Any], member: bool) -> dict[str, Any] | None:

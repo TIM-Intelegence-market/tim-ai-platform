@@ -20,6 +20,7 @@ collects (BTCUSDT) has data; other coins show nothing.
 from __future__ import annotations
 
 import math
+import threading
 from itertools import chain
 from bisect import bisect_right
 from datetime import date, datetime, timedelta, timezone
@@ -258,15 +259,35 @@ def profile_from_rows(rows: Sequence[Sequence[float]], tick: float, bins: int = 
     }
 
 
+# The last profile per store and day. A day's rows are replaced, never changed in place, so the same list means the same
+# profile (it is compared by identity). Only days still in the store are kept: an old day's rows must not stay in memory.
+_PROFILES: dict[tuple[Any, ...], dict[str, tuple[Any, dict[str, Any] | None]]] = {}
+_PROFILES_LOCK = threading.Lock()
+
+
+def _day_profile(store: Mapping[str, Any], day: str, bins: int) -> dict[str, Any] | None:
+    """``profile_from_rows`` for one day of a store, computed once per rows list; every caller gets its own copy."""
+    rows, tick = store["days"][day], float(store["tick"])
+    slot = (store.get("source"), store.get("symbol"), tick, bins)
+    with _PROFILES_LOCK:
+        found = _PROFILES.get(slot, {}).get(day)
+    if found is None or found[0] is not rows:
+        found = (rows, profile_from_rows(rows, tick, bins))
+        with _PROFILES_LOCK:
+            kept = {key: item for key, item in _PROFILES.get(slot, {}).items() if key in store["days"]}
+            _PROFILES[slot] = {**kept, day: found}
+    profile = found[1]
+    return None if profile is None else {**profile, "rows": [dict(row) for row in profile["rows"]]}
+
+
 def volume_profiles(store: Mapping[str, Any] | None, now: datetime, bins: int = PROFILE_BINS) -> list[dict[str, Any]]:
     """One volume profile per day in the store: rows per price step with bid/ask/delta, POC, VAH/VAL."""
     if not store or not store.get("days"):
         return []
     today = now.astimezone(timezone.utc).date()
-    tick = float(store["tick"])
     result = []
     for key in sorted(store["days"]):
-        profile = profile_from_rows(store["days"][key], tick, bins)
+        profile = _day_profile(store, key, bins)
         if profile is None:
             continue
         day = date.fromisoformat(key)

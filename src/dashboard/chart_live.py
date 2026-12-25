@@ -23,6 +23,7 @@ import math
 import threading
 import time
 from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -83,6 +84,7 @@ STRUCTURE_PIVOT = 3  # candles on each side of a structure swing (journals keep 
 TREND_PIVOT = 5  # wider pivots for trend lines than for BOS: only clear swings
 PROVENANCE = "BINANCE_PUBLIC_KLINES_CHART_DISPLAY"
 FAIL_PAUSE = 30.0  # seconds without exchange requests after a failure (one slow page, not seven)
+PREFETCH_WORKERS = 6  # candle requests at the same time; their number stays the same
 
 # Colour per group; the page legend uses the same names.
 GROUP_STYLE = {
@@ -301,6 +303,11 @@ class KlineCache:
         seconds = INTERVAL_SECONDS[interval]
         return 10.0 if seconds <= 300 else 30.0 if seconds <= 3600 else 120.0
 
+    def fresh(self, symbol: str, interval: str, limit: int) -> bool:
+        with self.lock:
+            cached = self.rows.get((symbol, interval, limit))
+        return cached is not None and time.monotonic() - cached[0] < self.ttl(interval)
+
     def get(self, symbol: str, interval: str, limit: int) -> tuple[list[dict[str, Any]], str | None]:
         """Rows and an error note; on a failed fetch the last good rows are kept."""
         key = (symbol, interval, limit)
@@ -311,13 +318,15 @@ class KlineCache:
         if self.failed_at is not None and time.monotonic() - self.failed_at < FAIL_PAUSE:
             error = "Börse nicht erreichbar, neuer Versuch in Kürze."
         else:
+            started = time.monotonic()
             try:
                 rows = self.fetch(symbol, interval, limit)
             except Exception as exc:  # noqa: BLE001 - network trouble must not break the page
                 self.failed_at = time.monotonic()
                 error = f"Börse nicht erreichbar ({type(exc).__name__})."
             else:
-                self.failed_at = None
+                if self.failed_at is not None and self.failed_at < started:  # not a failure next to this request (prefetch)
+                    self.failed_at = None
                 with self.lock:
                     self.rows[key] = (time.monotonic(), rows)
                 return [dict(r) for r in rows], None
@@ -333,6 +342,38 @@ def fetch_perp_klines(symbol: str, interval: str, limit: int) -> list[dict[str, 
 
 CACHE = KlineCache()
 PERP_CACHE = KlineCache(fetch_perp_klines)
+
+
+def prefetch_candles(symbol: str | None, timeframes: Sequence[str | None], market: str | None,
+                     runtime_series: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+                     footprint: Mapping[str, Any] | None = None, perp: Mapping[str, Any] | None = None) -> None:
+    """Load the candles ``build_live_chart`` will ask for side by side instead of one after another (measured 25.12.2026:
+    ten requests in a row were 5.6 of 7.0 s). Only fills the caches: a request missing here is fetched by the build itself."""
+    symbol = symbol if symbol in SYMBOLS else DEFAULT_SYMBOL
+    if symbol in INDEX_SYMBOLS or symbol == "USDTD":  # other sources with their own limits
+        return
+    spot_trades = bool(footprint and footprint.get("symbol") == symbol and footprint.get("days"))
+    perp_trades = bool(perp and perp.get("symbol") == symbol and perp.get("days"))
+    wanted: dict[tuple[bool, str, int], None] = {}  # (perp?, interval, limit), in order, each once
+    for timeframe in timeframes:
+        timeframe = timeframe if timeframe in VIEW_TIMEFRAMES else DEFAULT_VIEW
+        on_perp = (perp_trades and (market == "perp" or not spot_trades) and symbol not in PERP_ONLY
+                   and INTERVAL_SECONDS[timeframe] <= 14400)
+        wanted[(on_perp, timeframe, VIEW_LIMIT)] = None
+        if on_perp:
+            wanted[(False, timeframe, 2)] = None
+        if on_perp or not (symbol == "BTCUSDT" and runtime_series and runtime_series.get("30m") and runtime_series.get("1h")):
+            wanted.update({(on_perp, tf, LEVEL_LIMIT): None for tf in LEVEL_TIMEFRAMES})
+        if spot_trades or perp_trades:
+            wanted[(on_perp, "30m", VIEW_LIMIT)] = None
+    if symbol == "BTCUSDT":
+        wanted[(False, "4h", VIEW_LIMIT)] = None
+    missing = [(PERP_CACHE if on_perp else CACHE, tf, limit) for on_perp, tf, limit in wanted
+               if not (PERP_CACHE if on_perp else CACHE).fresh(symbol, tf, limit)]
+    # After a failure the build asks one request at a time, as before: no burst at an exchange that just refused.
+    if len(missing) > 1 and CACHE.failed_at is None and PERP_CACHE.failed_at is None:
+        with ThreadPoolExecutor(max_workers=PREFETCH_WORKERS) as pool:
+            list(pool.map(lambda item: item[0].get(symbol, item[1], item[2]), missing))
 
 
 # Live price for the newest candle (Uzi 10.12.2026, "kurs live": TIM was up to 15 s behind MMT). The page asks
@@ -1205,22 +1246,51 @@ MARKET_PICTURE_MAX_AGE_S = 2 * 3600  # the runtime writes a new picture at least
 PLAN_MARKET = {"gehirn": "perp"}  # the KI-Gehirn trades BTCUSDT perp prices; every other journal prices on spot
 
 
+_JOURNALS: dict[str, tuple[tuple[Any, ...], list[dict[str, Any]]]] = {}  # journal file -> (state on disk, its entries)
+
+
+def _journal_entries(key: str, path: Any) -> list[dict[str, Any]]:
+    """One journal's entries, read and checked again only when its file or its event log changed on disk
+    (25.12.2026: every chart answer re-read and re-hashed all logs, about a quarter of its CPU). Callers do not edit them."""
+    from src.dashboard.plan_journal import events_path_for, load_view
+
+    path = Path(path)
+
+    def state() -> tuple[Any, ...]:
+        found: list[Any] = [key]
+        for file in (path, events_path_for(path)):
+            try:
+                stat = file.stat()
+                found.append((stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+            except OSError:
+                found.append(None)
+        return tuple(found)
+
+    before = state()
+    known = _JOURNALS.get(str(path))
+    if known is not None and known[0] == before:
+        return known[1]
+    if key in PLAIN_JOURNALS:
+        entries = PLAIN_JOURNALS[key](json.loads(path.read_text(encoding="utf-8"))) if path.exists() else []
+    else:
+        entries = list(load_view(path).get("entries") or [])
+    if state() == before:  # not while somebody writes
+        _JOURNALS[str(path)] = (before, entries)
+    return entries
+
+
 def load_plan_journals(paths: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
     """Entries of TIM's paper journals by journal key (missing or locked journals: none).
 
     During the paper pause nobody follows an open trade to its stop or target, so only finished ones are returned
     (Uzi 24.12.2026: a short from 22.12. still stood on the chart after its stop). The journal files stay as they are."""
     from src.dashboard.paper_pause import paused
-    from src.dashboard.plan_journal import load_view
 
     result = {}
     for key, path in paths.items():
         if key in PLAN_JOURNALS and path is not None:
             try:
-                if key in PLAIN_JOURNALS:
-                    result[key] = PLAIN_JOURNALS[key](json.loads(Path(path).read_text(encoding="utf-8"))) if Path(path).exists() else []
-                else:
-                    result[key] = list(load_view(path).get("entries") or [])
+                result[key] = list(_journal_entries(key, path))
             except Exception:  # noqa: BLE001 - a journal must never break the chart
                 result[key] = []
     if paused():
