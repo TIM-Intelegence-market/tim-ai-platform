@@ -5,9 +5,11 @@
   "repository": "TIM-Intelegence-market/tim-ai-platform",
   "gh": "/opt/homebrew/bin/gh",
   "required_check": "test",
-  "min_minutes_between_runtime_restarts": 5,
-  "min_minutes_between_runtime_restarts_display_only": 5,
-  "min_minutes_note": "Uzi 27.10.2026: at most one runtime restart every 5 min, display-only or not (was 60/20). The agent itself runs every minute (StartInterval 60, Uzi 08.11.2026: Nachzug minutenweise); the restart limit stays at 5 min.",
+  "min_minutes_between_runtime_restarts": 360,
+  "min_minutes_between_runtime_restarts_display_only": 360,
+  "min_minutes_between_urgent_restarts": 5,
+  "urgent_marker": "TIM-Deploy: sofort",
+  "min_minutes_note": "Uzi 25.12.2026 (package 3 of \"TIM schneller\"): collect updates, at most one runtime restart every 6 hours (17 automatic restarts in 24 h before; each one delays storage for minutes). An urgent fix carries urgent_marker as a line of its own in the merge commit message and may restart after 5 min. Before: 5 min for everything (27.10. and 08.11.2026). The agent itself still runs every minute (StartInterval 60).",
   "generated_tracked_files": [
     "docs/TIM_V1_LIVE_STATUS.md"
   ],
