@@ -165,6 +165,22 @@ def test_wrong_settings_are_refused(args: list[str], tmp_path: Path) -> None:
     assert done.returncode == 2 and done.stderr.startswith("tim-receiver: ")
 
 
+@pytest.mark.parametrize("args, said", [
+    (["service=1"], "database= and service=1 need store=postgres"),
+    (["out=x", "database=tim_engine_test_own"], "database= and service=1 need store=postgres"),
+    (["store=postgres", "database=tim_engine_test_own", "service=1", "out=x"], "service=1 writes no files: no out="),
+    (["store=postgres", "database=tim_engine_test_own"], "out=<new folder> is missing"),
+    (["store=postgres", "database=tim_engine_test_own", "service=1"], "TIM_ENGINE_DATABASE_URL is missing"),
+    (["store=postgres", "database=tim", "service=1"], "a local exchange is for a test database only")])
+def test_for_tims_own_database_the_settings_must_fit(args: list[str], said: str, tmp_path: Path) -> None:
+    """TIM's own database and the service are for the store in the database only, a service writes no files, and the
+    address of the test database is never taken for TIM's own. Refused before anything is written. (Production use)"""
+    done = subprocess.run([str(BINARY), *args, "ws=ws://127.0.0.1:1", "http=http://127.0.0.1:1"], capture_output=True, text=True,
+                          timeout=20, cwd=tmp_path, env={"TIM_ENGINE_TEST_DATABASE_URL": "postgresql://tim@127.0.0.1:1/tim_engine_test_own"})
+    assert done.returncode == 2 and done.stderr.splitlines()[-1] == f"tim-receiver: {said}", done.stderr
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_the_check_finds_a_changed_trade(tmp_path: Path) -> None:
     out = tmp_path / "run"
     assert asyncio.run(_record(Exchange(0, False), out, 6)).returncode == 0

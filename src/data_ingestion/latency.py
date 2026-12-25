@@ -87,6 +87,11 @@ class LatencyLog:
             return None
         line = self.snapshot()
         self._reset()
+        self.write(line)
+        return line
+
+    def write(self, line: dict[str, Any]) -> None:
+        """One line of a minute into the file: this log's own, or the one the Rust receiver measured (rust_receiver.py)."""
         if self.path is not None:
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -94,7 +99,6 @@ class LatencyLog:
                     handle.write(json.dumps(line, sort_keys=True) + "\n")
             except OSError as error:  # the measurement must never stop the ingestion, but a lost minute is said
                 log.warning("ingest latency line for minute %s not written: %s", line["minute"], error)
-        return line
 
 
 def stamp(timing: dict[str, float] | None, name: str) -> None:

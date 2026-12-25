@@ -169,15 +169,24 @@ pub struct Pipeline<S, X> {
     /// rebuilt they are gaps of the states, no longer of the store: a repair begins at the first trade of a gap that is
     /// not among them, and stores none of them again.
     filled: BTreeSet<i64>,
+    /// False where another writer fills the gaps of the store: then none is fetched here.
+    fill_gaps: bool,
 }
 
 impl<S: Store, X: Source> Pipeline<S, X> {
     /// Start or restart: rebuild from the store, close gaps, then fetch what happened meanwhile.
     pub fn start(store: S, source: X, level: i64, capacity: usize, now_ms: i64) -> Result<Self, String> {
+        Self::begin(store, source, level, capacity, now_ms, true)
+    }
+
+    /// Like `start`. Without `fill_gaps` the gaps of the store are another writer's: they stay known and open here, and
+    /// `heal` fetches none of them. What follows the last known trade is fetched as ever, also a short gap in the stream
+    /// before the trade that shows it goes in.
+    pub fn begin(store: S, source: X, level: i64, capacity: usize, now_ms: i64, fill_gaps: bool) -> Result<Self, String> {
         let mut p = Self {
             store, source, level, capacity: capacity.max(1), live: Engine::new(level)?, durable: Engine::new(level)?,
             queue: VecDeque::new(), progress: Progress::default(), last_id: None, seen: None, ahead: VecDeque::new(), overloaded: false, end: false,
-            stale: false, left_out: None, owed: vec![], filled: BTreeSet::new(),
+            stale: false, left_out: None, owed: vec![], filled: BTreeSet::new(), fill_gaps,
         };
         if !p.rebuild(now_ms)? {
             return Err("store not readable".into());
@@ -374,7 +383,7 @@ impl<S: Store, X: Source> Pipeline<S, X> {
     /// Fetch gaps of the store again and rebuild if a state lacks something. A filled gap rebuilds both states, trades are never inserted into a running one.
     /// The gaps the store no longer tells are fetched as well.
     pub fn heal(&mut self, now_ms: i64) -> Result<(), String> {
-        for (first, last) in self.gaps() {
+        for (first, last) in if self.fill_gaps { self.gaps() } else { vec![] } {
             // What the store has confirmed of a gap is a gap of the states only, however often their rebuild fails: the
             // question begins at the first trade of it that is not confirmed, and no confirmed one is stored again.
             let Some(first) = (first..=last).find(|id| !self.filled.contains(id)) else { continue };

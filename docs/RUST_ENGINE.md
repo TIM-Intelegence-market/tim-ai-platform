@@ -1,7 +1,9 @@
 # Rust-Engine (Mission B): Prototyp des Rechenkerns
 
-Stand 23.12.2026. **Isolierter Prototyp:** der Rechenkern hat kein Netz und keine Datenbank, es gibt keinen Dienst, von keinem TIM-Programm aufgerufen.
-Er ersetzt nichts. Python bleibt die Referenz (`src/data_ingestion/aggregator.py`, `src/orderflow/live_state.py`).
+Stand 25.12.2026. Der Rechenkern hat kein Netz und keine Datenbank und ersetzt nichts: Python bleibt die Referenz
+(`src/data_ingestion/aggregator.py`, `src/orderflow/live_state.py`). Der Empfänger mit Speicher (weiter unten) kann seit dem
+25.12.2026 die Live-Trades für TIM speichern, aber nur mit dem Schalter `TIM_TRADE_RECEIVER` (letzter Abschnitt). Ohne ihn ruft
+kein TIM-Programm den Rust-Code auf.
 
 ## Was er tut
 
@@ -145,14 +147,14 @@ simulierten echten Buch überein. Der Spot-Strom hat andere Anschlussregeln und 
 
 ## Noch nicht enthalten
 
-Laufender Austausch mit Python, Arbeiter nach dem Speichern (Kerzen in der Datenbank). Der Ablauf
-mit Wiederanlauf gibt bisher nur Lagen aus, keine Kerzen. Der Rechenkern ist mit echten Börsentagen geprüft, der Wiederanlauf und das Orderbuch nicht.
+Arbeiter nach dem Speichern (Kerzen in der Datenbank): Der bleibt auch im Einsatz Python, und die Lagen des Rust-Kerns
+gehen dort an niemanden. Der Ablauf mit Wiederanlauf gibt bisher nur Lagen aus, keine Kerzen. Der Rechenkern ist mit echten Börsentagen geprüft, der Wiederanlauf und das Orderbuch nicht.
 
 ## Live-Empfang (getrennter Test)
 
 `tools/rust/receiver` ist ein eigenes Programm, damit der Rechenkern ohne Netz bleibt. Es liest nur öffentliche
 Binance-Spot-Trades (feste Adressen, kein Schlüssel, kein Konto), hält sie im Arbeitsspeicher oder in einer Testdatenbank
-(nächster Abschnitt) und schreibt einen Mitschnitt in einen neuen Ordner. TIM ruft es nicht auf.
+(nächster Abschnitt) und schreibt einen Mitschnitt in einen neuen Ordner. TIM ruft es nur mit dem Schalter auf (letzter Abschnitt).
 
 - Aufruf: `tim-receiver symbol=BTCUSDT seconds=600 out=<neuer Ordner>`. Für lange Läufe `keep=10`: gerechnet wird jede Sekunde,
   aufgeschrieben jede zehnte Lage. Prüfen: `python tools/rust/receiver/pruefen.py <Ordner> every=60` (Börse und Python).
@@ -218,8 +220,10 @@ eine Transaktion und hinterlässt, was `ingest_trade` für dieselben Trades nach
 Prüfsummen, Cursor, Lücken, Zähler.
 
 - **Schutz:** nur eine Datenbank auf demselben Rechner, deren Name mit `tim_engine_test` beginnt. Alles andere wird abgelehnt.
+  Die eine Ausnahme ist der Einsatz (letzter Abschnitt): mit `database=<Name>` genau die so benannte Datenbank auf demselben Rechner.
 - **Zusätzlich zu Python:** gefüllte Lücken werden in derselben Transaktion geschlossen. Die erste Ankunft jedes Trades steht in
   einer eigenen Tabelle `engine_trade_availability`, weil TIMs Tabellen dafür keinen Platz haben und ein Neustart sie braucht.
+  Im Einsatz entfällt beides.
 - **Ausfall:** ohne Antwort der Datenbank wird weiter gerechnet, die Trades warten, jede Sekunde ein neuer Versuch. Ist offen, ob
   ein Bündel noch gespeichert wurde, wird es wiederholt und als doppelt erkannt. Anderer Inhalt unter bekannter Nummer beendet das Programm.
 - Prüfung: `tests/test_store_rust.py` (`TIM_DURABLE_TEST_DATABASE_URL` auf eine leere Datenbank `tim_engine_test…`; die Tests leeren
@@ -438,3 +442,93 @@ Prüfsummen, Cursor, Lücken, Zähler.
   nicht nachgestellt.
   Beendet ein dauerhafter Fehler der Datenbank den Lauf mittendrin, gibt es keinen Bericht, nur die Fehlermeldung und Exit 2.
 - Nicht belegt: mehr als 12 Mio. Trades, volle Platte, Stromausfall.
+
+## Einsatz in TIM (Schalter `TIM_TRADE_RECEIVER`, 25.12.2026)
+
+Auftrag: Uzi 25.12.2026 „wir schalten heute auf rust um". Gebaut ist der Schalter samt Rückweg. Eingeschaltet wird er am Mac
+nur auf Uzis eigenes Wort.
+
+- **Schalter:** Umgebungsvariable `TIM_TRADE_RECEIVER` mit dem absoluten Pfad der gebauten Datei `tim-receiver`. Nicht gesetzt
+  oder leer: TIM empfängt wie bisher über denselben Stream-Client (im Messprotokoll ist nur das Schreiben der Zeile in eine eigene Methode gezogen). Gesetzt: `main.py` startet statt des eigenen
+  Stream-Clients das Programm als Kindprozess (`src/data_ingestion/rust_receiver.py`), mit
+  `symbol=<Symbol> store=postgres database=<Name von TIMs Datenbank> service=1`. Die Adresse der Datenbank bekommt es nur
+  über seine Umgebung (`TIM_ENGINE_DATABASE_URL`), nie als Argument, und sonst nichts aus TIMs Umgebung. Ist der Lückenfüller
+  abgeschaltet (`gap_background_fill`), bleibt der Schalter ohne Wirkung und das Log sagt es.
+- **Was Rust übernimmt:** Empfang und Speichern der Roh-Trades (`agg_trades`, Arbeitszeilen, Cursor, Lücken-Vorfälle, Zähler).
+  Alles dahinter bleibt Python und liest wie bisher aus der Datenbank: Arbeiter, Kerzen, Orderflow, Lückenfüller, Dashboard.
+- **Im Einsatz lässt der Speicher weg, was Pythons Speicher nicht tut** (`database=`): keine Hilfstabelle, kein Schließen von
+  Vorfällen, kein Zurücklesen gespeicherter Trades, und das Programm holt keine Lücken des Speichers nach. Eine Lücke im Strom
+  bis 1.000 Trades fragt es wie bisher einmal vor dem nächsten Trade nach. Ohne Antwort, oder bei einer größeren Lücke, geht
+  der Trade hinein und der Vorfall steht wie bei Python als `OPEN` da (Cursor `GAP_DETECTED`). TIMs Lückenfüller füllt und
+  schließt ihn und lässt die Kerzen dieser Minuten neu bauen; das täte für einen hier geschlossenen Vorfall niemand. Den Stand
+  des Cursors liest der Speicher in jeder Transaktion neu, er schreibt also nie einen überholten Zustand zurück. Die offenen
+  Arbeitszeilen zählt er in zwei Teilen wie Pythons `_active_depth` (die Zeilen in Quarantäne höchstens alle 30 s neu), weil
+  eine Zählung in einem Stück an Millionen wartender Zeilen vorbei müsste. `database=` zusammen mit einer nachgestellten
+  Börse (`ws=`, `http=`) geht nur für Namen, die mit `tim_engine_test` beginnen.
+- **Dienst (`service=1`):** läuft ohne Ende und schreibt keine Dateien. Nach jeder Minute, in der etwas gespeichert wurde, geht
+  eine JSON-Zeile auf stdout; TIM hängt sie an `data/operational/ingest_latency.jsonl` an (`"writer": "rust"`). Der Dienst
+  endet von selbst, sobald der Prozess weg ist, der ihn gestartet hat (Prüfung jede Sekunde), und lässt sich ohne einen
+  solchen Prozess nicht starten.
+- **Überwachung in Python:** Dem Programm wird nichts geglaubt, was der Cursor nicht zeigt. TIM liest ihn jede Sekunde und gibt
+  ihn ans Dashboard (`cursor_trade_id`, `recovery_state`, `last_raw_persisted_at`); `system_health["trade_receiver"]` nennt
+  `rust` oder `python (<Grund>)`.
+  - Steht der gelesene Cursor 120 s still, wird das Programm beendet und Python übernimmt, ohne neuen Versuch. Das gilt
+    auch, wenn die Börse oder das Netz so lange nichts liefert (Python hätte dann ebenfalls nichts gespeichert), und für den
+    Start des Programms: Die 120 s laufen ab dem Start, und bis zum ersten gespeicherten Bündel verbindet es sich, liest den
+    Stand und holt nach.
+  - Lässt sich der Cursor im Lauf nicht lesen, wird nicht geurteilt: TIMs eigene Verbindungen können belegt sein, während das
+    Programm speichert, und ein Python, das die Datenbank nicht erreicht, würde auch nicht speichern. Danach beginnen die
+    120 s neu.
+  - Endet das Programm von selbst, wird es nach einer Pause neu gestartet (2 s, dann 4, 8 und 16 s), höchstens fünfmal in
+    zehn Minuten.
+  - Kein Start, wenn der Pfad nicht absolut ist oder keine ausführbare Datei nennt, wenn es keinen Cursor gibt, wenn er sich
+    in sechs Versuchen nicht lesen lässt oder wenn er älter als 300 s ist: Einen längeren Ausfall holen Pythons Empfang und
+    der Lückenfüller nach. In den 300 s steckt auch TIMs eigener Start (am Mac standen die Aufnahmen bei Neustarts zwischen
+    20 und 197 s, gemessen 25.12.2026 über 30 Stunden).
+  - Nie zwei Schreiber aus einem laufenden TIM:
+ Python beginnt erst, wenn das Programm beendet und abgeholt ist (SIGTERM, nach 5 s SIGKILL).
+    Die Übergabe an Python gilt bis zum nächsten Neustart von TIM. Wird TIM hart beendet (`kill -9`), bemerkt das Programm
+    das erst in seiner Hauptschleife; ein neu gestartetes TIM kann dann kurz neben ihm schreiben. Die Sperre und der Cursor
+    in jeder Transaktion halten die Daten dabei heil.
+- **Rückweg von Hand:** Variable entfernen, TIM neu starten.
+- **Schutz:** `database=` nimmt nur eine Datenbank auf demselben Rechner mit genau diesem Namen, und nur mit der Adresse aus
+  `TIM_ENGINE_DATABASE_URL`; die Adresse der Testdatenbank gilt dafür nie. Die Verbindungen heißen `tim-receiver`
+  (`pg_stat_activity`).
+- **Unterschiede zu Pythons Empfang:**
+  - Die Zähler `reconnect_total`, `parse_error_total`, `recovery_state_event_total`, `recovery_complete_total`,
+    `persistence_error_total`, `rejected_total`, `reject_reason:*` und `gap_deferred_to_background_total` pflegt niemand.
+    Unlesbare Nachrichten zählt das Programm nur für sich. `TIM_BINANCE_WS_URL` gilt für Rust nicht: Es nimmt seine feste Adresse.
+  - Minutenzeile: `trades` und die Zeiten zählen nur Trades aus dem Strom; nachgeholte stehen als `fetched_trades` ohne Zeiten.
+    `receive_to_start`, `start_to_connection`, `connection_to_lock` und `lock_to_commit` sind `null`, dafür gibt es
+    `receive_to_commit`. `duplicate_trades` ist immer 0: Ein Trade, den der Strom nach einer Überlastung noch einmal bringt,
+    zählt als Trade mit Zeiten. Die angebrochene Minute geht beim Beenden verloren. Wechselt der Schreiber, kann eine Minute zwei
+    Zeilen haben.
+  - `source_to_store_latency` nennt bei Rust den neuesten Trade eines Bündels, in Pythons Bündelweg den ältesten.
+  - Nach einer Lücke im Strom über 1.000 Trades geht Rust sofort live weiter und überlässt sie dem Lückenfüller. Python holt
+    zuerst bis zu 60 s in Reihenfolge nach.
+  - Beim Start holt Rust alles seit dem Cursor in Reihenfolge von der Börse, ohne Vorfall; darum die Grenze von 300 s.
+  - Die Lagen des Rust-Kerns werden gerechnet und an niemanden ausgegeben. Von Python zurück zu Rust geht es nur mit einem
+    Neustart von TIM.
+- **Messung an TIMs Datenbank** (25.12.2026, nur lesend, PostgreSQL 18.4, 154 Mio. Roh-Trades, 77 Mio. Arbeitszeilen): Die
+  Abfragen beim Start dauern zusammen unter einer Sekunde. Die Suche nach schon vorhandenen Arbeitszeilen lief über die Nummer
+  des Trades, wofür TIMs Tabelle keinen Index hat; sie läuft jetzt wie in Python über den Schlüssel.
+- **Nachweis:**
+  - `tests/test_rust_receiver.py` (läuft in der CI, ohne Rust und Datenbank; ein kleines Programm steht für das Rust-Programm):
+    Adresse nur in der Umgebung, Cursor und Minutenzeile kommen an, fünf Starts mit Pausen und dann Übergabe, Neustart nach
+    einem Ende, Stillstand führt zum Beenden (auch eines Programms, das nicht hört) und zur Übergabe, ein nicht lesbarer Cursor
+    führt zu keinem Urteil, kein Start ohne Datei, frischen Cursor oder Antwort, Python empfängt erst nach dem Ende von Rust
+    und bei einem Stopp gar nicht, ohne Schalter und ohne Lückenfüller kein Rust.
+  - `tests/test_store_rust.py` (nur mit gebautem Programm): 8 Zufallsfolgen ergeben im Einsatz dieselben Zeilen wie
+    `ingest_trade`, ohne geschlossenen Vorfall, ohne Hilfstabelle, ohne zurückgelesenen Trade. Der Dienst setzt hinter einem von
+    Python geschriebenen Cursor fort, hinterlässt dieselben Zeilen wie Python und meldet die erste Minute, sobald sie vorbei
+    ist. Eine Lücke fragt er genau einmal nach und danach nie wieder, auch nicht nach einem Neustart mit offener Lücke;
+    Pythons Funktionen füllen und schließen sie, während der Dienst schreibt, und der Cursor bleibt `NORMAL`. Der Dienst endet
+    mit dem Prozess, der ihn gestartet hat, samt seiner Verbindungen. Ein falscher Name wird abgelehnt, bevor etwas gefragt wird.
+  - `tests/test_receiver_rust.py`: unpassende Einstellungen werden abgelehnt, bevor etwas geschrieben wird.
+  - Alle Speicher-Tests laufen zusätzlich gegen PostgreSQL 18 mit Passwort-Anmeldung über TCP (Cloud, 18.7).
+- **Nicht belegt:** Dauerbetrieb über Tage und ein Sturmtag an TIMs Datenbank. Das Zusammenspiel mit dem laufenden Arbeiter und
+  dem laufenden Lückenfüller unter Last: Die Tests rufen deren Funktionen einzeln auf. Die Übergabe an Python mit dem echten
+  Stream-Client: Belegt ist die Reihenfolge, nicht das Nachholen danach. Dass ein Festschreiben des beendeten Programms noch
+  ankommt, während Python schon liest, ist nicht nachgestellt; Sperre und Cursor in jeder Transaktion machen daraus doppelte
+  Trades, die als doppelt gezählt werden. Unabhängig geprüft hat diesen Stand noch niemand außerhalb von Claude: ChatGPT und
+  Codex waren bis 26.12.2026 gesperrt.

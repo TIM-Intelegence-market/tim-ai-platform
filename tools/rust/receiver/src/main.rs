@@ -6,6 +6,14 @@
 //! database named by TIM_ENGINE_TEST_DATABASE_URL, where a later run continues. Written to
 //! `out`: `stream.txt` (what the core was given, readable by `tim-engine`), `states.jsonl` (one state per second, or every
 //! `keep`-th of them), `trades.jsonl` (the stored trades since the day of the start began) and `summary.json`. The last two come at the end.
+//!
+//!   tim-receiver symbol=BTCUSDT store=postgres database=tim service=1
+//!
+//! With `database=<name>` the trades go to TIM's own database instead: the one on this computer with exactly that name, at
+//! the address in TIM_ENGINE_DATABASE_URL. There the store does only what Python's does, and gaps of the store are left to
+//! TIM's gap filler. With `service=1` the program runs for the process that started it: for good, without files, with one
+//! line per minute on stdout that says how long the trades took (as src/data_ingestion/latency.py writes them), and it
+//! ends as soon as that process is gone.
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::cell::Cell;
@@ -33,6 +41,7 @@ const CLOSING: Duration = Duration::from_secs(30); // how long the end of a run 
 const MAX_BODY: u64 = 2_000_000;
 const BUNDLE: usize = 200; // waiting trades that are stored before more are read
 const CAPACITIES: (i64, i64) = (50_000, 1_000); // of the outbox, as in Python
+const SERVICE_SECONDS: u64 = 10 * 365 * 86_400; // a service has no end of its own: ten years
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -49,6 +58,10 @@ struct Config {
     out: String,
     /// The database instead of the memory.
     postgres: bool,
+    /// The exact name of TIM's own database, instead of a test database.
+    database: Option<String>,
+    /// For the process that started this one: no files, a line per minute, no end of its own.
+    service: bool,
     ws: String,
     http: String,
     stale: Duration,
@@ -59,19 +72,22 @@ struct Config {
 impl Config {
     fn read(args: impl Iterator<Item = String>) -> Result<Self, String> {
         let mut c = Self {
-            symbol: "BTCUSDT".into(), level: units("5")?, seconds: 60, keep: 1, out: String::new(), postgres: false, ws: WS.into(), http: HTTP.into(),
-            stale: Duration::from_secs(60), backoff: Duration::from_secs(2),
+            symbol: "BTCUSDT".into(), level: units("5")?, seconds: 60, keep: 1, out: String::new(), postgres: false, database: None, service: false,
+            ws: WS.into(), http: HTTP.into(), stale: Duration::from_secs(60), backoff: Duration::from_secs(2),
         };
+        let mut limited = false;
         for arg in args {
             let (key, value) = arg.split_once('=').ok_or_else(|| format!("expected key=value: {arg:?}"))?;
             let number = || value.parse::<u64>().map_err(|_| format!("not a number: {arg:?}"));
             match key {
                 "symbol" => c.symbol = value.to_uppercase(),
                 "level" => c.level = units(value)?,
-                "seconds" => c.seconds = number()?,
+                "seconds" => (c.seconds, limited) = (number()?, true),
                 "keep" => c.keep = number()?.max(1),
                 "out" => c.out = value.into(),
                 "store" if value == "postgres" => c.postgres = true,
+                "database" if !value.is_empty() => c.database = Some(value.into()),
+                "service" if value == "1" => c.service = true,
                 "ws" => c.ws = value.into(),
                 "http" => c.http = value.into(),
                 "stale_ms" => c.stale = Duration::from_millis(number()?),
@@ -82,12 +98,22 @@ impl Config {
         if !(3..=20).contains(&c.symbol.len()) || !c.symbol.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return Err("invalid symbol".into());
         }
-        if c.out.is_empty() {
-            return Err("out=<new folder> is missing".into());
+        if (c.database.is_some() || c.service) && !c.postgres {
+            return Err("database= and service=1 need store=postgres".into());
+        }
+        if c.service != c.out.is_empty() {
+            return Err(if c.service { "service=1 writes no files: no out=" } else { "out=<new folder> is missing" }.into());
+        }
+        if c.service && !limited {
+            c.seconds = SERVICE_SECONDS;
         }
         // Nothing but the public hosts; a local address is for the tests.
         if !(c.ws == WS || c.ws.starts_with("ws://127.0.0.1:")) || !(c.http == HTTP || c.http.starts_with("http://127.0.0.1:")) {
             return Err("only the public Binance hosts are allowed".into());
+        }
+        // TIM's own database gets the trades of the real exchange and no others.
+        if (c.ws != WS || c.http != HTTP) && c.database.as_deref().is_some_and(|name| !name.starts_with("tim_engine_test")) {
+            return Err("a local exchange is for a test database only".into());
         }
         Ok(c)
     }
@@ -409,12 +435,52 @@ fn trade_in(symbol: &str, available: i64, head: Option<Head>, text: &str) -> Opt
     Some((sent, agg_trade(available, text).ok()?))
 }
 
+/// What one minute of stored trades took, for the line a service writes. Counted like Python's `LatencyLog`: every value
+/// is one trade of the stream, by the minute its bundle was stored. Trades that were fetched are only counted: they are
+/// old when they come. All in seconds.
+#[derive(Default)]
+struct Minute {
+    minute: i64,
+    exchange_to_receive: Vec<f64>,
+    receive_to_commit: Vec<f64>,
+    exchange_to_commit: Vec<f64>,
+    bundles: u64,
+    fetched: u64,
+}
+
+impl Minute {
+    /// As `_quantiles` in latency.py picks and rounds them.
+    fn spread(values: &mut [f64]) -> serde_json::Value {
+        if values.is_empty() {
+            return serde_json::Value::Null;
+        }
+        values.sort_by(f64::total_cmp);
+        let round = |v: f64| (v * 1e4).round() / 1e4;
+        let at = |share: f64| round(values[((share * values.len() as f64) as usize).min(values.len() - 1)]);
+        serde_json::json!({"p50": at(0.5), "p95": at(0.95), "p99": at(0.99), "max": round(values[values.len() - 1])})
+    }
+
+    fn line(&mut self) -> String {
+        let nothing = serde_json::Value::Null;
+        serde_json::json!({
+            "minute": self.minute * 60, "writer": "rust", "trades": self.exchange_to_commit.len(), "bundles": self.bundles,
+            "single_path_bundles": 0, "over_2s": self.exchange_to_commit.iter().filter(|v| **v > 2.0).count(), "failed_trades": 0,
+            "duplicate_trades": 0, "fetched_trades": self.fetched,
+            "exchange_to_receive": Self::spread(&mut self.exchange_to_receive), "receive_to_start": nothing, "start_to_connection": nothing,
+            "connection_to_lock": nothing, "lock_to_commit": nothing, "receive_to_commit": Self::spread(&mut self.receive_to_commit),
+            "exchange_to_commit": Self::spread(&mut self.exchange_to_commit),
+        }).to_string()
+    }
+}
+
 struct Run {
     pipeline: Pipeline<Timed, Rest>,
-    /// Arrival of each waiting trade, in the order of the queue.
-    arrived: VecDeque<Instant>,
-    stream: BufWriter<File>,
-    states: BufWriter<File>,
+    /// Arrival of each waiting trade, in the order of the queue, and whether the stream brought it.
+    arrived: VecDeque<(Instant, bool)>,
+    stream: Box<dyn Write>,
+    states: Box<dyn Write>,
+    /// The minute being counted, for a service.
+    minute: Option<Minute>,
     notes: Notes,
     symbol: String,
     last_state: i64,
@@ -450,7 +516,7 @@ impl Run {
             // it and kept ones behind it, and those keep their own moment.
             let own = self.pipeline.waiting().skip(before).position(|t| t.id == trade.id);
             if let Some(own) = own.and_then(|place| self.arrived.get_mut(before + place)) {
-                *own = clock;
+                *own = (clock, true);
             }
         }
         Ok(())
@@ -474,7 +540,7 @@ impl Run {
         let (now, clock) = (now_ms(), Instant::now());
         for t in self.pipeline.waiting().skip(self.arrived.len()) {
             let ago = Duration::from_millis((now - t.available_ms).max(0) as u64);
-            self.arrived.push_back(clock.checked_sub(ago).unwrap_or(clock));
+            self.arrived.push_back((clock.checked_sub(ago).unwrap_or(clock), false));
         }
     }
 
@@ -490,14 +556,30 @@ impl Run {
     fn store(&mut self, all: bool) -> Result<bool, Failure> {
         while let waiting @ 1.. = self.pipeline.waiting().count() {
             self.arrive(); // what `start` fetched before this run existed
+            let batch = waiting.min(BUNDLE);
+            // The oldest waiting trades are the ones a bundle takes: when the exchange made each and when it came.
+            let times: Vec<(i64, i64)> = self.pipeline.waiting().take(if self.minute.is_some() { batch } else { 0 }).map(|t| (t.time_ms, t.available_ms)).collect();
             if !self.pipeline.flush()? {
                 break;
             }
-            let batch = waiting.min(BUNDLE);
             // Stored is stored: what the core fetched after the store had confirmed is not time these trades waited.
             let confirmed = self.pipeline.store.told.get().unwrap_or_else(Instant::now);
-            for arrival in self.arrived.drain(..batch) {
-                self.notes.arrival_to_stored.push(confirmed.saturating_duration_since(arrival).as_secs_f64() * 1e3);
+            self.minute_passed()?;
+            for (place, (arrival, streamed)) in self.arrived.drain(..batch).enumerate() {
+                let waited = confirmed.saturating_duration_since(arrival).as_secs_f64();
+                self.notes.arrival_to_stored.push(waited * 1e3);
+                let (Some(minute), Some((made, came))) = (self.minute.as_mut(), times.get(place)) else { continue };
+                if streamed {
+                    let on_the_way = (came - made) as f64 / 1e3;
+                    minute.exchange_to_receive.push(on_the_way);
+                    minute.receive_to_commit.push(waited);
+                    minute.exchange_to_commit.push(on_the_way + waited);
+                } else {
+                    minute.fetched += 1;
+                }
+            }
+            if let Some(minute) = self.minute.as_mut() {
+                minute.bundles += 1;
             }
             self.write(waiting - batch)?; // what was fetched after an overload went into the states as well
             if !all {
@@ -505,6 +587,19 @@ impl Run {
             }
         }
         Ok(false)
+    }
+
+    /// A service writes the line of a minute once that minute is over, and of one in which nothing was stored none.
+    fn minute_passed(&mut self) -> Result<(), Failure> {
+        let now = now_ms().div_euclid(60_000);
+        let Some(minute) = self.minute.as_mut().filter(|m| m.minute != now) else { return Ok(()) };
+        if minute.bundles > 0 {
+            // Whoever reads the lines is gone when this fails, and with it the reason to run.
+            let mut out = std::io::stdout().lock();
+            writeln!(out, "{}", minute.line()).and_then(|()| out.flush()).map_err(|e| format!("nobody takes the line of the minute: {e}"))?;
+        }
+        *minute = Minute { minute: now, ..Minute::default() };
+        Ok(())
     }
 
     /// Take all that waits in `news`.
@@ -606,14 +701,24 @@ impl Run {
 }
 
 fn run(c: Config) -> Result<(), Failure> {
-    std::fs::create_dir(&c.out).map_err(|e| format!("{}: {e}", c.out))?; // never writes into an existing folder
-    let file = |name: &str| File::create(format!("{}/{name}", c.out)).map(BufWriter::new);
+    // A service ends with the process that started it. Started by nobody who stays, it would never notice.
+    let parent = c.service.then(std::os::unix::process::parent_id);
+    if parent == Some(1) {
+        return Err("service=1 is for the process that starts and watches this one".into());
+    }
+    let (seconds, out, service) = (c.seconds, c.out.clone(), c.service);
+    if !service {
+        std::fs::create_dir(&out).map_err(|e| format!("{out}: {e}"))?; // never writes into an existing folder
+    }
+    let file = |name: &str| File::create(format!("{out}/{name}")).map(BufWriter::new);
+    let written = |name: &str| -> Result<Box<dyn Write>, Failure> { Ok(if service { Box::new(std::io::sink()) } else { Box::new(file(name)?) }) };
     let config = ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(10))).http_status_as_error(false).build();
     let mut rest = Rest { agent: config.into(), base: c.http.clone(), symbol: c.symbol.clone(), not_before: None, last_state: 0, asked: 0, failed: 0 };
     let clock = rest.clock();
     let store: Box<dyn Store> = if c.postgres {
-        let url = std::env::var("TIM_ENGINE_TEST_DATABASE_URL").map_err(|_| "TIM_ENGINE_TEST_DATABASE_URL is missing")?;
-        Box::new(Postgres::open(&url, &c.symbol, CAPACITIES.0, CAPACITIES.1)?)
+        let address = if c.database.is_some() { "TIM_ENGINE_DATABASE_URL" } else { "TIM_ENGINE_TEST_DATABASE_URL" };
+        let url = std::env::var(address).map_err(|_| format!("{address} is missing"))?;
+        Box::new(Postgres::open(&url, &c.symbol, CAPACITIES.0, CAPACITIES.1, c.database.as_deref())?)
     } else {
         Box::new(Memory::default())
     };
@@ -621,13 +726,16 @@ fn run(c: Config) -> Result<(), Failure> {
     // What a check of the states needs: the day of the first one and the half hour before it.
     let written_since = (now_ms() - now_ms() % 86_400_000).min(now_ms() - 1_860_000);
     let continued = store.progress().is_ok_and(|p| p.last_id.is_some());
-    let pipeline = Pipeline::start(store, rest, c.level, BUFFER, now_ms())?;
-    let mut run = Run { pipeline, arrived: VecDeque::new(), stream: file("stream.txt")?, states: file("states.jsonl")?, notes: Notes::default(), symbol: c.symbol.clone(), last_state: 0, keep: c.keep, states_made: 0 };
+    // In TIM's own database the gaps of the store are the gap filler's.
+    let pipeline = Pipeline::begin(store, rest, c.level, BUFFER, now_ms(), c.database.is_none())?;
+    let minute = c.service.then(|| Minute { minute: now_ms().div_euclid(60_000), ..Minute::default() });
+    let mut run = Run {
+        pipeline, arrived: VecDeque::new(), stream: written("stream.txt")?, states: written("states.jsonl")?, minute, notes: Notes::default(),
+        symbol: c.symbol.clone(), last_state: 0, keep: c.keep, states_made: 0,
+    };
     if continued {
         writeln!(run.stream, "# rebuilt")?; // the stream begins in the middle
     }
-    let (mut summary, mut trades) = (file("summary.json")?, file("trades.jsonl")?);
-    let (seconds, out) = (c.seconds, c.out.clone());
     let (sender, news): (_, Receiver<News>) = sync_channel(BUFFER);
     let left_out = Arc::new(LeftOut::new());
     let begun = Instant::now();
@@ -659,6 +767,10 @@ fn run(c: Config) -> Result<(), Failure> {
         backlog = run.store(false)?;
         if Instant::now() >= next_state {
             next_state += Duration::from_secs(1);
+            if parent.is_some_and(|parent| std::os::unix::process::parent_id() != parent) {
+                return Err("the process that started this one is gone".into());
+            }
+            run.minute_passed()?;
             let state = run.state()?;
             if (state.repair_pending || state.overloaded || !state.open_gaps.is_empty()) && Instant::now() >= next_heal {
                 run.heal()?;
@@ -676,6 +788,14 @@ fn run(c: Config) -> Result<(), Failure> {
     }
     let left_out = left_out.range();
     run.store(true)?;
+    if service {
+        // Its time is over, which only a test sets. No report: the lines of the minutes were all there is to say.
+        if let Some(minute) = run.minute.as_mut().filter(|m| m.bundles > 0) {
+            println!("{}", minute.line());
+        }
+        return Ok(());
+    }
+    let (mut summary, mut trades) = (file("summary.json")?, file("trades.jsonl")?);
     // Close what is still open, then a last state, which is always written down. No later trade shows any more that the last ones
     // are missing, so the exchange is asked: a connection can be quiet for a while without being called lost. Without an
     // answer that reaches the end of what it shows the run is not called whole, whatever went well before. The newest
@@ -848,7 +968,10 @@ mod tests {
             store.commit(&[agg_trade(now_ms(), &trade(1)).unwrap()]).unwrap();
         }
         let pipeline = Pipeline::start(store, rest, 500_000_000, capacity, now_ms()).unwrap();
-        Run { pipeline, arrived: VecDeque::new(), stream: file("stream.txt"), states: file("states.jsonl"), notes: Notes::default(), symbol: "BTCUSDT".into(), last_state: 0, keep: 1, states_made: 0 }
+        Run {
+            pipeline, arrived: VecDeque::new(), stream: Box::new(file("stream.txt")), states: Box::new(file("states.jsonl")), minute: None,
+            notes: Notes::default(), symbol: "BTCUSDT".into(), last_state: 0, keep: 1, states_made: 0,
+        }
     }
 
     /// A trade the program fetched itself arrived when it was fetched. It must not take the arrival of whatever message is
@@ -856,7 +979,7 @@ mod tests {
     #[test]
     fn every_waiting_trade_has_an_arrival_of_its_own() {
         let long_ago = Instant::now() - Duration::from_secs(5);
-        let recent = |arrival: &Instant| arrival.duration_since(long_ago) > Duration::from_secs(4);
+        let recent = |arrival: &(Instant, bool)| arrival.0.duration_since(long_ago) > Duration::from_secs(4);
         // Fetched after an overload, while a bundle was stored.
         let mut after_overload = run(2);
         for id in 1..=3 {
@@ -872,6 +995,7 @@ mod tests {
         after_gap.message(now_ms(), long_ago, &trade(4)).unwrap();
         assert_eq!(after_gap.pipeline.waiting().map(|t| t.id).collect::<Vec<_>>(), [1, 2, 3, 4]);
         assert_eq!(after_gap.arrived.iter().map(recent).collect::<Vec<_>>(), [false, true, true, false]);
+        assert_eq!(after_gap.arrived.iter().map(|a| a.1).collect::<Vec<_>>(), [true, false, false, true]); // which ones the stream brought
         // A trade that comes late, and the kept one behind it goes in with it. The late one arrived when it was read, also
         // when a state was written while it waited to be looked at; the kept one when it went in.
         let mut late = run_at(exchange(Duration::ZERO, 2), 2, false); // the exchange shows nothing after trade 2
@@ -883,6 +1007,50 @@ mod tests {
         late.message(now_ms() - 5000, long_ago, &trade(3)).unwrap();
         assert_eq!(late.pipeline.waiting().map(|t| t.id).collect::<Vec<_>>(), [3, 4]);
         assert_eq!(late.arrived.iter().map(recent).collect::<Vec<_>>(), [false, true]);
+        assert_eq!(late.arrived.iter().map(|a| a.1).collect::<Vec<_>>(), [true, false]);
+    }
+
+    /// What a service says about a minute: every trade the stream brought with its times, picked and rounded by Python's
+    /// rules; what was fetched is only counted. A minute is told once it is over, and one without a stored trade never.
+    /// (Production use)
+    #[test]
+    fn the_line_of_a_minute_counts_like_python() {
+        let mut minute = Minute { minute: 29_970_000, bundles: 3, fetched: 7, ..Minute::default() };
+        minute.exchange_to_receive = vec![0.4, 0.1, 0.3, 0.2];
+        minute.receive_to_commit = vec![0.012_34, 0.000_04, 0.5, 0.25];
+        minute.exchange_to_commit = vec![2.000_04, 0.3, 2.5, 0.1];
+        let line: serde_json::Value = serde_json::from_str(&minute.line()).unwrap();
+        assert_eq!(line, serde_json::json!({
+            "minute": 1_798_200_000, "writer": "rust", "trades": 4, "bundles": 3, "single_path_bundles": 0, "over_2s": 2, "failed_trades": 0,
+            "duplicate_trades": 0, "fetched_trades": 7,
+            "exchange_to_receive": {"p50": 0.3, "p95": 0.4, "p99": 0.4, "max": 0.4},
+            "receive_to_commit": {"p50": 0.25, "p95": 0.5, "p99": 0.5, "max": 0.5},
+            "exchange_to_commit": {"p50": 2.0, "p95": 2.5, "p99": 2.5, "max": 2.5},
+            "receive_to_start": null, "start_to_connection": null, "connection_to_lock": null, "lock_to_commit": null,
+        }));
+        assert_eq!(Minute::spread(&mut []), serde_json::Value::Null);
+
+        // In a run: 1 and 4 come by the stream, 2 and 3 are fetched for the gap between them.
+        let mut run = run(10);
+        let now = now_ms().div_euclid(60_000);
+        run.minute = Some(Minute { minute: now, ..Minute::default() });
+        let came = Instant::now() - Duration::from_millis(250);
+        run.message(now_ms(), came, &trade(1)).unwrap();
+        run.message(now_ms(), came, &trade(4)).unwrap();
+        assert!(!run.store(false).unwrap());
+        let minute = run.minute.as_ref().unwrap();
+        assert_eq!((minute.bundles, minute.fetched, minute.exchange_to_commit.len(), minute.exchange_to_receive.len()), (1, 2, 2, 2));
+        assert!(minute.receive_to_commit.iter().all(|waited| (0.25..5.0).contains(waited)), "{:?}", minute.receive_to_commit);
+        for (all, (on_the_way, waited)) in minute.exchange_to_commit.iter().zip(minute.exchange_to_receive.iter().zip(&minute.receive_to_commit)) {
+            assert_eq!(*all, on_the_way + waited);
+        }
+        // The minute is not over: nothing is told, and nothing is forgotten.
+        run.minute_passed().unwrap();
+        assert_eq!(run.minute.as_ref().map(|m| (m.minute, m.bundles)), Some((now, 1)));
+        // It is over: told, and the next one begins empty.
+        run.minute.as_mut().unwrap().minute = now - 1;
+        run.minute_passed().unwrap();
+        assert_eq!(run.minute.as_ref().map(|m| (m.minute, m.bundles, m.fetched, m.exchange_to_commit.len())), Some((now, 0, 0, 0)));
     }
 
     /// What the program fetches in several pages arrived page by page: the first one has waited while the others came.
@@ -893,7 +1061,7 @@ mod tests {
         run.arrive();
         assert_eq!(run.arrived.len(), 2500);
         // Within a page all arrived together, and every page later than the one before it: also the one in the middle.
-        let arrived = |trade: usize| run.arrived[trade];
+        let arrived = |trade: usize| run.arrived[trade].0;
         assert_eq!((arrived(0), arrived(1000), arrived(2000)), (arrived(999), arrived(1999), arrived(2499)));
         let waited = [arrived(1000).duration_since(arrived(999)), arrived(2000).duration_since(arrived(1999))];
         assert!(waited.iter().all(|step| *step >= Duration::from_millis(50)), "{waited:?}");

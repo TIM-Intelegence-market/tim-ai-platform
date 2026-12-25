@@ -1311,3 +1311,39 @@ fn a_refused_refill_is_not_dated_back() {
     let again = start(&world).unwrap().state(first).unwrap().durable;
     assert!(again.computed_through < Some(1001), "{:?}", again.computed_through);
 }
+
+/// Where another writer fills the gaps of the store, as TIM's gap filler does, none is fetched here: neither one the
+/// store tells at the start nor one that opens later. They stay known and open until the store tells them as filled.
+/// What follows the last known trade is fetched as ever. (Production use)
+#[test]
+fn gaps_of_the_store_are_left_to_another_writer_when_told_so() {
+    let world = world(9, 8);
+    world.borrow_mut().faults = false;
+    let trades = world.borrow().history.clone();
+    let now = trades[7].time_ms + 1000;
+    (world.borrow_mut().happened, world.borrow_mut().now) = (5, now);
+    for i in [0, 2, 3] {
+        world.borrow_mut().rows.insert(trades[i].id, trades[i]); // id 1001 is missing
+    }
+    let mut p = Pipeline::begin(Db(world.clone()), Exchange(world.clone()), LEVEL, CAPACITY, now, false).unwrap();
+    flush(&mut p, &world);
+    // A gap that opens while the exchange does not answer.
+    (world.borrow_mut().happened, world.borrow_mut().source_down) = (8, true);
+    p.receive(&trades[6]).unwrap();
+    flush(&mut p, &world);
+    world.borrow_mut().source_down = false;
+    p.heal(now).unwrap();
+    assert_eq!(p.state(now).unwrap().open_gaps, vec![(1001, 1001), (1005, 1005)]);
+    // Only what followed the last stored trade was asked for, at the start.
+    assert_eq!(world.borrow().asked, vec![(1004, CAPACITY)]);
+    for i in [1, 5] {
+        world.borrow_mut().rows.insert(trades[i].id, trades[i]);
+    }
+    p.receive(&trades[7]).unwrap();
+    flush(&mut p, &world);
+    p.heal(now).unwrap();
+    let state = p.state(now).unwrap();
+    assert_eq!((state.open_gaps, state.repair_pending, state.durable_through), (vec![], false, Some(1007)));
+    assert_eq!((state.live.counts.missing_ids, state.durable.counts.missing_ids), (0, 0));
+    assert_eq!(world.borrow().asked, vec![(1004, CAPACITY)]);
+}
