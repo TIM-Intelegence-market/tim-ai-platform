@@ -24,7 +24,7 @@ from typing import Any
 
 from src.research_lab.orderbook.book import Book
 
-RULESET = "orderbuch-mauern/1.1"  # 1.1 (P21-B9): parameters unchanged; exact Decimal sums and invalid quantity = chain break
+RULESET = "orderbuch-mauern/1.2"  # 1.2 (Gamma V2): every unobserved stretch (gap row, new run, chain break, damaged file) ends each wall's standing time; 1.1: exact Decimal sums
 BUCKET_USD = {"BTCUSDT": 50.0}  # price bucket per symbol; only recorded symbols are listed
 REACH_PCT = 0.05                # buckets within 5 % of the mid price are looked at
 ENTER_FACTOR = 5.0              # a bucket becomes a wall at this multiple of the median bucket of its side ...
@@ -90,6 +90,7 @@ class Tracker:
     def scan(self, t_ms: int, book: Book) -> None:
         bids, asks, mid = buckets(book, self.width)
         if mid is None:
+            self.reset()  # empty or crossed book: nothing is known now, an older mid and its walls do not stand for it
             return
         if self.last_scan_ms is not None and t_ms - self.last_scan_ms > 3 * SCAN_SECONDS * 1000:
             self.walls.clear()  # a hole in the recording: nothing is known about the time between
@@ -168,30 +169,40 @@ class Tail:
         self._rest = b""
         self.last_event_ms: int | None = None
         self.caught_up = False
+        self.error: str | None = None  # why the archive cannot be followed, for the status message
+        self._inode: int | None = None
 
-    def _open(self, path: Path) -> None:
-        same_run = self.path is not None and self.path.name.split(".")[1] == path.name.split(".")[1]
-        if not same_run:        # another run starts with a gap row; do not carry a book across it
+    def _open(self, path: Path, replaced: bool = False) -> None:
+        same_run = not replaced and self.path is not None and self.path.name.split(".")[1] == path.name.split(".")[1]
+        if not same_run:        # another run starts with a gap row; do not carry a book or a standing time across it.
+            # The same holds for a file that was replaced or cut short: what was read from the old one is not in it.
             self.book.reset()
+            self.tracker.reset()
         self.path, self.offset, self._rest = path, 0, b""
+        try:
+            self._inode = path.stat().st_ino
+        except OSError:
+            self._inode = None
+        self.error = None       # a fault belongs to the file it was found in
         self._inflate = zlib.decompressobj(16 + zlib.MAX_WBITS)
 
     def _row(self, row: dict) -> None:
         kind = row.get("kind")
         if kind == "gap":
             self.book.reset()
+            self.tracker.reset()  # nothing was seen in between: no wall "stood" through it
         elif kind == "snapshot":
             if not self.book.synced:
                 self.book.load_snapshot(row["msg"])
         elif kind == "depth":
-            refused = self.book.invalid
             result = self.book.apply(row["msg"])
-            if result == "break" and self.book.invalid > refused:
-                # P21-B9 rule 0b: a break for an invalid quantity also ends every wall's standing time. Other
-                # breaks and gaps keep the tracker's own hole rule (3 x SCAN_SECONDS in Tracker.scan).
+            if result == "break":
+                # A break in the chain leaves the book unknown until the next snapshot, so it ends every wall's
+                # standing time (ruleset 1.2; 1.1 did so only for an invalid quantity, P21-B9 rule 0b).
                 self.tracker.reset()
             if result != "applied":
                 return
+            self.error = None
             t = int(row["msg"].get("E", row.get("recv_ms", 0)))
             self.last_event_ms = t
             last = self.tracker.last_scan_ms
@@ -206,6 +217,8 @@ class Tail:
                 # damaged member: give this file up, the next one starts clean
                 self._rest, self.offset = b"", self.path.stat().st_size if self.path else 0
                 self.book.reset()
+                self.tracker.reset()
+                self.error = "ARCHIVE_DAMAGED"
                 return
             lines = (self._rest + text).split(b"\n")
             self._rest = lines.pop()
@@ -225,6 +238,8 @@ class Tail:
 
     def advance(self, max_bytes: int = MAX_STEP_BYTES) -> bool:
         """Read what the recorder wrote since the last call (at most ``max_bytes``). True when caught up."""
+        if self.error == "ARCHIVE_UNREADABLE":  # judged anew on every step, a repaired permission clears it
+            self.error = None
         files = segments(self.root, self.symbol)
         if not files:
             self.caught_up = False
@@ -235,13 +250,16 @@ class Tail:
         while True:
             assert self.path is not None
             try:
-                size = self.path.stat().st_size
-            except OSError:
+                stat = self.path.stat()
+                size = stat.st_size
+            except OSError as exc:
+                if not isinstance(exc, FileNotFoundError):  # a rotated file is opened anew, a refused one is a fault
+                    self.error = "ARCHIVE_UNREADABLE"
                 self.path = None
                 self.caught_up = False
                 return False
-            if size < self.offset:  # file replaced: start it again
-                self._open(self.path)
+            if size < self.offset or stat.st_ino != self._inode:  # file replaced (shorter, or another file under the name): start it again, with an empty book
+                self._open(self.path, replaced=True)
             with self.path.open("rb") as fh:
                 fh.seek(self.offset)
                 while budget > 0:
@@ -262,8 +280,9 @@ class Tail:
             self._open(newer[0])
 
     def view(self) -> dict[str, Any]:
-        return {"ruleset": RULESET, "symbol": self.symbol, "source": "Binance USD-M Perp, eigenes Orderbuch-Archiv",
+        broken = self.error == "ARCHIVE_UNREADABLE" or (self.error is not None and not self.book.synced)
+        return {**({"archive_status": self.error} if broken else {}), "ruleset": RULESET, "symbol": self.symbol, "source": "Binance USD-M Perp, eigenes Orderbuch-Archiv",
                 "caught_up": self.caught_up, "synced": self.book.synced, "last_event_ms": self.last_event_ms,
-                "mid": self.tracker.mid, "bucket_usd": self.tracker.width, "stand_seconds": STAND_SECONDS,
+                "mid": self.tracker.mid, "mid_ms": self.tracker.last_scan_ms if self.tracker.mid is not None else None, "bucket_usd": self.tracker.width, "stand_seconds": STAND_SECONDS,
                 "walls": self.tracker.standing(), "walls_all": self.tracker.standing(None), "candidates": len(self.tracker.walls),
                 "invalid_quantity": self.book.invalid}

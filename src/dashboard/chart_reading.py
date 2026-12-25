@@ -31,6 +31,8 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from statistics import median
 from typing import Any
+
+from src.options_gamma.gex import sign_at
 from zoneinfo import ZoneInfo
 
 from src.dashboard.helpers import _safe
@@ -80,8 +82,9 @@ TEXT = {
         "o_res": "{p} = resistance", "o_res_t": "{label}. Above it: buyers have the upper hand again",
         "o_sup": "{p} = support", "o_sup_t": "{label}. Below it: sellers have the upper hand",
         "o_thin": "Thin zone {a} – {b}", "o_thin_t": "Few trades here = little to slow price down",
-        "o_flip": "Gamma flip ~{p}", "o_flip_below": "Below it: bigger swings both ways (options estimate)",
-        "o_flip_above": "Above it: swings tend to be damped (options estimate)",
+        "o_flip": "Gamma flip ~{p}", "o_flip_neg": "At the price: model GEX negative, swings could grow (assumption)",
+        "o_flip_pos": "At the price: model GEX positive, swings could be damped (assumption)", "o_flip_unknown": "Model GEX changes sign here, sign at the price unknown",
+        "o_flip_basis": "; distance between perpetual and Deribit index unknown, compared unadjusted",
         "o_now": "Now ~{p}", "o_now_both": "Between support and resistance", "o_now_one": "See the levels",
         "o_head": "TIM reading · {stamp} · not financial advice",
         "t_big": "The big picture", "stamp_big": " The big picture comes from the last {n} 4h bars.",
@@ -114,15 +117,17 @@ TEXT = {
         "o_res": "{p} = Widerstand", "o_res_t": "{label}. Darüber sind Käufer wieder im Vorteil",
         "o_sup": "{p} = Stütze", "o_sup_t": "{label}. Darunter sind Verkäufer im Vorteil",
         "o_thin": "Dünne Zone {a} – {b}", "o_thin_t": "Wenig Handel hier = wenig bremst den Preis",
-        "o_flip": "Gamma-Flip ~{p}", "o_flip_below": "Darunter: größere Ausschläge in beide Richtungen (Optionen-Schätzung)",
-        "o_flip_above": "Darüber: Ausschläge eher gedämpft (Optionen-Schätzung)",
+        "o_flip": "Gamma-Flip ~{p}", "o_flip_neg": "Am Kurs: Modell-GEX negativ, Ausschläge könnten größer werden (Annahme)",
+        "o_flip_pos": "Am Kurs: Modell-GEX positiv, Ausschläge könnten gedämpft werden (Annahme)", "o_flip_unknown": "Hier wechselt das Modell-GEX das Vorzeichen, Vorzeichen am Kurs unbekannt",
+        "o_flip_basis": "; Abstand zwischen Perp und Deribit-Index unbekannt, ohne Umrechnung verglichen",
         "o_now": "Jetzt ~{p}", "o_now_both": "Zwischen Stütze und Widerstand", "o_now_one": "Siehe die Marken",
         "o_head": "TIM-Deutung · {stamp} · keine Anlageberatung",
         "t_big": "Das große Bild", "stamp_big": " Das große Bild kommt aus den letzten {n} 4h-Kerzen.",
     },
 }
 # German names for the level labels the English chart model carries (prefix match, first hit wins).
-LABEL_DE = (("Opt Call Wall", "Call-Wand"), ("Opt Put Wall", "Put-Wand"), ("Opt Gamma Flip", "Gamma-Flip"),
+LABEL_DE = (("Opt Call Gamma Wall", "Call-Gamma-Wand"), ("Opt Put Gamma Wall", "Put-Gamma-Wand"),
+            ("Opt Call Wall", "Call-Wand"), ("Opt Put Wall", "Put-Wand"), ("Opt Gamma Flip", "Gamma-Flip"),
             ("Prior day", "Vortag"), ("Prior week", "Vorwoche"), ("Prior month", "Vormonat"), ("Today POC", "heute POC"),
             ("Week POC", "Woche POC"))
 
@@ -177,7 +182,7 @@ def _levels(model: Mapping[str, Any], low: float, high: float) -> list[dict[str,
     span = max(high - low, 1e-9)
     out, seen = [], set()
     for d in model.get("drawings") or []:
-        if d.get("group") not in LEVEL_GROUPS or d.get("finished") or d.get("curve") or d.get("price") is None:
+        if d.get("group") not in LEVEL_GROUPS or d.get("finished") or d.get("past") or d.get("curve") or d.get("price") is None:
             continue
         price = float(d["price"])
         if not (low - span <= price <= high + span):
@@ -233,7 +238,7 @@ def build_reading(model: Mapping[str, Any], now: datetime | None = None, lang: s
     now = now or datetime.now(timezone.utc)
     lang = _lang(lang)
     T = TEXT[lang]
-    candles = list(model.get("candles") or [])[-WINDOW:]
+    candles = [c for c in model.get("candles") or [] if c.get("closed", True)][-WINDOW:]  # never judge a running candle
     reading: dict[str, Any] = {"schema": SCHEMA, "lang": lang, "symbol": model.get("symbol"), "timeframe": model.get("timeframe"),
                                "generated_at": now.isoformat(), "rules": list(RULES), "candles": candles, "points": [],
                                "levels": [], "thin": None, "support": None, "resistance": None, "price": None, "ok": False}
@@ -245,11 +250,12 @@ def build_reading(model: Mapping[str, Any], now: datetime | None = None, lang: s
     bars = [b for b in footprint.get("bars") or [] if b.get("time") in times]
     delta = {b["time"]: float(b.get("delta") or 0.0) for b in bars}
     has_delta = len(bars) >= len(candles) // 2
-    price = float(candles[-1]["close"])
+    closed = float(candles[-1]["close"])
+    price = float(model.get("last") or closed)  # "now" is the live price; moves are judged on closed candles only
     low = min(float(c["low"]) for c in candles)
     high = max(float(c["high"]) for c in candles)
     first = float(candles[0]["open"])
-    change = (price - first) / first * 100 if first else 0.0
+    change = (closed - first) / first * 100 if first else 0.0
     up = change >= 0
     reading.update({"price": price, "low": low, "high": high, "change_pct": round(change, 2), "has_delta": has_delta,
                     "delta": {str(t): round(v, 2) for t, v in delta.items()}, "ok": True})
@@ -259,8 +265,8 @@ def build_reading(model: Mapping[str, Any], now: datetime | None = None, lang: s
     net = sum(delta.values())
     hours = (candles[-1]["time"] - candles[0]["time"]) / 3600 + (model.get("interval_seconds") or 0) / 3600
     span = T["hours"].format(n=f"{hours:.0f}") if hours < 48 else T["days"].format(n=f"{hours / 24:.0f}")
-    text = T["move"].format(span=span, dir=T["up"] if up else T["down"], pct=_pct(change, lang), a=_k(first, lang), b=_k(price, lang))
-    if has_delta and abs(net) > 0:
+    text = T["move"].format(span=span, dir=T["up"] if up else T["down"], pct=_pct(change, lang), a=_k(first, lang), b=_k(closed, lang))
+    if len(delta) == len(candles) and abs(net) > 0:  # a net over the window needs every candle
         text += T["net_buy" if net > 0 else "net_sell"].format(btc=_btc(net, lang))
     strongest = max(candles, key=lambda c: abs(delta.get(c["time"], 0.0)) if has_delta else abs(c["close"] - c["open"]))
     sentences.append({"n": 1, "title": T["t_move"], "text": text, "tone": "buy" if up else "sell",
@@ -277,7 +283,7 @@ def build_reading(model: Mapping[str, Any], now: datetime | None = None, lang: s
     reading["extreme_level"] = near[0] if near else None
     index = candles.index(extreme)
     if has_delta and index + 1 < len(candles):
-        after = delta.get(candles[index + 1]["time"], 0.0)
+        after = delta.get(candles[index + 1]["time"], 0.0)  # missing: neither side is named
         if up and after < 0:
             text += T["buyers_out"]
         elif not up and after > 0:
@@ -287,8 +293,8 @@ def build_reading(model: Mapping[str, Any], now: datetime | None = None, lang: s
 
     # 3. Who is in control now.
     last = candles[-CONTROL_BARS:]
-    if has_delta:
-        signs = [delta.get(c["time"], 0.0) for c in last]
+    if has_delta and all(c["time"] in delta for c in last):
+        signs = [delta[c["time"]] for c in last]
         recent = sum(signs)
         if all(v < 0 for v in signs):
             key, tone = "c_sell", "sell"
@@ -300,7 +306,7 @@ def build_reading(model: Mapping[str, Any], now: datetime | None = None, lang: s
                           "time": last[0]["time"], "price": float(last[0]["close"])})
 
     # 4. Key levels (chart levels plus the window's busiest price).
-    rows = _window_rows(bars) if has_delta else {}
+    rows = _window_rows(bars) if len(bars) == len(candles) else {}  # a missing footprint would look like a thin zone
     step = float(footprint.get("step") or 0)
     if rows:
         busiest = max(rows, key=lambda p: (rows[p], -p))
@@ -496,6 +502,22 @@ def render(reading: Mapping[str, Any], drawing: bool = True) -> str:
 MAX_FLIP_PCT = 15.0  # a gamma flip further away than this is left out of the overlay
 
 
+def _flip_text(T: Mapping[str, str], line: Mapping[str, Any], price: float) -> str:
+    """Sign of model GEX at the price, from every sign change the snapshot found, never from one flip line."""
+    low, high = line.get("flip_search") or (None, None)
+    # The flips are prices of the Deribit index. On a perpetual chart (``chart_scale`` "perp": the line was moved
+    # there with the snapshot's ratio) the price goes back to the index scale; "perp_unknown": no ratio, compared as it
+    # is and the text says so. A spot chart is compared as it is.
+    scale, ratio = line.get("chart_scale"), line.get("perp_ratio")
+    known = scale != "perp_unknown"
+    if scale == "perp" and isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and 0.5 < ratio < 2.0:
+        price = price / ratio
+    sign = (sign_at(price, line.get("flips") or [], None, low, high, line.get("flip_unsettled") or (), line.get("flip_sign_low"))
+            if line.get("flips") else None)
+    text = T["o_flip_unknown" if sign is None else "o_flip_neg" if sign == "NEGATIVE" else "o_flip_pos"]
+    return text if known or sign is None else text + T["o_flip_basis"]
+
+
 def _boxes(reading: Mapping[str, Any], model: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Text boxes for the chart: the numbered points, then one box per key level, the thin zone, the gamma flip and now."""
     lang = _lang(reading.get("lang"))
@@ -515,11 +537,13 @@ def _boxes(reading: Mapping[str, Any], model: Mapping[str, Any]) -> list[dict[st
     if thin:
         boxes.append({"title": T["o_thin"].format(a=_k(thin["low"], lang), b=_k(thin["high"], lang)), "text": T["o_thin_t"],
                       "tone": "sell", "time": None, "price": (thin["low"] + thin["high"]) / 2})
-    flip = next((float(d["price"]) for d in model.get("drawings") or []
-                 if d.get("group") == "gamma" and str(d.get("label", "")).endswith("Gamma Flip") and d.get("price") is not None), None)
+    line = next((d for d in model.get("drawings") or []
+                 if d.get("group") == "gamma" and str(d.get("label", "")).endswith("Gamma Flip") and d.get("price") is not None
+                 and not d.get("past")), None)
+    flip = None if line is None else float(line["price"])
     price = reading["price"]
     if flip and abs(flip - price) / price * 100 <= MAX_FLIP_PCT:
-        boxes.append({"title": T["o_flip"].format(p=_k(flip, lang)), "text": T["o_flip_below" if price < flip else "o_flip_above"],
+        boxes.append({"title": T["o_flip"].format(p=_k(flip, lang)), "text": _flip_text(T, line, price),
                       "tone": "warn", "time": None, "price": flip})
     candles = reading["candles"]
     both = reading.get("support") and reading.get("resistance")

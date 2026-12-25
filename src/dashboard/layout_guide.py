@@ -116,6 +116,25 @@ LAYOUTS: tuple[tuple[str, str, str, str, str, str, str], ...] = (
      "geschätzt, weil es keine einzelnen Nasdaq-Trades gibt. Noch keine Options-Zonen: TIM hat keine Nasdaq-Optionsdaten.",
      "Following the Nasdaq next to Bitcoin: where are the day's levels, where did volume trade.",
      "Den Nasdaq neben Bitcoin verfolgen: wo liegen die Tageslevel, wo wurde gehandelt."),
+    ("tim:order", "My order", "Meine Reihenfolge",
+     "Bitcoin 30 min perp, the layers in a fixed order of reading: the day's levels with the fair-price area and untouched "
+     "POCs (auction), the letter profile of the day (TPO), trading per price (volume profile), VWAP with its bands, then "
+     "order flow: large market orders, buying minus selling per candle and summed up (CVD). Rhythm and Elliott wave have no "
+     "layer in TIM yet.",
+     "Bitcoin 30 Min Perp, die Ebenen in fester Lese-Reihenfolge: Tageslevel mit dem Bereich des fairen Preises und "
+     "unberührten POCs (Auktion), das Buchstaben-Profil des Tages (TPO), Handel je Preis (Volume Profile), VWAP mit Bändern, "
+     "dann Orderflow: große Market Orders, Kauf minus Verkauf je Kerze und aufsummiert (CVD). Für Rhythmus und Elliott Wave "
+     "hat TIM noch keine Ebene.",
+     "Reading the market top down, always in the same order.", "Den Markt von oben nach unten lesen, immer in derselben Reihenfolge."),
+    ("tim:gex", "GEX", "GEX",
+     "Bitcoin 1 h perp, options view: three separate columns per price step at the right edge (open interest, model gamma, "
+     "options traded in 24 hours; calls blue, puts orange), plus the option lines (flip, call gamma wall, put gamma wall, max pain, "
+     "expected move) and the zones where an option line meets a wall in the perp order book. The dealer position is an assumption, no signal.",
+     "Bitcoin 1 Std Perp, Options-Ansicht: drei getrennte Spalten je Preisstufe am rechten Rand (offener Bestand, Modell-Gamma, "
+     "in 24 Stunden gehandelte Optionen; Calls blau, Puts orange), dazu die Options-Linien (Flip, Call-Gamma-Wand, Put-Gamma-Wand, "
+     "Max Pain, erwartete Spanne) und die Zonen, an denen eine Options-Linie auf eine Wand im Perp-Orderbuch trifft. Die Händler-Position ist eine Annahme, kein Signal.",
+     "Seeing where the options sit and whether swings get amplified or dampened.",
+     "Sehen, wo die Optionen liegen und ob Ausschläge verstärkt oder gedämpft werden."),
     ("tim:standard", "TIM standard", "TIM Standard",
      "Every standard layer at once.", "Alle Standard-Ebenen auf einmal.",
      "A large screen; too full on a phone.", "Großer Bildschirm; am Handy zu voll."),

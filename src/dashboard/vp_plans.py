@@ -33,7 +33,7 @@ Paper only: no order, no real money.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Mapping, Sequence
 
 from src.dashboard.structure_plan import STOP_BUFFER
@@ -72,7 +72,7 @@ def volume_vs_hour(candles: Sequence[Mapping[str, Any]], candle: Mapping[str, An
     return round(candle["volume"] / (sum(earlier) / len(earlier)), 3)
 
 
-def gex_context(snapshot: Mapping[str, Any] | None, level: float, at: datetime) -> dict[str, Any] | None:
+def gex_context(snapshot: Mapping[str, Any] | None, level: float, at: datetime, market: str = "spot") -> dict[str, Any] | None:
     """Walls and flip of the newest gamma snapshot taken by ``at`` (no look-ahead), against the touched level."""
     if not snapshot:
         return None
@@ -82,15 +82,29 @@ def gex_context(snapshot: Mapping[str, Any] | None, level: float, at: datetime) 
     except (KeyError, TypeError, ValueError):
         return None
     age = (at - taken).total_seconds()
-    if age < 0 or age > GEX_MAX_AGE_SECONDS:
-        return {"as_of": snapshot.get("as_of"), "usable": False, "reason": "after the close" if age < 0 else "stale"}
+    if age < 0:
+        return {"as_of": snapshot.get("as_of"), "usable": False, "reason": "after the close"}
+    if "source_as_of" in snapshot or "source_as_of_newest" in snapshot:  # the age of the data, not of its receipt (one rule: gamma_data.known_at)
+        from src.dashboard.gamma_data import known_at, source_span
+        if known_at(snapshot, at, timedelta(seconds=GEX_MAX_AGE_SECONDS)) is None:
+            return {"as_of": snapshot.get("as_of"), "usable": False, "reason": "stale"}
+        age = (at - source_span(snapshot)[0]).total_seconds()
+    if age > GEX_MAX_AGE_SECONDS:
+        return {"as_of": snapshot.get("as_of"), "usable": False, "reason": "stale"}
+
+    # Walls and flip are prices of the Deribit index. A level of the perpetual (``market`` "perp") is moved to the
+    # index scale with the ratio the snapshot saw; without one it is compared as it is, and the result says so. The
+    # plans' own levels are spot prices (the default) and are not moved.
+    ratio = (snapshot.get("analysis_input") or {}).get("perp_ratio")
+    basis_known = (isinstance(ratio, (int, float)) and not isinstance(ratio, bool) and 0.5 < ratio < 2.0) if market == "perp" else None
+    on_index = level / ratio if basis_known else level  # unadjusted, and ``perp_basis_known`` says so
 
     def distance(price: Any) -> float | None:
-        return None if price is None else round((float(price) - level) / level * 100, 3)
+        return None if price is None else round((float(price) - on_index) / on_index * 100, 3)
 
     walls = {"call_wall": overall.get("call_wall"), "put_wall": overall.get("put_wall"), "gamma_flip": overall.get("gamma_flip")}
     dist = {f"{key}_dist_pct": distance(price) for key, price in walls.items()}
-    return {"as_of": snapshot["as_of"], "usable": True, "age_seconds": int(age), "regime": overall.get("regime"), **walls, **dist,
+    return {"as_of": snapshot["as_of"], "usable": True, "age_seconds": int(age), "perp_basis_known": basis_known, "regime": overall.get("regime"), **walls, **dist,
             "wall_at_level": any(v is not None and abs(v) <= WALL_NEAR_PCT for k, v in dist.items() if k != "gamma_flip_dist_pct")}
 
 

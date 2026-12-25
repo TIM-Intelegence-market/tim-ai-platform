@@ -190,3 +190,18 @@ def test_latest_candle_takes_btc_spot_from_the_stream(monkeypatch):
     assert got["close"] == 48373 and got["market"] == "spot"
     monkeypatch.setattr(chart_live, "TICK_PERP_CACHE", Cache())
     assert chart_live.latest_candle("BTCUSDT", "1m", "perp")["close"] == 48437  # Perp nie aus dem Spot-Strom
+
+
+def test_week_and_month_candles_follow_the_exchange_calendar():
+    """Weeks start on Monday and months on the 1st: the stream must not add a second candle in between."""
+    clock = Clock()
+    st = ds.DepthStream(clock=clock)
+    trade(st, 0, 48400, 1.0, T0 + timedelta(seconds=5))  # Thursday, 10.12.
+    for opened, step in ((datetime(2026, 12, 7, tzinfo=timezone.utc), 604800), (datetime(2026, 12, 1, tzinfo=timezone.utc), 2678400)):
+        rows = [kline(opened, 48000, 48300, 47900, 48200, 9.0, closed=False)]
+        out = ds.live_candles(rows, step, stream=st, now=T0 + timedelta(seconds=10))
+        assert [r["open_time"] for r in out] == [opened.isoformat()]
+        assert (out[0]["high"], out[0]["close"], out[0]["closed"]) == (48400, 48400, False)
+    november = [kline(datetime(2026, 11, 1, tzinfo=timezone.utc), 48000, 48300, 47900, 48200, 9.0)]
+    new = ds.live_candles(november, 2678400, stream=st, now=T0 + timedelta(seconds=10))[-1]
+    assert (new["open_time"][:10], new["close_time"][:10]) == ("2026-12-01", "2027-01-01")

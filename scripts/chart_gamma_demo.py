@@ -16,17 +16,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import chart_exo_demo as demo  # noqa: E402
 from src.dashboard import chart_live  # noqa: E402
+from src.options_gamma.snapshot import PROFILE_COLUMNS
 from src.dashboard.app import DashboardState  # noqa: E402
 from src.dashboard.server import DashboardServer  # noqa: E402
 
 
 def _gex_rows(rng: random.Random, last: float) -> list[list[float]]:
-    """Invented GEX per strike: [strike, call, put, volume call, volume put]."""
+    """Invented values per strike: [strike, call GEX, put GEX, call OI, put OI, call volume, put volume]."""
     rows = []
     for k in range(int(round(last, -3)) - 6000, int(round(last, -3)) + 6001, 250):
         call = abs(rng.gauss(0, 1)) * 4e6 * (k > last) + (9e6 if k == round(last + 620, -2) else 0)
         put = -abs(rng.gauss(0, 1)) * 4e6 * (k < last) - (8e6 if k == round(last - 540, -2) else 0)
-        rows.append([k, round(call, 2), round(put, 2), round(call * rng.random() * 0.5, 2), round(put * rng.random() * 0.5, 2)])
+        oi = [round(abs(rng.gauss(0, 1)) * 3000, 1) for _ in range(2)]
+        rows.append([k, round(call, 2), round(put, 2), *oi, *(round(v * rng.random() * 0.1, 1) for v in oi)])
     return rows
 
 
@@ -49,15 +51,17 @@ def main() -> None:
         points.append([hour0 + k * 3600, round(oi, 1), round(oi * 96000, 0)])
     state.open_interest = {"symbol": "BTCUSDT", "venue": "binance", "points": points,
                            "z": [[t, round((v - 82000) / 2500, 3)] for t, v, _ in points], "as_of": now.isoformat(), "source": "TESTDATEN"}
-    levels = [("flip", "Gamma Flip", last + 180), ("call_wall", "Call Wall", last + 620), ("put_wall", "Put Wall", last - 540),
+    levels = [("flip", "Gamma Flip", last + 180), ("call_wall", "Call Gamma Wall", last + 620), ("put_wall", "Put Gamma Wall", last - 540),
               ("max_pain", "Max Pain", last - 150), ("oi_call", "OI-Wand Call", last + 1100), ("oi_put", "OI-Wand Put", last - 1000)]
     since = (now - timedelta(hours=20)).isoformat()
     state.gamma = {"BTCUSDT": {
         "as_of": now.isoformat(), "source": "TESTDATEN", "convention": "TESTDATEN", "spot": last,
         "all_expiries": {"regime": "NEGATIVE_GAMMA", "gamma_flip": last + 180, "net_gex_usd_per_1pct": -12.4e6,
-                         "call_wall": round(last + 620), "put_wall": round(last - 540)},
-        "gex_profile": {"strikes": _gex_rows(rng, last), "has_volume": True},
-        "levels": [{"key": k, "name": n, "price": round(p), "note": f"{n} (Testdaten)"} for k, n, p in levels],
+                         "call_wall": round(last + 620), "put_wall": round(last - 540),
+                         "flips": [{"price": last + 180, "direction": "NEG_TO_POS"}], "flip_search": [last * 0.85, last * 1.15]},
+        "gex_profile": {"columns": PROFILE_COLUMNS, "units": {"open_interest": "BTC"}, "strikes": _gex_rows(rng, last), "has_volume": True},
+        "levels": [{"key": k, "name": n, "price": round(p), "note": f"{n} (Testdaten)", **({"direction": "NEG_TO_POS"} if k == "flip" else {})}
+                   for k, n, p in levels],
         "level_since": {k: {"since": since} for k, _, _ in levels}}}
     zone_levels = {"flip": levels[0][2], "put_wall": levels[2][2]}
     zones = []

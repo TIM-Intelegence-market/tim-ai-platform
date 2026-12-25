@@ -178,12 +178,13 @@ class DashboardServer:
                             liquidation = dict(outer.state.liquidation)
                             perp, open_interest = perp_chart_inputs(outer.state, query.get("symbol", [None])[0])
                             bybit = dict(getattr(outer.state, "bybit_flow", None) or {})
-                        from src.dashboard.chart_live import load_plan_journals
+                        from src.dashboard.chart_live import load_plan_journals, market_picture
                         from src.dashboard.gamma_zones import load as load_zone_watch
 
                         def build(tf):
                             return build_live_chart(query.get("symbol", [None])[0], tf, outer.state.chart_series(), footprint=footprint,
                                                     plan_journals=load_plan_journals(plan_journal_paths(outer.state)), gamma=gamma,
+                                                    market_picture=market_picture(plan_journal_paths(outer.state)),
                                                     gamma_zones=gamma_zones, gamma_zone_watch=load_zone_watch(outer.state.gamma_zone_watch_path),
                                                     gamma_log=getattr(outer.state, "gamma_log_path", None),
                                                     gamma_zone_history=getattr(outer.state, "gamma_zone_history_path", None),

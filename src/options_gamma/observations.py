@@ -18,8 +18,8 @@ RULE_VERSION = "1.0.0"
 PROVENANCE = "OPTIONS_CHAIN_SNAPSHOT_DETERMINISTIC"
 
 _SUMMARIES = {
-    "POSITIVE_GAMMA_REGIME": "Estimated dealer gamma is positive: hedging tends to dampen moves (range context).",
-    "NEGATIVE_GAMMA_REGIME": "Estimated dealer gamma is negative: hedging tends to amplify moves (volatile context).",
+    "POSITIVE_GAMMA_REGIME": "Model GEX is positive (assumes dealers long calls, short puts): hedging could dampen moves.",
+    "NEGATIVE_GAMMA_REGIME": "Model GEX is negative (assumes dealers long calls, short puts): hedging could amplify moves.",
     "NEUTRAL_GAMMA_REGIME": "Estimated dealer gamma is zero: no regime context.",
 }
 

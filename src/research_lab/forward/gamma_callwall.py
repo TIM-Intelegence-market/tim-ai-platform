@@ -161,5 +161,17 @@ def main(argv: Sequence[str] | None = None) -> int:  # pragma: no cover - CLI
     return 0
 
 
+# Sperre (Uzi 24.12.2026 "sperre zu"): S41 ist NICHT VALIDIERT (docs/research_lab/studien/S41_STATUS_NICHT_VALIDIERT.md).
+# Wird diese Datei nicht über den Lader des Pakets ausgeführt (Direktstart als Skript, runpy.run_path, exec), setzt
+# sie die Ausgabesperre des Pakets selbst. Regeln, Schwellen und Rechenweg darüber sind unverändert.
+if type(getattr(globals().get("__spec__"), "loader", None)).__name__ != "_S41Loader":
+    import sys as _sys
+
+    if "__file__" in globals():
+        _sys.path.append(str(pathlib.Path(__file__).resolve().parents[3]))
+    from src.research_lab.forward import _s41_lock_globals
+
+    _s41_lock_globals(globals())
+
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(main())

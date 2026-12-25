@@ -54,6 +54,7 @@
   const box = document.getElementById('tc-live-chart' + PANE);
   const legend = document.getElementById('tc-live-legend' + PANE);
   const status = document.getElementById('tc-live-status' + PANE);
+  const dayBox = document.getElementById('tc-live-day' + PANE);  // only on /chart
   const layers = document.getElementById('tc-live-layers' + PANE);
   const STORE = 'tim-chart-layers-v1' + PANE + SPACE;
   const NAME_SHIFT = 20;  // candles a level's name sits inside its line (not centred on the line start)
@@ -89,6 +90,7 @@
   const MARKET_STORE = 'tim-chart-market-v1' + PANE + SPACE;
   let market = (() => { try { return localStorage.getItem(MARKET_STORE) || 'spot'; } catch (error) { return 'spot'; } })();
   let lines = [];
+  let flipTrail = [];  // one pale line through the earlier gamma flips (see drawFlipTrail)
 
   // The public view (src/dashboard/public_en.py) sets data-lang='en'; the Control Center stays German.
   const EN = host.dataset.lang === 'en';
@@ -289,11 +291,12 @@
     if (!part) return false;
     return key === 'cvd' ? part.spot.length || part.perp.length : part.points.length;
   };
-  const deltaSource = () => {  // the chosen market's CVD line; the other one if it has no trades yet
+  // What is drawn, not what is chosen: without perp candles or trades the server shows spot.
+  const candleMarket = () => (model && model.candle_market) || market;
+  const deltaSource = () => {  // the drawn market's CVD line, never the other market's
     const cvd = model && model.cvd;
     if (!cvd) return [];
-    const first = market === 'perp' ? cvd.perp : cvd.spot, second = market === 'perp' ? cvd.spot : cvd.perp;
-    return first.length > 1 ? first : second;
+    return candleMarket() === 'perp' ? cvd.perp : cvd.spot;
   };
   function layoutBands(groups) {
     const shown = ['delta', 'cvd', 'oi', 'funding', 'premium', 'dominance'].filter(key => groups.has(key) && bandHasData(key));
@@ -339,14 +342,23 @@
     }
     // Open interest is hourly: each candle takes the last hour that began at or before it.
     const oi = model && model.oi;
-    const at = (points, t) => { let found = null; for (const p of points) { if (p[0] <= t) found = p; else break; } return found; };
+    // A value holds for its own ``span`` (hour, settlement, day). After that it is a gap; only the newest one may be a span late.
+    const HOUR = 3600, at = (points, t, span) => {
+      let i = -1;
+      while (i + 1 < points.length && points[i + 1][0] <= t) i += 1;
+      const next = points[i + 1];
+      if (next && next[0] - t < 60) return next;  // stamped seconds after its hour, it still belongs to that hour
+      if (i < 0) return null;
+      const age = t - points[i][0];
+      return age < span || (!next && age < 2 * span + 60) ? points[i] : null;
+    };
     const oiPoints = [], zPoints = [], bybitPoints = [];
     const bybit = oi && oi.venues ? oi.venues.find(v => v.venue === 'bybit') : null;
     if (oi && model.candles.length) {
       for (const c of model.candles) {
-        const p = at(oi.points, c.time); if (p) oiPoints.push({ time: local(c.time), value: p[1] });
-        if (bybit) { const b = at(bybit.points, c.time); if (b) bybitPoints.push({ time: local(c.time), value: b[1] }); }
-        const z = at(oi.z, c.time);
+        const p = at(oi.points, c.time, HOUR); if (p) oiPoints.push({ time: local(c.time), value: p[1] });
+        if (bybit) { const b = at(bybit.points, c.time, HOUR); if (b) bybitPoints.push({ time: local(c.time), value: b[1] }); }
+        const z = at(oi.z, c.time, HOUR);
         if (z) zPoints.push({ time: local(c.time), value: z[1], color: z[1] >= 2 ? 'rgba(255,107,61,0.85)' : z[1] <= -2 ? 'rgba(63,182,255,0.85)' : 'rgba(132,145,163,0.45)' });
       }
     }
@@ -360,15 +372,16 @@
     // Funding per settlement and the hourly premium: each candle takes the last value that began at or before it.
     const fundingPoints = [], premiumPoints = [];
     const fund = model && model.funding, prem = model && model.premium;
+    const fundingSpan = ((fund && fund.interval_hours) || 8) * HOUR;
     if (model && model.candles.length) {
       for (const c of model.candles) {
-        const f = fund && at(fund.points, c.time);
+        const f = fund && at(fund.points, c.time, fundingSpan);
         if (f) {
           const v = f[2];
           const color = v >= fund.high_8h ? 'rgba(255,107,61,0.85)' : v < 0 ? 'rgba(63,182,255,0.85)' : 'rgba(132,145,163,0.45)';
           fundingPoints.push({ time: local(c.time), value: v, color });
         }
-        const p = prem && at(prem.points, c.time);
+        const p = prem && at(prem.points, c.time, HOUR);
         if (p) premiumPoints.push({ time: local(c.time), value: p[1] });
       }
     }
@@ -378,7 +391,7 @@
     const dom = model && model.dominance, btcD = [], usdtD = [];
     if (dom && model.candles.length) {
       for (const c of model.candles) {
-        const d = at(dom.points, c.time);
+        const d = at(dom.points, c.time, 24 * HOUR);
         if (d) { btcD.push({ time: local(c.time), value: d[1] }); usdtD.push({ time: local(c.time), value: d[2] }); }
       }
     }
@@ -438,7 +451,7 @@
                   if (yTop === null || yBottom === null) continue;
                   const height = Math.max(1, yBottom - yTop - 1);
                   const width = Math.max(2, row.count * unit);
-                  const inValue = row.price >= day.val && row.price <= day.vah;
+                  const inValue = row.price >= day.val && row.price < day.vah - day.step / 2;  // vah is the upper edge of the last row
                   ctx.fillStyle = row.price === day.poc ? 'rgba(245,197,66,0.70)' : row.single ? 'rgba(255,159,67,0.55)'
                     : inValue ? 'rgba(94,200,216,0.38)' : 'rgba(94,200,216,0.16)';
                   ctx.fillRect(x0 + 1, yTop + 0.5, width, height);
@@ -504,7 +517,7 @@
                   if (yTop === null || yBottom === null) continue;
                   const height = Math.max(1, yBottom - yTop - 1);
                   const width = Math.max(1, row.volume * unit);
-                  const inValue = row.price >= day.val && row.price <= day.vah;
+                  const inValue = row.price >= day.val && row.price < day.vah - day.step / 2;  // vah is the upper edge of the last row
                   ctx.fillStyle = row.price === day.poc ? 'rgba(245,197,66,0.75)' : inValue ? 'rgba(76,141,255,0.42)' : 'rgba(76,141,255,0.18)';
                   ctx.fillRect(x1 - width - 1, yTop + 0.5, width, height);
                   ctx.fillStyle = row.delta >= 0 ? 'rgba(38,166,154,0.9)' : 'rgba(239,83,80,0.9)';
@@ -1165,7 +1178,7 @@
     // Bars keep their length from poll to poll: the scale follows a bigger maximum at once and a smaller one slowly,
     // so a wall does not jump because another one far away came or went (Uzi 07.12.: "unruhig").
     steady(target) {
-      const id = `${symbol}|${market}|${timeframe}|${depth.filter}`;
+      const id = `${symbol}|${candleMarket()}|${timeframe}|${depth.filter}`;
       if (id !== depth.scaleFor || !depth.scale) { depth.scale = target; depth.scaleFor = id; }
       else depth.scale = target > depth.scale ? target : depth.scale * 0.9 + target * 0.1;
       return depth.scale;
@@ -1193,17 +1206,18 @@
       clearTimeout(depth.timer);
       depth.showButton();
       if (!depth.visible || !running || !DEPTH.symbols.includes(symbol)) { depth.stop(); if (depth.requestUpdate) depth.requestUpdate(); return; }
-      const key = symbol + '|' + market + '|' + timeframe;
+      const shown = candleMarket();
+      const key = symbol + '|' + shown + '|' + timeframe;
       if (depth.busy === key) return;  // the same book is already on its way; its answer schedules the next poll
       if (depth.abort) depth.abort.abort();
       const ticket = ++depth.ticket;
       const abort = new AbortController();
       depth.busy = key; depth.abort = abort;
       try {
-        const response = await fetch(`/api/chart/depth?symbol=${encodeURIComponent(symbol)}&market=${encodeURIComponent(market)}&tf=${encodeURIComponent(timeframe)}`, { cache: 'no-store', signal: abort.signal });
+        const response = await fetch(`/api/chart/depth?symbol=${encodeURIComponent(symbol)}&market=${encodeURIComponent(shown)}&tf=${encodeURIComponent(timeframe)}`, { cache: 'no-store', signal: abort.signal });
         if (response.ok) {
           const book = await response.json();
-          if (ticket === depth.ticket && book && book.symbol === symbol) depth.book = book;
+          if (ticket === depth.ticket && book && book.symbol === symbol) { book.shown = shown; depth.book = book; }
         }
       } catch (error) { /* aborted or offline: keep the last book; the next poll tries again */ }
       if (ticket !== depth.ticket) return;  // a newer poll took over
@@ -1224,7 +1238,7 @@
         return {
           draw(target) {
             const book = depth.book;
-            if (!depth.visible || !depth.series || !book || !book.max_qty || !book.step || book.symbol !== symbol) return;
+            if (!depth.visible || !depth.series || !book || !book.max_qty || !book.step || book.symbol !== symbol || book.shown !== candleMarket()) return;  // never the other market's book
             target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
               const important = depth.filter === 'important';
               const shift = Number(book.shift) || 0, step = book.step;
@@ -1454,9 +1468,9 @@
   };
   candles.attachPrimitive(zoneFill);
 
-  // GEX profile (layer "gex", Uzi 22.12.2026 "eine vernünftige GEX Ansicht"): the gamma exposure per strike as bars at
-  // the right edge, green = calls (dealers hold long gamma there), red = puts. The regime comes as text at the top left; flip and walls are the normal gamma lines.
-  // Display only: a model of Deribit open interest (gamma_data.py), no signal.
+  // Options per strike (layer "gex", Gamma V2): three separate columns at the right edge, never on one scale:
+  // open interest (observed, BTC), GEX (model, USD per 1 %) and 24 h option volume (observed, BTC).
+  // Colour says the option type (calls blue, puts orange), not long or short. Display only, no signal.
   const gexBars = {
     chart: null, series: null, requestUpdate: null, visible: false,
     attached(param) { this.chart = param.chart; this.series = param.series; this.requestUpdate = param.requestUpdate; },
@@ -1472,32 +1486,49 @@
             const gex = model && model.gex;
             if (!gexBars.visible || !gexBars.series || !gex || !gex.strikes || !gex.strikes.length) return;
             target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
-              const rows = gex.strikes.map(([strike, call, put, vCall, vPut]) => ({ strike, call, put, vCall: vCall || 0, vPut: vPut || 0 })).sort((a, b) => a.strike - b.strike);
-              const max = Math.max(...rows.map(r => Math.max(r.call, -r.put)), 1e-12);
-              const vMax = Math.max(...rows.map(r => Math.max(r.vCall, -r.vPut)), 1e-12);  // volume bars have their own scale: traded today, not standing
+              const rows = gex.strikes.map(([strike, callGex, putGex, callOi, putOi, callVol, putVol]) => ({ strike, callGex, putGex, callOi, putOi, callVol, putVol })).sort((a, b) => a.strike - b.strike);
+              const fmtBtc = v => `${Math.round(v).toLocaleString(EN ? 'en-US' : 'de-DE')} ${gex.currency || ''}`;
+              const columns = [
+                { title: EN ? 'OI (8 h old)' : 'OI (8 h alt)', call: r => r.callOi, put: r => r.putOi, fmt: fmtBtc },
+                { title: EN ? 'GEX (model)' : 'GEX (Modell)', call: r => r.callGex, put: r => -r.putGex, fmt: v => `${(v / 1e6).toFixed(1)} ${EN ? 'M$' : 'Mio $'}/1 %` },
+                { title: 'Vol 24 h', call: r => r.callVol, put: r => r.putVol, fmt: fmtBtc },
+              ];
               const step = rows.length > 1 ? Math.min(...rows.slice(1).map((r, i) => r.strike - rows[i].strike).filter(d => d > 0)) : 1000;
-              const maxWidth = mediaSize.width * 0.16, right = mediaSize.width - 2;
-              for (const r of rows) {
-                const yTop = gexBars.series.priceToCoordinate(r.strike + step * 0.4), yBottom = gexBars.series.priceToCoordinate(r.strike - step * 0.4);
-                if (yTop === null || yBottom === null) continue;
-                const height = Math.max(2, yBottom - yTop), half = height / 2;
-                if (r.call > 0) { const w = Math.max(1, maxWidth * r.call / max); ctx.fillStyle = 'rgba(61,220,151,0.55)'; ctx.fillRect(right - w, yTop, w, Math.max(1, half - 0.5)); }
-                if (r.put < 0) { const w = Math.max(1, maxWidth * -r.put / max); ctx.fillStyle = 'rgba(255,92,122,0.55)'; ctx.fillRect(right - w, yTop + half, w, Math.max(1, half - 0.5)); }
-                // Thin bright bar on top: the same gamma, but of the option volume traded in the last 24 h.
-                const thin = Math.max(1, Math.min(3, half * 0.45));
-                if (r.vCall > 0) { ctx.fillStyle = 'rgba(190,255,225,0.95)'; ctx.fillRect(right - Math.max(1, maxWidth * r.vCall / vMax), yTop + (half - thin) / 2, Math.max(1, maxWidth * r.vCall / vMax), thin); }
-                if (r.vPut < 0) { ctx.fillStyle = 'rgba(255,200,210,0.95)'; ctx.fillRect(right - Math.max(1, maxWidth * -r.vPut / vMax), yTop + half + (half - thin) / 2, Math.max(1, maxWidth * -r.vPut / vMax), thin); }
-              }
-              // The biggest bar on each side and the flip get a text on the bars; the regime sits in the top right corner.
+              const colWidth = mediaSize.width * 0.075, gap = 10, maxWidth = colWidth - gap;
+              columns.forEach((column, index) => {
+                const right = mediaSize.width - 2 - (columns.length - 1 - index) * colWidth;
+                const max = Math.max(...rows.map(r => Math.max(column.call(r) || 0, column.put(r) || 0)), 1e-12);
+                for (const r of rows) {
+                  const yTop = gexBars.series.priceToCoordinate(r.strike + step * 0.4), yBottom = gexBars.series.priceToCoordinate(r.strike - step * 0.4);
+                  if (yTop === null || yBottom === null) continue;
+                  const height = Math.max(2, yBottom - yTop), half = height / 2;
+                  [[column.call(r), 'rgba(78,168,255,0.7)', yTop], [column.put(r), 'rgba(255,159,67,0.7)', yTop + half]].forEach(([value, color, y]) => {
+                    if (!(value > 0)) return;
+                    const w = Math.max(1, maxWidth * value / max);
+                    ctx.fillStyle = color; ctx.fillRect(right - w, y, w, Math.max(1, half - 0.5));
+                  });
+                }
+                // Title and scale at the top of the column, on their own backdrop so no bar runs through them.
+                ctx.fillStyle = 'rgba(11,14,20,0.92)'; ctx.fillRect(right - maxWidth, 2, maxWidth, 28);
+                ctx.textAlign = 'right'; ctx.textBaseline = 'middle'; ctx.fillStyle = '#c0c6d4'; ctx.font = '10px system-ui, sans-serif';
+                ctx.fillText(column.title, right, 10);
+                ctx.fillStyle = '#8a94a6';
+                ctx.fillText(max > 1e-11 ? `max ${column.fmt(max)}` : (EN ? 'no data' : 'keine Daten'), right, 22);
+              });
+              // Header: the assumption first and large, then regime, then where the numbers come from.
               const net = gex.net, mio = net == null ? null : (net / 1e6);
               const regimeText = gex.regime === 'NEGATIVE_GAMMA'
-                ? (EN ? 'GEX negative: moves get amplified' : 'GEX negativ: Ausschläge werden verstärkt')
-                : gex.regime === 'POSITIVE_GAMMA' ? (EN ? 'GEX positive: moves get dampened' : 'GEX positiv: Ausschläge werden gedämpft') : 'GEX neutral';
-              ctx.font = '12px system-ui, sans-serif'; ctx.fillStyle = gex.regime === 'NEGATIVE_GAMMA' ? '#ff5c7a' : '#3ddc97';
+                ? (EN ? 'Model GEX negative: hedging could amplify moves' : 'Modell-GEX negativ: Absicherung könnte verstärken')
+                : gex.regime === 'UNKNOWN_GAMMA' ? (EN ? 'Model GEX unknown: data incomplete, no total' : 'Modell-GEX unbekannt: Daten unvollständig, keine Summe')
+                : gex.regime === 'POSITIVE_GAMMA' ? (EN ? 'Model GEX positive: hedging could dampen moves' : 'Modell-GEX positiv: Absicherung könnte dämpfen') : (EN ? 'Model GEX neutral' : 'Modell-GEX neutral');
+              const stamp = gex.source_as_of || gex.as_of;
               ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
-              ctx.fillText(`${regimeText}${mio === null ? '' : ` (${mio.toFixed(1)} Mio $ / 1 %)`}`, 10, 16);
+              ctx.fillStyle = '#ffb020'; ctx.font = 'bold 12px system-ui, sans-serif';
+              ctx.fillText(EN ? 'ASSUMPTION, not observed: dealers long calls, short puts' : 'ANNAHME, nicht beobachtet: Händler long Calls, short Puts', 10, 16);
+              ctx.fillStyle = '#e6e9f0'; ctx.font = '12px system-ui, sans-serif';
+              ctx.fillText(`${regimeText}${mio === null ? '' : ` (${mio.toFixed(1)} ${EN ? 'M$' : 'Mio $'} / 1 %)`}`, 10, 32);
               ctx.fillStyle = '#8a94a6'; ctx.font = '10px system-ui, sans-serif';
-              ctx.fillText(EN ? 'Dull bars: open interest. Thin bright bars: traded volume 24 h. Model, no signal' : 'Matt: Bestand. Dünn hell: gehandeltes Volumen 24 h. Modell, kein Signal', 10, 31);
+              ctx.fillText(`Deribit, index ${gex.spot ? Math.round(gex.spot).toLocaleString(EN ? 'en-US' : 'de-DE') : '?'}${stamp ? ` · ${stamp.slice(11, 16)} UTC` : ''} · ${EN ? 'blue calls, orange puts' : 'blau Calls, orange Puts'} · ${EN ? 'no signal' : 'kein Signal'}`, 10, 46);
             });
           },
         };
@@ -1761,8 +1792,10 @@
   // Closed trades keep a faint box without text (their result sits at the exit dot). The stop TIM moved
   // stays the orange step line drawn above the box, unchanged.
   const PT = EN
-    ? { target: 'Target', stop: 'Stop', open: 'Open P&L', rr: 'Reward/Risk', wait: 'Waiting for entry' }
-    : { target: 'Ziel', stop: 'Stop', open: 'Offener G&V', rr: 'Chance/Risiko', wait: 'Wartet auf Einstieg' };
+    ? { target: 'Target', stop: 'Stop', open: 'Open P&L', rr: 'Reward/Risk', wait: 'Waiting for entry',
+        now: 'Market picture now', untested: 'untested', sides: { LONG: 'Long', SHORT: 'Short', NEUTRAL: 'Neutral' } }
+    : { target: 'Ziel', stop: 'Stop', open: 'Offener G&V', rr: 'Chance/Risiko', wait: 'Wartet auf Einstieg',
+        now: 'Lagebild jetzt', untested: 'ungetestet', sides: { LONG: 'Long', SHORT: 'Short', NEUTRAL: 'Neutral' } };
   const num = (v, digits) => EN ? v.toFixed(digits) : v.toFixed(digits).replace('.', ',');
   const signed = (v, digits) => (v > 0 ? '+' : v < 0 ? '−' : '') + num(Math.abs(v), digits);
   function positionGeometry(plan) {
@@ -1883,9 +1916,14 @@
       renderer() {
         return {
           draw(target) {
-            if (!positions.chart || !model || !model.plans || !model.plans.length) return;
+            const picture = model && model.market_picture;
+            if (!positions.chart || !model || !model.plans || !(model.plans.length || picture)) return;
             target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
               const placed = [];
+              // Paper pause: no open trade is drawn, the current verdict stands in its place (Uzi 24.12.2026).
+              if (picture && positions.groups.has('plans_lagebild')) {
+                label(ctx, `${PT.now}: ${PT.sides[picture.side]} (${PT.untested})`, 0, mediaSize.height - 20, 'rgba(70,80,98,0.95)', mediaSize, placed);
+              }
               // Newest trade first: its labels get the free spots.
               for (const plan of [...model.plans].reverse()) {
                 if (plan.status === 'CLOSED') continue;
@@ -2146,13 +2184,13 @@
         fpDelta: 'Footprint: delta bars', fpCells: 'Footprint: bid × ask', fpProfile: 'Footprint: profile', other: 'Other', footprint: 'Footprint', tpo: 'TPO', vp: 'Volume profile',
         standard: 'TIM standard (all default layers)', read: 'Read (few layers, start)', pro: 'Orderflow Pro (BTC 15m perp)', orderflow: 'Orderflow', profile: 'Profiles (VP, TPO)', levels: 'Levels',
         vwap: 'VWAP', structure: 'Structure', positioning: 'Positioning', macro: 'Macro', trades: "TIM's trades",
-        exo: 'Exo workspace: VWAP, bubbles, OI, CVD', exoVp: 'Exo profile: VP range, VPOC', exoTpo: 'Exo TPO: sessions and profiles', usdtd: 'USDT.D (dominance)', gammaZones: 'Gamma zones (BTC 30m): zones, reaction, no signal', desk: 'Market read (BTC 1h): day profiles, naked POCs, CVD, OI', ai: 'TIM AI overlay (BTC 30m): reading in boxes, no signal', tape: 'Tape & order book (BTC 1m perp): big orders, live book', mine: 'My trading (BTC 15m): zones, big orders, order book', nasdaq: 'Nasdaq (5m): levels, volume, buying vs. selling estimated, no gamma yet' }
+        exo: 'Exo workspace: VWAP, bubbles, OI, CVD', exoVp: 'Exo profile: VP range, VPOC', exoTpo: 'Exo TPO: sessions and profiles', usdtd: 'USDT.D (dominance)', gammaZones: 'Gamma zones (BTC 30m): zones, reaction, no signal', desk: 'Market read (BTC 1h): day profiles, naked POCs, CVD, OI', ai: 'TIM AI overlay (BTC 30m): reading in boxes, no signal', tape: 'Tape & order book (BTC 1m perp): big orders, live book', mine: 'My trading (BTC 15m): zones, big orders, order book', nasdaq: 'Nasdaq (5m): levels, volume, buying vs. selling estimated, no gamma yet', order: 'My order (BTC 30m): auction, TPO, volume profile, VWAP, order flow', gex: 'Options (BTC 1h): open interest, model GEX, volume per strike, no signal' }
     : { label: 'Layout', tim: 'TIM-Layouts (immer mit Level und Struktur)', own: 'Eigene Layouts', changed: 'geändert, nicht gespeichert', save: 'Speichern unter…', rename: 'Umbenennen', remove: 'Löschen',
         ask: 'Name des Layouts:', taken: 'Dieser Name gehört zu einem TIM-Layout.', confirm: name => `Layout "${name}" löschen?`,
         fpDelta: 'Footprint: Delta-Balken', fpCells: 'Footprint: Bid × Ask', fpProfile: 'Footprint: Profil', other: 'Sonstiges', footprint: 'Footprint', tpo: 'TPO', vp: 'Volume Profile',
         standard: 'TIM Standard (alle Standard-Ebenen)', read: 'Lesen (wenige Ebenen, Start)', pro: 'Orderflow Pro (BTC 15m Perp)', orderflow: 'Orderflow', profile: 'Profile (VP, TPO)', levels: 'Level',
         vwap: 'VWAP', structure: 'Struktur', positioning: 'Positionierung', macro: 'Makro', trades: 'TIMs Trades',
-        exo: 'Exo-Workspace: VWAP, Bubbles, OI, CVD', exoVp: 'Exo-Profil: VP-Range, VPOC', exoTpo: 'Exo-TPO: Sessions und Profile', usdtd: 'USDT.D (Dominanz)', gammaZones: 'Gamma-Zonen (BTC 30m): Zonen, Reaktion, kein Signal', desk: 'Markt-Read (BTC 1h): Tagesprofile, nackte POCs, CVD, OI', ai: 'TIM-KI-Deutung (BTC 30m): Erklärung in Kästen, kein Signal', tape: 'Tape & Orderbuch (BTC 1m Perp): Großorders, Orderbuch live', mine: 'Mein Trading (BTC 15m): Zonen, Großorders, Orderbuch', nasdaq: 'Nasdaq (5m): Level, Volumen, Kauf/Verkauf geschätzt, Gamma fehlt noch' };
+        exo: 'Exo-Workspace: VWAP, Bubbles, OI, CVD', exoVp: 'Exo-Profil: VP-Range, VPOC', exoTpo: 'Exo-TPO: Sessions und Profile', usdtd: 'USDT.D (Dominanz)', gammaZones: 'Gamma-Zonen (BTC 30m): Zonen, Reaktion, kein Signal', desk: 'Markt-Read (BTC 1h): Tagesprofile, nackte POCs, CVD, OI', ai: 'TIM-KI-Deutung (BTC 30m): Erklärung in Kästen, kein Signal', tape: 'Tape & Orderbuch (BTC 1m Perp): Großorders, Orderbuch live', mine: 'Mein Trading (BTC 15m): Zonen, Großorders, Orderbuch', nasdaq: 'Nasdaq (5m): Level, Volumen, Kauf/Verkauf geschätzt, Gamma fehlt noch', order: 'Meine Reihenfolge (BTC 30m): Auktion, TPO, Volume Profile, VWAP, Orderflow', gex: 'Optionen (BTC 1h): Bestand, Modell-GEX, Volumen je Preisstufe, kein Signal' };
   // Every layer belongs to exactly one category (Uzi 09.11.2026: each layout a category); a category is a
   // layout of its own, and the ticks under "edit layout" are sorted the same way.
   const CATEGORIES = [
@@ -2217,6 +2255,14 @@
     // VWAP, the day's volume profile and delta per candle. Profile and delta are an approximation from 1m candles (the chart
     // says so in its notes): no single Nasdaq trades. No options flow or gamma: TIM has no Nasdaq options source yet.
     { id: 'tim:nasdaq', name: L.nasdaq, symbol: 'NDX', tf: '5m', clean: true, groups: ['day', 'week', 'session', 'ib', 'vwap', 'vp', 'delta'] },
+    // Meine Reihenfolge (Uzi 22.12.2026: "ATM, TPO, Volume Profile, VWAP, Orderflow, Rhythm, Elliott Wave"): the layers in
+    // his order of reading. Auction = day levels with value area and untouched POCs, then the TPO day profile, the volume
+    // profile, VWAP with bands, and order flow (big market orders, delta per candle, CVD). TIM has no layer for rhythm
+    // and Elliott wave yet, so they are missing here. Display, no signal.
+    { id: 'tim:order', name: L.order, symbol: 'BTCUSDT', tf: '30m', market: 'perp', clean: true, groups: ['day', 'naked', 'tpo', 'vp', 'vwap', 'vwap_bands', 'bubbles', 'delta', 'cvd'] },
+    // GEX (Uzi 22.12.2026: "gex als eigenes layout"): only options. The GEX bars per strike at the right edge, the gamma
+    // lines (flip, walls, max pain, expected move) and the zones confirmed by an order book wall. Display, no signal.
+    { id: 'tim:gex', name: L.gex, symbol: 'BTCUSDT', tf: '1h', market: 'perp', clean: true, groups: ['gex', 'gamma', 'gamma_ob'] },
     { id: 'tim:standard', name: L.standard, groups: null },
   ];
   function ownLayouts() {
@@ -2470,7 +2516,7 @@
     const count = model.candles.length;
     let to = count + 8;
     if (shownGroups().has('vp_range')) to = count + EXO.vp.offset + EXO.vp.width + 3;  // room for the profile right of the last candle
-    if (shownGroups().has('gex')) to = Math.max(to, count + Math.round(width * 0.2));  // room for the GEX bars at the right edge
+    if (shownGroups().has('gex')) to = Math.max(to, count + Math.round(width * 0.25));  // room for the three option columns at the right edge
     if (shownGroups().has('depth')) to = Math.max(to, count + Math.round(width * 0.25));  // room for the order book at the right edge
     const ev = shownGroups().has('macro') && (model.macro_ahead || [])[0];
     const step = model.interval_seconds, last = count ? model.candles[count - 1] : null;
@@ -2526,9 +2572,12 @@
 
   function drawLines() {
     for (const item of lines) chart.removeSeries(item.series);
+    for (const series of flipTrail) chart.removeSeries(series);
     lines = [];
+    flipTrail = [];
     const groups = shownGroups();
     for (const d of model.drawings) {
+      if (d.past && d.key === 'flip') continue;  // drawn as one pale line, see drawFlipTrail
       const series = chart.addLineSeries({
         color: d.color, lineWidth: ['trend', 'week', 'month', 'quarter', 'year', 'vwap'].includes(d.group) ? 2 : 1,
         // Finished segments (BOS/MSS, broken trend lines) get no label on the price axis: they are history, not a live level.
@@ -2552,12 +2601,48 @@
       series.setData(points);
       lines.push({ series, group: d.group, drawing: d });
     }
+    drawFlipTrail(groups);
     labelLines(groups);
     positions.groups = groups;
     reading.groups = groups;
     if (reading.requestUpdate) reading.requestUpdate();
     drawPlans(groups);
     planMarkers(groups);
+  }
+
+  // Uzi 24.12.2026: the short earlier gamma-flip stretches carry no name and were mistaken for unfinished auctions,
+  // and the chart looked too full. They are not drawn one by one any more: they join into one pale line (a step from one stretch to the next); a recording gap breaks the line, it is not
+  // bridged. One name, "Gamma Flip (past)", sits under the middle of the newest line, away from the current flip's name.
+  function drawFlipTrail(groups) {
+    const step = model.interval_seconds || 0;
+    const past = model.drawings.filter(d => d.past && d.key === 'flip' && d.t2 > d.t1).sort((a, b) => a.t1 - b.t1);
+    const chains = [];
+    for (const d of past) {
+      const chain = chains[chains.length - 1];
+      const prev = chain && chain[chain.length - 1];
+      if (prev && d.t1 - prev.t2 <= Math.max(step, 60)) chain.push(d); else chains.push([d]);
+    }
+    chains.forEach((chain, index) => {
+      const series = chart.addLineSeries({
+        color: 'rgba(255,176,32,0.45)', lineWidth: 1, lineStyle: LWC.LineStyle.Solid, lastValueVisible: false,
+        priceLineVisible: false, crosshairMarkerVisible: false, title: '', visible: groups.has('gamma'),
+        autoscaleInfoProvider: () => null,
+      });
+      const points = [];
+      let at = -Infinity;  // times must rise; a stretch that starts where the last one ended starts one second later
+      for (const d of chain) {
+        const t1 = Math.max(d.t1, at + 1), t2 = Math.max(d.t2, t1 + 1);
+        points.push({ time: local(t1), value: d.p1 }, { time: local(t2), value: d.p2 });
+        at = t2;
+      }
+      series.setData(points);
+      if (index === chains.length - 1) {
+        const mid = chain[Math.floor(chain.length / 2)];
+        series.setMarkers([{ time: local(mid.t1), position: 'belowBar',
+          color: 'rgba(255,176,32,0.6)', shape: 'circle', size: 0.3, text: EN ? 'Gamma Flip (past)' : 'Gamma Flip (früher)' }]);
+      }
+      flipTrail.push(series);
+    });
   }
 
   // Names of the level lines, with shown lines that sit on the same spot merged into one text
@@ -2639,6 +2724,27 @@
     legend.textContent = `${head} · O ${fmt(bar.open)} H ${fmt(bar.high)} L ${fmt(bar.low)} C ${fmt(bar.close)} (${change >= 0 ? '+' : ''}${(EN ? change.toFixed(2) : change.toFixed(2).replace('.', ','))} %)`;
   }
 
+  // Calm or restless BTC day (day_light.py, Uzi 24.12.2026 "ampel"): how far, never which way; hidden when unknown or over.
+  function showDayLight() {
+    if (!dayBox) return;
+    const d = model && model.day_light;
+    dayBox.hidden = !d || Date.now() >= Date.parse(d.until);
+    if (dayBox.hidden) return;
+    const restless = d.state === 'restless';
+    const pct = v => v.toFixed(1).replace('.', EN ? '.' : ',');
+    const usd = new Intl.NumberFormat(LOCALE, { maximumFractionDigits: 0 }).format(d.move_usd);
+    const until = new Date(d.until);
+    const end = `${DAY_FMT.format(until)} ${TIME_FMT.format(until)}`;
+    dayBox.className = 'tc-day tc-day--' + (restless ? 'restless' : 'calm');
+    const name = document.createElement('b');
+    name.textContent = EN ? `Today: rather ${restless ? 'restless' : 'calm'}` : `Heute eher ${restless ? 'unruhig' : 'ruhig'}`;
+    const text = document.createElement('span');
+    text.textContent = EN
+      ? `On such days (2021–2022) BTC was on average ${pct(d.move_pct)} % (≈ ${usd} $) away by the next morning, higher or lower · until ${end}`
+      : `An solchen Tagen (2021–2022) lag Bitcoin am nächsten Morgen im Schnitt ${pct(d.move_pct)} % (≈ ${usd} $) entfernt, höher oder tiefer · gilt bis ${end}`;
+    dayBox.replaceChildren(name, text);
+  }
+
   let hovering = false;  // the legend shows the bar under the mouse: the live price must not overwrite it
   chart.subscribeCrosshairMove(param => {
     const bar = param && param.time ? param.seriesData.get(candles) : null;
@@ -2711,6 +2817,7 @@
         chart.timeScale().setVisibleLogicalRange(keep);
       }
       setLegend(null);
+      showDayLight();
       const notes = (model.notes || []).concat(model.footprint && model.footprint.note ? [model.footprint.note] : []).join(' · ');
       const trades = model.trades_updated_at ? ` · Trades: ${model.trade_source} (${T.asOf} ${new Date(model.trades_updated_at).toLocaleTimeString(LOCALE)})` : '';
       const h = model.perp_health;
@@ -2729,6 +2836,7 @@
       status.textContent = fresh + `${model.candles.length} ${T.candles} · Level: ${model.level_source || '–'}${trades}${health} · ${new Date().toLocaleTimeString(LOCALE)}` + (allNotes ? ' · ' + allNotes : '');
     } catch (error) {
       status.textContent = T.failed(error.message);
+      showDayLight();  // an outage must not leave yesterday's light standing
     } finally {
       if (running) timer = setTimeout(load, LIVE_EVERY_MS);
     }

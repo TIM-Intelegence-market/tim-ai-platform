@@ -1,8 +1,38 @@
 {
   "schema": "tim_research_logbook/1",
   "purpose": "Ein Eintrag je Studie: was geprüft wurde, was herauskam und warum sie beendet ist. Damit keine tote Idee unbemerkt zweimal getestet wird. Quelle der Wahrheit bleiben Präregistrierung und Bericht; dieses Logbuch fasst sie nur zusammen.",
-  "updated": "2026-12-16",
+  "updated": "2026-12-24",
   "entries": [
+    {
+      "id": "S59",
+      "title": "Schwankung verkaufen: BTC-Optionen mit einem Tag Laufzeit gegen TIMs GARCH-Prognose",
+      "started": "2026-12-24",
+      "status": "failed",
+      "result": "Nicht bestanden: Jeden Tag verkaufen brachte nach Kosten −0,02 % je Tag (1.044 Tage), nur an teuren Tagen −0,04 % (288 Tage). Schlechtester Tag −39 %.",
+      "lesson": "TIMs Prognose erkennt starke und ruhige Tage, aber der Optionspreis enthält das schon. Die Richtung sagt sie nicht belegbar voraus.",
+      "doc": "docs/research_lab/studien/S59_BERICHT.md",
+      "verdict_en": "Selling one-day BTC option volatility: no profit after costs, and the forecast did not pick better days."
+    },
+    {
+      "id": "S58",
+      "title": "Fibonacci-Rücksetzer 0,618 und 0,786 nach großen Schwüngen, BTC/ETH/SOL",
+      "started": "2026-12-24",
+      "status": "failed",
+      "result": "Nicht bestanden auf 4h: im Schnitt −0,21 R (116 Trades) und −0,43 R (92 Trades), schon vor Kosten negativ. Marken direkt daneben liefen gleich. Auf 1d zu wenige Trades für ein Urteil.",
+      "lesson": "Fibonacci-Marken waren nicht besser als beliebige Marken daneben.",
+      "doc": "docs/research_lab/studien/S58_BERICHT.md",
+      "verdict_en": "Fibonacci retracements (0.618, 0.786): lost money on 4h and were no better than nearby levels; too few daily cases."
+    },
+    {
+      "id": "S57",
+      "title": "Kurs rund um den täglichen Options-Verfall, BTC",
+      "started": "2026-12-24",
+      "status": "failed",
+      "result": "Nicht bestanden: Vor dem Verfall fiel der Kurs praktisch nicht. Die Erholung danach brachte nach Kosten im Schnitt 0,17 %, aber nur wegen 2021 und nicht von Zufall zu unterscheiden (53 Fälle).",
+      "lesson": "Ein positiver Schnitt aus einem einzigen Jahr ist kein Vorteil.",
+      "doc": "docs/research_lab/studien/S57_BERICHT.md",
+      "verdict_en": "Price around the daily options expiry: no reliable edge after costs."
+    },
     {
       "id": "S56",
       "title": "Nacht-Setups auf 1h-Kerzen (Familien aus S55), BTC/ETH/SOL",

@@ -38,12 +38,14 @@ percent of the mid price: negative means more resting asks than bids.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping, Sequence
 
 from .domain import OrderflowStatement, OrderflowStatementKind
+from src.options_gamma.gex import NEG_TO_POS, POS_TO_NEG, sign_at
 
 ZERO = Decimal("0")
 ONE = Decimal("1")
@@ -194,6 +196,13 @@ class GammaContext:
     expected_move_high: Decimal | None = None
     as_of: datetime | None = None
     source: str | None = None
+    gamma_flips: tuple[tuple[float, str], ...] = ()  # (price, direction) of every sign change of model GEX
+    flip_search_low: Decimal | None = None
+    flip_search_high: Decimal | None = None
+    flip_unsettled: tuple[tuple[float, float], ...] = ()  # stretches in which the sign of model GEX is unknown
+    flip_sign_low: str | None = None  # sign at the low end of the searched window
+    perp_ratio: Decimal | None = None  # perpetual / Deribit index when the snapshot was taken; None: unknown
+    source_as_of: datetime | None = None  # oldest source time of the data (``as_of`` is its receipt); None: not named
 
     def __post_init__(self) -> None:
         if self.call_wall is not None and self.put_wall is not None and self.call_wall < self.put_wall:
@@ -220,11 +229,47 @@ def _parse_gamma(raw: Any, rejected: list[str]) -> GammaContext | None:
         rejected.append("gamma:not_an_object")
         return None
     values: dict[str, Any] = {}
-    for key in ("gamma_flip", "call_wall", "put_wall", "max_pain", "expected_move_low", "expected_move_high"):
+    for key in ("gamma_flip", "call_wall", "put_wall", "max_pain", "expected_move_low", "expected_move_high", "flip_search_low", "flip_search_high"):
         try:
             values[key] = _price(raw.get(key), f"gamma.{key}")
         except ValueError as exc:
             rejected.append(f"gamma.{key}:{exc}")
+    flips = raw.get("gamma_flips")
+    if not isinstance(flips, (list, tuple)):  # no list is not the same as a search that found no sign change
+        values.pop("flip_search_low", None)
+        if flips is not None:
+            rejected.append("gamma.gamma_flips:not_a_list")
+    else:
+        try:
+            values["gamma_flips"] = tuple((float(item["price"]), str(item["direction"])) for item in flips)
+            low, high = values.get("flip_search_low"), values.get("flip_search_high")
+            prices = [price for price, _ in values["gamma_flips"]]
+            if any(direction not in (NEG_TO_POS, POS_TO_NEG) or not math.isfinite(price) or price <= 0 for price, direction in values["gamma_flips"]):
+                raise ValueError("unknown direction or price")
+            if prices and (low is None or high is None or not all(float(low) <= price <= float(high) for price in prices)):
+                raise ValueError("flip outside the searched window")
+            if prices != sorted(set(prices)) or any(a[1] == b[1] for a, b in zip(values["gamma_flips"], values["gamma_flips"][1:])):
+                raise ValueError("flips not rising or directions not alternating")
+            values["flip_unsettled"] = tuple((float(a), float(b)) for a, b in raw.get("flip_unsettled") or ())
+            if any(not (math.isfinite(a) and math.isfinite(b) and a <= b) for a, b in values["flip_unsettled"]):
+                raise ValueError("unsettled stretch not a rising pair of prices")
+            if raw.get("flip_sign_low") not in (None, "POSITIVE", "NEGATIVE"):
+                raise ValueError("unknown sign at the low end")
+            values["flip_sign_low"] = raw.get("flip_sign_low")
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            values.pop("gamma_flips", None)
+            values.pop("flip_unsettled", None)
+            values.pop("flip_sign_low", None)
+            values.pop("flip_search_low", None)  # without the crossings the window says nothing about the sign
+            rejected.append(f"gamma.gamma_flips:{exc}")
+    if raw.get("perp_ratio") is not None:
+        try:
+            ratio = _price(raw["perp_ratio"], "gamma.perp_ratio")
+            if not Decimal("0.5") < ratio < Decimal("2"):
+                raise ValueError("gamma.perp_ratio out of range")
+            values["perp_ratio"] = ratio
+        except ValueError as exc:
+            rejected.append(f"gamma.perp_ratio:{exc}")
     if raw.get("net_gex") is not None:
         try:
             values["net_gex"] = _dec(raw["net_gex"], "gamma.net_gex")
@@ -237,6 +282,18 @@ def _parse_gamma(raw: Any, rejected: list[str]) -> GammaContext | None:
             rejected.append(f"gamma.as_of:{exc}")
     if isinstance(raw.get("source"), str):
         values["source"] = raw["source"][:80]
+    if "source_as_of" in raw or "source_as_of_newest" in raw:
+        # the same rule as every other reader (gamma_data.source_span / known_at): both times readable with a zone,
+        # oldest <= newest <= receipt. A snapshot whose times cannot be trusted is not used at all.
+        try:
+            oldest = _time(raw.get("source_as_of"), "gamma.source_as_of")
+            newest = _time(raw["source_as_of_newest"], "gamma.source_as_of_newest") if "source_as_of_newest" in raw else oldest
+            if values.get("as_of") is None or not oldest <= newest <= values["as_of"]:
+                raise ValueError("source times out of order or after the receipt")
+            values["source_as_of"] = oldest
+        except (ValueError, TypeError) as exc:
+            rejected.append(f"gamma.source_time:{exc}")
+            return None
     try:
         gamma = GammaContext(**values)
     except ValueError as exc:
@@ -676,8 +733,12 @@ def interpret_profile(profile: ProfileLevels | None, last_price: Decimal | None)
 GAMMA_NEAR = Decimal("0.003")  # within 0.3 % of the flip counts as AT_FLIP
 
 
-def interpret_gamma(gamma: GammaContext | None, last_price: Decimal | None) -> tuple[tuple[OrderflowStatement, ...], dict[str, Any]]:
-    """Where price trades relative to the options gamma levels. Context only: no score hint."""
+def interpret_gamma(gamma: GammaContext | None, last_price: Decimal | None, perp: bool = False
+                    ) -> tuple[tuple[OrderflowStatement, ...], dict[str, Any]]:
+    """Where price trades relative to the options gamma levels. Context only: no score hint.
+
+    ``perp``: ``last_price`` is a price of the perpetual. Only then is it moved to the index scale; a spot price is
+    compared as it is (the distance between spot and the Deribit index is not measured)."""
     if gamma is None:
         return (), {}
     obs, interp, hyp = OrderflowStatementKind.OBSERVATION, OrderflowStatementKind.INTERPRETATION, OrderflowStatementKind.HYPOTHESIS
@@ -694,18 +755,32 @@ def interpret_gamma(gamma: GammaContext | None, last_price: Decimal | None) -> t
         statements.append(_statement(obs, f"options_net_gex={gamma.net_gex} regime={regime}", ("gamma",)))
     if last_price is None:
         return tuple(statements), summary
+    # Every gamma level is a price of the Deribit index. A price of the perpetual is moved to the index scale with
+    # the ratio the snapshot saw; without one it is compared as it is, and that is said. A spot price is not moved.
+    summary["price_market"] = "perp" if perp else "spot"
+    summary["perp_basis_known"] = (gamma.perp_ratio is not None) if perp else None
+    if perp and gamma.perp_ratio is not None:
+        last_price = last_price / gamma.perp_ratio
+        summary["price_on_index"] = str(last_price.quantize(Decimal("0.01")))
+    elif perp:
+        statements.append(_statement(obs, "perp_vs_index_distance_unknown_levels_compared_unadjusted", ("gamma",)))
     flip = gamma.gamma_flip
     if flip is not None:
         distance = (last_price - flip) / flip
         location = "AT_FLIP" if abs(distance) <= GAMMA_NEAR else "ABOVE_FLIP" if distance > ZERO else "BELOW_FLIP"
         summary["price_vs_flip"] = location
         statements.append(_statement(obs, f"price_{location.lower()} gamma_flip={flip}", ("gamma",)))
-        if location == "ABOVE_FLIP":
-            statements.append(_statement(interp, "above_gamma_flip_dealer_hedging_dampens_moves", ("gamma",), "0.4"))
-        elif location == "BELOW_FLIP":
-            statements.append(_statement(interp, "below_gamma_flip_dealer_hedging_amplifies_moves", ("gamma",), "0.4"))
-        else:
-            statements.append(_statement(hyp, "at_gamma_flip_regime_can_switch", ("gamma",), "0.3"))
+    # What the model says at this price comes from the direction of the crossings, never from "above/below the flip".
+    low, high = gamma.flip_search_low, gamma.flip_search_high
+    sign = sign_at(float(last_price), [{"price": p, "direction": d} for p, d in gamma.gamma_flips],
+                   None if gamma.net_gex is None else float(gamma.net_gex),
+                   None if low is None else float(low), None if high is None else float(high),
+                   gamma.flip_unsettled, gamma.flip_sign_low)
+    if sign is not None:
+        effect = "dampen" if sign == "POSITIVE" else "amplify"
+        summary["model_gex_sign_at_price"] = sign
+        statements.append(_statement(interp, f"model_gex_{sign.lower()}_at_price_hedging_may_{effect}_moves_if_assumption_holds",
+                                     ("gamma",), "0.4"))
     if gamma.call_wall is not None and gamma.call_wall > last_price:
         statements.append(_statement(obs, f"call_wall_above_price={gamma.call_wall}", ("gamma",)))
     if gamma.put_wall is not None and gamma.put_wall < last_price:

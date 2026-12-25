@@ -154,7 +154,7 @@ def test_build_hides_zones_when_the_book_is_old_or_still_read_in() -> None:
     stale = _view(now, last_event_ms=int((now - timedelta(minutes=11)).timestamp() * 1000))
     assert (stale["status"], stale["zones"]) == ("STALE", [])
     assert _view(now, caught_up=False)["status"] == "CATCHING_UP"
-    assert _view(now, synced=False)["status"] == "STALE"
+    assert _view(now, synced=False)["status"] == "UNSYNCED"
     assert gamma_zones.build({"levels": LEVELS}, None, now)["status"] == "MISSING"
     assert gamma_zones.build(None, {"last_event_ms": int(now.timestamp() * 1000), "caught_up": True, "synced": True, "walls": [WALL]}, now)["status"] == "NO_GAMMA"
 
@@ -166,8 +166,12 @@ def test_chart_drawing_is_a_band_with_a_plain_note() -> None:
     (drawing,) = drawings
     assert drawing["group"] == "gamma_ob" and drawing["band"] == [99_000.0, 99_200.0] and drawing["price"] == 99_000.0
     assert "Kaufmauer" in drawing["note"] and "zurückgezogen" in drawing["note"]
-    assert notes == ["Gamma-Level mit Orderbuch-Mauer: 1, Berührungen 2 (1 gehalten, 1 gebrochen), Urteil ab 30."]
-    assert gamma_zones.chart_drawings(_view(now), None, now + timedelta(minutes=11)) == ([], [])
+    stood_since = _view(now)["zones"][0]["wall_since_ms"] / 1000
+    assert datetime.fromisoformat(drawing["start"]).timestamp() == stood_since + 1800  # drawn from when it could be known
+    assert notes == ["Gamma-Level mit Orderbuch-Mauer: 1, Berührungen 2 (1 gehalten, 1 gebrochen), Urteil ab 30; Zählung ohne Vergleichsgruppe, kein Beleg für Halt.",
+                     "Gamma-Zonen ohne bekannten Abstand zwischen Perp und Deribit-Index verglichen: Zuordnung unsicher."]
+    assert gamma_zones.chart_drawings(_view(now), None, now + timedelta(minutes=11)) == (
+            [], ["Gamma-Zonen: Zonen-Stand ist veraltet, der Zonen-Leser läuft nicht."])
 
 
 def test_shadow_log_counts_held_broken_and_pulled() -> None:
@@ -186,7 +190,7 @@ def test_shadow_log_counts_held_broken_and_pulled() -> None:
     state = step(state, 99_400.0, 3)                      # out on the side it came from
     assert state["visits"][-1]["outcome"] == "gehalten" and state["open"] == []
     state = step(state, 99_100.0, 4)
-    pulled = {**view, "zones": []}
+    pulled = {**view, "zones": [], "wall_keys": []}
     state = step(state, 99_050.0, 5, pulled)              # wall gone while the visit runs
     assert state["open"][0]["wall_pulled"] is True
     state = step(state, 98_800.0, 6, pulled)              # through
@@ -215,7 +219,7 @@ def test_refresh_and_update_write_only_state_and_their_own_file(tmp_path: Path) 
     saved = gamma_zones.update(path, view, view["mid"], now)
     assert saved["ruleset"] == gamma_zones.RULESET and gamma_zones.load(path)["last_price"] == view["mid"]
     assert gamma_zones.update(path, None, 1.0) is None
-    assert sorted(p.name for p in (tmp_path / "journal").iterdir()) == ["watch.gamma-orderbuch-1.2.json"]
+    assert sorted(p.name for p in (tmp_path / "journal").iterdir()) == ["watch.gamma-orderbuch-1.4.json"]
 
 
 def test_chart_model_carries_the_group_and_the_script_draws_the_band() -> None:
@@ -258,7 +262,7 @@ def test_zone_uses_every_standing_wall_not_only_the_five_largest() -> None:
     assert any(w["low"] == 99_000.0 for w in every) and len(every) == 6
     now = datetime(2027, 1, 15, 12, tzinfo=timezone.utc)
     view = _view(now, walls=shown, walls_all=every)
-    assert view["ruleset"] == "gamma-orderbuch/1.2" and len(view["walls"]) == 5
+    assert view["ruleset"] == "gamma-orderbuch/1.4" and len(view["walls"]) == 5
     (zone,) = view["zones"]
     assert zone["wall_low"] == 99_000.0 and "Put Wall" in zone["name"]
     assert _view(now, walls=shown)["zones"] == []               # an old reader without walls_all keeps the old answer
@@ -337,7 +341,7 @@ def test_public_page_gets_the_zones_in_english() -> None:
     (drawing,) = model["drawings"]
     assert drawing["label"].startswith("Gamma zone ") and drawing["band"] == [99_000.0, 99_200.0]
     assert drawing["note"].startswith("Gamma level ") and "buy wall" in drawing["note"] and "pulled at any time" in drawing["note"]
-    assert model["notes"] == ["Gamma levels with an order book wall nearby: 1, touches 2 (1 held, 1 broken), verdict from 30. Display only, not a signal."]
+    assert model["notes"][:1] == ["Gamma levels with an order book wall nearby: 1, touches 2 (1 held, 1 broken), verdict from 30; counted without a comparison group, no evidence of holding. Display only, not a signal."] and "uncertain" in model["notes"][1]
     script = (Path(__file__).resolve().parents[1] / "src/dashboard/public_server.py").read_text(encoding="utf-8")
     assert "gamma_zones=gamma_zones" in script
 
@@ -422,7 +426,7 @@ def test_invalid_states_never_open_a_visit_and_open_visits_close_by_price() -> N
                gamma_zones.build(_gamma(NOW), _walls_view(NOW, synced=False), NOW),
                gamma_zones.build(_gamma(NOW), _walls_view(NOW, last_event_ms=future_ms), NOW),
                {**ok, "status": "STALE_GAMMA"}]                       # zones left over in the view: still no visit
-    assert [v["status"] for v in invalid] == ["STALE_GAMMA", "FUTURE_GAMMA", "NO_GAMMA", "STALE", "FUTURE_BOOK", "STALE_GAMMA"]
+    assert [v["status"] for v in invalid] == ["STALE_GAMMA", "FUTURE_GAMMA", "NO_GAMMA", "UNSYNCED", "FUTURE_BOOK", "STALE_GAMMA"]
 
     def at(minute: int) -> str:
         return (NOW + timedelta(minutes=minute)).isoformat()
@@ -474,7 +478,7 @@ def test_rollback_1_1_to_1_2_to_1_1_mixes_nothing_and_loses_nothing(tmp_path: Pa
     again = gamma_zones.update(path, ok, 99_500.0, NOW + timedelta(minutes=3))   # back on 1.2: its file goes on
     assert len(again["visits"]) == 1 and again["started_at"] == NOW.isoformat()
     _, notes = gamma_zones.chart_drawings(ok, gamma_zones.load(path), NOW)
-    assert notes == ["Gamma-Level mit Orderbuch-Mauer: 1, Berührungen 1 (1 gehalten, 0 gebrochen), Urteil ab 30."]
+    assert notes[0] == "Gamma-Level mit Orderbuch-Mauer: 1, Berührungen 1 (1 gehalten, 0 gebrochen), Urteil ab 30; Zählung ohne Vergleichsgruppe, kein Beleg für Halt."
 
 
 def test_retention_archives_visits_beyond_the_cap(tmp_path: Path, monkeypatch) -> None:
@@ -701,10 +705,10 @@ def _resync_rows(at_ms: int, last_id: int, bad_row: dict) -> list[dict]:
 
 @pytest.mark.parametrize(("kind", "standing", "invalid"), [
     ("invalid_quantity", False, 1),   # rule 0b: the wall starts again
-    ("chain_break", True, 0),         # pu does not fit: unchanged, re-synced within 180 s, the wall keeps its age
-    ("gap", True, 0),                 # gap row: unchanged as well
+    ("chain_break", False, 0),        # walls rule 1.2: the book was unknown in between, the wall starts again
+    ("gap", False, 0),                # gap row: the same
 ])
-def test_only_an_invalid_quantity_break_restarts_the_standing_time(tmp_path: Path, kind, standing, invalid) -> None:
+def test_every_unobserved_stretch_restarts_the_standing_time(tmp_path: Path, kind, standing, invalid) -> None:
     folder = tmp_path / "BTCUSDT"
     folder.mkdir()
     rows = [_snapshot_row(T0)] + _rows(T0, 35, "9")
@@ -723,3 +727,15 @@ def test_only_an_invalid_quantity_break_restarts_the_standing_time(tmp_path: Pat
     assert tail.book.synced                              # re-synced within a minute after the break
     assert bool(tail.view()["walls"]) is standing
     assert tail.view()["invalid_quantity"] == invalid
+
+
+def test_a_zone_starts_when_it_was_first_shown_not_when_the_wall_did(tmp_path: Path) -> None:
+    now = datetime(2027, 1, 15, 12, tzinfo=timezone.utc)
+    view, path = _view(now), tmp_path / "history.jsonl"
+    view["zones"][0]["wall_since_ms"] = int((now - timedelta(hours=9)).timestamp() * 1000)
+    assert gamma_zones.record_history(path, "BTCUSDT", {**view, "zones": []}, now - timedelta(minutes=10))
+    assert gamma_zones.record_history(path, "BTCUSDT", view, now - timedelta(minutes=5))
+    drawing = gamma_zones.chart_drawings(view, None, now, path)[0][0]
+    assert datetime.fromisoformat(drawing["start"]) == now - timedelta(minutes=5)
+    unknown = gamma_zones.chart_drawings(view, None, now, tmp_path / "missing.jsonl")[0][0]
+    assert datetime.fromisoformat(unknown["start"]) == datetime.fromisoformat(view["as_of"])  # not backdated to the wall

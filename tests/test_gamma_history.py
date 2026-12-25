@@ -42,9 +42,9 @@ def test_a_moved_level_leaves_a_finished_segment_where_it_stood(tmp_path) -> Non
     past, open_since = gamma_data.history_drawings(path, "BTCUSDT", 0, CHART_NOW)
     calls = [d for d in past if d["key"] == "call_wall"]
     assert [(d["price"], d["start"], d["end"]) for d in calls] == [(115_000.0, start.isoformat(), (start + timedelta(hours=4)).isoformat())]
-    assert calls[0]["label"] == "Opt Call Wall" and calls[0]["past"] and "Früherer Stand bis" in calls[0]["note"]
+    assert calls[0]["label"] == "Opt Call Gamma Wall" and calls[0]["past"] and "Früherer Stand bis" in calls[0]["note"]
     # The stretch still standing is the live line's business; only its start comes back.
-    assert open_since["call_wall"] == (start + timedelta(hours=4)).isoformat()
+    assert {k: v for k, v in open_since["call_wall"].items() if k != "expiry"} == {"since": (start + timedelta(hours=4)).isoformat(), "price": 118_000.0, "brief": 0}
     # Window: segments that ended before the first shown candle are left out.
     assert not [d for d in gamma_data.history_drawings(path, "BTCUSDT", (start + timedelta(hours=5)).timestamp(), CHART_NOW)[0]
                 if d["key"] == "call_wall"]
@@ -97,7 +97,7 @@ def test_chart_shows_past_levels_and_the_full_age_of_the_current_one(tmp_path) -
     path = _log(tmp_path, rows)
     model = build_live_chart("BTCUSDT", "30m", None, cache=KlineCache(fake_fetch()), now=CHART_NOW,
                              gamma={"BTCUSDT": snap}, gamma_log=path)
-    walls = [d for d in model["drawings"] if d["group"] == "gamma" and d["name"] == "Call Wall"]
+    walls = [d for d in model["drawings"] if d["group"] == "gamma" and d["name"] == "Call Gamma Wall"]
     past = [d for d in walls if d.get("past")]
     live = [d for d in walls if not d.get("past")]
     assert len(past) == 1 and past[0]["price"] == current * 0.9 and past[0]["t2"] < model["candles"][-1]["time"]

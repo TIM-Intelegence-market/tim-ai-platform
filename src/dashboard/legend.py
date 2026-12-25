@@ -46,6 +46,10 @@ BASICS: list[Mark] = [
     (("bar", "rgba(38,166,154,0.5)"), "Balken unten: Volumen der Kerze (Farbe wie die Kerze)", "Bars at the bottom: candle volume (colour of the candle)"),
     (("text", "#c3cad6", "1D"), "Linienname = Zeitrahmen + Name, z. B. 1D VAH, 1W POC; ← = Beginn links außerhalb", "Line label = timeframe + name, e.g. 1D VAH, 1W POC; ← = starts left of the loaded candles"),
     (("text", "#c3cad6", "↔"), "Zeilen oben: Werte unter dem Fadenkreuz; Zeiten in deutscher Ortszeit", "Top row: values under the crosshair; times in Central European time"),
+    (("text", "#ffb020", "●"), "Tages-Ampel (nur BTC): gelb = eher unruhig, blau = eher ruhig. Die Zahl ist der mittlere Abstand vom Morgen bis zum nächsten Morgen an solchen Tagen 2021–2022; "
+     "zwischendurch kann es weiter laufen, und jeder fünfte Tag ging über 5,0 % (unruhig) oder 3,4 % (ruhig). Sagt nichts über die Richtung, kein Signal",
+     "Day light (BTC only): amber = rather restless, blue = rather calm. The number is the average distance from one morning to the next on such days in 2021–2022; "
+     "price can run further in between, and one day in five went beyond 5.0 % (restless) or 3.4 % (calm). Says nothing about direction, no signal"),
 ]
 
 # Je Ebene (Haken über dem Chart) die Zeichen, die sie malt. Schlüssel = chart_live.GROUP_NAMES.
@@ -141,10 +145,10 @@ LAYERS: dict[str, list[Mark]] = {
     "plans_long": [(("line", PLAN_ENTRY, "solid"), "Alte Regel 1D: zählt im Hintergrund weiter, startet ausgeblendet", "Old 1D rule: keeps counting in the background, starts hidden")],
     "plans_old": [(("line", PLAN_ENTRY, "dashed"), "frühere Testversionen auf 30m (TIM-, Struktur-, VP-Regel)", "Earlier test versions on 30m (TIM, structure, VP rule)")],
     "gamma": [
-        (("line", *GAMMA["call_wall"]), "Call Wall (grün): größtes Call-Gamma über dem Preis; wandert mit dem Preis", "Call wall (green): largest call gamma above the price; moves with the price"),
-        (("line", *GAMMA["put_wall"]), "Put Wall (rot): größtes Put-Gamma unter dem Preis; wandert mit dem Preis", "Put wall (red): largest put gamma below the price; moves with the price"),
-        (("line", *GAMMA["oi_call"]), "Call-/Put-OI-Wand (grün/rot gestrichelt): Strike mit dem größten offenen Bestand je Seite, ändert sich selten", "Call/put OI wall (green/red, dashed): strike with the largest open interest per side, changes rarely"),
-        (("line", *GAMMA["flip"]), "Gamma Flip (gelb): darüber dämpfen Händler eher, darunter verstärken sie; hängt stark an den Annahmen", "Gamma flip (yellow): above it dealers tend to dampen moves, below to amplify; depends strongly on the assumptions"),
+        (("line", *GAMMA["call_wall"]), "Call Gamma Wall (blau): größtes Call-Gamma über dem Preis; wandert mit dem Preis", "Call gamma wall (blue): largest call gamma above the price; moves with the price"),
+        (("line", *GAMMA["put_wall"]), "Put Gamma Wall (orange): größtes Put-Gamma unter dem Preis; wandert mit dem Preis", "Put gamma wall (orange): largest put gamma below the price; moves with the price"),
+        (("line", *GAMMA["oi_call"]), "Call-/Put-OI-Wand (blau/orange gestrichelt): Strike mit dem größten offenen Bestand je Seite (8 h alt), kein Gamma-Level", "Most open calls/puts (blue/orange, dashed): strike with the most open option contracts per side (8 h old), not a gamma level"),
+        (("line", *GAMMA["flip"]), "Gamma Flip (gelb): hier wechselt das Modell-GEX das Vorzeichen; die Richtung steht in der Linien-Notiz. Hängt an der Annahme", "Gamma flip (yellow): model GEX changes sign here; the line note says in which direction. Depends on the assumption"),
         (("line", *GAMMA["max_pain"]), "Max Pain (grau gestrichelt)", "Max pain (grey, dashed)"),
         (("line", *GAMMA["em_high"]), "erwartete Spanne oben/unten aus den Optionspreisen (gepunktet)", "Expected move up/down from option prices (dotted)"),
         (("line", *GAMMA["flip"]), "Alles Schätzung aus Deribit (Annahme: Händler long Calls, short Puts); Wirkung auf den BTC-Preis ungetestet. Jede Linie beginnt dort, wo das Level seinen jetzigen Wert bekam", "All estimates from Deribit (assumption: dealers long calls, short puts); effect on the BTC price untested. Each line starts where the level reached its current value"),
@@ -158,13 +162,12 @@ LAYERS: dict[str, list[Mark]] = {
     ],
     "gamma_ob": [
         (("line", "#ffd24a", "solid"), "Gelbes Band: Gamma-Level, an dem im Orderbuch (Binance Perp, eigene Aufzeichnung) seit mindestens 30 Minuten eine große Auftragsmauer steht", "Yellow band: gamma level with a large order book wall (Binance perp, own recording) standing for at least 30 minutes"),
-        (("line", "#ffd24a", "solid"), "Mauer = Preisstufe mit mindestens 5-fach so viel wartenden Aufträgen wie üblich; Aufträge können jederzeit zurückgezogen werden. Nur BTC, nur Anzeige; ob die Zonen halten, wird mitgezählt (Urteil ab 30 Berührungen)", "Wall = price step with at least 5 times the usual resting orders; orders can be pulled at any time. BTC only, display only; whether the zones hold is being counted (verdict from 30 visits)"),
+        (("line", "#ffd24a", "solid"), "Mauer = Preisstufe mit mindestens 5-fach so viel wartenden Aufträgen wie üblich; Aufträge können jederzeit zurückgezogen werden. Nur BTC, nur Anzeige; ob die Zonen halten, wird nur mitgezählt (ohne Vergleichsgruppe, kein Beleg)", "Wall = price step with at least 5 times the usual resting orders; orders can be pulled at any time. BTC only, display only; whether the zones hold is only being counted (no control group, no evidence)"),
     ],
     "gex": [
-        (("line", "#3ddc97", "solid"), "Grüne Balken rechts: Call-Gamma je Preisstufe (Deribit-Bestand aller Verfälle, Modell). Länge = Stärke, gleiche Skala für Calls und Puts", "Green bars at the right: call gamma per price step (Deribit open interest, all expiries, a model). Length = strength, same scale for calls and puts"),
-        (("line", "#ff5c7a", "solid"), "Rote Balken: Put-Gamma je Preisstufe. Beschriftet: Gamma-Flip, Call Wall, Put Wall; oben rechts das Regime", "Red bars: put gamma per price step. Labelled: gamma flip, call wall, put wall; the regime at the top right"),
-        (("line", "#bef5e1", "solid"), "Dünner heller Balken darüber: dasselbe Gamma, aber aus dem in den letzten 24 h gehandelten Options-Volumen (wo heute Absicherung entsteht); eigene Skala", "Thin bright bar on top: the same gamma, but from the option volume traded in the last 24 h (where hedging is created today); its own scale"),
-        (("line", "#ff5c7a", "solid"), "Negatives Regime: Händler-Absicherung verstärkt Ausschläge; positives: dämpft. Nur Anzeige, kein Signal", "Negative regime: dealer hedging amplifies moves; positive: dampens them. Display only, no signal"),
+        (("line", "#4ea8ff", "solid"), "Blau = Calls, Orange = Puts (die Optionsart, nicht Long oder Short). Drei getrennte Spalten rechts, jede mit eigener Einheit und Skala", "Blue = calls, orange = puts (the option type, not long or short). Three separate columns at the right, each with its own unit and scale"),
+        (("line", "#ff9f43", "solid"), "OI = offener Bestand in der Einheit des Coins (Deribit, 8 h alt). GEX = Modell-Gamma-Exposure in USD je 1 %. Vol = in 24 h gehandelte Optionen in der Einheit des Coins (Eröffnung oder Schließung unbekannt; große Block-Geschäfte kommen 8 h verspätet)", "OI = open interest in coin units (Deribit, 8 h old). GEX = model gamma exposure in USD per 1 %. Vol = options traded in 24 h in coin units (opening or closing unknown; large block trades arrive 8 h late)"),
+        (("line", "#ffb020", "solid"), "Modellannahme, nicht beobachtet: Händler long Calls, short Puts. Das GEX-Vorzeichen und jedes Regime hängen daran. Nur Anzeige, kein Signal", "Model assumption, not observed: dealers long calls, short puts. The GEX sign and every regime depend on it. Display only, no signal"),
     ],
     "liq": [
         (("box", "rgba(253,231,37,0.8)", "rgba(68,1,84,0.8)"), "Heatmap-Bänder: dunkellila = wenig, türkis/grün = mittel, gelb = viel geschätzte Liquidation; bis 1h Kurzfrist-Karte (5 Min, 3 Tage), darüber 4h-Karte", "Heatmap bands: dark purple = little, teal/green = medium, yellow = much estimated liquidation; up to 1h the short-term map (5 min, 3 days), above it the 4h map"),

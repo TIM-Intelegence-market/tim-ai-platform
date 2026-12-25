@@ -143,6 +143,8 @@ class PublicDashboardServer:
         self.known_logins = public_auth.KnownLogins()
         self.login_log = public_auth.LoginLog()
         self.check_slot = threading.Lock()  # one slow password check at a time
+        self.check_same = {}  # one lock per login header: parallel requests of one page wait for the first check
+        self.check_same_guard = threading.Lock()
         self.busy = threading.BoundedSemaphore(MAX_BUSY)
         from src.dashboard.reading_archive import ReadingArchive
 
@@ -329,6 +331,18 @@ class PublicDashboardServer:
         if role and self.known_logins.has(authorization, credentials):
             # checked a moment ago: an open chart asks every few seconds, the slow check runs once
             return None if public_auth.may_open(role, path) else 401
+        if len(authorization) > public_auth.MAX_HEADER:  # never a login: no lock entry, counted as before
+            return self._slow_login(client, authorization, path, user_agent, cookie, credentials, role)
+        with self.check_same_guard:
+            if len(self.check_same) > 64:  # drop only locks nobody holds
+                self.check_same = {k: v for k, v in self.check_same.items() if v.locked()}
+            same = self.check_same.setdefault(authorization, threading.Lock())
+        with same:  # Uzi 24.12.2026: a page with 13 pictures sent 13 checks at once and 7 got 429 (broken pictures)
+            if role and self.known_logins.has(authorization, credentials):
+                return None if public_auth.may_open(role, path) else 401
+            return self._slow_login(client, authorization, path, user_agent, cookie, credentials, role)
+
+    def _slow_login(self, client, authorization, path, user_agent, cookie, credentials, role) -> int | None:
         if not self.login_failures.reserve(client):
             return 429
         if not self.check_slot.acquire(timeout=public_auth.CHECK_WAIT):
@@ -465,13 +479,14 @@ class PublicDashboardServer:
             liquidation = dict(self.state.liquidation)
             perp, open_interest = perp_chart_inputs(self.state, query.get("symbol"))
             bybit = dict(getattr(self.state, "bybit_flow", None) or {})
-        from src.dashboard.chart_live import load_plan_journals
+        from src.dashboard.chart_live import load_plan_journals, market_picture
         from src.dashboard.gamma_zones import load as load_zone_watch
 
         # Uzi 22.11.2026 "öffentlich": the yellow gamma zones (order book wall at a gamma level) on the public chart too.
         zone_watch_path = getattr(self.state, "gamma_zone_watch_path", None)
         model = build_live_chart(query.get("symbol"), query.get("tf"), self.state.chart_series(), footprint=footprint,
                                  plan_journals=load_plan_journals(self.journal_paths()) if member else None, gamma=gamma,
+                                 market_picture=market_picture(self.journal_paths()) if member else None,
                                  gamma_zones=gamma_zones, gamma_zone_watch=load_zone_watch(zone_watch_path) if zone_watch_path else None,
                                  gamma_log=getattr(self.state, "gamma_log_path", None),
                                  gamma_zone_history=getattr(self.state, "gamma_zone_history_path", None),

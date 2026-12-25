@@ -68,6 +68,7 @@ class OrderflowInputs:
     profile: ProfileLevels | None = None
     # Options gamma levels (positioning.py): statements only, no confidence and no score.
     gamma: GammaContext | None = None
+    price_is_perp: bool = False  # the candles are a perpetual's: its price is moved to the index scale for gamma
     # Signed delta per candle (oldest first, aligned with the tail of ``candles``). Optional;
     # used to confirm or refute exhaustion (fading delta, delta flip).
     delta_series: tuple[Decimal, ...] | None = None
@@ -493,7 +494,7 @@ class OrderflowInterpretationEngine:
         confidence += min(Decimal("0.08"), Decimal("0.02") * categories)
         statements.extend(positioning.statements)
         statements.extend(profile_statements)
-        gamma_statements, gamma_summary = interpret_gamma(inputs.gamma, last_price)
+        gamma_statements, gamma_summary = interpret_gamma(inputs.gamma, last_price, inputs.price_is_perp)
         statements.extend(gamma_statements)
         # Gaps are listed once any context is supplied; analyses without context keep their output.
         if inputs.positioning is not None or inputs.profile is not None:

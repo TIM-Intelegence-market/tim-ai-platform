@@ -125,7 +125,8 @@ def day_bias(candles: Sequence[Mapping[str, Any]]) -> str:
 def all_zones(model: Mapping[str, Any], candles: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Zones around the newest close (``zones.build``), each with its independent reasons."""
     price = float(candles[-1]["close"])
-    return [{**z, "reasons": reasons(z)} for z in zones.build(model, price, candles[:-1])]
+    # option levels that began after the judged candle closed are not part of its picture
+    return [{**z, "reasons": reasons(z)} for z in zones.build(model, price, candles[:-1], float(candles[-1]["time"]) + BAR_S)]
 
 
 def day_card(model: Mapping[str, Any], candles: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -139,10 +140,11 @@ def broken(zone: Mapping[str, Any], candles: Sequence[Mapping[str, Any]]) -> str
     (or from inside) and the next candle did not come back."""
     last = candles[-1]
     today = float(last["time"]) - float(last["time"]) % 86400
+    start = max(today, float(zone.get("since") or 0))   # a zone of option levels did not exist before its newest level
     seq = list(candles)
     for i in range(1, len(seq) - 1):
         prev, a, b = seq[i - 1], seq[i], seq[i + 1]
-        if float(a["time"]) < today:
+        if float(a["time"]) < start:
             continue
         if float(prev["close"]) >= zone["low"] and float(a["close"]) < zone["low"] and float(b["close"]) < zone["low"]:
             return "unten"
@@ -379,7 +381,7 @@ def check_sentence(check: Mapping[str, Any]) -> str:
 
 def play(decision: Mapping[str, Any], candles: Sequence[Mapping[str, Any]],
          funding: Sequence[Sequence[float]] = ()) -> dict[str, Any] | None:
-    """Paper result, or None while still running. Candles after the decision candle only; stop first when a candle
+    """Paper result, or None while still running. Candles after the decision only (the first one starting at or after ``written_at``); stop first when a candle
     touches stop and a target; a candle that opens beyond the stop exits at its open (gap)."""
     plan = decision["plan"]
     entry, stop, t1 = float(plan["entry"]), float(plan["stop"]), float(plan["target1"])
@@ -387,6 +389,12 @@ def play(decision: Mapping[str, Any], candles: Sequence[Mapping[str, Any]],
     long = decision["action"] == "LONG"
     sign = 1 if long else -1
     first = float(decision["candle"]) + BAR_S
+    try:   # decided later than the candle's close: the candle that was already running then is not played (its low may lie before)
+        decided = datetime.fromisoformat(str(decision["written_at"]).replace("Z", "+00:00")).timestamp()
+        if decided > first:
+            first += -(-(decided - first) // BAR_S) * BAR_S
+    except (KeyError, ValueError):
+        pass
     after = [c for c in candles if float(c["time"]) >= first]
     if after and (float(after[0]["time"]) != first
                   or any(float(b["time"]) - float(a["time"]) != BAR_S for a, b in pairwise(after))):
@@ -573,6 +581,8 @@ def level_option_split(watch: Mapping[str, Any] | None) -> dict[str, dict[str, A
     one without either. "abgelehnt" = the price went back the way it came."""
     out: dict[str, dict[str, Any]] = {}
     for visit in (watch or {}).get("visits") or []:
+        if visit.get("outcome") == "nicht erreicht" or not visit.get("geprueft"):
+            continue  # the zone was never touched, or nobody checked it (before ruleset 1.4)
         labels = [str(x) for x in visit.get("labels") or []]
         kind = ("Gamma mit Orderbuch-Mauer" if any(x.startswith("Gamma-Zone") for x in labels)
                 else "nur Gamma-Schätzung" if any(x.startswith("Opt ") for x in labels) else "ohne Optionen")

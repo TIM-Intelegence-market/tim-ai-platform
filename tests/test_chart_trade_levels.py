@@ -139,3 +139,21 @@ def test_tpoc_reaches_back_as_far_as_the_longer_30m_history() -> None:
     full = trade_levels(ESTIMATE, _store(), {"30m": recent}, NOW, {"30m": longer})
     tpoc = next(d for d in full if d["name"] == "tPOC 17.10.")
     assert 95000.0 <= tpoc["price"] <= 95400.0
+
+
+def test_a_previous_week_with_an_open_sunday_is_not_shown_as_real_trades() -> None:
+    store = _store()
+    sunday = date(2026, 10, 25).isoformat()
+    del store["complete"][sunday]
+    by_label = {d["label"]: d for d in trade_levels(ESTIMATE, store, {}, NOW)}
+    assert by_label["1W POC"]["price"] == 81750.0 and by_label["1W POC"].get("source") != "trades"
+    assert any(d["group"] == "running" and d["tf"] == "1W" and d.get("source") == "trades" for d in trade_levels(ESTIMATE, store, {}, NOW))
+
+
+def test_small_ticks_stay_on_their_own_price_row() -> None:
+    profile = profile_from_rows([[0, 59.40, 20.0, 15.0], [0, 59.45, 10.0, 10.0]], 0.05)
+    assert profile["poc"] == pytest.approx(59.40) and profile["low"] == pytest.approx(59.40)
+    for tick, start in ((0.05, 1100), (0.1, 5000)):  # SOL, XMR
+        for n in range(start, start + 400):
+            level = round(n * tick, 8)
+            assert profile_from_rows([[0, level, 1.0, 1.0]], tick)["poc"] == pytest.approx(level)

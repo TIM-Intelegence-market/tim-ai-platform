@@ -215,6 +215,8 @@ def _lagebild_card(trade: Mapping[str, Any], trades: list[Mapping[str, Any]], no
 
 
 def _now(state: Mapping[str, Any]) -> str | None:
+    if state.get("lage_unbekannt"):  # trend not computable right now: the last picture is old, not current
+        return None
     pictures = state.get("bilder") or []
     return pictures[-1].get("lage") if pictures and isinstance(pictures[-1], Mapping) else None
 
