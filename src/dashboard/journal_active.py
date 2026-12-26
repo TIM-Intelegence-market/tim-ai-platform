@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from src.dashboard import ai_trades, journal_more
+from src.dashboard import ai_trades, journal_more, paper_pause
 from src.dashboard.helpers import _safe
 
 MAX_FILE_BYTES = 5_000_000
@@ -87,6 +87,7 @@ def load_sniper(path: Any) -> dict[str, Any] | None:
 def sniper_summary(text: str, seen: float | None = None) -> dict[str, Any]:
     trades: list[dict[str, Any]] = []
     pending: dict[str, float] = {}
+    stopped: set[str] = set()
     last_ms = None
     for line in text.splitlines():
         try:
@@ -98,18 +99,20 @@ def sniper_summary(text: str, seen: float | None = None) -> dict[str, Any]:
         at = _number(row.get("at_ms"), MAX_MS)
         if at is not None:
             last_ms = max(last_ms or at, at)
-        if row.get("kind") == "signal" and isinstance(row.get("hash"), str) and at is not None:
+        if row.get("kind") == "signal" and row.get("setup") != "BASE" and isinstance(row.get("hash"), str) and at is not None:
             pending[row["hash"]] = at / 1000
+        elif row.get("kind") == "abbruch":
+            stopped.add(str(row.get("setup")))
         elif row.get("kind") == "ergebnis":
             pending.pop(str(row.get("signal_hash")), None)
             trade = row.get("trade")
             if isinstance(trade, dict) and _number(trade.get("net_r")) is not None:
                 legs = trade.get("legs") if isinstance(trade.get("legs"), list) else []
                 reason = legs[-1][0] if legs and isinstance(legs[-1], list) and legs[-1] else None
-                trades.append({"dir": trade.get("dir"), "entry_ms": _number(trade.get("entry_ms"), MAX_MS),
+                trades.append({"setup": row.get("setup"), "dir": trade.get("dir"), "entry_ms": _number(trade.get("entry_ms"), MAX_MS),
                                "exit_ms": _number(trade.get("exit_ms"), MAX_MS),
                                "net_r": _number(trade["net_r"]), "reason": reason})
-    return {"trades": trades, "pending": sorted(pending.values()), "last_s": last_ms / 1000 if last_ms else None, "_seen": seen}
+    return {"trades": trades, "stopped": sorted(stopped), "pending": sorted(pending.values()), "last_s": last_ms / 1000 if last_ms else None, "_seen": seen}
 
 
 # --- helpers --------------------------------------------------------------------------
@@ -276,6 +279,19 @@ def method_body(key: str, active: Mapping[str, Any], now: float | None = None) -
     return body.encode("utf-8", "replace").decode("utf-8")  # a broken character in a file must not break the page
 
 
+def _running_title() -> str:
+    return "Strategies running now" if paper_pause.since() is None else "Strategies in the test (paused)"
+
+
+def pause_banner() -> str:
+    """One honest line on every journal page while the paper pause runs."""
+    since = paper_pause.since()
+    return "" if since is None else (
+        f"<p class='ja-banner'><b>Paused since {_safe(_when(since))}.</b> TIM writes no new paper trades and does not follow "
+        "open ones; their results are open, not lost or won. Chart, recording, analysis and the coin follow-up go on. The Sniper "
+        "runs on the second computer, which this pause does not reach: its card shows the last copy.</p>")
+
+
 def _missing(title: str, what: str) -> str:
     return _card(title, what, _pill("none", "No data on this computer"), _numbers(0, None))
 
@@ -293,8 +309,10 @@ def _lagebild_card(state: Mapping[str, Any] | None, now: float) -> str:
     values = [(t.get("laeufer") or {}).get("netto_r") for t in closed]
     total = sum(v for v in values if isinstance(v, (int, float)))
     picture = ai_trades._now(state)
-    foot = f"TIM's trend picture right now: <b>{_safe(picture)}</b>." if picture else ""
-    return _card(title, what, _status(running, state.get("updated_at") or state.get("_seen"), now), _numbers(len(closed), total), foot)
+    since = paper_pause.since()
+    foot = f"TIM's trend picture {'right now' if since is None else 'before the pause'}: <b>{_safe(picture)}</b>." if picture else ""
+    status = _status(running, state.get("updated_at") or state.get("_seen"), now) if since is None else _pill("stale", f"Paused since {_when(since)}")
+    return _card(title, what, status, _numbers(len(closed), total), foot)
 
 
 def _gehirn_card(state: Mapping[str, Any] | None, now: float, title: str, what: str) -> str:
@@ -310,21 +328,48 @@ def _gehirn_card(state: Mapping[str, Any] | None, now: float, title: str, what: 
     foot = f"Asked at {len(asked)} zone{'s' if len(asked) != 1 else ''} so far."
     if twin:
         foot += f" A coin-flip twin trading the same moments: {_safe(_r(sum(twin)))}."
-    return _card(title, what, _status(running, state.get("_seen"), now, "Watching, mostly waits"), _numbers(len(closed), sum(closed)), foot)
+    since = paper_pause.since()
+    status = _status(running, state.get("_seen"), now, "Watching, mostly waits") if since is None else _pill("stale", f"Paused since {_when(since)}")
+    return _card(title, what, status, _numbers(len(closed), sum(closed)), foot)
 
 
 def _sniper_card(state: Mapping[str, Any] | None, now: float) -> str:
+    from src.research_lab.studies import s47
+
     title, what = ("Sniper", "Waits with a limit order at the edge of yesterday's price range and buys or sells only "
                    "if price comes back there. Runs on the second computer.")
     if not state:
         return _missing(title, what)
-    trades = state.get("trades") or []
+    trades, control = _sniper_split(state)
     pending = [p for p in state.get("pending") or [] if now - p < SNIPER_OPEN_S]
     foot = f"Last signal {_safe(_when(state.get('last_s')))}." if state.get("last_s") else ""
+    if control:
+        foot += (f" Not counted here: {len(control)} trades of the control group it is measured against "
+                 f"({_safe(_r(sum(t['net_r'] for t in control)))}).")
     status = _status(0, state.get("_seen"), now, "Waiting for price") if not pending else (
         _status(0, state.get("_seen"), now) if state.get("_seen") and now - state["_seen"] > STALE_S
         else _pill("run", f"{len(pending)} order{'s' if len(pending) != 1 else ''} waiting or running"))
+    stopped = _sniper_stopped(state)
+    if stopped >= set(s47.SETUPS):
+        status = _pill("stale", "Stopped: lost too much")
+    elif stopped:
+        foot += f" Stopped by the loss rule: setup {_safe(', '.join(sorted(stopped)))}."
     return _card(title, what, status, _numbers(len(trades), sum(t["net_r"] for t in trades)), foot)
+
+
+def _sniper_split(state: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """The Sniper's own trades and those of its control group (the setup ``BASE``)."""
+    trades = state.get("trades") or []
+    return [t for t in trades if t.get("setup") != "BASE"], [t for t in trades if t.get("setup") == "BASE"]
+
+
+def _sniper_stopped(state: Mapping[str, Any]) -> set[str]:
+    """Setups the loss rule ended: written down in the log, or already due by the numbers."""
+    from src.research_lab.studies import s47, s47_live
+
+    trades = state.get("trades") or []
+    return {s for s in s47.SETUPS if s in (state.get("stopped") or [])
+            or s47_live.rejected([t["net_r"] for t in trades if t.get("setup") == s])}
 
 
 def _coins_card(coins: Mapping[str, Any] | None, now: float) -> str:
@@ -397,7 +442,7 @@ def _sniper_row(trade: Mapping[str, Any]) -> tuple[datetime | None, str]:
     end, start = _number(trade.get("exit_ms"), MAX_MS), _number(trade.get("entry_ms"), MAX_MS)
     moment = ai_trades._time(end / 1000) if end is not None else None
     reason = SNIPER_EXIT_EN.get(str(trade.get("reason")), str(trade.get("reason") or "–").lower())
-    return (moment, (f"<tr><td>{_safe(_when(start / 1000 if start is not None else None))}</td><td>Sniper</td>"
+    return (moment, (f"<tr><td>{_safe(_when(start / 1000 if start is not None else None))}</td><td>{'Sniper · control group' if trade.get('setup') == 'BASE' else 'Sniper'}</td>"
                      f"<td>{ai_trades._side(side)}</td><td><b class='{ai_trades._tone(trade.get('net_r'))}'>"
                      f"{_safe(_r(trade.get('net_r')))}</b></td><td>{_safe(reason)}</td></tr>"))
 
@@ -405,7 +450,7 @@ def _sniper_row(trade: Mapping[str, Any]) -> tuple[datetime | None, str]:
 def _contents(more: str, archive: str, tests: str, backtests: str) -> str:
     """Table of contents (Uzi 17.12.2026: paper trades, studies, live tests and shadows, all sorted in one place).
     Only parts that are really on the page get a link."""
-    items = [("running", "1 · Strategies running now", f"{len(METHODS)} strategies, each with its own journal of paper trades")]
+    items = [("running", f"1 · {_running_title()}", f"{len(METHODS)} strategies, each with its own journal of paper trades")]
     if "id='more'" in more:
         items.append(("more", "2 · More paper trading", "Further paper systems, running on the side or stopped, each with its own journal"))
     if "id='earlier'" in archive:
@@ -421,16 +466,16 @@ def _contents(more: str, archive: str, tests: str, backtests: str) -> str:
 def page_body(active: Mapping[str, Any], archive: str, now: float | None = None) -> str:
     """Everything below the page title: active methods, running trades, coins, finished trades, archive."""
     now = time.time() if now is None else now
-    body = ("<p class='ja-lead'>What TIM is testing right now, on paper. No real money, no orders. Each method is "
+    body = pause_banner() + ("<p class='ja-lead'>What TIM is testing, on paper. No real money, no orders. Each method is "
             "judged only after enough finished trades (about 30); a few trades say little.</p>"
             "<p class='ja-r'><b>How to read the numbers:</b> R = the amount risked on one trade. "
             "+2 R means it won twice what it risked, −1 R means it lost what it risked. Costs are already taken off.</p>")
-    tests = ai_trades._guard(_running_tests, active) or ""
+    tests = ai_trades._guard(_running_tests, active, now) or ""
     backtests = ai_trades._guard(_backtests, active.get("logbook")) or ""
     more = ai_trades._guard(journal_more.section, active.get("more"), bool(active.get("owner"))) or ""
     body += _contents(more, archive, tests, backtests)
     body += ("<section class='cc-section' id='running'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>1 · Active</p>"
-             "<h2>Strategies running now</h2><p class='cc-section__note'>Each strategy keeps its own journal with all its "
+             f"<h2>{_running_title()}</h2><p class='cc-section__note'>Each strategy keeps its own journal with all its "
              "trades: tap <b>Open journal</b> on its card. The names are the same as the tick boxes on the chart.</p></div></div>"
              + _switcher(None) + methods(active, now) + "</section>")
     body += ai_trades.section(active.get("lagebild"), active.get("gehirn"), active.get("gehirn_v2"), with_closed=False)
@@ -459,6 +504,7 @@ SHADOW_EN = {
 }
 STATUS_EN = {"SAMMELT": ("wait", "Collecting"), "URTEIL_FAELLIG": ("run", "Verdict due, being checked"),
              "URTEIL_DA": ("run", "Verdict in"), "BEENDET": ("none", "Stopped early"), "FEHLER": ("stale", "File unreadable")}
+BROKEN_EN = {"fehlt": "File missing", "veraltet": "No new data", "widerspruch": "Data contradicts itself"}  # lernschleife.FEHLERARTEN
 STOP_RESULT_EN = {"BESSER": "better", "SCHLECHTER": "worse", "GLEICH": "no difference"}
 BACKTEST_GROUPS = (
     ("confirmed", "Confirmed", "True, but they describe the market. Neither is a trade rule.", True),
@@ -497,10 +543,11 @@ def _test_row(name: str, what: str, progress: str, status: str, note: str = "") 
             + (f"<small>{_safe(note)}</small>" if note else "") + "</td></tr>")
 
 
-def _shadow_row(fam: Mapping[str, Any]) -> str:
+def _shadow_row(fam: Mapping[str, Any], paused: str | None = None) -> str:
     key = str(fam.get("key") or "")
     name, what = SHADOW_EN.get(key, (key.replace("_", " ").capitalize() or "Shadow test", ""))
     kind, label = STATUS_EN.get(str(fam.get("status")), ("none", str(fam.get("status") or "–")))
+    label = BROKEN_EN.get(str(fam.get("fehlerart")), label)
     note = ""
     numbers = fam.get("numbers") if fam.get("status") == "URTEIL_DA" else None
     if key == "stop_15m" and isinstance(numbers, Mapping):
@@ -509,29 +556,53 @@ def _shadow_row(fam: Mapping[str, Any]) -> str:
         note = ", ".join(parts)
     target = fam.get("target")
     progress = _progress(int(fam.get("n") or 0), int(target)) if isinstance(target, int) and target > 0 else "–"
-    return _test_row(name, what, progress, _pill(kind, label), note)
+    return _test_row(name, what, progress, paused if paused and (fam.get("status") == "SAMMELT" or fam.get("fehlerart") == "veraltet") else _pill(kind, label), note)
 
 
-def _running_tests(active: Mapping[str, Any]) -> str:
-    rows = []
-    sniper = active.get("sniper")
-    if sniper:
-        rows.append(_test_row("Sniper live test", "Range-edge entries on live prices (second computer).",
-                              _progress(len(sniper.get("trades") or []), SNIPER_TARGET), _pill("wait", "Collecting"),
-                              "Stopped early if it loses more than 0.2 R per trade after 75 trades."))
+def _sniper_tests(sniper: Mapping[str, Any], now: float) -> list[str]:
+    """One row per setup: target and loss rule count per setup, so the setups are never added up here."""
+    from src.research_lab.studies import s47
+
+    trades, control = _sniper_split(sniper)
+    by_setup: dict[str, list[float]] = {setup: [] for setup in s47.SETUPS}  # a setup without a trade is shown too
+    stopped = _sniper_stopped(sniper)
+    for t in trades:
+        by_setup.setdefault(str(t.get("setup") or ""), []).append(t["net_r"])
+    seen, rows = sniper.get("_seen"), []
+    for setup, net in sorted(by_setup.items()):
+        stale = seen is not None and now - seen > STALE_S
+        status = (_pill("stale", "Stopped: lost too much") if setup in stopped else
+                  _pill("stale", f"No new data since {_when(seen)}") if stale else
+                  _pill("run", "Verdict due") if len(net) >= SNIPER_TARGET else _pill("wait", "Collecting"))
+        rows.append(_test_row(f"Sniper live test{f' · setup {setup}' if setup else ''}", "Range-edge entries on live prices (second computer).",
+                              _progress(len(net), SNIPER_TARGET), status,
+                              "Stops by itself if it clearly loses more than 0.2 R per trade after 75 trades."))
+    if control:
+        rows.append(_test_row("Sniper · control group", "Plain entries the setups have to beat; no test of its own.", f"<span class='mono'>{len(control)}</span>",
+                              _pill("stale", f"No new data since {_when(seen)}") if seen is not None and now - seen > STALE_S else _pill("wait", "Collecting")))
+    return rows
+
+
+def _running_tests(active: Mapping[str, Any], now: float | None = None) -> str:
+    now = time.time() if now is None else now
+    since = paper_pause.since()
+    paused = None if since is None else _pill("stale", f"Paused since {_when(since)}")
+    rows = _sniper_tests(active["sniper"], now) if active.get("sniper") else []
     for key, name in (("gehirn", "AI brain · first cards"), ("gehirn_v2", "AI brain · new cards")):
         n = _pairs(active.get(key))
         if n is not None:
+            seen = active[key].get("_seen")
+            old = seen is not None and now - seen > STALE_S and n < GEHIRN_TARGET
             rows.append(_test_row(name, "Each AI trade against a coin-flip twin at the same moment.",
-                                  _progress(n, GEHIRN_TARGET), _pill("run" if n >= GEHIRN_TARGET else "wait",
+                                  _progress(n, GEHIRN_TARGET), paused if paused and n < GEHIRN_TARGET else _pill("stale", f"No new data since {_when(seen)}") if old else _pill("run" if n >= GEHIRN_TARGET else "wait",
                                   "Verdict due" if n >= GEHIRN_TARGET else "Collecting")))
     for fam in active.get("shadows") or []:
         if isinstance(fam, Mapping):
-            rows.append(ai_trades._guard(_shadow_row, fam) or "")
+            rows.append(ai_trades._guard(_shadow_row, fam, paused) or "")
     rows.append(_test_row("News pause", "Would TIM do better by not trading around big news? Written down only, slows nothing.",
-                          "–", _pill("wait", f"Checked on {NEWS_SHADOW_CHECK}")))
+                          "–", paused or _pill("wait", f"Will be checked on {NEWS_SHADOW_CHECK}")))
     return ("<section class='cc-section' id='tests'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>4 · Tests</p>"
-            "<h2>Live and shadow tests running now</h2><p class='cc-section__note'>A shadow test runs a changed rule next to "
+            f"<h2>Live and shadow tests{'' if since is not None else ' running now'}</h2><p class='cc-section__note'>A shadow test runs a changed rule next to "
             "the real one, on the same moments, on paper. Results are shown only once a test reaches its target number: "
             "looking at half-finished numbers every day tricks you into trusting luck.</p></div></div>"
             "<div class='table-wrap pj-table ja-tests'><table><thead><tr><th>Test</th><th>Progress</th><th>Status</th></tr>"

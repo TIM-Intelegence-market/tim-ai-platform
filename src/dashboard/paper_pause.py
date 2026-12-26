@@ -17,6 +17,14 @@ def paused(path: Path | None = None) -> bool:
     return (path or PAUSE_FILE).exists()
 
 
+def since(path: Path | None = None) -> float | None:
+    """Start of the running pause (when the file was made) as epoch seconds; None while paper trading is on."""
+    try:
+        return (path or PAUSE_FILE).stat().st_mtime
+    except OSError:
+        return None
+
+
 def keep_analysis(state: Any) -> None:
     """The analysis that otherwise runs beside the journals: explained price moves and the market picture, no trade."""
     from src.dashboard import lagebild, level_overview, move_context

@@ -107,7 +107,8 @@ def test_route_needs_login_and_csp_fits(server, tmp_path):  # noqa: F811
     style = re.search(r"<style>(.*?)</style>", body, re.S).group(1)
     assert base64.b64encode(hashlib.sha256(style.encode()).digest()).decode() in headers["Content-Security-Policy"]
     member = {**_login(public_auth.add_member("gast3"), user="gast3"), "Cookie": public_auth.make_device_cookie("Max")[0]}
-    assert _get(base + "/bitcoin", headers=member)[0] == 200
+    status, _, body = _get(base + "/bitcoin", headers=member)
+    assert status == 200 and "Second view" in body and not any(w in body for w in ("Autor A", "Holds", "must hold", "Old idea."))
 
 
 def test_a_weak_lean_is_called_weak_and_a_crossed_level_needs_no_way_back():
@@ -127,3 +128,24 @@ def test_tims_rules_are_marked_as_untested_on_card_market_read_and_chart_lines()
     assert "Untested" not in btc_views._card("other", view, "", "", "", 1.0, t)
     for lang, word in (("en", "untested"), ("de", "ungetestet")):
         assert all(word in md.LINE_NAMES[lang][key] for key in ("trigger", "t_short", "t_long"))
+
+
+def test_name_of_the_outside_view_is_for_the_owner_only(tmp_path):
+    desk = _desk()
+    _write(tmp_path, _raw(desk["price"]))
+    html = btc_views.page(desk, btc_views.load(tmp_path), "en", now=NOW.timestamp(), named=False)
+    assert "Autor A" not in html and "Second view" in html and "Only direction and levels" in html
+    words = ("Holds", "must hold", "If won back, higher.", "Old idea.")
+    assert not any(w in html for w in words)
+    owner = btc_views.page(desk, btc_views.load(tmp_path), "en", now=NOW.timestamp())
+    assert all(w in owner for w in words)
+
+
+def test_an_old_read_says_so_on_both_pages():
+    desk = _desk()
+    made = NOW.timestamp()
+    assert market_desk.stale_since({**desk, "candles": []}, made + 60) is None
+    assert market_desk.stale_since(desk, made + 1300) == made
+    fresh_calculation_old_candles = {**desk, "candles": [[made - 4 * 3600, 1, 1, 1, 1]]}
+    assert market_desk.stale_since(fresh_calculation_old_candles, made) == made - 3 * 3600
+    assert "Note: out of date, as of" in btc_views.page(desk, None, "en", now=made + 3600)

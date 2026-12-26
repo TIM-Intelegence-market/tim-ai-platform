@@ -331,7 +331,7 @@ def _live_status(**over):
     return status
 
 
-def test_live_page_shows_account_and_is_linked(server, tmp_path):
+def test_live_page_shows_account_and_is_off_the_menu(server, tmp_path):
     public, base = server
     public.live_status_file = tmp_path / "live_status.json"
     status, headers, body = _get(base + "/live")
@@ -345,7 +345,7 @@ def test_live_page_shows_account_and_is_linked(server, tmp_path):
     assert "real-money test account" in body and "running" in body
     assert "script-src 'none'" in headers["Content-Security-Policy"]
     _, _, chart = _get(base + "/chart")
-    assert "href='/live'" in chart
+    assert "href='/live'" not in chart  # Uzi 26.12.2026: no real money for now
 
 
 def test_live_page_flags_stale_stop_and_broken_files(tmp_path):

@@ -223,6 +223,8 @@ def _lean_word(lean: str | None, t: Any, weak: bool = False) -> str:
 def _card(kind: str, view: Mapping[str, Any], when: str, warn: str, pic: str, price: float, t: Any) -> str:
     rows = []
     for p in sorted(view["paths"], key=lambda p: _done(p, price)):
+        if not p["text"]:
+            continue  # a member's version carries no words of the outside view
         done = _done(p, price)
         tag = t("Ziel schon erreicht: ", "Target already reached: ") if done else ""
         if kind == "other" and not p["target"] and _crossed(p, price):
@@ -238,9 +240,9 @@ def _card(kind: str, view: Mapping[str, Any], when: str, warn: str, pic: str, pr
             + (f"<h3>{t('Marken', 'Levels')}</h3><table class='bv-lv'><tbody>{levels}</tbody></table>" if levels else "") + "</article>")
 
 
-def page(desk: Mapping[str, Any] | None, other: Mapping[str, Any] | None, lang: str, now: float | None = None) -> str:
+def page(desk: Mapping[str, Any] | None, other: Mapping[str, Any] | None, lang: str, now: float | None = None, named: bool = True) -> str:
     """The Bitcoin category: one line that compares, then the two views, each with its own picture, plan and levels."""
-    from src.dashboard.public_en import READING_DISCLAIMER, shell
+    from src.dashboard.public_en import READING_DISCLAIMER, _old_note, shell
 
     de, now = lang == "de", now or time.time()
     t = (lambda d, e: d) if de else (lambda d, e: e)
@@ -255,10 +257,12 @@ def page(desk: Mapping[str, Any] | None, other: Mapping[str, Any] | None, lang: 
     price, candles = desk["price"], desk["candles"]
     voice = None
     if other:
-        voice = {**other, "name": other["name"] or t("Zweite Sicht", "Second view"), "text": other["text"][lang],
-                 "paths": [{**p, "text": p["text"][lang]} for p in other["paths"]],
+        # Members get direction and levels only, no name and no sentence a person wrote (rule of the group view, 26.12.2026).
+        voice = {**other, "name": (other["name"] if named else "") or t("Zweite Sicht", "Second view"),
+                 "text": other["text"][lang] if named else t("Hier stehen nur Richtung und Marken.", "Only direction and levels are shown here."),
+                 "paths": [{**p, "text": p["text"][lang] if named else ""} for p in other["paths"]],
                  "levels": [{"price": x["price"], "label": KINDS[x["kind"]][0 if de else 1],
-                             "note": KINDS[x["kind"]][0 if de else 1] + (": " + x["note"][lang] if x["note"][lang] else "")} for x in other["levels"]]}
+                             "note": KINDS[x["kind"]][0 if de else 1] + (": " + x["note"][lang] if named and x["note"][lang] else "")} for x in other["levels"]]}
     words = (t("Wenn-Dann", "If-then"), t("Ziel", "Target"))
     span = scale(candles, price, (tim, voice))
     made = datetime.fromisoformat(str(desk["generated_at"])).timestamp()
@@ -283,7 +287,7 @@ def page(desk: Mapping[str, Any] | None, other: Mapping[str, Any] | None, lang: 
                    t("Mindestens eine der beiden Sichten hat gerade keine klare Richtung.", "At least one of the two views has no clear direction right now."))
     else:
         cards.append("<article class='bv-card bv-card--other'><p class='bv-text'>" + t("Die zweite Sicht ist gerade nicht verfügbar.", "The second view is not available right now.") + "</p></article>")
-    body = (f"<section class='cc-section'>{bar}<div class='bv-top'><h1>{title}</h1><span class='bv-px'>{md._k(price)}</span>"
+    body = (_old_note(md.stale_since(desk, now), 0, de) + f"<section class='cc-section'>{bar}<div class='bv-top'><h1>{title}</h1><span class='bv-px'>{md._k(price)}</span>"
             f"<p class='bv-soft'>{t('Zwei getrennte Sichten, gleicher Chart, gleiche Preisskala', 'Two separate views, same chart, same price scale')} · {_stamp(made)} Berlin</p></div>"
             + (f"<p class='bv-cmp'>{compare}</p>" if compare else "") + f"<div class='bv-two'>{''.join(cards)}</div></section>")
     return shell(title, "/bitcoin", body, extra_css=PAGE_CSS, disclaimer=READING_DISCLAIMER)

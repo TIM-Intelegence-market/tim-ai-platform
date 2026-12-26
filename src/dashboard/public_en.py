@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import re
+import time
 from datetime import datetime
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
@@ -20,7 +21,8 @@ from zoneinfo import ZoneInfo
 from src.dashboard.ai_trades import CSS as AI_TRADES_CSS
 from src.dashboard.journal_active import CSS as JOURNAL_ACTIVE_CSS
 from src.dashboard import journal_more
-from src.dashboard.journal_active import METHOD_KEYS, METHODS, method_body
+from src.dashboard import paper_pause
+from src.dashboard.journal_active import METHOD_KEYS, METHODS, method_body, pause_banner
 from src.dashboard.journal_active import page_body as active_page_body
 from src.dashboard.chart_live import SYMBOL_NAMES, SYMBOLS, VIEW_TIMEFRAMES, tab_label
 from src.dashboard.chart_model import _time
@@ -36,7 +38,7 @@ DISCLAIMER = ("Research, not financial advice. Observation and paper tracking on
 # Uzi 07.12.2026 ("die seite rausnehmen"): the chart reading page is switched off, not deleted. True brings back
 # its menu entry and the page; the AI overlay layout, its data and the analysis log (/analyses) stay as they are.
 READING_PAGE_ON = False
-NAV = (("/chart", "Chart"), ("/guide", "Layout guide"), ("/bitcoin", "Bitcoin analysis"), ("/desk", "Market read"), ("/reading", "Chart reading"), ("/analyses", "Analysis log"), ("/group", "Group view"), ("/journal", "Paper journal"), ("/live", "Live account"))
+NAV = (("/chart", "Chart"), ("/guide", "Layout guide"), ("/bitcoin", "Bitcoin analysis"), ("/desk", "Market read"), ("/reading", "Chart reading"), ("/analyses", "Analysis log"), ("/group", "Group view"), ("/journal", "Paper journal"))  # /live is off the menu (Uzi 26.12.2026: no real money for now)
 REPO = "https://github.com/TIM-Intelegence-market/tim-ai-platform"
 
 GROUPS_EN = {
@@ -324,9 +326,12 @@ def shell(title: str, active: str, body: str, extra_css: str = "", disclaimer: s
                   if href != "/reading" or READING_PAGE_ON)
     # Design 05.12.2026: slim top bar with the pages as tabs (as in the Control Center), the disclaimer as one
     # quiet line under it, so the content (above all the chart) starts high up, also on a phone.
+    # An open tab must not show yesterday as today (26.12.2026): pages with the chart script refresh themselves, all others
+    # have no script and reload every five minutes. Not a page with a form: the reload would eat what is being typed.
+    reload = "" if "<script" in body or "<form" in body else "<meta http-equiv='refresh' content='300'>"
     return (
         "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
-        "<meta name='color-scheme' content='dark'><meta name='robots' content='noindex,nofollow'>"
+        f"<meta name='color-scheme' content='dark'><meta name='robots' content='noindex,nofollow'>{reload}"
         f"{PWA_HEAD_TAGS}"
         f"<title>{_safe(title)} · TIM</title><style>{CSS}{EXTRA_CSS}{extra_css}</style></head><body class='pub'>"
         "<a class='skip-link' href='#main-content'>Skip to content</a>"
@@ -337,6 +342,14 @@ def shell(title: str, active: str, body: str, extra_css: str = "", disclaimer: s
         f"<footer class='footer'>TIM · public read-only view · research, not financial advice · <a href='{REPO}' rel='noopener noreferrer'>source code</a></footer>"
         "</body></html>"
     )
+
+
+def _old_note(seconds: float | None, limit: float, de: bool) -> str:
+    """A visible warning when what the page shows is older than it should be."""
+    if seconds is None or time.time() - seconds <= limit:
+        return ""
+    when = _board_stamp(datetime.fromtimestamp(seconds, ZoneInfo("Europe/Berlin")).isoformat())
+    return (f"<p class='sev sev--warn'>{'Achtung: veraltet, Stand' if de else 'Note: out of date, as of'} {_safe(when)}.</p>")
 
 
 def _hero(title: str, text: str) -> str:
@@ -409,10 +422,11 @@ def chart_page(symbol: str | None, timeframe: str | None, summary: str = "") -> 
     )
     if summary:
         lead, cut, moves = summary.partition("<section class='cc-section tc-moves'")
-        body += lead
+        body += "<div id='tc-text' data-fresh>" + lead
         if cut:
             body += ("<details class='pub-fold pub-moves'><summary>Why did the price move? Recent large moves explained</summary>"
                      + cut + moves + "</details>")
+        body += "</div><p id='tc-text-age' class='cc-note' hidden></p>"
     return shell("Chart", "/chart", body)
 
 
@@ -655,7 +669,7 @@ def _kpis(stats: Mapping[str, Any], waiting: int, in_trade: int) -> str:
         ("Closed trades", f"<strong>{closed}</strong>", f"{stats['net_wins']} won · {closed - stats['net_wins']} lost or flat" if closed else "none yet"),
         ("Win rate", f"<strong>{_safe(rate)}</strong>", "share of trades with net R above 0"),
         ("Per trade", f"<strong class='{_tone(per)}'>{_safe(_r(per))}</strong>", "average net R"),
-        ("Open now", f"<strong>{waiting + in_trade}</strong>", f"{in_trade} in trade · {waiting} waiting for entry"),
+        ("Open now" if paper_pause.since() is None else "Open when the pause began", f"<strong>{waiting + in_trade}</strong>", f"{in_trade} in trade · {waiting} waiting for entry"),
     )
     return "<div class='pj-kpis'>" + "".join(
         f"<div class='pj-kpi'><span>{label}</span>{value}<small>{_safe(note)}</small></div>" for label, value, note in tiles) + "</div>"
@@ -677,6 +691,8 @@ def _detail_href(key: str, entry: Mapping[str, Any]) -> str:
 def _now_card(key: str, entry: Mapping[str, Any]) -> str:
     direction = str(entry.get("direction") or "").lower()
     state = "in trade" if entry.get("status") == FILLED else "waiting for entry"
+    if paper_pause.since() is not None:
+        state = f"paused, was {state}; not settled yet"
     since = entry.get("filled_at") if entry.get("status") == FILLED else entry.get("created_at")
     return (f"<article class='pj-plan pj-plan--{_safe(direction)}'><header>{_direction(entry)}<span class='cc-note'>{_safe(state)}</span></header>"
             f"<p class='cc-note'>{_safe(explain(entry))}</p>"
@@ -741,8 +757,9 @@ def _archive(journals: Mapping[str, Mapping[str, Any]], shown: str | None = None
     return ("<section class='cc-section ja-archive' id='earlier'><div class='cc-section__head'><div>"
             "<p class='cc-section__eyebrow'>3 · Earlier</p><h2>Earlier strategies</h2><p class='cc-section__note'>TIM's first "
             "rule-based plans (15 minutes, 1 hour, 1 day and three 30-minute versions). Each has its own journal with all its "
-            "paper trades: tap one to open it. They are not part of TIM's active tests any more; some still write plans in "
-            "the background so that nothing is lost. On the chart: the \"Old rule plans\" tick boxes.</p></div></div>"
+            "paper trades: tap one to open it. They are not part of TIM's active tests any more; "
+            + ("some still write plans in the background so that nothing is lost." if paper_pause.since() is None else "during the pause they write no plans.")
+            + " On the chart: the \"Old rule plans\" tick boxes.</p></div></div>"
             f"<nav class='pj-tabs pj-tabs--small' aria-label='Earlier strategies'>{tabs}</nav></section>")
 
 
@@ -758,15 +775,15 @@ def journal_page(journals: Mapping[str, Mapping[str, Any]], shown: str | None = 
     if active is not None and shown in METHOD_KEYS:  # one strategy's own journal (Uzi 16.12.2026)
         title = next(t for k, t, _ in METHODS if k == shown)
         body = _hero(f"Journal · {title}", "All trades of this one strategy, on paper. No real money, no orders.")
-        return shell(f"Journal · {title}", "/journal", body + method_body(shown, active), extra_css=JOURNAL_CSS)
+        return shell(f"Journal · {title}", "/journal", body + pause_banner() + method_body(shown, active), extra_css=JOURNAL_CSS)
     if active is not None and shown in journal_more.KEYS and isinstance(active.get("more"), Mapping) and shown in active["more"]:  # Uzi 17.12.2026
         title = next(s[1] for s in journal_more.SYSTEMS if s[0] == shown)
         body = _hero(f"Journal · {title}", "All paper trades of this one system. No real money, no orders.")
-        return shell(f"Journal · {title}", "/journal", body + journal_more.body(shown, active.get("more")), extra_css=JOURNAL_CSS)
+        return shell(f"Journal · {title}", "/journal", body + pause_banner() + journal_more.body(shown, active.get("more")), extra_css=JOURNAL_CSS)
     known = ALIASES.get(shown, shown) in JOURNAL_KEYS if shown else False
     if active is not None and not known:
         keyed, _ = _normal(journals, DEFAULT_JOURNAL)
-        body = _hero("Paper journal", "TIM's paper trades: the methods running now first, older methods in the archive.")
+        body = _hero("Paper journal", "TIM's paper trades: the methods in the test first, older methods in the archive.")
         return shell("Paper journal", "/journal", body + active_page_body(active, _archive(keyed)), extra_css=JOURNAL_CSS)
     journals, shown = _normal(journals, shown or DEFAULT_JOURNAL)
     horizon_tabs = "".join(_tab(key, name, text, journals.get(key), key == shown) for key, name, text in HORIZONS_EN
@@ -777,7 +794,7 @@ def journal_page(journals: Mapping[str, Mapping[str, Any]], shown: str | None = 
     name, rule_text = next(((n, t) for k, n, t in HORIZONS_EN + EARLIER_EN if k == shown), ("", ""))
     body = _hero("Paper journal", "TIM writes down long and short plans by itself and follows each one on 1-minute candles, "
                  "in three timeframes. Paper only, no orders. 1 R = distance from entry to stop; net = after 0.05 % fees and "
-                 "0.03 % slippage per side.")
+                 "0.03 % slippage per side.") + pause_banner()
     if active is not None:  # a rule journal opened from the archive
         body += ("<p class='ja-banner'><b>Archive.</b> This is an older rule-based method, no longer one of TIM's active "
                  "tests. <a href='/journal'>← Back to the active methods</a></p>")
@@ -912,6 +929,8 @@ def trade_page(journals: Mapping[str, Mapping[str, Any]], key: str, trade_id: st
     name = next((n for k, n, _ in HORIZONS_EN + EARLIER_EN if k == key), key)
     side = "Long" if entry.get("direction") == "LONG" else "Short"
     status = STATUS_EN.get(str(entry.get("status")), str(entry.get("status") or "").lower())
+    if entry.get("status") in (OPEN, FILLED) and paper_pause.since() is not None:
+        status = f"paused, was {status}; not settled yet"
     head = f"{side} · {name} · {status}" + (f" · {_r(entry.get('net_r'))}" if entry.get("net_r") is not None else "")
     targets = entry.get("targets") or []
     plan = [("Created", _when(entry.get("created_at"))), ("Entry", _price(entry.get("entry"))),
@@ -931,7 +950,7 @@ def trade_page(journals: Mapping[str, Mapping[str, Any]], key: str, trade_id: st
                ("Setup grade", f"{entry.get('setup_grade') or '–'} (heuristic)"), ("Data quality", str(entry.get("data_quality") or "–").lower()),
                ("Counted", "no, corrected" if entry.get("excluded") else "yes"), ("Id", str(entry.get("id")))]
     steps = "".join(f"<li><span class='mono'>{_safe(_when(moment))}</span> {_safe(text)}</li>" for moment, text in _steps(entry))
-    body = _hero(head, "One plan from TIM's paper journal. Paper only, no orders.")
+    body = _hero(head, "One plan from TIM's paper journal. Paper only, no orders.") + pause_banner()
     body += (f"<section class='cc-section'><p class='pj-story'>{_safe(explain(entry))}</p>"
              f"<p class='cc-note'><a href='{journal_href(key)}'>← back to {_safe(name)}</a> · "
              f"<a href='/chart?tf={CHART_TF.get(key, '30m')}'>see it on the chart</a></p></section>")
@@ -1262,7 +1281,7 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
         stamp = datetime.fromisoformat(str(desk["generated_at"])).astimezone(ZoneInfo("Europe/Berlin")).strftime("%d.%m. %H:%M")
     except (TypeError, ValueError):
         stamp = "?"
-    head = (f"<div class='dk-head'><h1>{_safe(title)}</h1><span class='dk-px'>{desk['price']:,.0f}</span>"
+    head = _old_note(md.stale_since(desk), 0, de) + (f"<div class='dk-head'><h1>{_safe(title)}</h1><span class='dk-px'>{desk['price']:,.0f}</span>"
             f"<span class='dk-stamp'>{t('TIM-Lesart von', 'TIM read of')} {_safe(stamp)} Berlin · "
             f"{t('neu gerechnet alle 5 Minuten und sofort, wenn der Kurs eine Linie kreuzt', 'recomputed every 5 minutes and at once when the price crosses a line')}</span></div>")
     cards = [("dk-a", t("1 Auktion", "1 Auction"), r["auction"]), ("dk-f", t("2 Flow", "2 Flow"), r["flow"]),
@@ -1394,8 +1413,8 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
         + (f"<table class='dk-table'>{liq}</table>" if liq else "<p class='dk-none'>–</p>") + "</div>"
         f"<div class='dk-box'><h3>Funding</h3><p class='dk-none'>{'–' if fund is None else format(fund, '+.4f') + ' % / 8h'}</p>"
         f"{md.spark(s['funding'], '#c084fc', height=50, zero=True, label=lambda v: format(v, '+.4f') + ' %')}</div></div>")
-    body = (f"<section class='cc-section'>{bar}{head}{desk_now(desk, t)}{read}</section>" + chart +
-            f"<section class='cc-section'><div class='dk-cols'>{auction}{flow}{position}</div></section>")
+    body = (f"<section class='cc-section'>{bar}<div id='tc-text' data-fresh>{head}{desk_now(desk, t)}{read}</div><p id='tc-text-age' class='cc-note' hidden></p></section>" + chart +
+            f"<section class='cc-section'><div class='dk-cols' id='tc-more' data-fresh>{auction}{flow}{position}</div></section>")
     return shell(title, "/desk", body, extra_css=DESK_CSS, disclaimer=READING_DISCLAIMER)
 
 
@@ -1493,6 +1512,8 @@ def board_page(board: Mapping[str, Any], market: str | None, lang: str) -> str:
     bar = "<div class='rd-bar'>" + link("en", "English", not de) + link("de", "Deutsch", de) + "</div>"
     img = lambda name, alt: f"<img class='wb-img' src='/analyses/img/{_safe(name)}' alt='{_safe(alt)}' loading='lazy'>"
     if current:  # the deeper analysis of one market
+        if _board_old(current["as_of"], every):
+            bar += f"<p class='sev sev--warn'>{'Achtung: veraltet, Stand' if de else 'Note: out of date, as of'} {_board_stamp(current['as_of'])}.</p>"
         m, t = current, current["text"]["de" if de else "en"]
         name = m["name"]["de" if de else "en"]
         pics = "".join(img(n, name) for n in m["images"])
@@ -1645,7 +1666,8 @@ def group_page(view: Mapping[str, Any], lang: str, owner: bool = False) -> str:
         extra.append(f"<section class='cc-section wb-card'><div class='wb-head'><h2>{_safe(sec['title'][lg])}</h2>{stamp}</div>"
                      + (f"<p class='wb-p'>{_group_lean(sec['lean'], de)}</p>" if sec.get("lean") else "")
                      + (f"<p class='gv-sum'>{_safe(sec['text'][lg])}</p>" if sec["text"][lg] else "") + lists + "</section>")
-    body = (_hero(title, intro) + f"<section class='cc-section'>{bar}</section>{head}" + "".join(extra)
+    old = _old_note(view["built"], 2 * 3600 * (every or 12), de)
+    body = (_hero(title, intro) + old + f"<section class='cc-section'>{bar}</section>{head}" + "".join(extra)
             + (f"<section class='cc-section'><h2>{'Aktuelle Coins' if de else 'Current coins'}</h2><div class='wb-grid'>{''.join(coins)}</div></section>" if coins else "")
             + (f"<section class='cc-section'><h2>{'Stimmen' if de else 'Voices'}</h2><div class='wb-grid'>{''.join(voices)}</div></section>" if voices else ""))
     return shell(title, "/group", body, extra_css=ARCHIVE_CSS, disclaimer=READING_DISCLAIMER)

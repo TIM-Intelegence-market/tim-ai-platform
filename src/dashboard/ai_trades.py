@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from src.dashboard import paper_pause
 from src.dashboard.helpers import _safe
 
 LOCAL = ZoneInfo("Europe/Berlin")
@@ -161,27 +162,31 @@ def _plan(trade: Mapping[str, Any]) -> str:
             f"{_safe(rest_text)} until the trend turns (max 72 h).</p>")
 
 
-def _leg_line(name: str, leg: Mapping[str, Any]) -> str:
+def _leg_line(name: str, leg: Mapping[str, Any], frozen: bool = False) -> str:
     if leg.get("status") == "GESCHLOSSEN":
         return (f"<li>{name}: {_safe(EXIT_EN.get(str(leg.get('grund')), str(leg.get('grund') or '').lower()))} at "
                 f"{_safe(_price(leg.get('ausstieg')))}, {_safe(_when(leg.get('geschlossen')))}, "
                 f"<b class='{_tone(leg.get('netto_r'))}'>{_safe(_r(leg.get('netto_r')))}</b> after costs</li>")
     if leg.get("ziel_1"):
-        return _leg_line_open(name, leg, "half" if name == "Fixed" else "a third")
+        return _leg_line_open(name, leg, "half" if name == "Fixed" else "a third", frozen)
+    if frozen:
+        return f"<li>{name}: open when the pause began, stop {_safe(_price(leg.get('stop_aktiv')))}. Not settled yet, so no result.</li>"
     return f"<li>{name}: running, stop {_safe(_price(leg.get('stop_aktiv')))}</li>"
 
 
-def _leg_line_open(name: str, leg: Mapping[str, Any], part: str) -> str:
+def _leg_line_open(name: str, leg: Mapping[str, Any], part: str, frozen: bool = False) -> str:
     return (f"<li>{name}: {part} taken {_safe(_when(leg.get('ziel_1')))}; the stop for the rest moved to "
-            f"{_safe(_price(leg.get('stop_aktiv')))} (entry{' plus costs' if name == 'Runner' else ''}), still running. "
+            f"{_safe(_price(leg.get('stop_aktiv')))} (entry{' plus costs' if name == 'Runner' else ''}), {'open when the pause began, not settled yet' if frozen else 'still running'}. "
             "A paper stop is a plan, not a guarantee: a fast move can fill worse.</li>")
 
 
-def _thesis(trade: Mapping[str, Any], found: list[dict[str, Any]], now: str | None) -> str:
+def _thesis(trade: Mapping[str, Any], found: list[dict[str, Any]], now: str | None, frozen: bool = False) -> str:
     side = trade.get("richtung")
     same = [c for c in found if c.get("art") == "bestaetigt"]
     against = [c for c in found if c.get("art") == "gegensignal"]
-    if not now:
+    if frozen:
+        verdict = "<p>No verdict during the pause: nobody checks this trade right now.</p>"
+    elif not now:
         verdict = "<p>Current trend picture unknown, so no verdict.</p>"
     elif now != side:
         verdict = f"<p class='ai-warn'>Warning: the trend picture is now {_safe(now)}, not {_safe(side)} any more.</p>"
@@ -205,13 +210,15 @@ def _lagebild_card(trade: Mapping[str, Any], trades: list[Mapping[str, Any]], no
     side = str(trade.get("richtung") or "")
     running = trade.get("status") == "OFFEN"
     found = checks(trade, trades)
-    state = "running" if running else "closed"
+    since = paper_pause.since()  # nobody follows an open trade during the pause: say so and give no fresh verdict on it
+    frozen = running and since is not None
+    state = f"paused, not followed since {_when(since)}" if frozen else "running" if running else "closed"
     return (f"<article class='ai-card ai-card--{_safe(side.lower())}'><header>{_side(side)}"
             f"<span class='cc-note'>Market picture · {state} · since {_safe(_when(trade.get('eroeffnet')))}</span></header>"
             f"<h3>Why TIM entered</h3><p>{_safe(_why(trade))}</p>"
             f"<h3>The plan</h3>{_plan(trade)}"
-            f"<h3>What happened since</h3><ul>{_leg_line('Fixed', trade.get('fest') or {})}{_leg_line('Runner', trade.get('laeufer') or {})}</ul>"
-            f"<h3>Does the idea still hold?</h3>{_thesis(trade, found, now if running else None)}</article>")
+            f"<h3>What happened since</h3><ul>{_leg_line('Fixed', trade.get('fest') or {}, frozen)}{_leg_line('Runner', trade.get('laeufer') or {}, frozen)}</ul>"
+            f"<h3>Does the idea still hold?</h3>{_thesis(trade, found, now if running else None, frozen)}</article>")
 
 
 def _now(state: Mapping[str, Any]) -> str | None:
@@ -237,7 +244,8 @@ def _gehirn_card(trade: Mapping[str, Any], label: str = "AI brain") -> str:
     leg = _ai_leg(trade) or {}
     side = str(leg.get("richtung") or "")
     if leg.get("status") == "OFFEN":
-        result = "running"
+        since = paper_pause.since()
+        result = "running" if since is None else f"paused, not followed since {_when(since)}"
     else:
         result = (f"{EXIT_EN.get(str(leg.get('grund')), str(leg.get('grund') or '').lower())} at {_price(leg.get('ende_preis'))}, "
                   f"{_r(leg.get('netto_r'))} after costs")
@@ -358,7 +366,7 @@ def _section(lagebild: Mapping[str, Any] | None, gehirn: Mapping[str, Any] | Non
     for state, _, view in tracks:
         cards.append(_guard(_latest_view, state, view))
     cards = [c for c in cards if c]
-    picture = f" Current trend picture: <b>{_safe(now)}</b>." if now else ""
+    picture = f" Current trend picture: <b>{_safe(now)}</b>." if now and paper_pause.since() is None else ""
     if not with_closed:  # the journal start page (Uzi 16.12.2026): short, plain heading; the methods are explained above
         head = ("<section class='cc-section'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>Right now</p>"
                 "<h2>Open trades and the AI's latest view</h2><p class='cc-section__note'>Every open trade explained: why TIM "

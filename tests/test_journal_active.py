@@ -208,3 +208,112 @@ def test_contents_link_only_parts_that_are_on_the_page() -> None:
     for anchor in ("earlier", "tests", "backtests"):
         assert (f"href='#{anchor}'" in page) == (f"id='{anchor}'" in page)
     assert "href='#running'" in page and "id='running'" in page
+
+
+def _sniper(**extra) -> dict:
+    trades = [{"setup": "A", "net_r": -1.0}] * 10 + [{"setup": "BASE", "net_r": -1.0}] * 70
+    return {"trades": trades, "stopped": [], "pending": [], "last_s": NOW, "_seen": NOW, **extra}
+
+
+def test_sniper_control_group_is_not_counted_as_sniper() -> None:
+    card = journal_active.methods({"sniper": _sniper()}, NOW)
+    assert "10 finished trades" in card and "70 trades of the control group" in card
+    rows = journal_active._running_tests({"sniper": _sniper()}, NOW)
+    assert "setup A" in rows and "10 / 150" in rows and "80 / 150" not in rows
+
+
+def test_sniper_status_comes_from_the_loss_rule_and_the_age_of_the_data() -> None:
+    def rows(**extra) -> str:
+        return journal_active._running_tests({"sniper": _sniper(**extra)}, NOW).split("News pause")[0]
+
+    assert "Collecting" in rows() and "Stopped: lost too much" not in rows()
+    assert "Stopped: lost too much" in rows(stopped=["A"])
+    assert "Stopped: lost too much" in rows(trades=[{"setup": "A", "net_r": r} for r in [-1.0, -0.5] * 38])
+    old = rows(_seen=NOW - 4 * 86400)
+    assert "No new data since" in old and "Collecting" not in old
+    line = json.dumps({"kind": "abbruch", "variant": "HAUPT", "setup": "A", "at_ms": 1797311000000})
+    assert journal_active.sniper_summary(line)["stopped"] == ["A"]
+
+
+def test_pause_is_visible_everywhere_and_nothing_looks_running(tmp_path, monkeypatch) -> None:
+    from src.dashboard import paper_pause, public_en
+
+    trade = {"id": "x", "status": "OFFEN", "richtung": "SHORT", "eroeffnet": "2026-12-22T09:00:00Z"}
+    active = {"lagebild": {"trades": [trade], "updated_at": "2026-12-22T11:00:00Z", "bilder": [{"lage": "SHORT"}]},
+              "sniper": _sniper(), "shadows": [{"key": "lsob", "status": "SAMMELT", "n": 3, "target": 30}]}
+    running = public_en.journal_page({}, active=active)
+    assert "Paused since" not in running and "Strategies running now" in running
+    monkeypatch.setattr(paper_pause, "PAUSE_FILE", tmp_path / "PAPIER_AUS")
+    paper_pause.PAUSE_FILE.write_text("")
+    page = public_en.journal_page({}, active=active)
+    assert "<b>Paused since" in page and "running now</h2>" not in page and "Strategies running now" not in page
+    assert "paused, not followed since" in page and "The idea still holds" not in page
+    assert "Collecting" not in journal_active._running_tests({"shadows": active["shadows"]}, NOW)
+    for rule in ("trend", "sniper", "mid"):
+        assert "<b>Paused since" in public_en.journal_page({}, rule, active=active), rule
+
+
+def test_an_old_shadow_file_is_not_called_unreadable(tmp_path, monkeypatch) -> None:
+    from src.dashboard import paper_pause
+
+    old, broken = ({"key": k, "status": "FEHLER", "fehlerart": a} for k, a in (("lsob", "veraltet"), ("pullback", "defekt")))
+    html = journal_active._running_tests({"shadows": [old, broken]}, NOW)
+    assert "No new data" in html and html.count("File unreadable") == 1 and "Will be checked on" in html
+    monkeypatch.setattr(paper_pause, "PAUSE_FILE", tmp_path / "PAPIER_AUS")
+    paper_pause.PAUSE_FILE.write_text("")
+    html = journal_active._running_tests({"shadows": [old, broken]}, NOW)
+    assert "Paused since" in html and "No new data" not in html and html.count("File unreadable") == 1
+
+
+def test_open_tabs_do_not_grow_old() -> None:
+    from src.dashboard import public_en
+
+    reload = "<meta http-equiv='refresh' content='300'>"
+    assert reload in public_en.journal_page({}, active={})
+    chart = public_en.chart_page("BTCUSDT", "1h", "<section class='tc-summary'>x</section>")
+    assert reload not in public_en.name_page()
+    assert reload not in chart and "id='tc-text' data-fresh" in chart and "id='tc-text-age'" in chart
+
+
+def test_the_ai_card_is_paused_too(tmp_path, monkeypatch) -> None:
+    from src.dashboard import paper_pause
+
+    state = {"trades": [{"status": "OFFEN", "richtung": "LONG"}], "fragen": [], "_seen": NOW}
+    monkeypatch.setattr(paper_pause, "PAUSE_FILE", tmp_path / "PAPIER_AUS")
+    assert "Paused" not in journal_active._gehirn_card(state, NOW, "x", "y")
+    paper_pause.PAUSE_FILE.write_text("")
+    html = journal_active._gehirn_card(state, NOW, "x", "y")
+    assert "Paused since" in html and " open" not in html
+
+
+def test_sniper_card_and_table_know_the_loss_rule_and_every_setup() -> None:
+    line = {"kind": "signal", "variant": "HAUPT", "at_ms": 1797375000000}
+    text = "\n".join(json.dumps({**line, "hash": s, "setup": s}) for s in ("A", "BASE"))
+    assert len(journal_active.sniper_summary(text, NOW)["pending"]) == 1  # the control group is no Sniper order
+    assert "Stopped by the loss rule: setup A." in journal_active._sniper_card(_sniper(stopped=["A"]), NOW)
+    assert "Stopped: lost too much" in journal_active._sniper_card(_sniper(stopped=["A", "B", "C"]), NOW)
+    rows = journal_active._running_tests({"sniper": _sniper()}, NOW)
+    assert all(f"setup {s}" in rows for s in "ABC") and rows.count("0 / 150</span>") == 3  # 10, 0 and 0
+
+
+def test_pause_reaches_open_trades_rule_journals_and_ai_tests(tmp_path, monkeypatch) -> None:
+    from src.dashboard import paper_pause
+
+    legs = {"status": "OFFEN", "stop_aktiv": 45963.05}
+    trade = {"id": "x", "status": "OFFEN", "richtung": "SHORT", "eroeffnet": "2026-12-22T05:23:44Z", "fest": legs,
+             "laeufer": {**legs, "ziel_1": "2026-12-22T06:00:00Z"}}
+    brain = {"trades": [], "fragen": [], "_seen": NOW}
+    active = {"lagebild": {"trades": [trade], "bilder": [{"lage": "SHORT"}]}, "gehirn": brain, "gehirn_v2": brain,
+              "coins": {"X": {"paper": True, "ts": NOW}}}
+    plan = {"id": "abcdef123456", "status": "FILLED", "direction": "LONG", "entry": 1.0, "stop": 0.9, "targets": [2.0], "created_at": "2026-12-22T05:00:00Z"}
+    rules = {"mid": {"entries": [plan]}}
+    monkeypatch.setattr(paper_pause, "PAUSE_FILE", tmp_path / "PAPIER_AUS")
+    assert "still running" in public_en.journal_page({}, active=active) and "Paused" not in public_en.trade_page(rules, "mid", "abcdef123456")
+    paper_pause.PAUSE_FILE.write_text("")
+    page = public_en.journal_page({}, active=active)
+    assert "still running" not in page and ": running" not in page and "trend picture unknown" not in page and "right now: <b>" not in page
+    assert "Not settled yet" in page and "No verdict during the pause" in page
+    assert "Collecting" not in journal_active._running_tests({"gehirn": brain}, NOW)
+    assert "1 paper short open" in page and "coin follow-up go on" in page  # the coin follow-up is not part of the pause
+    for html in (public_en.trade_page(rules, "mid", "abcdef123456"), public_en.journal_page(rules, "mid", active=active)):
+        assert "<b>Paused since" in html and "not settled yet" in html

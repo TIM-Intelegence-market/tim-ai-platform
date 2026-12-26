@@ -88,3 +88,13 @@ def test_a_member_sees_no_name_and_no_group_text(tmp_path):
     assert "sieht nur der Betreiber" in public_en.group_page(view, "de") and "Eher bärisch" in public_en.group_page(view, "de")
     full = public_en.group_page(view, "de", owner=True)
     assert "Autor A" in full and "10k LIT" in full and "Geheime Gruppe" in full and "wichtigsten Stimmen" in full and "sieht nur der Betreiber" not in full
+
+
+def test_an_old_group_view_says_so():
+    import time
+
+    from src.dashboard import group_view, public_en
+
+    view = {**group_view.EMPTY, "every_h": 2.0, "built": time.time()}
+    assert "out of date" not in public_en.group_page(view, "en")
+    assert "out of date" in public_en.group_page({**view, "built": time.time() - 5 * 3600}, "en")

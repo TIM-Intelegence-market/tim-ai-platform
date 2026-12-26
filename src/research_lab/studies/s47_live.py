@@ -48,6 +48,28 @@ TARGET_N, ABORT_N, ABORT_MEAN = 150, 75, -0.20
 Fetch = Callable[[str, Mapping[str, str]], Any]
 
 
+def rejected(net: list[float]) -> bool:
+    """The abort rule of the plan: enough trades, a mean below the limit and even the upper 95 % bound below zero."""
+    if len(net) < ABORT_N:
+        return False
+    mean = statistics.fmean(net)
+    return mean < ABORT_MEAN and mean + 1.96 * statistics.stdev(net) / math.sqrt(len(net)) < 0
+
+
+def stop_rejected(log: Path, records: list[dict[str, Any]], now_ms: int) -> set[str]:
+    """Setups that take no new signals. A rejected setup gets one ``abbruch`` line in the log and stays stopped, also when
+    a trade still open at that moment ends well. The baseline is the yardstick for A, B and C: it stops with the last one."""
+    stopped = {r["setup"] for r in records if r["kind"] == "abbruch"}
+    for setup in s47.SETUPS:
+        net = [r["trade"]["net_r"] for r in records if r["kind"] == "ergebnis" and r["setup"] == setup
+               and r["variant"] == "HAUPT" and "skip" not in r["trade"]]
+        if setup not in stopped and rejected(net):
+            append_log(log, {"kind": "abbruch", "version": VERSION, "setup": setup, "variant": "HAUPT", "trades": len(net),
+                             "netto_mittel_r": statistics.fmean(net), "at_ms": now_ms}, records)
+            stopped.add(setup)
+    return stopped | {"BASE"} if stopped >= set(s47.SETUPS) else stopped
+
+
 def _day_key(ms: int) -> str:
     return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).date().isoformat()
 
@@ -225,6 +247,7 @@ def step(root: Path | str, now_ms: int, log: Path | str | None = None) -> dict[s
             append_log(log, {"kind": "ergebnis", "version": VERSION, "setup": r["setup"], "variant": r["variant"],
                              "signal_hash": r["hash"], "trade": _costed(t), "at_ms": now_ms}, records)
             settled += 1
+    stopped = stop_rejected(log, records, now_ms)
     busy_until: dict[tuple[str, str], int] = {}
     for r in records:
         key = (r["setup"], r["variant"])
@@ -248,6 +271,8 @@ def step(root: Path | str, now_ms: int, log: Path | str | None = None) -> dict[s
             if b["end"] <= last_done - look_back or b["end"] > data_end:
                 continue
             for setup in SETUPS:
+                if setup in stopped:
+                    continue
                 if setup != "C" and b["end"] <= last_done:
                     continue
                 sig = s47.detect(m, setup, k)
@@ -264,26 +289,29 @@ def step(root: Path | str, now_ms: int, log: Path | str | None = None) -> dict[s
         last_done = max(last_done, data_end // s47.M5_MS * s47.M5_MS)
     st.update(last_done_end=last_done, last_step_ms=now_ms, lag_ms=lag, paused=lag > MAX_LAG_MS)
     st_path.write_text(json.dumps(st))
-    return {"settled": settled, "signals": signals, "lag_s": lag // 1000, "paused": lag > MAX_LAG_MS}
+    return {"settled": settled, "signals": signals, "lag_s": lag // 1000, "paused": lag > MAX_LAG_MS, "stopped": sorted(stopped)}
 
 
 def report(log: Path | str) -> dict[str, Any]:
     """Per setup and variant: trades, net R, abort check. Only HAUPT counts for the verdict."""
     records = read_log(Path(log))
     out: dict[str, Any] = {"version": VERSION, "grenzen": "Papier, ohne Funding; Urteil nur fuer HAUPT nach 150 Trades"}
+    stopped = {r["setup"] for r in records if r["kind"] == "abbruch"}
+    if stopped >= set(s47.SETUPS):
+        stopped.add("BASE")
     for setup in SETUPS:
         for variant in VARIANTS:
             res = [r["trade"] for r in records if r["kind"] == "ergebnis" and r["setup"] == setup and r["variant"] == variant]
             trades = [t for t in res if "skip" not in t]
             net = [t["net_r"] for t in trades]
-            row: dict[str, Any] = {"signale": len(res), "trades": len(trades),
+            row: dict[str, Any] = {"signale": len(res), "trades": len(trades), "gestoppt": setup in stopped,
                                    "auslassungen": {k: sum(t.get("skip") == k for t in res) for k in {t.get("skip") for t in res} if k}}
             if net:
                 mean = statistics.fmean(net)
                 sd = statistics.stdev(net) if len(net) > 1 else 0.0
                 upper = mean + 1.96 * sd / math.sqrt(len(net))
                 row.update(netto_mittel_r=mean, netto_summe_r=sum(net), gewinner=sum(x > 0 for x in net),
-                           obere_grenze_95=upper, verworfen=len(net) >= ABORT_N and mean < ABORT_MEAN and upper < 0,
+                           obere_grenze_95=upper, verworfen=rejected(net),
                            urteil_faellig=variant == "HAUPT" and len(net) >= TARGET_N)
             out[f"{setup}/{variant}"] = row
     return out
