@@ -117,7 +117,7 @@ def test_build_htf_levels_lists_profiles_vwaps_and_sorted_levels() -> None:
     prices = [level["price"] for level in model["levels"]]
     assert prices == sorted(prices, reverse=True)
     labels = {level["label"] for level in model["levels"]}
-    assert {"1M VAL", "1Q POC", "1Y VAH", "1W VWAP", "1Y VWAP"} <= labels and "12M VWAP" not in labels
+    assert {"1M VAL", "1Q POC", "1Y VAH", "1W VWAP ≈", "1Y VWAP ≈"} <= labels and "12M VWAP" not in labels
     assert all("distance_pct" in level and level["side"] in ("über", "unter", "am Kurs") for level in model["levels"])
     assert model["notes"] == ["VWAP Quartal ab 01.10. = VWAP Monat (gleicher Anker)."]
 
@@ -200,5 +200,6 @@ def test_live_chart_and_public_view_carry_the_new_groups_in_english() -> None:
     assert {"quarter", "year", "vwap"} <= set(english["groups"])
     text = " ".join(f"{d['label']} {d['note']}" for d in english["drawings"] if d["group"] in ("month", "quarter", "year", "vwap"))
     assert "Prior quarter Q3 2026" in text and "Prior year 2025" in text and "VWAP week from" in text
-    for word in ("Vorquartal", "Vorjahr", "Kerzen", "geschätzt", "Woche ab", "Monat ab"):
+    assert "approximation from" in text
+    for word in ("Näherung", "Vorquartal", "Vorjahr", "Kerzen", "geschätzt", "Woche ab", "Monat ab"):
         assert word not in text

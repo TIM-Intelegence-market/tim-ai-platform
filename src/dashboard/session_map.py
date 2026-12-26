@@ -365,11 +365,12 @@ INDEX_SESSION = {"30m": 13, "15m": 26, "week_1h": 35}
 
 
 def build_session_map(series: Mapping[str, Sequence[Mapping[str, Any]]], now: datetime | None = None,
-                      profiles: Sequence[Mapping[str, Any]] | None = None, index_session: bool = False) -> dict[str, Any]:
+                      profiles: Sequence[Mapping[str, Any]] | None = None, index_session: bool = False,
+                      trades: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Everything the preparation page shows, as JSON-ready data.
 
     ``profiles`` (``footprint_data.volume_profiles`` of TIM's trade store) replaces the candle-estimated
-    day profiles for display. The plan journals call this without it, so their frozen rules keep the estimate.
+    day profiles for display. ``trades`` (``DashboardState.footprint``) lets the anchored VWAPs come from trades. The plan journals call this without it, so their frozen rules keep the estimate.
     """
     now = now or datetime.now(timezone.utc)
     hours = clean_candles(series.get("1h") or [], "1h")
@@ -378,7 +379,7 @@ def build_session_map(series: Mapping[str, Sequence[Mapping[str, Any]]], now: da
     model: dict[str, Any] = {"schema": SCHEMA, "generated_at": now.isoformat(), "read_only": True,
                              "provenance": "PUBLIC_MARKET_DATA (Binance Spot, TIM-Runtime); Profile aus Kerzen geschätzt",
                              "notes": [], "htf": {}, "bias": None, "levels": [], "sessions": [], "initial_balance": None}
-    model["htf_levels"] = build_htf_levels(series, now, quarter[-1]["close"] if quarter else None)
+    model["htf_levels"] = build_htf_levels(series, now, quarter[-1]["close"] if quarter else None, trades)
     if not quarter or not hours:
         model["notes"].append("Zu wenige 30m- oder 1h-Kerzen für die Vorbereitung.")
         return model

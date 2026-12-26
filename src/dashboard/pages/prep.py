@@ -30,6 +30,13 @@ def _pct(value: float) -> str:
     return f"{value:+.2f} %".replace(".", ",")
 
 
+def _vwap_source(item: Mapping[str, Any]) -> str:
+    if item.get("method") == "trades":
+        return f"alle {item['trades']:,} Einzeltrades".replace(",", ".")
+    reason = f" ({item['reason']})" if item.get("reason") else ""
+    return f"Näherung aus {item.get('candles')} {item.get('source')}-Kerzen{reason}"
+
+
 def _htf_section(htf: Mapping[str, Any]) -> str:
     """Month, quarter and year value plus the anchored VWAPs (``htf_levels``)."""
     profile_rows = "".join(
@@ -39,15 +46,15 @@ def _htf_section(htf: Mapping[str, Any]) -> str:
     ) or "<tr><td colspan='6' class='empty'>Noch kein Monats-, Quartals- oder Jahresprofil.</td></tr>"
     vwap_rows = "".join(
         f"<tr><td>{_safe(v['name'])}</td><td class='mono'>{_price(v.get('value'))}</td><td class='mono'>{_price(v.get('upper'))} / {_price(v.get('lower'))}</td>"
-        f"<td>{_safe(v.get('source'))}-Kerzen, {_safe(v.get('candles'))} Stück, bis {_safe(_local(v.get('through')))}</td></tr>"
+        f"<td>{_safe(_vwap_source(v))}, bis {_safe(_local(v.get('through')))}</td></tr>"
         for v in htf.get("vwaps") or []
     ) or "<tr><td colspan='4' class='empty'>Noch kein VWAP.</td></tr>"
     notes = "".join(f"<li>{_safe(n)}</li>" for n in htf.get("notes") or [])
     return (
         "<section class='cc-section'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>2b · Höhere Zeitebenen</p>"
         "<h2>Monat, Quartal, Jahr und VWAP</h2><p class='cc-section__note'>Das, was man sonst morgens von Hand aus den Y/Q/M/W-Charts abschreibt. "
-        "Profile aus Tageskerzen (Jahr notfalls aus Wochenkerzen), VWAP aus dem typischen Preis (Hoch + Tief + Schluss) / 3 jeder geschlossenen Kerze. "
-        "Beides sind Schätzungen und können von TradingView abweichen.</p></div></div>"
+        "Profile aus Tageskerzen (Jahr notfalls aus Wochenkerzen), das sind Schätzungen. "
+        "VWAP aus allen Einzeltrades seit dem Anker; fehlen welche, eine Näherung aus dem typischen Preis (Hoch + Tief + Schluss) / 3 jeder Kerze.</p></div></div>"
         "<div class='table-wrap'><table><thead><tr><th>Profil</th><th>VAH</th><th>POC</th><th>VAL</th><th>Hoch / Tief</th><th>Methode</th></tr></thead>"
         f"<tbody>{profile_rows}</tbody></table></div>"
         "<div class='table-wrap'><table><thead><tr><th>VWAP</th><th>Wert</th><th>Band ±1 Sigma</th><th>Quelle</th></tr></thead>"

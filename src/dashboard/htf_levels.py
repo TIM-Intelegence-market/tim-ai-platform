@@ -9,10 +9,12 @@ Fills the part of a trader's morning prep that is usually typed in by hand
   this year (1st, 00:00 UTC), each with its volume-weighted standard deviation
   (the chart draws ±1σ and ±2σ bands around the weekly VWAP, as Mentor does).
 
-Everything comes from candles, not trades: profiles spread each candle's
-volume evenly over its range (``chart_model.volume_profile``), the VWAP uses
-the typical price (high + low + close) / 3 of each closed candle. Both are
-estimates and can differ from TradingView. These levels are kept apart from
+The VWAPs come from TIM's own trades where they are complete since the anchor
+(``trade_vwap``, ``method`` "trades"). Otherwise, and for every profile, candles
+have to do: profiles spread each candle's volume evenly over its range
+(``chart_model.volume_profile``), the VWAP uses the typical price
+(high + low + close) / 3 of each closed candle (``method`` "candles", marked "≈").
+Those are estimates and can differ from TradingView. These levels are kept apart from
 ``session_map``'s ``levels`` on purpose: the plan journals read that list and
 their rules must not change. Pure functions; the caller passes copies.
 """
@@ -23,6 +25,7 @@ import math
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, Mapping, Sequence
 
+from src.dashboard import trade_vwap
 from src.dashboard.chart_model import clean_candles, volume_profile
 
 COMPLETE_SHARE = 0.9  # a period counts when 90 % of its candles are there
@@ -119,7 +122,10 @@ def vwap(candles: Sequence[Mapping[str, Any]]) -> dict[str, Any] | None:
     typical = [((c["high"] + c["low"] + c["close"]) / 3, c["volume"]) for c in candles]
     value = sum(price * volume for price, volume in typical) / total
     variance = sum(volume * (price - value) ** 2 for price, volume in typical) / total
-    sigma = math.sqrt(max(variance, 0.0))
+    return _bands(value, math.sqrt(max(variance, 0.0)))
+
+
+def _bands(value: float, sigma: float) -> dict[str, float]:
     return {"value": round(value, 8), "sigma": round(sigma, 8),
             "upper": round(value + sigma, 8), "lower": round(value - sigma, 8),
             "upper2": round(value + 2 * sigma, 8), "lower2": round(value - 2 * sigma, 8)}
@@ -157,9 +163,21 @@ def anchored_vwap(key: str, tf: str, name: str, anchor: datetime, sources: Seque
         result = vwap(rows)
         if result is None:
             continue
-        return {"key": key, "tf": tf, "name": name, "anchor": anchor.isoformat(), "source": source,
+        return {"key": key, "tf": tf, "name": name, "anchor": anchor.isoformat(), "source": source, "method": "candles",
                 "candles": len(rows), "through": rows[-1]["close_time"].isoformat(), **result}
     return None
+
+
+def vwap_label(item: Mapping[str, Any]) -> str:
+    """"1W VWAP" from trades, "1W VWAP ≈" for the candle estimate."""
+    return f"{item['tf']} VWAP" + ("" if item["method"] == "trades" else " ≈")
+
+
+def vwap_basis(item: Mapping[str, Any], source: str | None = None) -> str:
+    """How the value came about; ``source`` names the candles where the line uses others than the value."""
+    if item["method"] == "trades":
+        return f"aus allen Einzeltrades bis {datetime.fromisoformat(item['through']):%d.%m. %H:%M} UTC"
+    return f"Näherung aus {source or item['source'] + '-Kerzen'}" + (f", {item['reason']}" if item.get("reason") else "")
 
 
 def _level(levels: list[dict[str, Any]], label: str, price: float | None, source: str, last: float | None) -> None:
@@ -173,8 +191,10 @@ def _level(levels: list[dict[str, Any]], label: str, price: float | None, source
 
 
 def build_htf_levels(series: Mapping[str, Sequence[Mapping[str, Any]]], now: datetime | None = None,
-                     last: float | None = None) -> dict[str, Any]:
-    """Month/quarter/year value and the anchored VWAPs, JSON-ready."""
+                     last: float | None = None, trades: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Month/quarter/year value and the anchored VWAPs, JSON-ready.
+
+    ``trades`` is the runtime's trade store (``DashboardState.footprint``) of the same symbol and market as ``series``."""
     now = _utc(now or datetime.now(timezone.utc))
     days = _closed(series, "1d", now)
     weeks = _closed(series, "1w", now)
@@ -209,8 +229,15 @@ def build_htf_levels(series: Mapping[str, Sequence[Mapping[str, Any]]], now: dat
     for key, tf, name, anchor, sources in specs:
         if anchor >= now:
             continue
+        exact, reason = trade_vwap.since((trades or {}).get("vwap"), anchor, now)
+        if exact:
+            model["vwaps"].append({"key": key, "tf": tf, "name": name, "anchor": anchor.isoformat(), "source": "Trades", "method": "trades",
+                                   "trades": exact["trades"], "through": exact["through"], **_bands(exact["value"], exact["sigma"])})
+            continue
         item = anchored_vwap(key, tf, name, anchor, sources, now)
         if item:
+            if trades and "vwap" in trades:  # the perp store has no such sums
+                item["reason"] = reason
             model["vwaps"].append(item)
         elif anchor + timedelta(hours=1) <= now:
             model["notes"].append(f"{name}: zu wenige geschlossene Kerzen seit dem Anker.")
@@ -223,6 +250,6 @@ def build_htf_levels(series: Mapping[str, Sequence[Mapping[str, Any]]], now: dat
         _level(levels, f"{profile['tf']} Hoch", profile["high"], profile["name"], last)
         _level(levels, f"{profile['tf']} Tief", profile["low"], profile["name"], last)
     for item in model["vwaps"]:
-        _level(levels, f"{item['tf']} VWAP", item["value"], f"{item['name']} ({item['source']}-Kerzen)", last)
+        _level(levels, vwap_label(item), item["value"], f"{item['name']} ({vwap_basis(item)})", last)
     model["levels"] = sorted(levels, key=lambda level: -level["price"])
     return model

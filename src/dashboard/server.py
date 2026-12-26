@@ -204,7 +204,7 @@ class DashboardServer:
                     from src.dashboard.gamma_data import prep_block
 
                     try:
-                        prep = build_session_map(outer.state.chart_series())
+                        prep = build_session_map(outer.state.chart_series(), trades=outer.state.footprint)
                         with outer.state.lock:
                             gamma = outer.state.gamma.get(str(outer.state.market_status.get("symbol") or "BTCUSDT"))
                         prep["gamma"] = prep_block(gamma)
@@ -553,7 +553,7 @@ class DashboardServer:
                 from src.dashboard.session_map import build_session_map
 
                 try:
-                    model = build_session_map(outer.state.chart_series())
+                    model = build_session_map(outer.state.chart_series(), trades=outer.state.footprint)
                 except Exception:  # noqa: BLE001 - the prep form works without TIM's levels
                     model = None
                 try:
@@ -572,7 +572,7 @@ class DashboardServer:
                 if form is None:
                     return None
                 try:
-                    model = build_session_map(outer.state.chart_series())
+                    model = build_session_map(outer.state.chart_series(), trades=outer.state.footprint)
                 except Exception:  # noqa: BLE001 - a prep is kept even without TIM's context
                     model = None
                 try:
@@ -616,7 +616,7 @@ class DashboardServer:
                 try:
                     if path == "/trader-journal/entry":
                         try:
-                            model = build_session_map(outer.state.chart_series())
+                            model = build_session_map(outer.state.chart_series(), trades=outer.state.footprint)
                         except Exception:  # noqa: BLE001 - an entry is kept even without TIM's context
                             model = None
                         entry = trader_journal.add_entry(journal_path, form, model)
