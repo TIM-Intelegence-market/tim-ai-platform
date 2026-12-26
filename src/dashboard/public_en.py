@@ -1273,7 +1273,7 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
     head = _old_note(md.stale_since(desk), 0, de) + (f"<div class='dk-head'><h1>{_safe(title)}</h1><span class='dk-px'>{desk['price']:,.0f}</span>"
             f"<span class='dk-stamp'>{t('TIM-Lesart von', 'TIM read of')} {_safe(stamp)} Berlin · "
             f"{t('neu gerechnet alle 5 Minuten und sofort, wenn der Kurs eine Linie kreuzt', 'recomputed every 5 minutes and at once when the price crosses a line')}</span></div>")
-    from src.dashboard import market_stand
+    from src.dashboard import basis_view, market_stand
 
     stand = market_stand.line(desk, "de" if de else "en", note=t(
         "Diese eine Zeile steht gleich auf Markt-Read, Bitcoin und unter dem Chart. Alles darunter ist die Begründung.",
@@ -1407,7 +1407,7 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
         + (f"<table class='dk-table'>{liq}</table>" if liq else "<p class='dk-none'>–</p>") + "</div>"
         f"<div class='dk-box'><h3>Funding</h3><p class='dk-none'>{'–' if fund is None else format(fund, '+.4f') + ' % / 8h'}</p>"
         f"{md.spark(s['funding'], '#c084fc', height=50, zero=True, label=lambda v: format(v, '+.4f') + ' %')}</div></div>")
-    body = (f"<section class='cc-section'>{bar}<div id='tc-text' data-fresh>{head}{stand}{desk_now(desk, t)}{read}</div><p id='tc-text-age' class='cc-note' hidden></p></section>" + chart +
+    body = (f"<section class='cc-section'>{bar}<div id='tc-text' data-fresh>{head}{stand}{desk_now(desk, t)}{read}</div><p id='tc-text-age' class='cc-note' hidden></p></section>" + "<div id='tc-basis' data-fresh>" + basis_view.block("de" if de else "en") + "</div>" + chart +
             f"<section class='cc-section'><div class='dk-cols' id='tc-more' data-fresh>{auction}{flow}{position}</div></section>")
     return shell(title, "/desk", body, extra_css=DESK_CSS, disclaimer=READING_DISCLAIMER)
 

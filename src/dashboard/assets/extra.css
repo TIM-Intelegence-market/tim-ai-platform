@@ -172,3 +172,15 @@ caption{text-align:left;padding:11px 13px;color:var(--muted);font-size:11px;back
 /* One stand per market (26.12.2026): the same line on every page. */
 .ms-line{margin:0 0 14px;padding:10px 14px;border:1px solid var(--line-strong);border-radius:10px;font-weight:600;line-height:1.5}
 .ms-line small{display:block;font-weight:400;color:var(--text-soft)}
+
+/* The hourly picture from all recorded data (26.12.2026): Market read and Bitcoin. */
+.bs{margin:0 0 18px;padding:14px 16px;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+.bs h2{margin:0;font-size:17px}.bs-note{margin:4px 0 0;color:var(--muted);font-size:12px;line-height:1.5}.bs-old{color:#f5a524}
+.bs-list{list-style:none;margin:10px 0 0;padding:0}.bs-list li{display:grid;grid-template-columns:210px 1fr;gap:2px 14px;padding:8px 0;border-top:1px solid var(--line)}
+.bs-q{color:var(--text-soft)}.bs-a small{display:block;color:var(--text-soft);font-size:13px}
+.bs details{margin-top:4px;border-top:1px solid var(--line)}.bs summary{cursor:pointer;padding:9px 0;color:var(--text-soft);font-weight:600}
+.bs-table{width:100%;min-width:0;border-collapse:collapse;font-size:13px}.bs-table th{padding:12px 0 4px;text-align:left;font-size:13px}.bs-table td{padding:5px 10px 5px 0;border-top:1px solid var(--line)}
+.bs-v{font-weight:600;font-variant-numeric:tabular-nums}.bs-r{color:var(--text-soft)}.bs-track{display:inline-block;margin-right:8px;vertical-align:middle}
+.bs-all{fill:var(--line)}.bs-mid{fill:var(--line-strong)}.bs-dot{fill:var(--blue)}
+@media(max-width:640px){.bs-list li{grid-template-columns:1fr}.bs-table,.bs-table tbody,.bs-table th{display:block}.bs-table tr{display:flex;flex-wrap:wrap;gap:0 12px;padding:6px 0;border-top:1px solid var(--line)}
+.bs-table tr td{display:block;padding:0;border:0}.bs-table td:first-child{flex:1 1 55%}.bs-table .bs-r{flex:1 0 100%}}
