@@ -245,7 +245,7 @@ def _card(kind: str, view: Mapping[str, Any], when: str, warn: str, pic: str, pr
 
 def page(desk: Mapping[str, Any] | None, other: Mapping[str, Any] | None, lang: str, now: float | None = None, named: bool = True) -> str:
     """The Bitcoin category: one line that compares, then the two views, each with its own picture, plan and levels."""
-    from src.dashboard import market_stand
+    from src.dashboard import basis_view, market_stand
     from src.dashboard.public_en import READING_DISCLAIMER, _old_note, shell
 
     de, now = lang == "de", now or time.time()
@@ -295,5 +295,6 @@ def page(desk: Mapping[str, Any] | None, other: Mapping[str, Any] | None, lang: 
             f"<p class='bv-soft'>{t('Zwei getrennte Sichten, gleicher Chart, gleiche Preisskala', 'Two separate views, same chart, same price scale')} · {_stamp(made)} Berlin</p></div>"
             + market_stand.line(desk, lang, now, t("TIMs Stand beim Laden dieser Seite, gleich wie auf Markt-Read und unter dem Chart. Die zweite Sicht ist davon getrennt.",
                                                     "TIM's stand when this page was loaded, the same as on Market read and under the chart. The second view is separate from it."))
+            + "<div id='tc-basis' data-fresh>" + basis_view.block(lang, now=now) + "</div>"
             + (f"<p class='bv-cmp'>{compare}</p>" if compare else "") + f"<div class='bv-two'>{''.join(cards)}</div></section>")
     return shell(title, "/bitcoin", body, extra_css=PAGE_CSS, disclaimer=READING_DISCLAIMER)
