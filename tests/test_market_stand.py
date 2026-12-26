@@ -14,25 +14,63 @@ def test_the_stand_repeats_the_market_read_and_adds_no_rule_of_its_own():
     desk = _desk()
     verdict, stand = market_desk.verdict(desk), market_stand.build(desk, NOW.timestamp())
     assert (stand["lean"], stand["strength"], stand["status"]) == (verdict["lean"], verdict["strength"], verdict["status"])
-    assert stand["lead"] == {"tf": desk["price_read"]["tf"], "side": verdict["votes"]["structure"]}
-    assert stand["context"] == {key: verdict["votes"][key] for key in ("value", "flow", "usd")}
-    assert stand["idea"]["side"] == verdict["trade"]["side"] and stand["market"] == "BTC" and stand["old_since"] is None
+    assert stand["structure"] == {"tf": desk["price_read"]["tf"], "side": -1, "broke": False}
+    assert {k: stand["votes"][k] for k in ("structure", "value", "flow")} == {k: verdict["votes"][k] for k in ("structure", "value", "flow")}
+    assert stand["idea"] == verdict["trade"] and stand["market"] == "BTC" and stand["old_since"] is None
     assert market_desk.verdict(desk) == verdict  # reading the stand changes nothing in the desk
 
 
-def test_the_line_names_status_idea_lead_context_and_time_in_both_languages():
-    stand = market_stand.build(_desk(), NOW.timestamp())
-    en, de = market_stand.text(stand, "en"), market_stand.text(stand, "de")
-    assert en.startswith("BTC · ") and "short lean" in en and f"leading: {stand['lead']['tf']} down" in en
-    assert "context: fair price" in en and "order flow" in en and "dollar side" in en and "read of" in en and "Berlin" in en
-    assert "idea: Short at" in en and "OLD" not in en
-    assert "Short-Neigung" in de and "es führt:" in de and "Kontext: fairer Preis" in de and "Stand " in de
+def test_the_line_names_lean_condition_status_voices_and_time_in_both_languages():
+    desk = _desk()
+    stand = market_stand.build(desk, NOW.timestamp())
+    en, de = market_stand.text(stand, "en", desk), market_stand.text(stand, "de", desk)
+    assert en.startswith("BTC · short lean") and "if-then: Short, if a bounce into" in en and "is rejected, target" in en
+    assert "now: watching" in en and "the four voices behind it: structure 1h falling, fair price moving lower" in en
+    assert "untested, not a signal" in en and "read of" in en and "Berlin" in en and "OLD" not in en
+    assert "Short-Neigung" in de and "Wenn-Dann: Short, wenn ein Rücklauf an" in de and "ungetestet, kein Signal" in de
+    assert "leading" not in en and "es führt" not in de  # the lean is a sum of four voices, no timeframe leads
 
 
-def test_an_old_read_says_so_in_the_line_and_no_read_gives_no_line():
+def test_a_voice_without_data_says_so_and_a_helping_dollar_side_is_not_called_up():
+    desk = _desk()
+    assert desk["usd"] is None and "dollar side: no data" in market_stand.text(market_stand.build(desk), "en", desk)
+    helped = dict(desk, usd={"status": "OK", "vote": 1})
+    assert "dollar side helps" in market_stand.text(market_stand.build(helped), "en", helped)
+    unclear = dict(desk, flow=dict(desk["flow"], kind="unclear"))
+    assert "order flow: unclear or no data" in market_stand.text(market_stand.build(unclear), "en", unclear)
+    assert market_desk.verdict(unclear)["votes"]["flow"] == 0  # the read itself still counts it as zero
+
+
+def test_a_broken_level_is_told_beside_the_pattern_and_not_as_a_new_direction():
+    desk = _desk()
+    broke = {"level": 47_000.0, "side": "up", "closes": 1, "oi_pct": None, "state": "holding"}
+    held = dict(desk, price_read=dict(desk["price_read"], **{"break": broke}))
+    line = market_stand.text(market_stand.build(held), "en", held)
+    assert market_desk.verdict(held)["votes"]["structure"] == 0
+    assert "structure 1h falling (1 hourly close above 47,000: the break is not confirmed yet)" in line
+
+
+def test_past_the_target_is_no_win_and_a_missing_idea_or_target_is_named():
+    desk = _desk()
+    idea = market_desk.verdict(desk)["trade"]
+    ran = dict(desk, price=idea["target"] - 100)
+    line = market_stand.text(market_stand.build(ran), "en", ran)
+    assert market_desk.verdict(ran)["status"] == "target_done" and "price already past the target, do not chase" in line
+    assert "reached" not in line and "done" not in line
+    none = dict(desk, plans=[])
+    assert "if-then: none" in market_stand.text(market_stand.build(none), "en", none)
+    open_target = dict(desk, plans=[dict(p, target=None) for p in desk["plans"]])
+    assert "target open" in market_stand.text(market_stand.build(open_target), "en", open_target)
+    for kind in ("with_trend", "against_trend", "trap", "broken", "fail_up"):
+        for side in ("short", "long"):
+            assert "46,000" in market_stand.condition({"side": side, "kind": kind, "level": 46_000.0}, "de")
+
+
+def test_an_old_read_says_since_when_and_no_read_gives_no_line():
     late = NOW.timestamp() + 3 * 3600
-    stand = market_stand.build(_desk(), late)
-    assert stand["old_since"] is not None and "OLD, data has stopped arriving" in market_stand.text(stand, "en")
+    desk = _desk()
+    stand = market_stand.build(desk, late)
+    assert stand["old_since"] is not None and "OLD, no data since " in market_stand.text(stand, "en", desk)
     assert market_stand.line(None) == "" and market_stand.line({"status": "EMPTY"}) == ""
 
 
@@ -63,9 +101,10 @@ def test_the_chart_text_starts_with_the_stand_for_members_only():
 
     server = PublicDashboardServer(DashboardState(), "127.0.0.1", 0)
     server.desk = _desk()
-    words = market_stand.text(market_stand.build(server.desk), "en").split(" · read of")[0]
-    assert words.replace("'", "&#x27;") in server.summary_html(member=True) or words in server.summary_html(member=True)
+    assert "BTC · short lean (clear) · if-then: Short, if" in server.summary_html(member=True)
     assert "ms-line" not in server.summary_html(member=False)
+    server.desk = {"status": "OK"}  # a broken read: the stand fails, the chart text stays
+    assert server.summary_html(member=True) and "ms-line" not in server.summary_html(member=True)
 
 
 def test_analysis_log_shows_the_stand_and_calls_its_entries_context():
@@ -74,8 +113,8 @@ def test_analysis_log_shows_the_stand_and_calls_its_entries_context():
 
     server = PublicDashboardServer(DashboardState(), "127.0.0.1", 0)
     server.desk = _desk()
-    words = market_stand.text(market_stand.build(server.desk), "de").split(" · Stand")[0]
     page = server.render_page("/analyses", {"lang": "de"}, member=True)
-    assert words in page and "kein zweites Urteil" in page
+    assert "BTC · Short-Neigung (klar) · Wenn-Dann: Short, wenn" in page and "kein zweites Urteil" in page and "ungetestet, kein Signal" in page
+    assert "ms-line" not in server.render_page("/analyses", {"lang": "de", "m": "ETH"}, member=True).split("</style>")[-1]
     server.desk = None
     assert "ms-line" not in server.render_page("/analyses", {}, member=True).split("</style>")[-1]

@@ -293,7 +293,7 @@ def page(desk: Mapping[str, Any] | None, other: Mapping[str, Any] | None, lang: 
         cards.append("<article class='bv-card bv-card--other'><p class='bv-text'>" + t("Die zweite Sicht ist gerade nicht verfügbar.", "The second view is not available right now.") + "</p></article>")
     body = (_old_note(md.stale_since(desk, now), 0, de) + f"<section class='cc-section'>{bar}<div class='bv-top'><h1>{title}</h1><span class='bv-px'>{md._k(price)}</span>"
             f"<p class='bv-soft'>{t('Zwei getrennte Sichten, gleicher Chart, gleiche Preisskala', 'Two separate views, same chart, same price scale')} · {_stamp(made)} Berlin</p></div>"
-            + market_stand.line(desk, lang, now, t("TIMs Stand, gleich wie auf Markt-Read und unter dem Chart. Die zweite Sicht ist davon getrennt.",
-                                                    "TIM's stand, the same as on Market read and under the chart. The second view is separate from it."))
+            + market_stand.line(desk, lang, now, t("TIMs Stand beim Laden dieser Seite, gleich wie auf Markt-Read und unter dem Chart. Die zweite Sicht ist davon getrennt.",
+                                                    "TIM's stand when this page was loaded, the same as on Market read and under the chart. The second view is separate from it."))
             + (f"<p class='bv-cmp'>{compare}</p>" if compare else "") + f"<div class='bv-two'>{''.join(cards)}</div></section>")
     return shell(title, "/bitcoin", body, extra_css=PAGE_CSS, disclaimer=READING_DISCLAIMER)

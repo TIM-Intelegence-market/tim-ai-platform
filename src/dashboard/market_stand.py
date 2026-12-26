@@ -1,9 +1,9 @@
 """One stand per market (Uzi 26.12.2026, package 2 of the self-learning plan).
 
-The reviews of 26.12.2026 found six places that each said something else about BTC, with no word on which timeframe
-leads and when the statement was made. This module writes one line from the market read (``market_desk.verdict``, rules
-unchanged) and every page shows the same line: status of the open idea, the leading timeframe, what the other voices
-say as context, and the time of the read. A page's own statement stays, named as context of its own timeframe.
+The reviews of 26.12.2026 found six places that each said something else about BTC, with no word on what the
+statement rests on and when it was made. This module writes one line from the market read (``market_desk.verdict``,
+rules unchanged) and every page shows the same line: the lean, the if-then idea with its condition and its status, the
+four voices the lean is the sum of, and the time of the read. A page's own statement stays, named as context.
 No new rule and no vote of its own: the lean is the one the market read already computes.
 """
 from __future__ import annotations
@@ -16,12 +16,38 @@ from zoneinfo import ZoneInfo
 from src.dashboard import market_desk as md
 
 BERLIN = ZoneInfo("Europe/Berlin")
-STATUS = {"wait": ("Beobachten", "Watching"), "at_level": ("An der Marke", "At the level"),
-          "target_done": ("Ziel erreicht, Idee erledigt", "Target reached, idea done"), None: ("Keine offene Idee", "No open idea")}
-SIDE = {-1: ("runter", "down"), 1: ("hoch", "up"), 0: ("ohne Richtung", "no direction")}
+STATUS = {"wait": ("Beobachten", "watching"), "at_level": ("Kurs ist an der Marke", "price is at the level"),
+          "target_done": ("Kurs schon hinter dem Ziel, nicht hinterherlaufen", "price already past the target, do not chase"),
+          None: ("kein Wenn-Dann in dieser Richtung", "no if-then in this direction")}
 LEAN = {"short": ("Short-Neigung", "short lean"), "long": ("Long-Neigung", "long lean"), "neutral": ("keine Neigung", "no lean")}
 STRENGTH = {"strong": (" (klar)", " (clear)"), "weak": (" (schwach)", " (weak)"), "none": ("", "")}
-CONTEXT = {"value": ("fairer Preis", "fair price"), "flow": ("Orderflow", "order flow"), "usd": ("Dollar-Seite", "dollar side")}
+VOICE = {("structure", -1): ("fällt", "falling"), ("structure", 1): ("steigt", "rising"), ("structure", 0): ("ohne Richtung", "no direction"),
+         ("value", -1): ("fairer Preis wandert runter", "fair price moving lower"),
+         ("value", 1): ("fairer Preis wandert hoch", "fair price moving higher"),
+         ("value", 0): ("fairer Preis wandert nicht", "fair price not moving"),
+         ("flow", -1): ("Verkäufer führten die letzte Bewegung", "sellers led the last move"),
+         ("flow", 1): ("Käufer führten die letzte Bewegung", "buyers led the last move"),
+         ("flow", 0): ("Orderflow ohne Richtung", "order flow without direction"),
+         ("flow", None): ("Orderflow: unklar oder keine Daten", "order flow: unclear or no data"),
+         ("usd", -1): ("Dollar-Seite drückt", "dollar side weighs"), ("usd", 1): ("Dollar-Seite hilft", "dollar side helps"),
+         ("usd", 0): ("Dollar-Seite neutral", "dollar side neutral"), ("usd", None): ("Dollar-Seite: keine Daten", "dollar side: no data")}
+
+
+def condition(trade: Mapping[str, Any], lang: str = "en") -> str:
+    """What has to happen before the if-then idea counts (the words of the market read, one place for all pages)."""
+    t = (lambda d, e: d) if lang == "de" else (lambda d, e: e)
+    k, short, kind = md._k(trade["level"]), trade["side"] == "short", trade["kind"]
+    if kind == "with_trend":
+        return t(f"ein Rücklauf an {k} abgewiesen wird", f"a bounce into {k} is rejected") if short else t(f"ein Rücksetzer an {k} hält", f"a dip into {k} holds")
+    if kind == "against_trend":
+        return (t(f"1h unter {k} schließt und Open Interest steigt", f"1h closes below {k} and open interest rises") if short
+                else t(f"1h über {k} schließt und Open Interest steigt", f"1h closes above {k} and open interest rises"))
+    if kind == "trap":
+        return (t(f"1h wieder unter {k} schließt (Bruch war eine Falle)", f"1h closes back under {k} (the break was a trap)") if short
+                else t(f"1h wieder über {k} schließt (Bruch war eine Falle)", f"1h closes back above {k} (the break was a trap)"))
+    if kind == "broken":
+        return t(f"1h unter {k} bleibt", f"1h closes stay under {k}") if short else t(f"1h über {k} bleibt", f"1h closes stay above {k}")
+    return t(f"ein Ausbruch über {k} scheitert", f"a break above {k} fails") if short else t(f"ein Ausbruch unter {k} scheitert", f"a break below {k} fails")
 
 
 def build(desk: Mapping[str, Any] | None, now: float | None = None) -> dict[str, Any] | None:
@@ -29,35 +55,43 @@ def build(desk: Mapping[str, Any] | None, now: float | None = None) -> dict[str,
     verdict = md.verdict(desk)
     if not desk or not verdict:
         return None
-    votes, trade = verdict["votes"], verdict["trade"]
+    votes, trade, read = dict(verdict["votes"]), verdict["trade"], desk["price_read"]
+    if (desk.get("flow") or {}).get("kind") in (None, "unclear"):  # a voice without data is no "no direction" (the vote itself stays 0 in the read)
+        votes["flow"] = None
+    if not desk.get("usd"):
+        votes["usd"] = None
     try:
         made = datetime.fromisoformat(str(desk["generated_at"])).timestamp()
     except (TypeError, ValueError):
         made = None
     return {"market": str(desk.get("symbol") or "BTCUSDT").removesuffix("USDT"), "status": verdict["status"],
-            "lean": verdict["lean"], "strength": verdict["strength"],
-            "lead": {"tf": desk["price_read"]["tf"], "side": votes["structure"]},
-            "context": {key: votes[key] for key in CONTEXT},
-            "idea": {"side": trade["side"], "level": trade["level"], "target": trade.get("target")} if trade else None,
-            "made": made, "old_since": md.stale_since(desk, now)}
+            "lean": verdict["lean"], "strength": verdict["strength"], "votes": votes,
+            # the pattern as the price card names it; a break of its level is told beside it, not folded into it
+            "structure": {"tf": read["tf"], "side": {"down": -1, "up": 1}.get(read.get("structure"), 0), "broke": bool(read.get("break"))},
+            "idea": dict(trade) if trade else None, "made": made, "old_since": md.stale_since(desk, now)}
 
 
-def text(stand: Mapping[str, Any], lang: str = "en") -> str:
+def text(stand: Mapping[str, Any], lang: str = "en", desk: Mapping[str, Any] | None = None) -> str:
     """The one line, the same words on every page."""
     n = 0 if lang == "de" else 1
-    lead, context = stand["lead"], stand["context"]
-    voices = ", ".join(f"{CONTEXT[key][n]} {SIDE[vote][n]}" for key, vote in context.items())
-    idea = stand["idea"]
-    plan = ""
+    de = n == 0
+    structure, votes, idea = stand["structure"], stand["votes"], stand["idea"]
+    voices = [f"{'Struktur' if de else 'structure'} {structure['tf']} {VOICE[('structure', structure['side'])][n]}"]
+    if structure["broke"] and desk:
+        voices[0] += f" ({md.break_text(desk, lang).rstrip('.')})"
+    voices += [VOICE[(key, votes[key])][n] for key in ("value", "flow", "usd")]
     if idea:
-        side = "Short" if idea["side"] == "short" else "Long"
-        target = f", {'Ziel' if n == 0 else 'target'} {md._k(idea['target'])}" if idea.get("target") else ""
-        plan = f" · {'Idee' if n == 0 else 'idea'}: {side} {'an' if n == 0 else 'at'} {md._k(idea['level'])}{target}"
-    when = datetime.fromtimestamp(stand["made"], BERLIN).strftime("%d.%m. %H:%M") if stand["made"] else "?"
-    old = (" · ALT, Daten kommen nicht mehr an" if n == 0 else " · OLD, data has stopped arriving") if stand["old_since"] is not None else ""
-    return (f"{stand['market']} · {STATUS[stand['status']][n]}{plan} · {LEAN[stand['lean']][n]}{STRENGTH[stand['strength']][n]} · "
-            f"{'es führt' if n == 0 else 'leading'}: {lead['tf']} {SIDE[lead['side']][n]} · "
-            f"{'Kontext' if n == 0 else 'context'}: {voices} · {'Stand' if n == 0 else 'read of'} {when} Berlin{old}")
+        target = f"{'Ziel' if de else 'target'} {md._k(idea['target'])}" if idea.get("target") else ("Ziel offen" if de else "target open")
+        plan = f"{'Wenn-Dann' if de else 'if-then'}: {'Short' if idea['side'] == 'short' else 'Long'}, {'wenn' if de else 'if'} {condition(idea, lang)}, {target}"
+    else:
+        plan = "Wenn-Dann: keins" if de else "if-then: none"
+    stamp = lambda ts: datetime.fromtimestamp(ts, BERLIN).strftime("%d.%m. %H:%M")  # noqa: E731
+    when = stamp(stand["made"]) if stand["made"] else "?"
+    old = (f" · ALT, Daten fehlen seit {stamp(stand['old_since'])}" if de else f" · OLD, no data since {stamp(stand['old_since'])}") if stand["old_since"] is not None else ""
+    return (f"{stand['market']} · {LEAN[stand['lean']][n]}{STRENGTH[stand['strength']][n]} · {plan} · "
+            f"{'jetzt' if de else 'now'}: {STATUS[stand['status']][n]} · "
+            f"{'die vier Stimmen dahinter' if de else 'the four voices behind it'}: {', '.join(voices)} · "
+            f"{'ungetestet, kein Signal' if de else 'untested, not a signal'} · {'Stand' if de else 'read of'} {when} Berlin{old}")
 
 
 def line(desk: Mapping[str, Any] | None, lang: str = "en", now: float | None = None, note: str = "") -> str:
@@ -65,5 +99,5 @@ def line(desk: Mapping[str, Any] | None, lang: str = "en", now: float | None = N
     stand = build(desk, now)
     if not stand:
         return ""
-    return (f"<p class='ms-line'>{escape(text(stand, lang))}"
+    return (f"<p class='ms-line'>{escape(text(stand, lang, desk))}"
             + (f"<small>{escape(note)}</small>" if note else "") + "</p>")

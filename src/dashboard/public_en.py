@@ -1148,20 +1148,9 @@ def desk_now(desk: Mapping[str, Any], t: Any) -> str:
     if tr:
         short = tr["side"] == "short"
         side = "Short" if short else "Long"
-        if tr["kind"] in ("with_trend", "against_trend"):
-            cond = (t(f"ein Rücklauf an {k(tr['level'])} abgewiesen wird", f"a bounce into {k(tr['level'])} is rejected") if short and tr["kind"] == "with_trend"
-                    else t(f"ein Rücksetzer an {k(tr['level'])} hält", f"a dip into {k(tr['level'])} holds") if not short and tr["kind"] == "with_trend"
-                    else t(f"1h über {k(tr['level'])} schließt und Open Interest steigt", f"1h closes above {k(tr['level'])} and open interest rises") if not short
-                    else t(f"1h unter {k(tr['level'])} schließt und Open Interest steigt", f"1h closes below {k(tr['level'])} and open interest rises"))
-        elif tr["kind"] == "trap":
-            cond = (t(f"1h wieder unter {k(tr['level'])} schließt (Bruch war eine Falle)", f"1h closes back under {k(tr['level'])} (the break was a trap)") if short
-                    else t(f"1h wieder über {k(tr['level'])} schließt (Bruch war eine Falle)", f"1h closes back above {k(tr['level'])} (the break was a trap)"))
-        elif tr["kind"] == "broken":
-            cond = (t(f"1h unter {k(tr['level'])} bleibt", f"1h closes stay under {k(tr['level'])}") if short
-                    else t(f"1h über {k(tr['level'])} bleibt", f"1h closes stay above {k(tr['level'])}"))
-        else:
-            cond = (t(f"ein Ausbruch unter {k(tr['level'])} scheitert", f"a break below {k(tr['level'])} fails") if not short
-                    else t(f"ein Ausbruch über {k(tr['level'])} scheitert", f"a break above {k(tr['level'])} fails"))
+        from src.dashboard import market_stand
+
+        cond = market_stand.condition(tr, t("de", "en"))
         stop = (t(f"1h-Schluss über {k(tr['level'])}", f"1h close above {k(tr['level'])}") if short
                 else t(f"1h-Schluss unter {k(tr['level'])}", f"1h close below {k(tr['level'])}"))
         target = t(f"Ziel {k(tr['target'])}", f"target {k(tr['target'])}") if tr.get("target") else t("Ziel offen", "target open")
