@@ -856,39 +856,45 @@ BANDS = ((2, "+2σ"), (1, "+1σ"), (-1, "−1σ"), (-2, "−2σ"))
 
 
 def vwap_drawings(vwaps: Sequence[Mapping[str, Any]], candles: Sequence[Mapping[str, Any]], timeframe: str,
-                  now: datetime) -> list[dict[str, Any]]:
+                  now: datetime, trades: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
     """Anchored VWAPs: a running line over the shown candles when the anchor is in view, else the current value.
 
-    The line is recomputed from the shown candles (typical price, including the
-    running candle); the current value comes from the session map's VWAP. The
+    A VWAP from trades draws its line from the same trades (``trades``: the footprint store). An estimate is
+    recomputed from the shown candles (typical price, including the running candle) and marked "≈". The
     weekly VWAP brings its ±1σ and ±2σ bands (group "vwap_bands"), running with
     the line or, when the anchor is not in view, as the current band values.
     """
-    from src.dashboard.htf_levels import vwap_band_curve
+    from src.dashboard import trade_vwap
+    from src.dashboard.htf_levels import vwap_band_curve, vwap_basis, vwap_label
 
     out = []
     first = candles[0]["open_time"] if candles else None
     for item in vwaps:
         anchor = datetime.fromisoformat(item["anchor"])
-        base = {"group": "vwap", "tf": item["tf"], "name": "VWAP", "label": f"{item['tf']} VWAP", "price": float(item["value"]),
-                "note": f"{item['name']}, aus {item['source']}-Kerzen"}
+        base = {"group": "vwap", "tf": item["tf"], "name": "VWAP", "label": vwap_label(item), "price": float(item["value"]),
+                "note": f"{item['name']}, {vwap_basis(item)}"}
+        exact = item["method"] == "trades"
         bands = item["key"] in BAND_KEYS and item.get("sigma") is not None
         if first is not None and anchor >= first and INTERVAL_SECONDS[timeframe] <= 86400:
-            curve = vwap_band_curve([c for c in candles if c["open_time"] >= anchor])
+            if exact:
+                curve = trade_vwap.curve((trades or {}).get("vwap"), anchor, now, INTERVAL_SECONDS[timeframe])
+                curve = [(datetime.fromtimestamp(moment, timezone.utc), value, sigma) for moment, value, sigma in curve]
+            else:
+                curve = vwap_band_curve([c for c in candles if c["open_time"] >= anchor])
             if len(curve) >= 2:
-                note = f"{item['name']}, Linie aus den gezeigten Kerzen"
+                note = f"{item['name']}, {vwap_basis(item, 'den gezeigten Kerzen')}"
                 out.append({**base, "price": curve[-1][1], "start": curve[0][0].isoformat(), "note": note,
                             "curve": [[_epoch(moment), value] for moment, value, _ in curve]})
                 if bands:
                     for factor, name in BANDS:
-                        out.append({**base, "group": "vwap_bands", "name": f"VWAP {name}", "label": f"{item['tf']} VWAP {name}",
+                        out.append({**base, "group": "vwap_bands", "name": f"VWAP {name}", "label": f"{base['label']} {name}",
                                     "price": curve[-1][1] + factor * curve[-1][2], "start": curve[0][0].isoformat(), "note": f"{note}, Band {name}",
                                     "curve": [[_epoch(moment), value + factor * sigma] for moment, value, sigma in curve]})
                 continue
         out.append({**base, "start": now.isoformat()})
         if bands:
             for factor, name in BANDS:
-                out.append({**base, "group": "vwap_bands", "name": f"VWAP {name}", "label": f"{item['tf']} VWAP {name}",
+                out.append({**base, "group": "vwap_bands", "name": f"VWAP {name}", "label": f"{base['label']} {name}",
                             "price": float(item["value"]) + factor * float(item["sigma"]), "start": now.isoformat(),
                             "note": f"{base['note']}, Band {name}"})
     return out
@@ -1607,7 +1613,7 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
     drawings += structure_drawings(candles, timeframe) + trend_drawings(candles, timeframe)
     from src.dashboard.htf_levels import build_htf_levels
 
-    drawings += vwap_drawings(build_htf_levels(level_source, now)["vwaps"], candles, timeframe, now)
+    drawings += vwap_drawings(build_htf_levels(level_source, now, trades=trades)["vwaps"], candles, timeframe, now, trades)
     window_start = float(model["candles"][0]["time"]) if model["candles"] else now.timestamp()
     past_gamma, open_since = [], {}
     if gamma_log is not None:

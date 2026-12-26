@@ -19,14 +19,19 @@ collects (BTCUSDT) has data; other coins show nothing.
 
 from __future__ import annotations
 
+import logging
 import math
 import threading
 from itertools import chain
 from bisect import bisect_right
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
+from src.dashboard import trade_vwap
 from src.dashboard.chart_model import _nice_step
+
+log = logging.getLogger(__name__)
 
 BUCKET_SECONDS = 300  # time bucket of the day rows (14 days); footprint bars from 5m upwards
 FINE_SECONDS = 60  # extra 1-minute rows for the last FINE_HOURS: footprint, delta and CVD on 1m/3m (Uzi "go 1m", 11.12.2026)
@@ -86,11 +91,13 @@ def _bubble_rows(records: Sequence[Mapping[str, Any]]) -> list[list[float]]:
     return sorted(rows)
 
 
-async def refresh(repository: Any, state: Any, symbol: str, now: datetime | None = None, days: int = DAYS_KEPT) -> dict[str, Any]:
+async def refresh(repository: Any, state: Any, symbol: str, now: datetime | None = None, days: int = DAYS_KEPT,
+                  vwap_path: Path | None = None) -> dict[str, Any]:
     """Fill ``state.footprint`` for the last ``days`` days plus today; returns what was fetched.
 
     Finished days already in the store are not read again. The caller holds no
     lock: the store is replaced under ``state.lock`` once the rows are there.
+    With ``vwap_path`` the store also carries the sums for the anchored VWAPs (``trade_vwap``), kept in that file.
     """
     now = now or datetime.now(timezone.utc)
     today = now.astimezone(timezone.utc).date()
@@ -165,10 +172,17 @@ async def refresh(repository: Any, state: Any, symbol: str, now: datetime | None
             fine, fine_read_to, fine_full_at = await _refresh_fine(repository, symbol, tick, now, fine, fine_read_to, fine_full_at)
         except Exception as exc:  # noqa: BLE001 - keep the 1-minute rows read so far
             error = exc
+    vwap = current.get("vwap")
+    if vwap_path is not None and error is None:
+        try:
+            vwap = await trade_vwap.refresh(repository, vwap, symbol, now.astimezone(timezone.utc), vwap_path)
+        except Exception as exc:  # noqa: BLE001 - the VWAP falls back to candles on its own once its sums are too old
+            log.warning("trade VWAP refresh failed: %s: %s", type(exc).__name__, exc)
     keys = sorted(kept)[-(days + 1):]
     store = {"symbol": symbol, "tick": tick, "bucket_seconds": BUCKET_SECONDS, "source": SOURCE,
              "fine_seconds": FINE_SECONDS, "fine": fine, "fine_read_to": fine_read_to, "fine_full_at": fine_full_at,
              "updated_at": (current.get("updated_at") if error else None) or now.isoformat(),
+             "vwap": vwap,
              "days": {k: kept[k] for k in keys}, "bubbles": {k: bubbles[k] for k in keys if k in bubbles},
              "bubble_min_usd": BUBBLE_MIN_USD, "complete": {k: v for k, v in complete.items() if k in keys},
              "read_to": {k: v for k, v in read_to.items() if k in keys},

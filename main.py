@@ -805,10 +805,11 @@ class TIMApplication:
     async def _footprint_loop(self) -> None:
         # Footprint / volume profile store for /chart from aggregated aggTrades; display only, never on the ingestion path.
         from src.dashboard.footprint_data import refresh as refresh_footprint
+        from src.dashboard.trade_vwap import DEFAULT_PATH as vwap_path
 
         while not self.worker_stop.is_set():
             try:
-                await refresh_footprint(self.repository, self.dashboard_state, settings.symbol, datetime.now(timezone.utc))
+                await refresh_footprint(self.repository, self.dashboard_state, settings.symbol, datetime.now(timezone.utc), vwap_path=vwap_path)
             except asyncio.CancelledError:
                 raise
             except Exception as error:  # noqa: BLE001 - chart data must not stop the runtime
