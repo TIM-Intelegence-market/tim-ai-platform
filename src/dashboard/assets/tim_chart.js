@@ -864,7 +864,11 @@
                   }
                   if (row.poc) {
                     ctx.strokeStyle = '#f5c542'; ctx.lineWidth = 1;
-                    ctx.strokeRect(left + 0.5, yTop + 0.5, width - 1, Math.max(1, height - 2));
+                    // Snap both edges so a one-pixel frame stays sharp at fractional zoom.
+                    const frameX = Math.round(left), frameY = Math.round(yTop);
+                    const frameW = Math.max(1, Math.round(left + width) - frameX - 1);
+                    const frameH = Math.max(1, Math.round(yTop + height) - frameY - 2);
+                    ctx.strokeRect(frameX + 0.5, frameY + 0.5, frameW, frameH);
                   }
                 }
                 if (topY === Infinity) continue;
