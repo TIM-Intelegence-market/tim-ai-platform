@@ -607,6 +607,8 @@ def test_member_login_opens_chart_analyses_journal_but_not_live_or_group(server,
     status, _, body = _get(base + "/group", headers={**member, "Cookie": public_auth.make_device_cookie("Max")[0]})
     assert status == 200 and "Group mood" in body and "Autor A" not in body  # Uzi 26.12.2026: no names for members
     assert "Autor A" in _get(base + "/group")[2]  # the owner's own cache entry keeps them
+    again = _get(base + "/group", headers={**member, "Cookie": public_auth.make_device_cookie("Max")[0]})[2]
+    assert "Autor A" not in again  # and the owner's fresh entry never reaches a member
     for path in ("/live", "/logins"):
         status, _, body = _get(base + path, headers=member)
         assert status == 401 and "No live data" not in body, path  # 401: the browser offers another login

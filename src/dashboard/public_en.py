@@ -1594,14 +1594,16 @@ def group_page(view: Mapping[str, Any], lang: str, owner: bool = False) -> str:
     bought how much. A member gets the mood and each coin's lean and interest, nothing a person wrote."""
     de = lang == "de"
     lg = "de" if de else "en"
-    named = (view.get("title") or {}).get(lg)
+    named = (view.get("title") or {}).get(lg) if owner else None  # the local title can name the group
     title = named or ("Gruppen-Sicht" if de else "Group view")
     every = view.get("every_h")
     when = _board_stamp(datetime.fromtimestamp(view["built"], ZoneInfo("Europe/Berlin")).isoformat()) if view.get("built") else "–"
-    intro = ((f"Was die Signalgruppe gerade denkt: Richtung, Thesen, aktuelle Coins und die wichtigsten Stimmen, "
+    parts = ("Richtung, Thesen, aktuelle Coins und die wichtigsten Stimmen" if owner else "Richtung und aktuelle Coins") if de else \
+        ("direction, theses, current coins and the main voices" if owner else "direction and current coins")
+    intro = ((f"Was die Signalgruppe gerade denkt: {parts}, "
               f"zusammengefasst aus ihren Beiträgen. Meinung der Gruppe, kein Signal von TIM. Neu alle {every:g} Stunden, zuletzt {when}."
               if every else "Was die Signalgruppe gerade denkt, zusammengefasst aus ihren Beiträgen.") if de else
-             (f"What the signal group thinks right now: direction, theses, current coins and the main voices, summed up from "
+             (f"What the signal group thinks right now: {parts}, summed up from "
               f"their posts. Group opinion, not a TIM signal. Refreshed every {every:g} hours, last {when}."
               if every else "What the signal group thinks right now, summed up from their posts."))
     links = "".join(f"<a href='/group?lang={code}'" + (" aria-current='page'" if code == lg else "") + f">{label}</a>"

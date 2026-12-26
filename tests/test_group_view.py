@@ -77,13 +77,14 @@ def test_view_without_sections_still_renders(tmp_path):
 
 def test_a_member_sees_no_name_and_no_group_text(tmp_path):
     """Uzi 26.12.2026 "gruppe privat": names and what people wrote (who bought how much) are for the owner only."""
-    section = {"title": {"de": "Autor A zu BTC"}, "text": {"de": "bought 10k LIT at $2"}}
-    view = group_view.load(write_view(tmp_path, _view(sections=[section])))
+    section = {"title": {"de": "Autor A zu BTC"}, "text": {"de": "bought 10k LIT at $2"}, "items": {"de": ["Marke von Autor A"]},
+               "more": {"de": ["Mehr von Autor A"]}}
+    view = group_view.load(write_view(tmp_path, _view(sections=[section], title={"de": "Geheime Gruppe", "en": "Secret group"})))
     for lang in ("de", "en"):
         page = public_en.group_page(view, lang)
-        for private in ("Autor A", "Short am Band", "Waits for a retest", "vorsichtig", "careful", "Bärenmarkt", "Bear market", "10k LIT"):
+        for private in ("Autor A", "Short am Band", "Waits for a retest", "vorsichtig", "careful", "Bärenmarkt", "Bear market", "10k LIT", "Geheime Gruppe", "Secret group", "Stimmen", "voices"):
             assert private not in page, private
         assert "BTC" in page and ("Interesse 10/10" in page or "Interest 10/10" in page)
     assert "sieht nur der Betreiber" in public_en.group_page(view, "de") and "Eher bärisch" in public_en.group_page(view, "de")
     full = public_en.group_page(view, "de", owner=True)
-    assert "Autor A" in full and "10k LIT" in full and "sieht nur der Betreiber" not in full
+    assert "Autor A" in full and "10k LIT" in full and "Geheime Gruppe" in full and "wichtigsten Stimmen" in full and "sieht nur der Betreiber" not in full
