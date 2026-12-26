@@ -47,6 +47,8 @@ Zu Uzi kommen nur fertige, geprüfte Ergebnisse, Blocker und die Entscheidungen 
 - **Worker-PRs und gesperrte Pfade:** siehe [CI.md](../CI.md).
 - **Updates werden gesammelt (Uzi 25.12.2026):** TIM startet höchstens alle 6 Stunden für neue Stände neu. Dringende
   Fehlerbehebung: die Zeile `TIM-Deploy: sofort` allein in die Commit-Nachricht des Merges, dann nach höchstens 5 Minuten.
+  Auf Uzis Wort „sofort“ vom 26.12.2026 kam so auch Paket 2 (#621) vorgezogen live, mit Reserve-Aufnahme
+  ([RUST_ENGINE.md](RUST_ENGINE.md), „Neustart mit Reserve-Aufnahme“).
 - **Nach dem Einspielen:** prüfen, dass `~/TIM-live` den Stand hat und der Chart lädt.
 - Commits mit `Signed-off-by` (DCO).
 
