@@ -127,3 +127,15 @@ def test_tims_rules_are_marked_as_untested_on_card_market_read_and_chart_lines()
     assert "Untested" not in btc_views._card("other", view, "", "", "", 1.0, t)
     for lang, word in (("en", "untested"), ("de", "ungetestet")):
         assert all(word in md.LINE_NAMES[lang][key] for key in ("trigger", "t_short", "t_long"))
+
+
+def test_open_pages_say_when_their_texts_are_old():
+    """Review 26.12.2026: the market read in an open tab was 18 hours old and looked current."""
+    from src.dashboard import public_en
+
+    desk = _desk()
+    assert "<p class='pub-age sev sev--warn'>This page was loaded on" in btc_views.page(desk, None, "en", now=NOW.timestamp())
+    assert "<p class='pub-age sev sev--warn'>Diese Seite wurde am" in btc_views.page(desk, None, "de", now=NOW.timestamp())
+    read = public_en.desk_page(desk, "en")
+    assert "class='pub-age" in read and read.index("class='pub-age") < read.index("class='dk-read'")
+    assert "pub-age 1s linear 900s" in read  # the rule that shows it is in the page's own style block

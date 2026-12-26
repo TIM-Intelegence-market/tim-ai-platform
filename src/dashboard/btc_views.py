@@ -252,6 +252,9 @@ def page(desk: Mapping[str, Any] | None, other: Mapping[str, Any] | None, lang: 
         body = f"<section class='cc-section'>{bar}<h1>{title}</h1><p>" + t("Die Rechnung läuft noch, bitte in einer Minute neu laden.",
                                                                         "The read is being computed, please reload in a minute.") + "</p></section>"
         return shell(title, "/bitcoin", body, extra_css=PAGE_CSS, disclaimer=READING_DISCLAIMER)
+    from src.dashboard.public_en import age_note
+
+    bar += age_note(de)  # review 26.12.2026: an open tab must say when its texts are old
     price, candles = desk["price"], desk["candles"]
     voice = None
     if other:

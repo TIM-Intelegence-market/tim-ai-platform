@@ -1246,6 +1246,17 @@ def chart_key(t: Any) -> str:
     return f"<ul class='dk-key' aria-label='{_safe(t('Legende', 'Legend'))}'>{rows}</ul><p class='dk-note'>{_safe(more)}</p>"
 
 
+def age_note(de: bool = False) -> str:
+    """A note that shows by itself 15 minutes after the page was loaded (style ``pub-age``, no script). For pages whose
+    text is from the page load while prices beside it go on (review 26.12.2026: an open tab was 18 hours old)."""
+    loaded = datetime.now(ZoneInfo("Europe/Berlin")).strftime("%d.%m. %H:%M")
+    return ("<p class='pub-age sev sev--warn'>" + (
+        f"Diese Seite wurde am {loaded} (Berlin) geladen und ist jetzt über 15 Minuten alt. Kurse im Chart laufen weiter, "
+        "die Texte nicht: bitte neu laden, bevor du dich darauf stützt." if de else
+        f"This page was loaded on {loaded} (Berlin) and is now more than 15 minutes old. Prices in the chart go on, the "
+        "texts do not: reload before you rely on them.") + "</p>")
+
+
 def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
     """BTC market read (Uzi 16.12.2026): live reading on top, the real chart, then auction, flow and positioning."""
     import json
@@ -1275,7 +1286,7 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
     for n, plan in enumerate(r["plans"], 1):
         cards.append(("dk-long" if plan["side"] == "long" else "dk-short", t(f"Wenn-Dann {n}", f"If-then {n}"), plan["text"]))
     mood = desk.get("group_mood")
-    read = ("<div class='dk-read'>" + "".join(f"<article class='dk-card {cls}'><h2>{_safe(h)}</h2><p>{_safe(txt)}</p></article>"
+    read = (age_note(de) + "<div class='dk-read'>" + "".join(f"<article class='dk-card {cls}'><h2>{_safe(h)}</h2><p>{_safe(txt)}</p></article>"
                                              for cls, h, txt in cards) + "</div>"
             f"<p class='dk-note'>{t('Papier-Karte, kein Signal, keine Order. Regeln sind erste Schätzwerte, ungetestet.', 'Paper map, not a signal, no orders. The rules are first estimates, untested.')}"
             + (f" {t('Stimmung der Gruppe', 'Group mood')}: <span class='dk-tag dk-tag--{_safe(mood)}'>{_safe({'up': t('hoch', 'up'), 'down': t('runter', 'down'), 'mixed': t('gemischt', 'mixed')}[mood])}</span>"
