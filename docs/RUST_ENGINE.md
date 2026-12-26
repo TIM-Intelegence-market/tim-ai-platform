@@ -534,3 +534,16 @@ nur auf Uzis eigenes Wort.
   ankommt, während Python schon liest, ist nicht nachgestellt; Sperre und Cursor in jeder Transaktion machen daraus doppelte
   Trades, die als doppelt gezählt werden. Unabhängig geprüft hat diesen Stand noch niemand außerhalb von Claude: ChatGPT und
   Codex waren bis 26.12.2026 gesperrt.
+
+## Neustart mit Reserve-Aufnahme
+
+Ein TIM-Neustart hält die Trade-Aufnahme für Sekunden an, weil der Empfänger ein Kindprozess von `main.py` ist. Fehlende
+Trades holt TIM danach über die fortlaufenden Trade-Nummern nach. Orderbuch, Optionen, Liquidationen und Marktkontext sind
+eigene Dienste und laufen weiter.
+
+Wer für den Neustart eine zweite, unabhängige Aufnahme will, startet vorher eine Kopie des Empfängers im Dateimodus:
+
+    ./tim-receiver symbol=BTCUSDT seconds=3600 out=<neuer Ordner>
+
+Ohne `store=postgres` schreibt sie nie in TIMs Datenbank. `trades.jsonl` und `summary.json` entstehen erst am Ende des Laufs;
+danach lassen sich beide Aufnahmen über die Trade-Nummern vergleichen.
