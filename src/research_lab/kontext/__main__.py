@@ -1,4 +1,4 @@
-"""``python -m src.research_lab.kontext quellen|lage --root DIR`` (public feeds, no key, no orders)."""
+"""``python -m src.research_lab.kontext quellen|lage|basis --root DIR`` (public feeds, no key, no orders)."""
 from __future__ import annotations
 
 import argparse
@@ -7,7 +7,7 @@ import signal
 import threading
 from pathlib import Path
 
-from src.research_lab.kontext import lage, quellen
+from src.research_lab.kontext import basis, lage, quellen
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -20,11 +20,19 @@ def main(argv: list[str] | None = None) -> int:
     h = sub.add_parser("lage")
     h.add_argument("--root", type=Path, required=True)
     h.add_argument("--options-dir", type=Path)
+    b = sub.add_parser("basis")
+    b.add_argument("--root", type=Path, required=True)
+    b.add_argument("--tim-data", type=Path, required=True)
+    b.add_argument("--options-flow", type=Path, nargs="+", default=list(basis.OPTIONS_DIRS))
+    b.add_argument("--book-root", type=Path, default=basis.BOOK_ROOT)
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     root = a.root.expanduser()
     if a.cmd == "lage":
         print(lage.run_once(root, a.options_dir.expanduser() if a.options_dir else None))
+        return 0
+    if a.cmd == "basis":
+        print(basis.run_once(basis.Sources(root, a.tim_data, tuple(a.options_flow), a.book_root)))
         return 0
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
