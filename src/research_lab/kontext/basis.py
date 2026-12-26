@@ -356,6 +356,16 @@ def read_liquidations(root: Path, end: int) -> Liquidations:
     return Liquidations(long, short, connected)
 
 
+class _Book(wall_rules.Tail):
+    """The wall reader, blind to rows received after ``until_ms`` (the file grows while it is read)."""
+
+    until_ms = 0
+
+    def _row(self, row: dict) -> None:
+        if row.get("recv_ms", 0) <= self.until_ms:
+            super()._row(row)
+
+
 def read_book(root: Path, now: datetime) -> dict[str, Any]:
     """Standing walls and resting quantity within 1 % of the mid price, read with the unchanged wall rules."""
     now_ms = int(now.timestamp() * 1000)
@@ -363,9 +373,11 @@ def read_book(root: Path, now: datetime) -> dict[str, Any]:
     files = wall_rules.segments(root, SYMBOL)
     if not files:
         raise Missing("keine Orderbuch-Aufnahme")
-    tail = wall_rules.Tail(root, SYMBOL, skip)
-    if len(files) > 1 and files[-1].name[:10] > datetime.fromtimestamp(skip / 1000, timezone.utc).date().isoformat():
-        tail._open(files[-2])  # just after midnight the book and the standing times come from yesterday's file
+    tail = _Book(root, SYMBOL, skip)
+    tail.until_ms = now_ms
+    # start in the file of the day the window begins: just after midnight the book comes from yesterday's file
+    first_day = datetime.fromtimestamp(skip / 1000, timezone.utc).date().isoformat()
+    tail._open(next((f for f in reversed(files) if f.name[:10] <= first_day), files[0]))
     tail.advance(1 << 40)
     view = tail.view()
     if not view["synced"] or view["mid"] is None or view["last_event_ms"] is None:

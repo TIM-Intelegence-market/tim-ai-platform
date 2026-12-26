@@ -201,3 +201,9 @@ def test_book_just_after_midnight_continues_from_the_day_before(tmp_path):
         "E": (midnight + 20) * 1000, "U": 11 + count, "u": 12 + count, "pu": 11 + count, "b": [], "a": []}}])
     state = basis.read_book(tmp_path, datetime.fromtimestamp(midnight + 60, timezone.utc))
     assert state["as_of"] == midnight + 20 and [w["low"] for w in state["walls"]] == [49_000.0]
+
+
+def test_book_ignores_rows_received_after_the_evaluation_time(tmp_path):
+    _book(tmp_path, END + 290)
+    now = datetime.fromtimestamp(END + 200, timezone.utc)
+    assert basis.read_book(tmp_path, now)["as_of"] <= END + 200
