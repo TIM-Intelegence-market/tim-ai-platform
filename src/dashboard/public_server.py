@@ -424,14 +424,6 @@ class PublicDashboardServer:
         return data if isinstance(data, dict) else None
 
     def render_page(self, path: str, query: dict[str, str], member: bool = False, owner: bool = False) -> str | None:
-        page = self._page(path, query, member, owner)
-        if page and owner:
-            from src.dashboard.public_en import owner_nav
-
-            return owner_nav(page, path)
-        return page
-
-    def _page(self, path: str, query: dict[str, str], member: bool, owner: bool) -> str | None:
         from src.dashboard import public_en
 
         if path == "/chart":
@@ -443,8 +435,7 @@ class PublicDashboardServer:
         if path == "/reading":
             return self.reading_page(query)
         if path == "/desk":  # Uzi 16.12.2026: price, auction and flow on one page with a live paper reading
-            desk = self.desk if owner or not self.desk else {**self.desk, "group_mood": None}  # the group's mood is private too
-            return public_en.desk_page(desk, "de" if query.get("lang") == "de" else "en")
+            return public_en.desk_page(self.desk, "de" if query.get("lang") == "de" else "en")
         if path == "/bitcoin":  # Uzi 22.12.2026: TIM's view and the second view of Bitcoin, side by side, never mixed
             from src.dashboard import btc_views
 
@@ -457,7 +448,7 @@ class PublicDashboardServer:
         if path == "/group":  # Uzi 16.12.2026: the group's theses and lean, prepared by a local job, behind the login
             from src.dashboard import group_view
 
-            return public_en.group_page(group_view.load(self.group_view_dir), "de" if query.get("lang") == "de" else "en")
+            return public_en.group_page(group_view.load(self.group_view_dir), "de" if query.get("lang") == "de" else "en", owner)
         if path == "/logins":  # Uzi 16.12.2026: who logged in with which device, owner only
             return public_en.logins_page(public_auth.read_login_log())
         if path == "/journal/trade":

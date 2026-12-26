@@ -37,8 +37,7 @@ DISCLAIMER = ("Research, not financial advice. Observation and paper tracking on
 # Uzi 07.12.2026 ("die seite rausnehmen"): the chart reading page is switched off, not deleted. True brings back
 # its menu entry and the page; the AI overlay layout, its data and the analysis log (/analyses) stay as they are.
 READING_PAGE_ON = False
-NAV = (("/chart", "Chart"), ("/guide", "Layout guide"), ("/bitcoin", "Bitcoin analysis"), ("/desk", "Market read"), ("/reading", "Chart reading"), ("/analyses", "Analysis log"), ("/journal", "Paper journal"))
-# Not in the menu: /group is Uzi's alone (26.12.2026, "Gruppe privat"; owner_nav adds it), /live is off the menu (no real money for now).
+NAV = (("/chart", "Chart"), ("/guide", "Layout guide"), ("/bitcoin", "Bitcoin analysis"), ("/desk", "Market read"), ("/reading", "Chart reading"), ("/analyses", "Analysis log"), ("/group", "Group view"), ("/journal", "Paper journal"))  # /live is off the menu (Uzi 26.12.2026: no real money for now)
 REPO = "https://github.com/TIM-Intelegence-market/tim-ai-platform"
 
 GROUPS_EN = {
@@ -339,12 +338,6 @@ def shell(title: str, active: str, body: str, extra_css: str = "", disclaimer: s
         f"<footer class='footer'>TIM · public read-only view · research, not financial advice · <a href='{REPO}' rel='noopener noreferrer'>source code</a></footer>"
         "</body></html>"
     )
-
-
-def owner_nav(page: str, path: str) -> str:
-    """The owner's menu has the private group view too; a member never sees the link."""
-    link = "<a href='/group'" + (" aria-current='page'" if path == "/group" else "") + ">Group view</a>"
-    return page.replace("<a href='/journal'", link + "<a href='/journal'", 1)
 
 
 def _old_note(seconds: float | None, limit: float, de: bool) -> str:
@@ -1605,19 +1598,24 @@ def logins_page(entries: list[Mapping[str, Any]]) -> str:
     return shell("Anmeldungen", "/logins", body, extra_css=ARCHIVE_CSS, disclaimer=READING_DISCLAIMER)
 
 
-def group_page(view: Mapping[str, Any], lang: str) -> str:
+def group_page(view: Mapping[str, Any], lang: str, owner: bool = False) -> str:
     """The signal group's view (Uzi 16.12.2026): how the group leans, what it thinks, which coins are current and
-    what the main voices say. Everything comes from the local job's file; community opinion, no signal."""
+    what the main voices say. Everything comes from the local job's file; community opinion, no signal.
+
+    Uzi 26.12.2026 ("gruppe privat"): only the owner sees names and the group's own words, which can carry who
+    bought how much. A member gets the mood and each coin's lean and interest, nothing a person wrote."""
     de = lang == "de"
     lg = "de" if de else "en"
-    named = (view.get("title") or {}).get(lg)
+    named = (view.get("title") or {}).get(lg) if owner else None  # the local title can name the group
     title = named or ("Gruppen-Sicht" if de else "Group view")
     every = view.get("every_h")
     when = _board_stamp(datetime.fromtimestamp(view["built"], ZoneInfo("Europe/Berlin")).isoformat()) if view.get("built") else "–"
-    intro = ((f"Was die Signalgruppe gerade denkt: Richtung, Thesen, aktuelle Coins und die wichtigsten Stimmen, "
+    parts = ("Richtung, Thesen, aktuelle Coins und die wichtigsten Stimmen" if owner else "Richtung und aktuelle Coins") if de else \
+        ("direction, theses, current coins and the main voices" if owner else "direction and current coins")
+    intro = ((f"Was die Signalgruppe gerade denkt: {parts}, "
               f"zusammengefasst aus ihren Beiträgen. Meinung der Gruppe, kein Signal von TIM. Neu alle {every:g} Stunden, zuletzt {when}."
               if every else "Was die Signalgruppe gerade denkt, zusammengefasst aus ihren Beiträgen.") if de else
-             (f"What the signal group thinks right now: direction, theses, current coins and the main voices, summed up from "
+             (f"What the signal group thinks right now: {parts}, summed up from "
               f"their posts. Group opinion, not a TIM signal. Refreshed every {every:g} hours, last {when}."
               if every else "What the signal group thinks right now, summed up from their posts."))
     links = "".join(f"<a href='/group?lang={code}'" + (" aria-current='page'" if code == lg else "") + f">{label}</a>"
@@ -1627,27 +1625,31 @@ def group_page(view: Mapping[str, Any], lang: str) -> str:
         body = _hero(title, intro) + f"<section class='cc-section'>{bar}<p class='pj-empty'>" + \
             ("Gerade keine Zusammenfassung vorbereitet." if de else "No summary prepared right now.") + "</p></section>"
         return shell(title, "/group", body, extra_css=ARCHIVE_CSS, disclaimer=READING_DISCLAIMER)
-    summary = (view.get("summary") or {}).get(lg) or ""
-    themes = (view.get("themes") or {}).get(lg) or []
+    summary = (view.get("summary") or {}).get(lg) or "" if owner else ""
+    themes = (view.get("themes") or {}).get(lg) or [] if owner else []
     count = view.get("messages")
     basis = (f"<span class='gv-score'>{count} {'Beiträge gelesen' if de else 'posts read'}</span>" if count else "")
     head = (f"<section class='cc-section wb-card'><div class='gv-mood'><h3>{'Stimmung der Gruppe' if de else 'Group mood'}</h3>"
-            f"{_group_lean(view.get('mood'), de)}{basis}</div><p class='gv-sum'>{_safe(summary)}</p>"
+            f"{_group_lean(view.get('mood'), de)}{basis}</div>"
+            + (f"<p class='gv-sum'>{_safe(summary)}</p>" if owner else "<p class='wb-soft'>"
+               + ("Namen, Thesen und Beträge aus der Gruppe sieht nur der Betreiber." if de else
+                  "Names, theses and amounts from the group are shown to the owner only.") + "</p>")
             + (f"<h3>{'Wie die Gruppe gerade denkt' if de else 'How the group thinks right now'}</h3><ul class='gv-themes'>"
                + "".join(f"<li>{_safe(t)}</li>" for t in themes) + "</ul>" if themes else "") + "</section>")
     coins = []
     for c in view.get("coins") or []:
         score = f"<span class='gv-score'>{'Interesse' if de else 'Interest'} {c['interest']}/10</span>" if c.get("interest") is not None else ""
-        who = f"<p class='wb-soft'>{'Genannt von' if de else 'Named by'} {_safe(c['who'])} · {_board_stamp(c['last'])}</p>" if c.get("who") else ""
+        who = f"<p class='wb-soft'>{'Genannt von' if de else 'Named by'} {_safe(c['who'])} · {_board_stamp(c['last'])}</p>" if c.get("who") and owner else ""
+        note = f"<p class='wb-p'>{_safe(c['note'][lg])}</p>" if owner else ""
         coins.append(f"<article class='wb-card'><div class='wb-head'><h3>{_safe(c['coin'])}</h3>{score}</div>"
-                     f"<p class='wb-p'>{_group_lean(c['lean'], de)}</p><p class='wb-p'>{_safe(c['note'][lg])}</p>{who}</article>")
+                     f"<p class='wb-p'>{_group_lean(c['lean'], de)}</p>{note}{who}</article>")
     voices = []
-    for v in view.get("voices") or []:
+    for v in (view.get("voices") or []) if owner else []:
         voices.append(f"<article class='wb-card'><div class='wb-head'><h3>{_safe(v['name'])}</h3>"
                       f"<span class='wb-price'>{_board_stamp(v['last'])}</span></div>"
                       f"<p class='wb-p'>{_group_lean(v['lean'], de)}</p><p class='wb-p'>{_safe(v['note'][lg])}</p></article>")
     extra = []
-    for sec in view.get("sections") or []:  # extra sections a local job adds (Uzi 16.12.2026)
+    for sec in (view.get("sections") or []) if owner else []:  # extra sections a local job adds (Uzi 16.12.2026)
         stamp = f"<span class='wb-price'>{_board_stamp(sec['last'])}</span>" if sec.get("last") else ""
         lists = "".join((f"<h3>{_safe(sec[key + '_title'][lg])}</h3>" if sec[key + "_title"][lg] else "")
                         + "<ul class='gv-themes'>" + "".join(f"<li>{_safe(i)}</li>" for i in sec[key][lg]) + "</ul>"
