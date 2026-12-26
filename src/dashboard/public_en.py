@@ -1148,20 +1148,9 @@ def desk_now(desk: Mapping[str, Any], t: Any) -> str:
     if tr:
         short = tr["side"] == "short"
         side = "Short" if short else "Long"
-        if tr["kind"] in ("with_trend", "against_trend"):
-            cond = (t(f"ein Rücklauf an {k(tr['level'])} abgewiesen wird", f"a bounce into {k(tr['level'])} is rejected") if short and tr["kind"] == "with_trend"
-                    else t(f"ein Rücksetzer an {k(tr['level'])} hält", f"a dip into {k(tr['level'])} holds") if not short and tr["kind"] == "with_trend"
-                    else t(f"1h über {k(tr['level'])} schließt und Open Interest steigt", f"1h closes above {k(tr['level'])} and open interest rises") if not short
-                    else t(f"1h unter {k(tr['level'])} schließt und Open Interest steigt", f"1h closes below {k(tr['level'])} and open interest rises"))
-        elif tr["kind"] == "trap":
-            cond = (t(f"1h wieder unter {k(tr['level'])} schließt (Bruch war eine Falle)", f"1h closes back under {k(tr['level'])} (the break was a trap)") if short
-                    else t(f"1h wieder über {k(tr['level'])} schließt (Bruch war eine Falle)", f"1h closes back above {k(tr['level'])} (the break was a trap)"))
-        elif tr["kind"] == "broken":
-            cond = (t(f"1h unter {k(tr['level'])} bleibt", f"1h closes stay under {k(tr['level'])}") if short
-                    else t(f"1h über {k(tr['level'])} bleibt", f"1h closes stay above {k(tr['level'])}"))
-        else:
-            cond = (t(f"ein Ausbruch unter {k(tr['level'])} scheitert", f"a break below {k(tr['level'])} fails") if not short
-                    else t(f"ein Ausbruch über {k(tr['level'])} scheitert", f"a break above {k(tr['level'])} fails"))
+        from src.dashboard import market_stand
+
+        cond = market_stand.condition(tr, t("de", "en"))
         stop = (t(f"1h-Schluss über {k(tr['level'])}", f"1h close above {k(tr['level'])}") if short
                 else t(f"1h-Schluss unter {k(tr['level'])}", f"1h close below {k(tr['level'])}"))
         target = t(f"Ziel {k(tr['target'])}", f"target {k(tr['target'])}") if tr.get("target") else t("Ziel offen", "target open")
@@ -1284,6 +1273,11 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
     head = _old_note(md.stale_since(desk), 0, de) + (f"<div class='dk-head'><h1>{_safe(title)}</h1><span class='dk-px'>{desk['price']:,.0f}</span>"
             f"<span class='dk-stamp'>{t('TIM-Lesart von', 'TIM read of')} {_safe(stamp)} Berlin · "
             f"{t('neu gerechnet alle 5 Minuten und sofort, wenn der Kurs eine Linie kreuzt', 'recomputed every 5 minutes and at once when the price crosses a line')}</span></div>")
+    from src.dashboard import market_stand
+
+    stand = market_stand.line(desk, "de" if de else "en", note=t(
+        "Diese eine Zeile steht gleich auf Markt-Read, Bitcoin und unter dem Chart. Alles darunter ist die Begründung.",
+        "This one line is the same on Market read, Bitcoin and under the chart. Everything below is the reasoning."))
     cards = [("dk-a", t("1 Auktion", "1 Auction"), r["auction"]), ("dk-f", t("2 Flow", "2 Flow"), r["flow"]),
              ("dk-p", t("3 Preis", "3 Price"), r["price"])]
     for n, plan in enumerate(r["plans"], 1):
@@ -1413,7 +1407,7 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
         + (f"<table class='dk-table'>{liq}</table>" if liq else "<p class='dk-none'>–</p>") + "</div>"
         f"<div class='dk-box'><h3>Funding</h3><p class='dk-none'>{'–' if fund is None else format(fund, '+.4f') + ' % / 8h'}</p>"
         f"{md.spark(s['funding'], '#c084fc', height=50, zero=True, label=lambda v: format(v, '+.4f') + ' %')}</div></div>")
-    body = (f"<section class='cc-section'>{bar}<div id='tc-text' data-fresh>{head}{desk_now(desk, t)}{read}</div><p id='tc-text-age' class='cc-note' hidden></p></section>" + chart +
+    body = (f"<section class='cc-section'>{bar}<div id='tc-text' data-fresh>{head}{stand}{desk_now(desk, t)}{read}</div><p id='tc-text-age' class='cc-note' hidden></p></section>" + chart +
             f"<section class='cc-section'><div class='dk-cols' id='tc-more' data-fresh>{auction}{flow}{position}</div></section>")
     return shell(title, "/desk", body, extra_css=DESK_CSS, disclaimer=READING_DISCLAIMER)
 
@@ -1487,7 +1481,7 @@ def _board_paths(text: Mapping[str, str]) -> str:
     return "<ul class='wb-paths'>" + "".join(rows) + "</ul>"
 
 
-def board_page(board: Mapping[str, Any], market: str | None, lang: str) -> str:
+def board_page(board: Mapping[str, Any], market: str | None, lang: str, stand: str = "") -> str:
     """TIM's watch board (Uzi 15.12.2026): one place per market with the chart and TIM's current observation;
     a click opens the deeper version (all pictures, background, what happened since) that the local job prepared."""
     from src.dashboard.watch_board import grouped
@@ -1509,7 +1503,7 @@ def board_page(board: Mapping[str, Any], market: str | None, lang: str) -> str:
         extra = f"m={_safe(current['market'])}&amp;" if current else ""
         return f"<a href='/analyses?{extra}lang={lg}'" + (" aria-current='page'" if on else "") + f">{_safe(label)}</a>"
 
-    bar = "<div class='rd-bar'>" + link("en", "English", not de) + link("de", "Deutsch", de) + "</div>"
+    bar = "<div class='rd-bar'>" + link("en", "English", not de) + link("de", "Deutsch", de) + "</div>" + stand
     img = lambda name, alt: f"<img class='wb-img' src='/analyses/img/{_safe(name)}' alt='{_safe(alt)}' loading='lazy'>"
     if current:  # the deeper analysis of one market
         if _board_old(current["as_of"], every):

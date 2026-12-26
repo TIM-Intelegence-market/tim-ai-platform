@@ -407,6 +407,14 @@ class PublicDashboardServer:
                 text = text.replace("<p>No open paper plans: TIM is waiting.</p>", "").replace("<p>Paper trading is paused.</p>", "")
         except Exception:  # noqa: BLE001 - the public chart must still render
             return ""
+        if member:  # the one stand of the market first (Uzi 26.12.2026); the text below is context of its own timeframes
+            try:
+                from src.dashboard import market_stand
+
+                text = market_stand.line(self.desk, "en", note="This is TIM's one stand for BTC. The text below describes single "
+                                         "timeframes and is context, not a second verdict.") + text
+            except Exception:  # noqa: BLE001 - a failing stand must not take the chart text with it
+                pass
         try:
             from src.dashboard import move_context
 
@@ -447,7 +455,14 @@ class PublicDashboardServer:
             from src.dashboard import watch_board
 
             lang = query.get("lang") if query.get("lang") in ("en", "de") else "en"
-            return public_en.board_page(watch_board.load(self.watch_board_dir), query.get("m"), lang)
+            from src.dashboard import market_stand
+
+            stand = "" if (query.get("m") or "BTC").upper().removesuffix("USDT") != "BTC" else market_stand.line(self.desk, lang, note=(
+                "TIMs Stand für BTC beim Laden dieser Seite, gleich wie auf Markt-Read. Die Einträge unten schreibt ein eigener Lauf zu festen Zeiten: "
+                "Sie sind Kontext mit eigenem Datum, kein zweites Urteil." if lang == "de" else
+                "TIM's stand for BTC when this page was loaded, the same as on Market read. The entries below are written by a separate job at fixed "
+                "times: they are context with their own date, not a second verdict."))
+            return public_en.board_page(watch_board.load(self.watch_board_dir), query.get("m"), lang, stand)
         if path == "/group":  # Uzi 16.12.2026: the group's theses and lean, prepared by a local job, behind the login
             from src.dashboard import group_view
 

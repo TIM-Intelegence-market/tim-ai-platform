@@ -31,7 +31,7 @@ def test_sniper_counts_only_the_main_variant_and_real_results() -> None:
 def test_stale_and_missing_methods_say_so() -> None:
     lagebild = {"trades": [], "updated_at": "2026-12-15T10:00:00Z", "bilder": [{"lage": "SHORT"}]}
     html = journal_active.methods({"lagebild": lagebild}, NOW)
-    assert "No new data since" in html and "TIM's trend picture right now: <b>SHORT</b>" in html
+    assert "No new data since" in html and "own trend picture (daily and 4-hour) right now: <b>SHORT</b>. It is not TIM's stand for the market" in html
     assert html.count("No data on this computer") == 4  # both AI tracks, Sniper, coins
 
 

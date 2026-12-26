@@ -310,7 +310,8 @@ def _lagebild_card(state: Mapping[str, Any] | None, now: float) -> str:
     total = sum(v for v in values if isinstance(v, (int, float)))
     picture = ai_trades._now(state)
     since = paper_pause.since()
-    foot = f"TIM's trend picture {'right now' if since is None else 'before the pause'}: <b>{_safe(picture)}</b>." if picture else ""
+    foot = (f"This strategy's own trend picture (daily and 4-hour) {'right now' if since is None else 'before the pause'}: "
+            f"<b>{_safe(picture)}</b>. It is not TIM's stand for the market: that is the one line on Market read.") if picture else ""
     status = _status(running, state.get("updated_at") or state.get("_seen"), now) if since is None else _pill("stale", f"Paused since {_when(since)}")
     return _card(title, what, status, _numbers(len(closed), total), foot)
 

@@ -173,8 +173,11 @@ def picture(candles: Sequence[Sequence[float]], price: float, view: Mapping[str,
         size = math.hypot(x2 - x1, y2 - y1) or 1
         ux, uy = (x2 - x1) / size, (y2 - y1) / size
         head = " ".join(f"{a:.1f},{b:.1f}" for a, b in ((x2, y2), (x2 - 13 * ux - 6 * uy, y2 - 13 * uy + 6 * ux), (x2 - 13 * ux + 6 * uy, y2 - 13 * uy - 6 * ux)))
-        out.append(f"<polyline points='{x0},{y(price):.1f} {x1},{y1:.1f} {x2 - 9 * ux:.1f},{y2 - 9 * uy:.1f}' fill='none' stroke='{color}' stroke-width='3.2' stroke-linejoin='round'{dash}/>"
-                   + (f"<circle cx='{x1}' cy='{y1:.1f}' r='4.5' fill='{color}'/>" if not _crossed(p, price) else "") + f"<polygon points='{head}' fill='{color}'/>")
+        # the arrow of the stated lean is the bold one; a path against it stays visible, thin and pale (review 26.12.2026)
+        against = view.get("lean") in ("up", "down") and p["side"] != view["lean"]
+        look = " class='bv-against' opacity='.4'" if against else ""
+        out.append(f"<g{look}><polyline points='{x0},{y(price):.1f} {x1},{y1:.1f} {x2 - 9 * ux:.1f},{y2 - 9 * uy:.1f}' fill='none' stroke='{color}' stroke-width='{1.6 if against else 3.2}' stroke-linejoin='round'{dash}/>"
+                   + (f"<circle cx='{x1}' cy='{y1:.1f}' r='4.5' fill='{color}'/>" if not _crossed(p, price) else "") + f"<polygon points='{head}' fill='{color}'/></g>")
     return "".join(out) + "</svg>"
 
 
@@ -242,6 +245,7 @@ def _card(kind: str, view: Mapping[str, Any], when: str, warn: str, pic: str, pr
 
 def page(desk: Mapping[str, Any] | None, other: Mapping[str, Any] | None, lang: str, now: float | None = None, named: bool = True) -> str:
     """The Bitcoin category: one line that compares, then the two views, each with its own picture, plan and levels."""
+    from src.dashboard import market_stand
     from src.dashboard.public_en import READING_DISCLAIMER, _old_note, shell
 
     de, now = lang == "de", now or time.time()
@@ -289,5 +293,7 @@ def page(desk: Mapping[str, Any] | None, other: Mapping[str, Any] | None, lang: 
         cards.append("<article class='bv-card bv-card--other'><p class='bv-text'>" + t("Die zweite Sicht ist gerade nicht verfügbar.", "The second view is not available right now.") + "</p></article>")
     body = (_old_note(md.stale_since(desk, now), 0, de) + f"<section class='cc-section'>{bar}<div class='bv-top'><h1>{title}</h1><span class='bv-px'>{md._k(price)}</span>"
             f"<p class='bv-soft'>{t('Zwei getrennte Sichten, gleicher Chart, gleiche Preisskala', 'Two separate views, same chart, same price scale')} · {_stamp(made)} Berlin</p></div>"
+            + market_stand.line(desk, lang, now, t("TIMs Stand beim Laden dieser Seite, gleich wie auf Markt-Read und unter dem Chart. Die zweite Sicht ist davon getrennt.",
+                                                    "TIM's stand when this page was loaded, the same as on Market read and under the chart. The second view is separate from it."))
             + (f"<p class='bv-cmp'>{compare}</p>" if compare else "") + f"<div class='bv-two'>{''.join(cards)}</div></section>")
     return shell(title, "/bitcoin", body, extra_css=PAGE_CSS, disclaimer=READING_DISCLAIMER)
