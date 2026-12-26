@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import argparse
 import logging
+import resource
 import signal
 import threading
+import time
 from pathlib import Path
 
 from src.research_lab.kontext import basis, lage, quellen
@@ -25,6 +27,7 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--tim-data", type=Path, required=True)
     b.add_argument("--options-flow", type=Path, nargs="+", default=list(basis.OPTIONS_DIRS))
     b.add_argument("--book-root", type=Path, default=basis.BOOK_ROOT)
+    b.add_argument("--limit", type=float, default=basis.LIMIT_S, help="seconds after which the run stops reading")
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     root = a.root.expanduser()
@@ -32,7 +35,10 @@ def main(argv: list[str] | None = None) -> int:
         print(lage.run_once(root, a.options_dir.expanduser() if a.options_dir else None))
         return 0
     if a.cmd == "basis":
-        print(basis.run_once(basis.Sources(root, a.tim_data, tuple(a.options_flow), a.book_root)))
+        started = time.monotonic()
+        out = basis.run_once(basis.Sources(root, a.tim_data, tuple(a.options_flow), a.book_root), limit=a.limit)
+        used = resource.getrusage(resource.RUSAGE_SELF)
+        logging.getLogger("kontext").info("%s, %.0f s, %.1f s CPU", out or "ein anderer Lauf rechnet noch", time.monotonic() - started, used.ru_utime + used.ru_stime)
         return 0
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())

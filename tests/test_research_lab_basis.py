@@ -1,11 +1,15 @@
 import gzip
 import json
 import math
+import os
+import random
+import time
+import zlib
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from src.research_lab.kontext import basis, quellen
+from src.research_lab.kontext import basis, quellen, zwischenspeicher
 from src.research_lab.liquidations import store as liq_store
 
 HOUR = 3600
@@ -279,3 +283,173 @@ def test_liquidation_received_after_the_full_hour_counts_for_its_own_time(src):
     event = {"e": "forceOrder", "o": {"s": "BTCUSDT", "S": "BUY", "X": "FILLED", "ap": "50000", "z": "1", "T": END * 1000 - 500}}
     liq_store.append(src.liquidations, liq_store.make_record("message", "binance", "s", END * 10**9 + 10**8, 1, json.dumps(event)))
     assert basis.build(src, NOW, _fetch)["fragen"]["positionen"]["liq_short_24h"]["wert"] == 50_000
+
+
+def _close(folder):
+    """Give every file an old change time, so that its extract is kept."""
+    for path in [folder] if folder.is_file() else folder.rglob("*"):
+        if path.is_file():
+            os.utime(path, (1, 1))
+
+
+def test_second_run_reads_extracts_and_gives_the_same_numbers(src, tmp_path, monkeypatch):
+    plain = basis.build(src, NOW, _fetch)
+    for folder in (src.tim_data / "perp_flow", tmp_path / "options", tmp_path / "liq"):
+        _close(folder)
+    first = basis.build(src, NOW, _fetch)
+    monkeypatch.setattr(basis, "_trades", None)
+    monkeypatch.setattr(basis, "_dvol_candles", None)
+    monkeypatch.setattr(basis, "_liquidation_day", None)
+    monkeypatch.setattr(basis, "_perp_hours", None)
+    assert first["fehlt"] == [] and plain == first == basis.build(src, NOW, _fetch)
+    path = src.options_dirs[0] / "BTCOPTTRADES" / "2026-12-22.1.jsonl.gz"
+    path.write_bytes(path.read_bytes())  # written again: the extract no longer counts
+    assert "TypeError" in basis.build(src, NOW, _fetch)["fragen"]["umsatz"]["optionen_24h"]["fehlt"]
+
+
+def _long_book(root, first, last, step_ms=500, close=False):
+    """A growing recorder file: noisy depth rows, sync flush every 5 s like the recorder."""
+    rng = random.Random(3)
+    path = root / "BTCUSDT" / "2026-12-23.1.jsonl.gz"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pack = zlib.compressobj(6, zlib.DEFLATED, 31)
+    bids = [[str(50_000 - 10 * i), "1"] for i in range(1, 200)] + [["49000", "200"]]
+    asks = [[str(50_000 + 10 * i), "1"] for i in range(1, 200)]
+    rows = [{"recv_ms": first * 1000, "kind": "snapshot", "msg": {"lastUpdateId": 10, "bids": bids, "asks": asks}}]
+    out = b""
+    for n, t in enumerate(range(first * 1000, last * 1000 + 1, step_ms)):
+        rows.append({"recv_ms": t, "kind": "depth", "msg": {"E": t, "U": 10 + n if n else 9, "u": 11 + n, "pu": 10 + n, "b": [
+            [str(50_000 - 10 * rng.randint(1, 90)), str(rng.randint(1, 9) / 7)] for _ in range(6)], "a": []}})
+        if t % 600_000 == 0:  # the recorder writes a snapshot every few minutes, a later start needs one
+            rows.append({"recv_ms": t, "kind": "snapshot", "msg": {"lastUpdateId": 11 + n, "bids": bids, "asks": asks}})
+        if n % 10 == 0:
+            out += pack.compress("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode()) + pack.flush(zlib.Z_SYNC_FLUSH)
+            rows = []
+    out += pack.compress("".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode())
+    path.write_bytes(out + pack.flush(zlib.Z_FINISH if close else zlib.Z_SYNC_FLUSH))
+    return path
+
+
+@pytest.mark.parametrize("close", [False, True])
+def test_order_book_goes_on_from_a_kept_point_with_the_same_result(tmp_path, monkeypatch, close):
+    monkeypatch.setattr(basis.wall_rules, "CHUNK", 1 << 16)
+    cache = tmp_path / "cache"
+    now = datetime.fromtimestamp(END, timezone.utc)
+    path = _long_book(tmp_path, END - 3 * HOUR, END - 5)
+    basis.read_book(tmp_path, now, cache)
+    stat = path.stat()
+    longer = _long_book(tmp_path, END - 3 * HOUR, END + HOUR - 5, close=close)
+    assert longer.stat().st_ino == stat.st_ino
+    later = now + timedelta(hours=1)
+    read = []
+    feed = basis._Book._feed
+    monkeypatch.setattr(basis._Book, "_feed", lambda self, data: (read.append(len(data)), feed(self, data))[1])
+    resumed = basis.read_book(tmp_path, later, cache)
+    part = sum(read)
+    read.clear()
+    assert resumed == basis.read_book(tmp_path, later) and resumed["walls"]
+    assert part < 0.7 * sum(read)
+
+
+def test_damaged_point_costs_time_not_the_book(tmp_path, monkeypatch):
+    monkeypatch.setattr(basis.wall_rules, "CHUNK", 1 << 16)
+    now, cache = datetime.fromtimestamp(END, timezone.utc), tmp_path / "cache"
+    path = _long_book(tmp_path, END - 3 * HOUR, END - 5)
+    full = basis.read_book(tmp_path, now, cache)
+    kept = json.loads((cache / "orderbuch.json").read_text())
+    assert kept["points"]
+    for point in kept["points"]:
+        point.update(offset=point["offset"] + 7, before=basis._before(path, point["offset"] + 7), recv_ms=(END - 3 * HOUR) * 1000)
+    (cache / "orderbuch.json").write_text(json.dumps(kept))
+    assert basis.read_book(tmp_path, now, cache) == full
+
+
+def test_trailer_cut_between_two_reads_does_not_damage_the_next_member():
+    text = "".join(f"{random.Random(i).random()}\n" for i in range(20_000)).encode()
+    pack = zlib.compressobj(6, zlib.DEFLATED, 31)
+    head = pack.compress(text[:200_000]) + pack.flush(zlib.Z_SYNC_FLUSH)
+    data = head + pack.compress(text[200_000:]) + pack.flush() + gzip.compress(b"next")
+    reader = zwischenspeicher.Inflate(lambda *_: None, text[200_000 - zwischenspeicher.DICT:200_000])
+    end = len(data) - len(gzip.compress(b"next")) - 3
+    got = reader.decompress(data[len(head):end])
+    assert not reader.eof and got == text[200_000:]
+    assert reader.decompress(data[end:]) == b"" and reader.eof and gzip.decompress(reader.unused_data) == b"next"
+
+
+def test_run_stops_at_its_limit_and_names_what_is_open(src, monkeypatch):
+    def slow(*_):
+        while True:
+            try:
+                time.sleep(5)
+            except Exception:  # noqa: BLE001, S112 - readers skip odd rows like this and must not swallow the limit
+                continue
+
+    monkeypatch.setattr(basis, "read_liquidations", slow)
+    out = basis.run_once(src, NOW, _fetch, limit=2)
+    q = json.loads(out.read_text())["fragen"]
+    assert q["umsatz"]["spot_24h"]["wert"] and q["positionen"]["liq_long_24h"]["fehlt"] == basis.TIME_UP
+    assert q["hindernisse"]["mauer_unten"]["fehlt"] == basis.TIME_UP
+
+
+def test_hours_without_a_run_get_a_row_that_says_so(src):
+    basis.run_once(src, NOW - timedelta(hours=3), _fetch)
+    out = basis.run_once(src, NOW, _fetch)
+    rows = basis.read_jsonl(out)
+    assert [r["stunde"][11:13] for r in rows] == ["09", "10", "11", "12"]
+    assert [bool(r.get("ausgelassen")) for r in rows] == [False, True, True, False] and rows[1]["fehlt"]
+
+
+def test_no_second_run_while_the_first_is_at_it(src):
+    inside = []
+    basis.run_once(src, NOW, lambda url: (inside.append(basis.run_once(src, NOW, _fetch)), _fetch(url))[1])
+    assert set(inside) == {None} and len((src.root / "basis" / "2026-12-23.jsonl").read_text().splitlines()) == 1
+
+
+def test_connection_that_runs_over_midnight_has_no_hole(tmp_path):
+    midnight = int(datetime(2026, 12, 23, tzinfo=timezone.utc).timestamp())
+    for venue in ("binance", "bybit"):
+        for t in range(midnight - 2 * HOUR - 30, END + 60, 60):
+            liq_store.append(tmp_path, liq_store.make_record("alive", venue, "s", t * 10**9, t))
+    found = basis.read_liquidations(tmp_path, END, NOW)
+    assert found.connected[midnight - HOUR] == found.connected[midnight] == 1.0
+
+
+def test_aborted_reading_leaves_its_points_for_the_next_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(basis.wall_rules, "CHUNK", 1 << 16)
+    now, cache = datetime.fromtimestamp(END, timezone.utc), tmp_path / "cache"
+    _long_book(tmp_path, END - 6 * HOUR, END - 5)
+    feed, read = basis._Book._feed, []
+
+    def limited(self, data):
+        read.append(len(data))
+        if len(read) == 12:
+            raise basis.TimeUp
+        feed(self, data)
+
+    monkeypatch.setattr(basis._Book, "_feed", limited)
+    with pytest.raises(basis.TimeUp):
+        basis.read_book(tmp_path, now, cache)
+    read[:] = [0] * 12
+    resumed = basis.read_book(tmp_path, now, cache)
+    part = sum(read)
+    read[:] = [0] * 12
+    assert resumed == basis.read_book(tmp_path, now) and part < 0.8 * sum(read)
+
+
+def test_refused_cache_folder_costs_no_number(src, tmp_path):
+    for folder in (src.tim_data / "perp_flow", tmp_path / "options", tmp_path / "liq"):
+        _close(folder)
+    (src.root / "basis-cache").write_text("a file where the folder should be")
+    assert basis.build(src, NOW, _fetch)["fehlt"] == []
+
+
+def test_hours_are_named_at_most_a_week_back(src):
+    old = src.root / "basis" / "2026-12-01.jsonl"
+    old.parent.mkdir()
+    old.write_text(json.dumps({"stunde": "2026-12-01T05:00:00+00:00"}) + "\n")
+    assert len(basis._skipped(src.root, END)) == 7 * 24
+
+
+def test_everything_after_the_deadline_is_missing_without_reading(src):
+    q = basis.build(src, NOW, lambda url: pytest.fail("read after the deadline"), -math.inf)["fragen"]
+    assert {n["fehlt"] for numbers in q.values() for n in numbers.values()} == {basis.TIME_UP}
