@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from src.research_lab.kontext import basis
+from src.research_lab.kontext import basis, quellen
 from src.research_lab.liquidations import store as liq_store
 
 HOUR = 3600
@@ -65,16 +65,22 @@ def _liquidations(root, start, end, hole=None):
         liq_store.append(root, liq_store.make_record("message", "binance", "s", (END - 1799) * 10**9, 1, json.dumps(payload)))
 
 
-def _book(root, last=None):
+def _book(root, last=None, minutes=70):
     last = last or END + 290
     msg = {"lastUpdateId": 10, "bids": [[str(50_000 - 10 * i), "1"] for i in range(1, 200)] + [["49000", "200"]],
            "asks": [[str(50_000 + 10 * i), "1"] for i in range(1, 200)]}
-    first = last - 3000
+    first = last - minutes * 60
     rows = [{"recv_ms": first * 1000, "kind": "snapshot", "msg": msg}]
     for n, t in enumerate(range(first, last + 1, 30)):
         rows.append({"recv_ms": t * 1000, "kind": "depth", "msg": {"E": t * 1000, "U": 10 + n, "u": 11 + n, "pu": 10 + n, "b": [], "a": []}})
     rows[1]["msg"]["U"], rows[1]["msg"]["u"] = 9, 11
     _gz(root / "BTCUSDT" / "2026-12-23.1.jsonl.gz", rows)
+
+
+def _premium(root, t, bybit_t=None):
+    quellen.append([
+        {"source": "coinbase_ticker", "recv_ms": t * 1000, "ok": True, "data": {"price": "49975"}},
+        {"source": "bybit_ticker", "recv_ms": (bybit_t or t) * 1000, "ok": True, "data": {"result": {"list": [{"indexPrice": "50000"}]}}}], root)
 
 
 @pytest.fixture
@@ -98,8 +104,7 @@ def src(tmp_path):
     _liquidations(tmp_path / "liq", start, END)
     _book(tmp_path / "book")
     root = tmp_path / "kontext"
-    (root / "lage").mkdir(parents=True)
-    (root / "lage" / "2026-12-23.jsonl").write_text(json.dumps({"hour_utc": _iso(END), "coinbase_premium_pct": -0.05}) + "\n")
+    _premium(root, END + 240)
     return basis.Sources(root, data, (options,), tmp_path / "book", tmp_path / "liq")
 
 
@@ -125,6 +130,7 @@ def test_full_row_has_every_number_and_the_right_values(src):
     assert q["hindernisse"]["gamma"]["kurz"] is True and q["hindernisse"]["gamma"]["stand"] == _iso(END)
     assert q["hindernisse"]["volumen_profil"]["unten"] <= 50_002.5 <= q["hindernisse"]["volumen_profil"]["oben"]
     assert q["druck"]["coinbase_aufschlag"]["rang"] is None and q["druck"]["coinbase_aufschlag"]["wort"] is None
+    assert q["druck"]["coinbase_aufschlag"]["wert"] == -0.05
 
 
 def test_running_hour_and_later_states_are_not_used(src):
@@ -133,8 +139,13 @@ def test_running_hour_and_later_states_are_not_used(src):
     before = basis.build(src, NOW, _fetch)
     payload["rows"].append([END, 50_000.0, 1e6, 1e6])
     path.write_bytes(gzip.compress(json.dumps(payload).encode()))
-    with (src.root / "lage" / "2026-12-23.jsonl").open("a") as handle:
-        handle.write(json.dumps({"hour_utc": _iso(END + HOUR), "coinbase_premium_pct": 9}) + "\n")
+    quellen.append([{"source": "coinbase_ticker", "recv_ms": (END + 400) * 1000, "ok": True, "data": {"price": "60000"}}], src.root)
+    late = {**_trade("late", END - 60), "recv_ms": (END + 400) * 1000}
+    _gz(src.options_dirs[0] / "BTCOPTTRADES" / "2026-12-23.2.jsonl.gz", [late])
+    _gz(src.options_dirs[0] / "BTCOPTDVOL" / "2026-12-23.2.jsonl.gz", [
+        {"kind": "dvol", "recv_ms": (END + 400) * 1000, "result": {"data": [[(END + 180) * 1000, 1, 1, 1, 1.0]]}}])
+    event = {"e": "forceOrder", "o": {"s": "BTCUSDT", "S": "SELL", "X": "FILLED", "ap": "50000", "z": "9", "T": (END - 5) * 1000}}
+    liq_store.append(src.liquidations, liq_store.make_record("message", "binance", "s", (END + 400) * 10**9, 1, json.dumps(event)))
     assert basis.build(src, NOW, _fetch) == before
 
 
@@ -207,3 +218,64 @@ def test_book_ignores_rows_received_after_the_evaluation_time(tmp_path):
     _book(tmp_path, END + 290)
     now = datetime.fromtimestamp(END + 200, timezone.utc)
     assert basis.read_book(tmp_path, now)["as_of"] <= END + 200
+
+
+def _options(src, trades):
+    _gz(src.options_dirs[0] / "BTCOPTTRADES" / "2026-12-22.1.jsonl.gz", trades)
+    return basis.build(src, NOW, _fetch)["fragen"]["umsatz"]["optionen_24h"]
+
+
+def test_options_gap_row_silence_and_early_stop(src):
+    every = [_trade(i, t) for i, t in enumerate(range(END - 40 * 86_400, END + 1, 600))]
+    small = _options(src, [*every, {"kind": "gap", "from_ms": (END - 9 * HOUR) * 1000, "to_ms": (END - 8 * HOUR) * 1000}])
+    assert small["wert"] and small["abdeckung"] == round(23 / 24, 4)
+    large = _options(src, [*every, {"kind": "gap", "from_ms": (END - 9 * HOUR) * 1000, "to_ms": (END - 7 * HOUR) * 1000}])
+    assert large["fehlt"] == "Options-Aufnahme mit Lücke"
+    silent = _options(src, [t for t in every if not END - 9 * HOUR < t["raw"]["timestamp"] / 1000 < END - 7 * HOUR])
+    assert silent["fehlt"] == "Options-Aufnahme mit Lücke"  # nobody wrote a gap row, the silence itself is one
+    assert "vollen Stunde" in _options(src, [t for t in every if t["raw"]["timestamp"] / 1000 < END - 300])["fehlt"]
+
+
+def test_premium_needs_two_fresh_prices_of_the_same_moment(tmp_path):
+    _premium(tmp_path, END, bybit_t=END - 1200)
+    with pytest.raises(basis.Missing):
+        basis.read_premium(tmp_path, NOW)
+    _premium(tmp_path, END + 60)
+    assert basis.read_premium(tmp_path, NOW) == (END + 60, pytest.approx(-0.05))
+    with pytest.raises(basis.Missing):
+        basis.read_premium(tmp_path, NOW + timedelta(minutes=10))
+
+
+def test_short_observation_says_nothing_about_walls_or_depth(src, tmp_path):
+    _book(src.book_root, minutes=20)
+    q = basis.build(src, NOW, _fetch)["fragen"]["hindernisse"]
+    assert all("beobachtet" in q[k]["fehlt"] for k in ("mauer_unten", "mauer_oben", "tiefe_kauf", "tiefe_verkauf"))
+    _book(src.book_root, minutes=40)
+    q = basis.build(src, NOW, _fetch)["fragen"]["hindernisse"]
+    assert q["mauer_unten"]["wert"] and "beobachtet" in q["tiefe_kauf"]["fehlt"]
+
+
+def test_hour_that_failed_the_exchange_check_is_not_used(src):
+    path = src.tim_data / "perp_flow" / "state.json"
+    state = json.loads(path.read_text())
+    path.write_text(json.dumps({**state, "checks": [{"hour": _iso(END - 3 * HOUR), "ok": False}]}))
+    q = basis.build(src, NOW, _fetch)["fragen"]
+    assert q["umsatz"]["perp_24h"]["fehlt"] and q["hindernisse"]["volumen_profil"]["fehlt"]
+
+
+def test_odd_rows_are_skipped_and_a_torn_line_costs_only_itself(src):
+    for name in ("perp_flow/oi-BTCUSDT-1h.jsonl", "options/gamma_levels.jsonl"):
+        with (src.tim_data / name).open("a") as handle:
+            handle.write('{}\n{"t": null, "as_of": 5}\n')
+    out = src.root / "basis" / "2026-12-23.jsonl"
+    out.parent.mkdir()
+    out.write_text('{}\n{"stunde": "2026-12-2')
+    basis.run_once(src, NOW, _fetch)
+    rows = basis.read_jsonl(out)
+    assert len(rows) == 2 and rows[-1]["fehlt"] == []
+
+
+def test_liquidation_received_after_the_full_hour_counts_for_its_own_time(src):
+    event = {"e": "forceOrder", "o": {"s": "BTCUSDT", "S": "BUY", "X": "FILLED", "ap": "50000", "z": "1", "T": END * 1000 - 500}}
+    liq_store.append(src.liquidations, liq_store.make_record("message", "binance", "s", END * 10**9 + 10**8, 1, json.dumps(event)))
+    assert basis.build(src, NOW, _fetch)["fragen"]["positionen"]["liq_short_24h"]["wert"] == 50_000

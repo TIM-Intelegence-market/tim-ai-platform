@@ -31,6 +31,7 @@ from urllib.request import Request, urlopen
 
 from src.dashboard.footprint_data import profile_from_rows
 from src.research_lab.bitunix.recorder import read_segment
+from src.research_lab.kontext import lage, quellen
 from src.research_lab.liquidations import events as liq_events
 from src.research_lab.liquidations import store as liq_store
 from src.research_lab.options_flow import contract
@@ -46,7 +47,11 @@ FULL_SHARE = 2 / 3     # below 20 of 30 days the rank is marked "kurz" ...
 MIN_SHARE = 7 / 30     # ... and below 7 days there is none
 MIN_COVERAGE = 0.95    # share of a 24 h window a stream recorder must have been connected
 MAX_AGE_S = 2 * HOUR   # an older state is missing, not shown as current
+SILENCE_S = 1800       # options: no trade for this long counts as not recorded
+PAIR_S = 300           # the two prices of the Coinbase premium must be this close in time and this fresh
+OBSERVED_S = 3600      # the 1 % depth needs this long to fill: a snapshot reaches only about 0.25 % per side
 DEPTH_PCT = 0.01
+OWN = ("tiefe_kauf", "tiefe_verkauf", "tiefe_ueberhang", "coinbase_aufschlag")  # ranked against earlier rows of this file
 QUESTIONS = ("bewegung", "umsatz", "druck", "positionen", "hindernisse")
 SPOT_URL = "https://api.binance.com/api/v3/klines?symbol=BTCUSDT&interval=1h&limit=1000&endTime={end}"
 FUNDING_URL = "https://fapi.binance.com/fapi/v1/fundingRate?symbol=BTCUSDT&limit=100&endTime={end}"
@@ -155,6 +160,20 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def points(rows: Iterable[Any], read: Callable[[Any], tuple[float, float]]) -> dict[int, float]:
+    """Time (epoch seconds) -> number; a row that does not have the expected shape is skipped, it is no value."""
+    out: dict[int, float] = {}
+    for row in rows:
+        try:
+            t, value = read(row)
+            t, value = int(t), float(value)
+        except (KeyError, IndexError, TypeError, ValueError):
+            continue
+        if math.isfinite(value):
+            out[t] = value
+    return out
+
+
 def _days(first: int, end: int) -> list[str]:
     day, last = datetime.fromtimestamp(first, timezone.utc).date(), datetime.fromtimestamp(end, timezone.utc).date()
     return [(day + timedelta(days=i)).isoformat() for i in range((last - day).days + 1)]
@@ -208,7 +227,8 @@ class Perp:
 
     def known(self, end: int) -> bool:
         start_ms, end_ms = (end - WINDOW * HOUR) * 1000, end * 1000
-        return any(s[0] <= start_ms and s[1] >= end_ms - 1 for s in self.segments)
+        hours = all(end - k * HOUR in self.volume for k in range(1, WINDOW + 1))
+        return hours and any(s[0] <= start_ms and s[1] >= end_ms - 1 for s in self.segments)
 
 
 def read_perp(folder: Path, end: int) -> Perp:
@@ -231,6 +251,11 @@ def read_perp(folder: Path, end: int) -> Perp:
             delta[hour] = delta.get(hour, 0.0) + (bought - sold) * price
             if bucket >= end - WINDOW * HOUR:
                 window.append([bucket, level, sold, bought])
+    for check in state.get("checks") or []:
+        if check.get("ok") is False:  # Binance's own hourly candle disagreed: this hour is not proven
+            bad = int(datetime.fromisoformat(check["hour"]).timestamp())
+            volume.pop(bad, None)
+            delta.pop(bad, None)
     return Perp(volume, delta, window, tick, [list(map(int, s)) for s in state.get("segments") or []])
 
 
@@ -242,8 +267,10 @@ class Options:
     first: float
 
     def known(self, end: int) -> bool:
-        start = end - WINDOW * HOUR
-        return self.first <= start and covered_share(self.gaps, start, end) >= MIN_COVERAGE
+        return self.first <= end - WINDOW * HOUR and self.coverage(end) >= MIN_COVERAGE
+
+    def coverage(self, end: int) -> float:
+        return covered_share(self.gaps, end - WINDOW * HOUR, end)
 
 
 def _option_segments(dirs: Sequence[Path], stream: str, first: int) -> list[Path]:
@@ -258,8 +285,7 @@ def read_options(dirs: Sequence[Path], end: int, now: datetime) -> Options:
     delta: Hourly = {}
     gaps: list[tuple[float, float]] = []
     seen: set[str] = set()
-    oldest: float | None = None
-    latest = 0.0
+    times: list[float] = []
     for path in _option_segments(dirs, "TRADES", first):
         for row in read_segment(path)[0]:
             if row.get("kind") == "gap" and row.get("from_ms") and row.get("to_ms"):
@@ -274,17 +300,20 @@ def read_options(dirs: Sequence[Path], end: int, now: datetime) -> Options:
                 continue
             seen.add(trade["trade_id"])
             t = trade["ts_ms"] / 1000
-            oldest, latest = t if oldest is None else min(oldest, t), max(latest, t)
+            times.append(t)
             if not first <= t < end:
                 continue
             hour = int(t // HOUR * HOUR)
             premium[hour] = premium.get(hour, 0.0) + trade["premium_usd"]
             if not (trade["block"] or trade["liquidation"]):
                 delta[hour] = delta.get(hour, 0.0) + direction(trade) * trade["premium_usd"]
-    if oldest is None:
+    if not times:
         raise Missing("keine Options-Trades aufgenommen")
-    if latest < end - 900:  # BTC options trade every few minutes
-        raise Missing("Options-Aufnahme steht")
+    times.sort()
+    if times[-1] < end:  # only a trade after the full hour proves that the hour was recorded to its end
+        raise Missing("Options-Aufnahme reicht nicht bis zur vollen Stunde")
+    gaps += [(a, b) for a, b in pairwise(times) if b - a > SILENCE_S]
+    oldest = times[0]
     for hour in range(int(oldest // HOUR * HOUR), end, HOUR):  # an hour without a trade inside the recording is a zero
         premium.setdefault(hour, 0.0)
         delta.setdefault(hour, 0.0)
@@ -300,9 +329,8 @@ def read_dvol(dirs: Sequence[Path], end: int, now: datetime) -> dict[int, float]
             recv = row.get("recv_ms", math.inf)
             if row.get("kind") != "dvol" or recv > now_ms:
                 continue
-            for candle in (row.get("result") or {}).get("data") or []:
-                if candle[0] + 60_000 <= recv:  # the running candle may still change
-                    out[int(candle[0]) // 1000] = float(candle[4])
+            candles = points((row.get("result") or {}).get("data") or [], lambda c: (c[0] // 1000, c[4]))
+            out.update((t, v) for t, v in candles.items() if (t + 60) * 1000 <= recv)  # the running candle may still change
     return out
 
 
@@ -319,7 +347,7 @@ class Liquidations:
         return sum(self.connected.get(end - k * HOUR, 0.0) for k in range(1, WINDOW + 1)) / WINDOW
 
 
-def read_liquidations(root: Path, end: int) -> Liquidations:
+def read_liquidations(root: Path, end: int, now: datetime) -> Liquidations:
     first = end - (HISTORY + WINDOW) * HOUR
     ns = liq_store.NS_PER_S
     long: Hourly = {}
@@ -327,7 +355,7 @@ def read_liquidations(root: Path, end: int) -> Liquidations:
     connected: Hourly = {}
     hours = range(first, end, HOUR)
     for venue, parse in liq_events.PARSERS.items():
-        records = liq_store.records_between(root, venue, first * ns, end * ns)
+        records = liq_store.records_between(root, venue, first * ns, int(now.timestamp() * ns))  # up to now: late arrivals
         found = []
         for record in records:
             if record["kind"] != "message":
@@ -356,14 +384,42 @@ def read_liquidations(root: Path, end: int) -> Liquidations:
     return Liquidations(long, short, connected)
 
 
+def read_premium(root: Path, now: datetime) -> tuple[float, float]:
+    """Coinbase price against Bybit's index price: both answers fresh and from the same moment, or nothing."""
+    now_ms = now.timestamp() * 1000
+    latest: dict[str, tuple[float, float]] = {}
+    day_ms = 86_400_000
+    for row in quellen.read_day(root, int(now_ms) - day_ms) + quellen.read_day(root, int(now_ms)):
+        recv, name = row.get("recv_ms"), row.get("source")
+        if not row.get("ok") or not isinstance(recv, int) or recv > now_ms or name not in ("coinbase_ticker", "bybit_ticker"):
+            continue
+        data = row.get("data")
+        price = lage._bybit(data).get("index") if name == "bybit_ticker" else lage._num(data.get("price") if isinstance(data, dict) else None, True)
+        if price:
+            latest[name] = (recv, price)
+    if len(latest) < 2 or now_ms - min(t for t, _ in latest.values()) > PAIR_S * 1000:
+        raise Missing("Kontext-Aufnahme steht")
+    (a, coinbase), (b, index) = latest["coinbase_ticker"], latest["bybit_ticker"]
+    return min(a, b) / 1000, 100 * (coinbase / index - 1)
+
+
 class _Book(wall_rules.Tail):
     """The wall reader, blind to rows received after ``until_ms`` (the file grows while it is read)."""
 
     until_ms = 0
+    since_ms: int | None = None  # start of the unbroken observation the standing walls rest on
+    _seen_ms: int | None = None
 
     def _row(self, row: dict) -> None:
-        if row.get("recv_ms", 0) <= self.until_ms:
-            super()._row(row)
+        if row.get("recv_ms", 0) > self.until_ms:
+            return
+        super()._row(row)
+        scan = self.tracker.last_scan_ms
+        if scan is None:
+            self.since_ms = None
+        elif self._seen_ms is None or self.since_ms is None or scan - self._seen_ms > 3 * wall_rules.SCAN_SECONDS * 1000:
+            self.since_ms = scan
+        self._seen_ms = scan
 
 
 def read_book(root: Path, now: datetime) -> dict[str, Any]:
@@ -388,7 +444,9 @@ def read_book(root: Path, now: datetime) -> dict[str, Any]:
     mid = view["mid"]
     bids = math.fsum(float(p) * float(q) for p, q in tail.book.bids.items() if float(p) >= mid * (1 - DEPTH_PCT))
     asks = math.fsum(float(p) * float(q) for p, q in tail.book.asks.items() if float(p) <= mid * (1 + DEPTH_PCT))
-    return {"as_of": as_of, "mid": mid, "bids": bids, "asks": asks, "walls": view["walls_all"]}
+    judged = dict(zip(("bid", "ask"), (len(side) >= wall_rules.MIN_BUCKETS for side in wall_rules.buckets(tail.book, tail.tracker.width)[:2]), strict=True))
+    return {"as_of": as_of, "mid": mid, "bids": bids, "asks": asks, "walls": view["walls_all"], "judged": judged,
+            "observed_s": as_of - (tail.since_ms or view["last_event_ms"]) / 1000}
 
 
 # --- the row ---------------------------------------------------------------------------------
@@ -442,9 +500,8 @@ def build(src: Sources, now: datetime, fetch: Fetch = fetch_json) -> dict[str, A
     perp = _lazy(lambda: read_perp(data / "perp_flow", end))
     options = _lazy(lambda: read_options(src.options_dirs, end, now))
     dvol = _lazy(lambda: read_dvol(src.options_dirs, end, now))
-    liquidations = _lazy(lambda: read_liquidations(liq_store.data_root(src.liquidations), end))
+    liquidations = _lazy(lambda: read_liquidations(liq_store.data_root(src.liquidations), end, now))
     book = _lazy(lambda: read_book(src.book_root.expanduser(), now))
-    context = _lazy(lambda: _context_rows(src.root, end, now))
     own = _lazy(lambda: _own_history(src.root, end))
     gamma = _lazy(lambda: _gamma_rows(data / "options" / "gamma_levels.jsonl", now))
 
@@ -462,13 +519,13 @@ def build(src: Sources, now: datetime, fetch: Fetch = fetch_json) -> dict[str, A
         "Spanne 24 h", spot().range_pct, "Spot-Kerzen unvollständig", "%", 2))
 
     def dvol_now() -> dict[str, Any]:
-        points = dvol()
-        current = _at(points, int(now.timestamp()) // 60 * 60, MAX_AGE_S)
+        minutes = dvol()
+        current = _at(minutes, int(now.timestamp()) // 60 * 60, MAX_AGE_S)
         if current is None:
             raise Missing("DVOL-Aufnahme steht")
 
         def at(moment: int) -> float | None:
-            point = _at(points, moment - 60, HOUR)
+            point = _at(minutes, moment - 60, HOUR)
             return None if point is None else point[1]
 
         return number("Erwartete Schwankung (DVOL)", current[1], "% im Jahr", current[0] + 60, now, history_of(at, end))
@@ -481,7 +538,8 @@ def build(src: Sources, now: datetime, fetch: Fetch = fetch_json) -> dict[str, A
     row.add("umsatz", "perp_24h", "Umsatz Perp 24 h", lambda: window(
         "Umsatz Perp 24 h", lambda e: rolling(perp().volume, e, perp().known), "Perp-Aufnahme mit Lücke"))
     row.add("umsatz", "optionen_24h", "Umsatz Optionen 24 h (Prämien)", lambda: window(
-        "Umsatz Optionen 24 h (Prämien)", lambda e: rolling(options().premium, e, options().known), "Options-Aufnahme mit Lücke"))
+        "Umsatz Optionen 24 h (Prämien)", lambda e: rolling(options().premium, e, options().known), "Options-Aufnahme mit Lücke",
+        abdeckung=round(options().coverage(end), 4)))
 
     # 3 who is pressing
     row.add("druck", "spot_delta_24h", "Käufer minus Verkäufer Spot 24 h", lambda: window(
@@ -490,27 +548,24 @@ def build(src: Sources, now: datetime, fetch: Fetch = fetch_json) -> dict[str, A
         "Käufer minus Verkäufer Perp 24 h", lambda e: rolling(perp().delta, e, perp().known), "Perp-Aufnahme mit Lücke"))
     row.add("druck", "optionen_delta_24h", "Optionen: Wetten auf hoch minus runter 24 h", lambda: window(
         "Optionen: Wetten auf hoch minus runter 24 h", lambda e: rolling(options().delta, e, options().known),
-        "Options-Aufnahme mit Lücke"))
+        "Options-Aufnahme mit Lücke", abdeckung=round(options().coverage(end), 4)))
 
     def premium() -> dict[str, Any]:
-        points = context()
-        current = _at(points, end, MAX_AGE_S)
-        if current is None:
-            raise Missing("Kontext-Aufnahme steht")
-        return number("Aufschlag Coinbase", current[1], "%", current[0], now, history_of(points.get, current[0]), digits=3)
+        t, value = read_premium(src.root, now)
+        return number("Aufschlag Coinbase", value, "%", t, now, own().get("coinbase_aufschlag", []), digits=3)
 
     row.add("druck", "coinbase_aufschlag", "Aufschlag Coinbase", premium)
 
     # 4 who is positioned
     def interest(file: str, name: str, change: bool) -> dict[str, Any]:
-        points = {int(r["t"]): float(r["oi"]) for r in read_jsonl(data / "perp_flow" / file) if r["t"] <= end}
+        levels = {t: v for t, v in points(read_jsonl(data / "perp_flow" / file), lambda r: (r["t"], r["oi"])).items() if t <= end}
 
         def change_at(moment: int) -> float | None:
-            a, b = points.get(moment), points.get(moment - WINDOW * HOUR)
+            a, b = levels.get(moment), levels.get(moment - WINDOW * HOUR)
             return None if a is None or not b else 100 * (a / b - 1)
 
-        value_at = change_at if change else points.get
-        current = next((t for t in (end, end - HOUR, end - 2 * HOUR) if value_at(t) is not None), None)
+        value_at = change_at if change else levels.get
+        current = next((t for t in (end, end - HOUR) if value_at(t) is not None), None)
         if current is None:
             raise Missing("Open Interest nicht aktuell")
         return number(name, value_at(current), "%" if change else "BTC", current, now, history_of(value_at, current))
@@ -540,8 +595,11 @@ def build(src: Sources, now: datetime, fetch: Fetch = fetch_json) -> dict[str, A
     # 5 where are obstacles
     def depth(key: str, name: str) -> dict[str, Any]:
         state = book()
+        if state["observed_s"] < OBSERVED_S:
+            raise Missing("Orderbuch erst seit weniger als 60 min ohne Unterbrechung beobachtet")
         value = state["bids"] - state["asks"] if key == "tiefe_ueberhang" else state[{"tiefe_kauf": "bids", "tiefe_verkauf": "asks"}[key]]
-        return number(name, value, "USD", state["as_of"], now, own().get(key, []), digits=0)
+        return number(name, value, "USD", state["as_of"], now, own().get(key, []), digits=0,
+                      hinweis="Untergrenze: weit entfernte Orders, die sich lange nicht ändern, fehlen")
 
     for key, name in (("tiefe_kauf", "Kauforders bis 1 % unter dem Preis"), ("tiefe_verkauf", "Verkaufsorders bis 1 % über dem Preis"),
                       ("tiefe_ueberhang", "Überhang Kauf- minus Verkaufsorders")):
@@ -549,6 +607,8 @@ def build(src: Sources, now: datetime, fetch: Fetch = fetch_json) -> dict[str, A
 
     def wall(side: str, name: str) -> dict[str, Any]:
         state = book()
+        if state["observed_s"] < wall_rules.STAND_SECONDS or not state["judged"][side]:
+            raise Missing("Orderbuch zu kurz beobachtet, um Mauern zu beurteilen")
         walls = [w for w in state["walls"] if w["side"] == side]
         if not walls:
             return {**number(name, 0, "USD", state["as_of"], now), "wert": None, "keine": "keine Mauer, die 30 min steht"}
@@ -565,6 +625,8 @@ def build(src: Sources, now: datetime, fetch: Fetch = fetch_json) -> dict[str, A
         t, last = rows[-1]
         if now.timestamp() - t > MAX_AGE_S:
             raise Missing("Gamma-Stand zu alt")
+        if not isinstance(last.get("net_gex_usd_per_1pct"), (int, float)):
+            raise Missing("Gamma-Stand unvollständig")
         hourly: dict[int, float] = {}
         for when, item in rows:  # last state known at each full hour
             if isinstance(item.get("net_gex_usd_per_1pct"), (int, float)):
@@ -594,35 +656,32 @@ def build(src: Sources, now: datetime, fetch: Fetch = fetch_json) -> dict[str, A
             "gerechnet": now.isoformat(), "preis": price, "fragen": row.questions, "fehlt": gaps}
 
 
-def _context_rows(root: Path, end: int, now: datetime) -> dict[int, float]:
-    """Coinbase premium per hour from the context rows; a row stands for the start of its hour."""
-    out: dict[int, float] = {}
-    for day in _days(end - HISTORY * HOUR, int(now.timestamp())):
-        for row in read_jsonl(root / "lage" / f"{day}.jsonl"):
-            value = row.get("coinbase_premium_pct")
-            t = int(datetime.fromisoformat(row["hour_utc"]).timestamp())
-            if isinstance(value, (int, float)) and t <= end:
-                out[t] = float(value)
-    return out
-
-
 def _own_history(root: Path, end: int) -> dict[str, list[float]]:
-    """Order book depth of earlier rows: the raw book is too large to replay 30 days every hour."""
+    """Order book depth and Coinbase premium of earlier rows: their raw files are too large to replay every hour."""
     hours: dict[str, dict[str, float]] = {}
     first = end - HISTORY * HOUR
     for day in _days(first, end):
         for row in read_jsonl(root / "basis" / f"{day}.jsonl"):
-            if not first <= datetime.fromisoformat(row["stunde"]).timestamp() < end:
-                continue
-            for key, item in row["fragen"]["hindernisse"].items():
-                if key.startswith("tiefe_") and item.get("wert") is not None:
-                    hours.setdefault(key, {})[row["stunde"]] = item["wert"]
+            try:
+                hour, numbers = row["stunde"], {**row["fragen"]["hindernisse"], **row["fragen"]["druck"]}
+                if not first <= datetime.fromisoformat(hour).timestamp() < end:
+                    continue
+                for key in OWN:
+                    if numbers.get(key, {}).get("wert") is not None:
+                        hours.setdefault(key, {})[hour] = float(numbers[key]["wert"])
+            except (KeyError, TypeError, ValueError, AttributeError):
+                continue  # not a row of this file's shape
     return {key: list(values.values()) for key, values in hours.items()}
 
 
 def _gamma_rows(path: Path, now: datetime) -> list[tuple[float, dict[str, Any]]]:
-    rows = [(datetime.fromisoformat(r["as_of"]).timestamp(), r) for r in read_jsonl(path) if r.get("symbol", SYMBOL) == SYMBOL and r.get("as_of")]
-    rows = sorted((r for r in rows if r[0] <= now.timestamp()), key=lambda r: r[0])
+    rows = []
+    for row in read_jsonl(path):
+        try:
+            rows.append((datetime.fromisoformat(row["as_of"]).timestamp(), row))
+        except (KeyError, TypeError, ValueError):
+            continue
+    rows = sorted((r for r in rows if r[0] <= now.timestamp() and r[1].get("symbol", SYMBOL) == SYMBOL), key=lambda r: r[0])
     if not rows:
         raise Missing("kein Gamma-Stand")
     same = rows[-1][1].get("schema")
@@ -634,6 +693,9 @@ def run_once(src: Sources, now: datetime | None = None, fetch: Fetch = fetch_jso
     row = build(src, now, fetch)
     out = src.root / "basis" / f"{row['stunde'][:10]}.jsonl"
     out.parent.mkdir(parents=True, exist_ok=True)
+    torn = out.exists() and out.stat().st_size > 0 and out.read_bytes()[-1:] != b"\n"  # a crash cut the last line off
     with out.open("a", encoding="utf-8") as handle:
+        if torn:
+            handle.write("\n")
         handle.write(json.dumps(row, separators=(",", ":"), sort_keys=True, ensure_ascii=False) + "\n")
     return out
