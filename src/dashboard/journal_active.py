@@ -289,7 +289,7 @@ def pause_banner() -> str:
     return "" if since is None else (
         f"<p class='ja-banner'><b>Paused since {_safe(_when(since))}.</b> TIM writes no new paper trades and does not follow "
         "open ones; their results are open, not lost or won. Chart, recording, analysis and the coin follow-up go on. The Sniper "
-        "runs on the second computer, which this pause does not reach: its card shows the last copy.</p>")
+        "on the second computer has its own switch and was stopped on the same day: its card shows the last copy.</p>")
 
 
 def _missing(title: str, what: str) -> str:
