@@ -2934,7 +2934,7 @@
   const firstPane = start('');
   // The text around the chart (every element with data-fresh) and the lines of /desk are written by the server: fetch it again every two minutes, and say so when that fails, so
   // an old text never looks new (Uzi 26.12.2026).
-  const TEXT_EVERY_MS = 120000, TEXT_OLD_MS = 300000;
+  const TEXT_EVERY_MS = 120000, TEXT_OLD_MS = 300000, TEXT_LIMIT_MS = 30000;
   function keepTextFresh() {
     const boxes = [...document.querySelectorAll('[data-fresh]')], textAge = document.getElementById('tc-text-age');
     if (!boxes.length || !textAge) return;
@@ -2951,8 +2951,9 @@
     const refreshText = async () => {
       if (document.hidden || textBusy) return;
       textBusy = true;
+      const stop = new AbortController(), limit = setTimeout(() => stop.abort(), TEXT_LIMIT_MS);
       try {
-        const response = await fetch(location.pathname + location.search, { cache: 'no-store' });
+        const response = await fetch(location.pathname + location.search, { cache: 'no-store', signal: stop.signal });
         if (!response.ok) throw new Error('HTTP ' + response.status);
         const page = new DOMParser().parseFromString(await response.text(), 'text/html');
         const fresh = boxes.map(box => page.getElementById(box.id));
@@ -2965,10 +2966,11 @@
         const live = page.getElementById('tc-live');
         if (host.dataset.lines && live && live.dataset.lines && firstPane) firstPane.lines(pageLines(live.dataset.lines));
         textAt = Date.now();
-      } catch (error) { /* the age line says it */ } finally { textBusy = false; showAge(); }
+      } catch (error) { /* the age line says it */ } finally { clearTimeout(limit); textBusy = false; showAge(); }
     };
     showAge();
     setInterval(refreshText, TEXT_EVERY_MS);
+    setInterval(showAge, 30000); // on its own clock: the warning must come even if a request hangs
     document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - textAt > TEXT_EVERY_MS) refreshText(); });
   }
   // The text stands after this script in the page, so wait until the page is read.

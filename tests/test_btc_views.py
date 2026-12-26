@@ -107,7 +107,8 @@ def test_route_needs_login_and_csp_fits(server, tmp_path):  # noqa: F811
     style = re.search(r"<style>(.*?)</style>", body, re.S).group(1)
     assert base64.b64encode(hashlib.sha256(style.encode()).digest()).decode() in headers["Content-Security-Policy"]
     member = {**_login(public_auth.add_member("gast3"), user="gast3"), "Cookie": public_auth.make_device_cookie("Max")[0]}
-    assert _get(base + "/bitcoin", headers=member)[0] == 200
+    status, _, body = _get(base + "/bitcoin", headers=member)
+    assert status == 200 and "Second view" in body and not any(w in body for w in ("Autor A", "Holds", "must hold", "Old idea."))
 
 
 def test_a_weak_lean_is_called_weak_and_a_crossed_level_needs_no_way_back():

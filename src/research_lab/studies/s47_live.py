@@ -296,12 +296,15 @@ def report(log: Path | str) -> dict[str, Any]:
     """Per setup and variant: trades, net R, abort check. Only HAUPT counts for the verdict."""
     records = read_log(Path(log))
     out: dict[str, Any] = {"version": VERSION, "grenzen": "Papier, ohne Funding; Urteil nur fuer HAUPT nach 150 Trades"}
+    stopped = {r["setup"] for r in records if r["kind"] == "abbruch"}
+    if stopped >= set(s47.SETUPS):
+        stopped.add("BASE")
     for setup in SETUPS:
         for variant in VARIANTS:
             res = [r["trade"] for r in records if r["kind"] == "ergebnis" and r["setup"] == setup and r["variant"] == variant]
             trades = [t for t in res if "skip" not in t]
             net = [t["net_r"] for t in trades]
-            row: dict[str, Any] = {"signale": len(res), "trades": len(trades),
+            row: dict[str, Any] = {"signale": len(res), "trades": len(trades), "gestoppt": setup in stopped,
                                    "auslassungen": {k: sum(t.get("skip") == k for t in res) for k in {t.get("skip") for t in res} if k}}
             if net:
                 mean = statistics.fmean(net)

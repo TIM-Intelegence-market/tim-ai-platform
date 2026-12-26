@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 from src.dashboard.ai_trades import CSS as AI_TRADES_CSS
 from src.dashboard.journal_active import CSS as JOURNAL_ACTIVE_CSS
 from src.dashboard import journal_more
+from src.dashboard import paper_pause
 from src.dashboard.journal_active import METHOD_KEYS, METHODS, method_body, pause_banner
 from src.dashboard.journal_active import page_body as active_page_body
 from src.dashboard.chart_live import SYMBOL_NAMES, SYMBOLS, VIEW_TIMEFRAMES, tab_label
@@ -668,7 +669,7 @@ def _kpis(stats: Mapping[str, Any], waiting: int, in_trade: int) -> str:
         ("Closed trades", f"<strong>{closed}</strong>", f"{stats['net_wins']} won · {closed - stats['net_wins']} lost or flat" if closed else "none yet"),
         ("Win rate", f"<strong>{_safe(rate)}</strong>", "share of trades with net R above 0"),
         ("Per trade", f"<strong class='{_tone(per)}'>{_safe(_r(per))}</strong>", "average net R"),
-        ("Open now", f"<strong>{waiting + in_trade}</strong>", f"{in_trade} in trade · {waiting} waiting for entry"),
+        ("Open now" if paper_pause.since() is None else "Open when the pause began", f"<strong>{waiting + in_trade}</strong>", f"{in_trade} in trade · {waiting} waiting for entry"),
     )
     return "<div class='pj-kpis'>" + "".join(
         f"<div class='pj-kpi'><span>{label}</span>{value}<small>{_safe(note)}</small></div>" for label, value, note in tiles) + "</div>"
@@ -690,6 +691,8 @@ def _detail_href(key: str, entry: Mapping[str, Any]) -> str:
 def _now_card(key: str, entry: Mapping[str, Any]) -> str:
     direction = str(entry.get("direction") or "").lower()
     state = "in trade" if entry.get("status") == FILLED else "waiting for entry"
+    if paper_pause.since() is not None:
+        state = f"paused, was {state}; not settled yet"
     since = entry.get("filled_at") if entry.get("status") == FILLED else entry.get("created_at")
     return (f"<article class='pj-plan pj-plan--{_safe(direction)}'><header>{_direction(entry)}<span class='cc-note'>{_safe(state)}</span></header>"
             f"<p class='cc-note'>{_safe(explain(entry))}</p>"
@@ -754,8 +757,9 @@ def _archive(journals: Mapping[str, Mapping[str, Any]], shown: str | None = None
     return ("<section class='cc-section ja-archive' id='earlier'><div class='cc-section__head'><div>"
             "<p class='cc-section__eyebrow'>3 · Earlier</p><h2>Earlier strategies</h2><p class='cc-section__note'>TIM's first "
             "rule-based plans (15 minutes, 1 hour, 1 day and three 30-minute versions). Each has its own journal with all its "
-            "paper trades: tap one to open it. They are not part of TIM's active tests any more; some still write plans in "
-            "the background so that nothing is lost. On the chart: the \"Old rule plans\" tick boxes.</p></div></div>"
+            "paper trades: tap one to open it. They are not part of TIM's active tests any more; "
+            + ("some still write plans in the background so that nothing is lost." if paper_pause.since() is None else "during the pause they write no plans.")
+            + " On the chart: the \"Old rule plans\" tick boxes.</p></div></div>"
             f"<nav class='pj-tabs pj-tabs--small' aria-label='Earlier strategies'>{tabs}</nav></section>")
 
 
@@ -925,6 +929,8 @@ def trade_page(journals: Mapping[str, Mapping[str, Any]], key: str, trade_id: st
     name = next((n for k, n, _ in HORIZONS_EN + EARLIER_EN if k == key), key)
     side = "Long" if entry.get("direction") == "LONG" else "Short"
     status = STATUS_EN.get(str(entry.get("status")), str(entry.get("status") or "").lower())
+    if entry.get("status") in (OPEN, FILLED) and paper_pause.since() is not None:
+        status = f"paused, was {status}; not settled yet"
     head = f"{side} · {name} · {status}" + (f" · {_r(entry.get('net_r'))}" if entry.get("net_r") is not None else "")
     targets = entry.get("targets") or []
     plan = [("Created", _when(entry.get("created_at"))), ("Entry", _price(entry.get("entry"))),
@@ -944,7 +950,7 @@ def trade_page(journals: Mapping[str, Mapping[str, Any]], key: str, trade_id: st
                ("Setup grade", f"{entry.get('setup_grade') or '–'} (heuristic)"), ("Data quality", str(entry.get("data_quality") or "–").lower()),
                ("Counted", "no, corrected" if entry.get("excluded") else "yes"), ("Id", str(entry.get("id")))]
     steps = "".join(f"<li><span class='mono'>{_safe(_when(moment))}</span> {_safe(text)}</li>" for moment, text in _steps(entry))
-    body = _hero(head, "One plan from TIM's paper journal. Paper only, no orders.")
+    body = _hero(head, "One plan from TIM's paper journal. Paper only, no orders.") + pause_banner()
     body += (f"<section class='cc-section'><p class='pj-story'>{_safe(explain(entry))}</p>"
              f"<p class='cc-note'><a href='{journal_href(key)}'>← back to {_safe(name)}</a> · "
              f"<a href='/chart?tf={CHART_TF.get(key, '30m')}'>see it on the chart</a></p></section>")

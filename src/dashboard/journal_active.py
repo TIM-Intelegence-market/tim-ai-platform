@@ -99,7 +99,7 @@ def sniper_summary(text: str, seen: float | None = None) -> dict[str, Any]:
         at = _number(row.get("at_ms"), MAX_MS)
         if at is not None:
             last_ms = max(last_ms or at, at)
-        if row.get("kind") == "signal" and isinstance(row.get("hash"), str) and at is not None:
+        if row.get("kind") == "signal" and row.get("setup") != "BASE" and isinstance(row.get("hash"), str) and at is not None:
             pending[row["hash"]] = at / 1000
         elif row.get("kind") == "abbruch":
             stopped.add(str(row.get("setup")))
@@ -288,7 +288,8 @@ def pause_banner() -> str:
     since = paper_pause.since()
     return "" if since is None else (
         f"<p class='ja-banner'><b>Paused since {_safe(_when(since))}.</b> TIM writes no new paper trades and does not follow "
-        "open ones. Everything below is the state from before the pause. Chart, recording and analysis go on.</p>")
+        "open ones; their results are open, not lost or won. Chart, recording, analysis and the coin follow-up go on. The Sniper "
+        "runs on the second computer, which this pause does not reach: its card shows the last copy.</p>")
 
 
 def _missing(title: str, what: str) -> str:
@@ -308,8 +309,8 @@ def _lagebild_card(state: Mapping[str, Any] | None, now: float) -> str:
     values = [(t.get("laeufer") or {}).get("netto_r") for t in closed]
     total = sum(v for v in values if isinstance(v, (int, float)))
     picture = ai_trades._now(state)
-    foot = f"TIM's trend picture right now: <b>{_safe(picture)}</b>." if picture else ""
     since = paper_pause.since()
+    foot = f"TIM's trend picture {'right now' if since is None else 'before the pause'}: <b>{_safe(picture)}</b>." if picture else ""
     status = _status(running, state.get("updated_at") or state.get("_seen"), now) if since is None else _pill("stale", f"Paused since {_when(since)}")
     return _card(title, what, status, _numbers(len(closed), total), foot)
 
@@ -333,6 +334,8 @@ def _gehirn_card(state: Mapping[str, Any] | None, now: float, title: str, what: 
 
 
 def _sniper_card(state: Mapping[str, Any] | None, now: float) -> str:
+    from src.research_lab.studies import s47
+
     title, what = ("Sniper", "Waits with a limit order at the edge of yesterday's price range and buys or sells only "
                    "if price comes back there. Runs on the second computer.")
     if not state:
@@ -346,6 +349,11 @@ def _sniper_card(state: Mapping[str, Any] | None, now: float) -> str:
     status = _status(0, state.get("_seen"), now, "Waiting for price") if not pending else (
         _status(0, state.get("_seen"), now) if state.get("_seen") and now - state["_seen"] > STALE_S
         else _pill("run", f"{len(pending)} order{'s' if len(pending) != 1 else ''} waiting or running"))
+    stopped = _sniper_stopped(state)
+    if stopped >= set(s47.SETUPS):
+        status = _pill("stale", "Stopped: lost too much")
+    elif stopped:
+        foot += f" Stopped by the loss rule: setup {_safe(', '.join(sorted(stopped)))}."
     return _card(title, what, status, _numbers(len(trades), sum(t["net_r"] for t in trades)), foot)
 
 
@@ -353,6 +361,15 @@ def _sniper_split(state: Mapping[str, Any]) -> tuple[list[dict[str, Any]], list[
     """The Sniper's own trades and those of its control group (the setup ``BASE``)."""
     trades = state.get("trades") or []
     return [t for t in trades if t.get("setup") != "BASE"], [t for t in trades if t.get("setup") == "BASE"]
+
+
+def _sniper_stopped(state: Mapping[str, Any]) -> set[str]:
+    """Setups the loss rule ended: written down in the log, or already due by the numbers."""
+    from src.research_lab.studies import s47, s47_live
+
+    trades = state.get("trades") or []
+    return {s for s in s47.SETUPS if s in (state.get("stopped") or [])
+            or s47_live.rejected([t["net_r"] for t in trades if t.get("setup") == s])}
 
 
 def _coins_card(coins: Mapping[str, Any] | None, now: float) -> str:
@@ -544,16 +561,17 @@ def _shadow_row(fam: Mapping[str, Any], paused: str | None = None) -> str:
 
 def _sniper_tests(sniper: Mapping[str, Any], now: float) -> list[str]:
     """One row per setup: target and loss rule count per setup, so the setups are never added up here."""
-    from src.research_lab.studies import s47_live
+    from src.research_lab.studies import s47
 
     trades, control = _sniper_split(sniper)
-    by_setup: dict[str, list[float]] = {}
+    by_setup: dict[str, list[float]] = {setup: [] for setup in s47.SETUPS}  # a setup without a trade is shown too
+    stopped = _sniper_stopped(sniper)
     for t in trades:
         by_setup.setdefault(str(t.get("setup") or ""), []).append(t["net_r"])
     seen, rows = sniper.get("_seen"), []
     for setup, net in sorted(by_setup.items()):
         stale = seen is not None and now - seen > STALE_S
-        status = (_pill("stale", "Stopped: lost too much") if setup in (sniper.get("stopped") or []) or s47_live.rejected(net) else
+        status = (_pill("stale", "Stopped: lost too much") if setup in stopped else
                   _pill("stale", f"No new data since {_when(seen)}") if stale else
                   _pill("run", "Verdict due") if len(net) >= SNIPER_TARGET else _pill("wait", "Collecting"))
         rows.append(_test_row(f"Sniper live test{f' · setup {setup}' if setup else ''}", "Range-edge entries on live prices (second computer).",
@@ -576,7 +594,7 @@ def _running_tests(active: Mapping[str, Any], now: float | None = None) -> str:
             seen = active[key].get("_seen")
             old = seen is not None and now - seen > STALE_S and n < GEHIRN_TARGET
             rows.append(_test_row(name, "Each AI trade against a coin-flip twin at the same moment.",
-                                  _progress(n, GEHIRN_TARGET), _pill("stale", f"No new data since {_when(seen)}") if old else _pill("run" if n >= GEHIRN_TARGET else "wait",
+                                  _progress(n, GEHIRN_TARGET), paused if paused and n < GEHIRN_TARGET else _pill("stale", f"No new data since {_when(seen)}") if old else _pill("run" if n >= GEHIRN_TARGET else "wait",
                                   "Verdict due" if n >= GEHIRN_TARGET else "Collecting")))
     for fam in active.get("shadows") or []:
         if isinstance(fam, Mapping):

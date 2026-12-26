@@ -284,3 +284,36 @@ def test_the_ai_card_is_paused_too(tmp_path, monkeypatch) -> None:
     paper_pause.PAUSE_FILE.write_text("")
     html = journal_active._gehirn_card(state, NOW, "x", "y")
     assert "Paused since" in html and " open" not in html
+
+
+def test_sniper_card_and_table_know_the_loss_rule_and_every_setup() -> None:
+    line = {"kind": "signal", "variant": "HAUPT", "at_ms": 1797375000000}
+    text = "\n".join(json.dumps({**line, "hash": s, "setup": s}) for s in ("A", "BASE"))
+    assert len(journal_active.sniper_summary(text, NOW)["pending"]) == 1  # the control group is no Sniper order
+    assert "Stopped by the loss rule: setup A." in journal_active._sniper_card(_sniper(stopped=["A"]), NOW)
+    assert "Stopped: lost too much" in journal_active._sniper_card(_sniper(stopped=["A", "B", "C"]), NOW)
+    rows = journal_active._running_tests({"sniper": _sniper()}, NOW)
+    assert all(f"setup {s}" in rows for s in "ABC") and rows.count("0 / 150</span>") == 3  # 10, 0 and 0
+
+
+def test_pause_reaches_open_trades_rule_journals_and_ai_tests(tmp_path, monkeypatch) -> None:
+    from src.dashboard import paper_pause
+
+    legs = {"status": "OFFEN", "stop_aktiv": 45963.05}
+    trade = {"id": "x", "status": "OFFEN", "richtung": "SHORT", "eroeffnet": "2026-12-22T05:23:44Z", "fest": legs,
+             "laeufer": {**legs, "ziel_1": "2026-12-22T06:00:00Z"}}
+    brain = {"trades": [], "fragen": [], "_seen": NOW}
+    active = {"lagebild": {"trades": [trade], "bilder": [{"lage": "SHORT"}]}, "gehirn": brain, "gehirn_v2": brain,
+              "coins": {"X": {"paper": True, "ts": NOW}}}
+    plan = {"id": "abcdef123456", "status": "FILLED", "direction": "LONG", "entry": 1.0, "stop": 0.9, "targets": [2.0], "created_at": "2026-12-22T05:00:00Z"}
+    rules = {"mid": {"entries": [plan]}}
+    monkeypatch.setattr(paper_pause, "PAUSE_FILE", tmp_path / "PAPIER_AUS")
+    assert "still running" in public_en.journal_page({}, active=active) and "Paused" not in public_en.trade_page(rules, "mid", "abcdef123456")
+    paper_pause.PAUSE_FILE.write_text("")
+    page = public_en.journal_page({}, active=active)
+    assert "still running" not in page and ": running" not in page and "trend picture unknown" not in page and "right now: <b>" not in page
+    assert "Not settled yet" in page and "No verdict during the pause" in page
+    assert "Collecting" not in journal_active._running_tests({"gehirn": brain}, NOW)
+    assert "1 paper short open" in page and "coin follow-up go on" in page  # the coin follow-up is not part of the pause
+    for html in (public_en.trade_page(rules, "mid", "abcdef123456"), public_en.journal_page(rules, "mid", active=active)):
+        assert "<b>Paused since" in html and "not settled yet" in html

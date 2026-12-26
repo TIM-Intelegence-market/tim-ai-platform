@@ -156,7 +156,9 @@ def test_a_stopped_setup_stays_stopped_and_the_baseline_ends_with_the_last_one(t
     assert [r["trades"] for r in s47_live.read_log(log) if r["kind"] == "abbruch"] == [76]   # written once
     _results(log, "B", [-1.0, -0.5] * 38)
     _results(log, "C", [-1.0, -0.5] * 38)
+    assert not s47_live.report(log)["B/HAUPT"]["gestoppt"] and s47_live.report(log)["A/HAUPT"]["gestoppt"]
     assert s47_live.stop_rejected(log, s47_live.read_log(log), 7) == {"A", "B", "C", "BASE"}
+    assert all(s47_live.report(log)[f"{s}/HAUPT"]["gestoppt"] for s in ("A", "B", "C", "BASE"))
 
 
 def test_step_writes_no_signal_for_a_stopped_setup(tmp_path, monkeypatch):
@@ -177,3 +179,35 @@ def test_step_writes_no_signal_for_a_stopped_setup(tmp_path, monkeypatch):
     signals = {(r["setup"], r["variant"]) for r in s47_live.read_log(tmp_path / "journal.jsonl") if r["kind"] == "signal"}
     assert out["stopped"] == ["A"]
     assert signals == {(s, v) for s in ("B", "C", "BASE") for v in s47_live.VARIANTS}
+
+
+def test_two_steps_the_75th_trade_ends_the_setup_in_the_next_step(tmp_path, monkeypatch):
+    rec = s47_live.LiveFootprint(tmp_path, fetch=lambda *_: [])
+    first = date(2026, 12, 3)
+    i = 0
+    for d in (first, first + timedelta(days=1), first + timedelta(days=2)):
+        for ts, p, q, side in _trades(d):
+            i += 1
+            rec.add(i, ts, p, q, side == -1)
+    rec.save()
+    state = json.loads((tmp_path / "state.json").read_text())
+    last, log = state["last_ms"], tmp_path / "journal.jsonl"
+    cut = last - 3_600_000
+    (tmp_path / "runner.json").write_text(json.dumps({"last_done_end": cut - 3_600_000}))
+    _results(log, "A", ([-1.0, -0.5] * 38)[:74])
+    monkeypatch.setattr(s47, "detect", lambda m, setup, k: {"setup": setup, "dir": 1, "end": m.bars[k]["end"]})
+    monkeypatch.setattr(s47, "simulate", lambda *a, **k: {"skip": "test"})
+
+    def signals() -> dict:
+        found: dict = {}
+        for r in s47_live.read_log(log):
+            if r["kind"] == "signal":
+                found[r["setup"]] = found.get(r["setup"], 0) + 1
+        return found
+    (tmp_path / "state.json").write_text(json.dumps({**state, "last_ms": cut}))
+    assert s47_live.step(tmp_path, cut + 30_000)["stopped"] == [] and signals()["A"] > 0
+    before = signals()
+    _results(log, "A", [-1.0])                                # the 75th trade
+    (tmp_path / "state.json").write_text(json.dumps(state))
+    assert s47_live.step(tmp_path, last + 30_000)["stopped"] == ["A"]
+    assert signals()["A"] == before["A"] and signals()["B"] > before["B"]
