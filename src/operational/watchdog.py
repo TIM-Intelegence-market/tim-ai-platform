@@ -14,6 +14,7 @@ from typing import Any
 
 from src.database.connection import Database
 from src.operational.logging import RotationPolicy
+from src.orderflow.live_state import DELAYED_SECONDS
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +51,17 @@ def _check(status: str, value: Any, reason: str) -> dict[str, Any]:
 # Checks whose facts come from the database probe. When the probe fails they carry its error (P32-F).
 DATABASE_CHECKS = ("collector_freshness", "postgres_listener", "data_age", "queue_age", "cursor_age",
                    "gap_incidents", "trading_action_count")
+
+
+def _realtime(observed: dict[str, Any]) -> dict[str, Any]:
+    """Whether the market data are live, beside the checks: those bound a dead feed (180 s, restart and diagnosis hold).
+
+    Three ages, the oldest decides: when the newest trade was stored, when it happened at the exchange, when the cursor
+    moved. A trade that came a minute late and was stored just now is fresh by the first only (review of 26.12.2026)."""
+    ages = {name: observed.get(name) for name in ("data_age_seconds", "market_age_seconds", "cursor_age_seconds")}
+    known = all(isinstance(age, (int, float)) for age in ages.values())
+    return {"status": "UNKNOWN" if not known else "LIVE" if max(ages.values()) <= DELAYED_SECONDS else "DELAYED",
+            "limit_seconds": DELAYED_SECONDS, **ages}
 
 
 def evaluate_watchdog(observed: dict[str, Any], thresholds: WatchdogThresholds) -> dict[str, Any]:
@@ -160,6 +172,7 @@ def evaluate_watchdog(observed: dict[str, Any], thresholds: WatchdogThresholds) 
         "mode": "OBSERVE",
         "trading_actions": actions,
         "checks": checks,
+        "realtime": _realtime(observed),
         "checked_at": datetime.now(timezone.utc).isoformat(),
     }
 
@@ -267,8 +280,8 @@ class IndependentWatchdog:
                 # so max() read the whole table (10 GB, 3.3 s idle and database TimeoutError under
                 # load on the server). The highest trade ID is the newest live trade; a backfill
                 # below the cursor no longer makes a dead live stream look fresh.
-                latest = await connection.fetchval(
-                    """SELECT ingest_timestamp FROM agg_trades WHERE symbol=$1
+                latest = await connection.fetchrow(
+                    """SELECT ingest_timestamp,trade_time FROM agg_trades WHERE symbol=$1
                        ORDER BY aggregate_trade_id DESC LIMIT 1""",
                     self.symbol,
                 )
@@ -300,7 +313,8 @@ class IndependentWatchdog:
             now = datetime.now(timezone.utc)
             listener_tokens = {item.strip() for item in listener.split(",") if item.strip()}
             listener_safe = listener_tokens <= {"localhost", "127.0.0.1", "::1"}
-            latest_age = max(0.0, (now - latest).total_seconds()) if latest else None
+            latest_age = max(0.0, (now - latest["ingest_timestamp"]).total_seconds()) if latest else None
+            market_age = max(0.0, (now - latest["trade_time"]).total_seconds()) if latest else None
             cursor_age = (
                 max(0.0, (now - cursor["last_persisted_at"]).total_seconds())
                 if cursor and cursor["last_persisted_at"] else None
@@ -311,6 +325,7 @@ class IndependentWatchdog:
                 "postgres_loopback_only": listener_safe,
                 "collector_age_seconds": latest_age,
                 "data_age_seconds": latest_age,
+                "market_age_seconds": market_age,
                 "queue_depth": int(queue["depth"] or 0),
                 "queue_oldest_age_seconds": float(queue["oldest_age"]) if queue["oldest_age"] is not None else None,
                 "cursor_age_seconds": cursor_age,

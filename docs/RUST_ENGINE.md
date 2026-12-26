@@ -43,7 +43,8 @@ Rust liefert die Summen, auch je Preisstufe der letzten 15 Minuten. Tempo, Welle
 unveränderten Funktionen aus `src/orderflow/live_state.py`. Das Ergebnis ist dieselbe Lage mit demselben `snapshot_hash`. Einziger Unterschied
 außerhalb des Hashs ist `late_dropped`: Python zählt eine Nachlieferung mit kleinerer Nummer gar nicht und einen zweimal gelieferten späten
 Trade doppelt.
-Zusätzlich steht in `quality`, ob die Werte auf lückenlosen Daten beruhen. Der Hash deckt das nicht ab, Python kennt es nicht.
+Zusätzlich steht in `quality`, ob die Werte auf lückenlosen Daten beruhen. Der Hash deckt das nicht ab. Pythons `quality`
+(seit 26.12.2026) sagt dasselbe gröber: fehlende Trade-Nummern, betroffene Fenster und das Alter des letzten Trades.
 
 Die Preisstufen addiert Python als Kommazahlen ab Fensterbeginn. Damit das bitgleich bleibt, summiert Rust sie als Einziges bei jeder Lage neu.
 
@@ -500,7 +501,8 @@ nur auf Uzis eigenes Wort.
     Unlesbare Nachrichten zählt das Programm nur für sich. `TIM_BINANCE_WS_URL` gilt für Rust nicht: Es nimmt seine feste Adresse.
   - Minutenzeile: `trades` und die Zeiten zählen nur Trades aus dem Strom; nachgeholte stehen als `fetched_trades` ohne Zeiten.
     `receive_to_start`, `start_to_connection`, `connection_to_lock` und `lock_to_commit` sind `null`, dafür gibt es
-    `receive_to_commit`. `duplicate_trades` ist immer 0: Ein Trade, den der Strom nach einer Überlastung noch einmal bringt,
+    `receive_to_commit`. `failed_trades` und `duplicate_trades` misst das Programm nicht: TIM schreibt dafür `null` (nicht
+    gemessen), nicht 0. Ein Trade, den der Strom nach einer Überlastung noch einmal bringt,
     zählt als Trade mit Zeiten. Die angebrochene Minute geht beim Beenden verloren. Wechselt der Schreiber, kann eine Minute zwei
     Zeilen haben.
   - `source_to_store_latency` nennt bei Rust den neuesten Trade eines Bündels, in Pythons Bündelweg den ältesten.

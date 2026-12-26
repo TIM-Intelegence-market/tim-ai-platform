@@ -198,6 +198,8 @@ def _system_tiles(snap: SourceResult, backup: SourceResult, server: SourceResult
     problems = []
     if health.get("database") != "GREEN":
         problems.append("Datenbank nicht verbunden")
+    if health.get("delayed") and health.get("stream") == "GREEN":
+        problems.append("Marktdaten verzögert")
     age = _number(health.get("data_age_seconds"))
     fresh = age is not None and 0 <= age <= MARKET_DATA_MAX_AGE
     if health.get("stream") != "GREEN":
@@ -234,7 +236,14 @@ def _system_tiles(snap: SourceResult, backup: SourceResult, server: SourceResult
     )
 
     stream = health.get("stream")
-    if stream == "GREEN" and fresh:
+    if stream == "GREEN" and fresh and health.get("delayed"):
+        traded = _number(health.get("market_age_seconds"))
+        worst_age = int(max(age, traded or 0))
+        market = make_tile("market_data", "Marktdaten", human_age(worst_age), "WARN", source="Binance Spot über TIM-Runtime",
+                           reason=f"Verzögert, nicht live: gespeichert {human_age(int(age))}"
+                                  + (f", an der Börse gehandelt {human_age(int(traded))}" if traded is not None else ""),
+                           as_of=health.get("last_data_at"), max_age_seconds=MARKET_DATA_MAX_AGE, href="/data-quality", now=now)
+    elif stream == "GREEN" and fresh:
         market = make_tile("market_data", "Marktdaten", human_age(int(age)), "PASS", source="Binance Spot über TIM-Runtime",
                            as_of=health.get("last_data_at"), max_age_seconds=MARKET_DATA_MAX_AGE, href="/data-quality", now=now)
     elif health.get("last_data_at"):

@@ -105,7 +105,9 @@ def _strip_states(data: dict[str, Any]) -> list[tuple[str, str, str, str]]:
     stream = str(live.get("stream", "UNKNOWN")).upper()
     age = live.get("data_age_seconds")
     fresh = isinstance(age, (int, float)) and 0 <= age <= 120
-    if stream == "GREEN" and fresh:
+    if stream == "GREEN" and fresh and live.get("delayed"):
+        data_state = ("warn", "DELAYED")
+    elif stream == "GREEN" and fresh:
         data_state = ("ok", "LIVE")
     elif stream == "GREEN":
         data_state = ("warn", "STALE")

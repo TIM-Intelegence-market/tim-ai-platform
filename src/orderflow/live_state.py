@@ -27,6 +27,12 @@ zählen nur als ``future_trades``. Zu spät gelieferte Trades mit älterer Event
 als ``late_dropped`` gezählt. Snapshots laufen zeitlich vorwärts; ein früheres ``now`` als ein schon gezeigtes ist ein Fehler.
 Gleicher Strom, ob in Stücken oder auf einmal eingelesen, ergibt so denselben Snapshot (``snapshot_hash``).
 
+Fehlende Nummern (26.12.2026): Binance zählt die aggTrades lückenlos. Springt die Nummer, fehlt mindestens ein Trade, und sein
+Volumen kann das Vorzeichen des Deltas drehen. ``quality`` nennt die fehlenden Nummern und jedes Fenster, in das die Lücke reichen
+kann (``windows[*]`` False), bis die Trades nachgeliefert sind. Dann baut ``rebuild`` den Bestand aus dem Spot-Store neu auf: neue
+Lagen rechnen mit den nachgelieferten Trades, schon geschriebene Lagen bleiben, wie sie waren. ``quality`` steht außerhalb von
+``snapshot_hash``.
+
 Alle Schwellen stehen in ``THRESHOLDS`` und sind unkalibrierte Startwerte (Präreg OF2 entscheidet
 später). Nichts hier handelt, schreibt einen Plan oder ändert einen Score: reine Beschreibung, als
 Datei ``data/orderflow/orderflow_lage.json`` für Chart, Control Center und den Hermes-Leser.
@@ -34,8 +40,10 @@ Datei ``data/orderflow/orderflow_lage.json`` für Chart, Control Center und den 
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+import logging
 import math
 import os
 from bisect import bisect_left, bisect_right
@@ -52,6 +60,8 @@ from typing import Any
 
 from src.models.market_data import Trade
 
+log = logging.getLogger(__name__)
+
 SCHEMA_VERSION = "orderflow-lage/3"  # 2: unknown aggressor side (Paket B); 3: point-in-time fields (Paket A)
 SIDE_SCHEMA = "side-evidence/1"  # windows[*].side_evidence, additive (27.11.): the input of the known-side policy
 BUY, SELL, UNKNOWN = 1, -1, 0  # aggressor side of a trade
@@ -65,6 +75,12 @@ BUCKET_TOO_WIDE = "TOO_WIDE"  # a width above PERP_MAX_WIDTH: the 5/15-minute wi
 BUCKET_HISTORY_GONE = "HISTORY_GONE"  # the snapshot asks for a moment older than the kept as-of history
 PERP_MAX_WIDTH = 900  # widest bucket a 5/15-minute perp delta can be built from
 PERP_ROW_HORIZON = WINDOWS["15m"] + PERP_MAX_WIDTH  # a revision seen at s only matters for buckets starting >= s - this
+OWN_DAY = "seit Start der Runtime"  # source of the day values where no day profile is there
+PROBE_IDS, PROBE_GAPS = 100, 100  # ids looked up per gap and gaps per read while trades are missing
+REBUILD_PAUSE_SECONDS = 60  # a rebuild reads the kept half hour again: not more often than this
+# The day profile (footprint_data, refreshed every 120 s) re-reads its last TAIL_SECONDS each time and the whole day hourly.
+PROFILE_TAIL_SECONDS, PROFILE_TAIL_LAG, PROFILE_FULL_LAG = 300, 300, 3600 + 300
+DELAYED_SECONDS = 15  # newest trade older than this: delayed, not live (same bound as the Rust core)
 PERP_KEEP = 2 * 3600  # as-of history kept behind the newest store revision; older moments are HISTORY_GONE
 LEVEL_RANGE_PCT = 0.6  # levels farther away than this share of the price are not reported
 THRESHOLDS = {
@@ -344,7 +360,14 @@ class LiveOrderflowTracker:
         self._last_snapshot: float | None = None
         self.unavailable_dropped = 0  # trades handed in without available_at: availability UNKNOWN, never evidence
         self._incomplete_days: set[float] = set()  # UTC days whose own values miss such trades
+        self._short_days: set[float] = set()  # UTC days whose own values miss skipped ids; said in quality, outside the hash
         self._perp_history = PerpAsOf()  # canonical as-of history of the perp store revisions (reference: docs/ORDERFLOW_REFERENZ_AB.md)
+        self._ids: deque[int | None] = deque()  # parallel to _trades
+        self._carry_id: int | None = None  # highest id among the pruned trades
+        self._profile_late_until = -math.inf  # until then the day profile may not have re-read the late trades
+        self.rebuilt_at: datetime | None = None  # the last rebuild ``follow`` tried
+        # Ids the stream skipped: (first id, last id, time before, time after, known since). Kept while a window can reach it.
+        self._holes: list[tuple[int, int, float, float, float]] = []
         self.last_trade_id: int | None = None
         self.last_trade_time: datetime | None = None
         self.day_key: float | None = None
@@ -410,6 +433,9 @@ class LiveOrderflowTracker:
                 self.held_back += 1
                 self.held_back_max_seconds = max(self.held_back_max_seconds, seen - own)
             self._last_available = seen
+            if trade.trade_id is not None and self.last_trade_id is not None and trade.trade_id > self.last_trade_id + 1:
+                self._holes.append((self.last_trade_id + 1, trade.trade_id - 1, _epoch(self.last_trade_time), moment, seen))
+            self._ids.append(trade.trade_id)
             self._states.append((seen, day, self.day_cvd,
                                  self.day_unknown_volume, float(self.day_high), float(self.day_low)))
             if trade.trade_id is not None:
@@ -427,6 +453,86 @@ class LiveOrderflowTracker:
             self._trades.popleft()
             self._sums_before = self._sums.popleft()
             self._carry = self._states.popleft()
+            pruned = self._ids.popleft()
+            if pruned is not None:
+                self._carry_id = pruned if self._carry_id is None else max(self._carry_id, pruned)
+        for hole in [h for h in self._holes if h[3] < limit and h[4] <= now]:
+            self._holes.remove(hole)  # out of every window; the day values never got these trades
+            self._short_days.update(_day_start(datetime.fromtimestamp(t, timezone.utc)) for t in hole[2:4])
+
+    def missing(self) -> list[tuple[int, int, datetime, datetime]]:
+        """The skipped ids still open: first id, last id, and the trade times around them."""
+        return [(first, last, datetime.fromtimestamp(before, timezone.utc), datetime.fromtimestamp(after, timezone.utc))
+                for first, last, before, after, _known in self._holes]
+
+    def rebuild_from(self) -> datetime | None:
+        """Start of the read ``rebuild`` needs: the oldest kept trade or, for a gap that reaches further back, the trade
+        before it, but never more than ``keep_seconds`` behind the newest trade (hours of an outage are not read here)."""
+        if not self._trades:
+            return None
+        limit = self._trades[-1][0] - self.keep_seconds
+        return datetime.fromtimestamp(min([self._trades[0][0]] + [max(hole[2], limit) for hole in self._holes]), timezone.utc)
+
+    def rebuild(self, trades: Iterable[Trade], available_at: datetime) -> None:
+        """Replace the kept trades by ``trades`` (everything stored since ``rebuild_from``), now with the late ones.
+
+        The day values go on from the last pruned trade. All trades count as available at ``available_at``, so no
+        snapshot before it can be recomputed with them; snapshots already taken are untouched."""
+        start = _epoch(self.rebuild_from()) if self._trades else None
+        kept = {i for i in self._ids if i is not None}
+        rows = [t for t in trades if t.symbol == self.symbol and t.trade_id is not None
+                and (self._carry_id is None or t.trade_id > self._carry_id or t.trade_id in kept)]
+        if not kept <= {t.trade_id for t in rows}:
+            raise ValueError("rebuild needs every kept trade again")
+        rows.sort(key=lambda t: (t.event_time, t.trade_id))
+        # What a gap lost before the start of the read stays out of the day values, and out of every window.
+        cut = [h for h in self._holes if h[2] < start] if start is not None else []
+        for hole in cut:
+            self._short_days.update(_day_start(datetime.fromtimestamp(t, timezone.utc)) for t in (hole[2], start))
+        late = [_epoch(t.event_time) for t in rows if t.trade_id not in kept]
+        self.ingested -= len(self._trades)
+        self.unknown_trades -= sum(side == UNKNOWN for *_, side in self._trades)
+        for part in (self._trades, self._states, self._sums, self._ids, self._holes):
+            part.clear()
+        _seen, day, cvd, unknown, high, low = self._carry or (None, None, 0.0, 0.0, None, None)
+        self.day_key, self.day_cvd, self.day_unknown_volume, self.day_high, self.day_low = day, cvd, unknown, high, low
+        self.last_trade_id, self.last_trade_time = None, None
+        previous = None if cut else self._carry_id
+        for trade in rows:  # one by one: a trade out of id order is no gap here, its place in time is known
+            self.last_trade_id = None
+            self.ingest([trade], available_at=available_at)
+        ids = sorted((t.trade_id, _epoch(t.event_time)) for t in rows)
+        if previous is not None and ids:
+            ids.insert(0, (previous, ids[0][1]))
+        known = self._last_available if self._last_available is not None else _epoch(available_at)
+        self._holes = [(a + 1, b - 1, min(at, bt), max(at, bt), known) for (a, at), (b, bt) in zip(ids, ids[1:]) if b > a + 1]
+        self.last_trade_id = ids[-1][0] if ids else self._carry_id
+        if late:
+            lag = PROFILE_TAIL_LAG if min(late) > known - PROFILE_TAIL_SECONDS else PROFILE_FULL_LAG
+            self._profile_late_until = max(self._profile_late_until, known + lag)
+
+    def _quality(self, now: float, last_time: datetime | None, day: Mapping[str, Any]) -> dict[str, Any]:
+        """Whether the windows rest on every trade, as far as known at ``now``. A missing trade lies between its neighbours."""
+        holes = [h for h in self._holes if h[4] <= now]
+        whole = {name: not any(before <= now and after >= now - seconds for _a, _b, before, after, _k in holes)
+                 for name, seconds in WINDOWS.items()}
+        missing = sum(last - first + 1 for first, last, *_ in holes)
+        age = None if last_time is None else now - _epoch(last_time)
+        delayed = age is None or age > DELAYED_SECONDS
+        # The tracker's own day values lack what was pruned with a gap; the day profile from the store gets it with a delay.
+        today = _day_start(datetime.fromtimestamp(now, timezone.utc))
+        short = today in self._short_days if day["source"] == OWN_DAY else now < self._profile_late_until
+        whole["day"] = not short and not any(after >= today for _a, _b, _before, after, _k in holes)
+        notes = []
+        if missing:
+            touched = [name for name in WINDOWS if not whole[name]]
+            notes.append(("1 Trade fehlt noch" if missing == 1 else f"{missing} Trades fehlen noch") + (f", Delta und Volumen {'/'.join(touched)} unvollständig" if touched else ""))
+        if not whole["day"]:
+            notes.append("Tages-CVD unvollständig")
+        if delayed:
+            notes.append("noch kein Trade" if age is None else f"letzter Trade {age:.0f} s alt, nicht live")
+        return {"status": "LÜCKE" if missing else "VERZUG" if delayed else "OK", "missing_ids": missing, "windows": whole,
+                "trade_age_seconds": None if age is None else _round(age, 3), "note": "; ".join(notes)}
 
     def _visible(self, now: float) -> list[int]:
         """Indexes of the trades a snapshot at ``now`` may see: event time and availability both <= now."""
@@ -573,13 +679,14 @@ class LiveOrderflowTracker:
             "wave": wave, "levels": level_rows, "perp": perp, "thresholds": THRESHOLDS,
         }
         state["text"] = describe(state)
+        state["quality"] = self._quality(moment, last_time, day)
         state["snapshot_hash"] = snapshot_hash(state)
         return state
 
 
 def snapshot_hash(state: Mapping[str, Any]) -> str:
     """SHA-256 over the snapshot without its own hash and the bookkeeping counters that depend on how it was fed."""
-    body = {k: v for k, v in state.items() if k not in ("snapshot_hash", "future_trades", "late_dropped", "unavailable_dropped")}
+    body = {k: v for k, v in state.items() if k not in ("snapshot_hash", "future_trades", "late_dropped", "unavailable_dropped", "quality")}
     return hashlib.sha256(json.dumps(body, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
 
 
@@ -589,11 +696,11 @@ def _day_values(tracker: LiveOrderflowTracker, profile: Mapping[str, Any] | None
     the last visible trade, kept after its trade is pruned (never values of later trades). With no visible trade of
     this UTC day the own values are UNKNOWN (None), not 0."""
     if at is None or at[1] != _day_start(datetime.fromtimestamp(now, timezone.utc)):
-        own = {"cvd": None, "high": None, "low": None, "unknown_volume": None, "source": "seit Start der Runtime",
+        own = {"cvd": None, "high": None, "low": None, "unknown_volume": None, "source": OWN_DAY,
                "status": "UNKNOWN"}
     else:
         own = {"cvd": _round(at[2]), "high": at[4], "low": at[5], "unknown_volume": _round(at[3]),
-               "source": "seit Start der Runtime", "status": "UNVOLLSTÄNDIG" if at[1] in tracker._incomplete_days else "OK"}
+               "source": OWN_DAY, "status": "UNVOLLSTÄNDIG" if at[1] in tracker._incomplete_days else "OK"}
     if not profile or not profile.get("rows"):
         return own
     prices = [float(r["price"]) for r in profile["rows"] if r.get("volume")]
@@ -730,6 +837,40 @@ def levels_from_profiles(profiles: Sequence[Mapping[str, Any]]) -> list[dict[str
     if running:
         out.append({"name": "Tages-POC", "price": running[-1].get("poc_mid", running[-1]["poc"])})
     return [row for row in out if row["price"] is not None]
+
+
+async def _stored_ids(repository: Any, symbol: str, ids: Sequence[int]) -> set[int]:
+    """Which of these trade ids are stored: lookups in the primary key, whatever the times of the trades are."""
+    async with repository.database.acquire() as connection:
+        rows = await connection.fetch("SELECT aggregate_trade_id FROM agg_trades WHERE symbol=$1 AND aggregate_trade_id=ANY($2::bigint[])",
+                                      symbol, list(ids))
+    return {int(row["aggregate_trade_id"]) for row in rows}
+
+
+def _probe(first: int, last: int) -> list[int]:
+    """The ids of a gap to look up: all of a small one, else ``PROBE_IDS`` spread evenly with both ends. A rebuild finds
+    whatever is still missing between them as smaller gaps of their own."""
+    size = last - first + 1
+    return list(range(first, last + 1)) if size <= PROBE_IDS else [first + i * (size - 1) // (PROBE_IDS - 1) for i in range(PROBE_IDS)]
+
+
+async def follow(tracker: LiveOrderflowTracker, repository: Any, since: datetime, stored_ids: Any = _stored_ids) -> datetime:
+    """One read of the live loop: the new trades and, once a skipped id range is stored, the rebuild with it.
+
+    Returns where the next read starts. A failed repair is tried again later; the state goes on without it and says so."""
+    tracker.ingest(await repository.agg_trades_since(tracker.symbol, since), available_at=datetime.now(timezone.utc))
+    now = datetime.now(timezone.utc)
+    if tracker.missing() and (tracker.rebuilt_at is None or not 0 <= (now - tracker.rebuilt_at).total_seconds() < REBUILD_PAUSE_SECONDS):
+        try:
+            gaps = [_probe(first, last) for first, last, *_ in tracker.missing()[:PROBE_GAPS]]
+            stored = await stored_ids(repository, tracker.symbol, [i for gap in gaps for i in gap])
+            if any(stored.issuperset(gap) for gap in gaps):  # one read brings every gap that is filled by now
+                tracker.rebuilt_at = now
+                trades = await repository.agg_trades_since(tracker.symbol, tracker.rebuild_from())
+                await asyncio.to_thread(tracker.rebuild, trades, datetime.now(timezone.utc))
+        except Exception:
+            log.warning("Late trades not taken into the orderflow state, tried again later", exc_info=True)
+    return tracker.last_trade_time or since
 
 
 def save(state: Mapping[str, Any], path: Path | str = DEFAULT_PATH) -> Path:

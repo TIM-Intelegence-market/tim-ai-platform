@@ -237,6 +237,12 @@ class TIMApplication:
                 result.cursor.last_persisted_at.isoformat()
                 if result.cursor.last_persisted_at else None
             )
+            self._publish_trade_time(result.cursor)
+
+    def _publish_trade_time(self, cursor) -> None:
+        """When the newest stored trade happened at the exchange: a late trade is stored now and still old."""
+        traded = getattr(cursor, "last_trade_time", None)
+        self.dashboard_state.system_health["last_trade_at"] = traded.isoformat() if traded else None
 
     def _publish_cursor(self, cursor) -> None:
         """What _publish_ingest tells about the cursor, read from the database while the Rust receiver stores the trades.
@@ -247,6 +253,7 @@ class TIMApplication:
             self.dashboard_state.system_health["last_raw_persisted_at"] = (
                 cursor.last_persisted_at.isoformat() if cursor.last_persisted_at else None
             )
+            self._publish_trade_time(cursor)
 
     async def _receive_trades(self) -> None:
         """The live trades until TIM stops: through the Rust receiver where it is switched on, through self.stream
@@ -918,10 +925,7 @@ class TIMApplication:
         interval = orderflow_interval(os.environ.get("TIM_ORDERFLOW_INTERVAL_SECONDS"))
         while not self.worker_stop.is_set():
             try:
-                trades = await self.repository.agg_trades_since(settings.symbol, since)
-                tracker.ingest(trades, available_at=datetime.now(timezone.utc))  # visible from the read on (Paket A)
-                if tracker.last_trade_time is not None:
-                    since = tracker.last_trade_time
+                since = await live_state.follow(tracker, self.repository, since)  # visible from the read on (Paket A)
                 now = datetime.now(timezone.utc)
                 with self.dashboard_state.lock:
                     footprint = self.dashboard_state.footprint

@@ -13,6 +13,8 @@ from src.data_ingestion.binance_ws import BinanceTradeStream, StreamClosed, _End
 from src.data_ingestion.durable import DurableIngestionStore
 from src.data_ingestion.ingress import DurableIngress
 from src.data_ingestion.latency import LatencyLog
+from src.database.repository import MarketRepository
+from src.orderflow import live_state
 from tests.test_durable_ingestion_database_v2 import DATABASE_URL, database, trade  # noqa: F401
 
 needs_database = pytest.mark.skipif(not DATABASE_URL, reason="isolated durable-ingestion PostgreSQL URL not provided")
@@ -276,3 +278,31 @@ def test_the_latency_log_measures_the_same_trades_end_to_end(tmp_path) -> None:
     assert (first["minute"], first["trades"], first["failed_trades"], first["duplicate_trades"]) == (base // 60 * 60, 0, 2, 1)
     second = quiet.flush()
     assert (second["minute"], second["failed_trades"]) == ((base + 130) // 60 * 60, 5)
+
+
+def test_a_minute_without_trades_leaves_a_line(tmp_path) -> None:
+    """26.12.2026, 06:46: nothing arrived, and the record went from 06:45 to 06:47 as if nothing had happened."""
+    log = LatencyLog(tmp_path / "latency.jsonl")
+    for minute in (0, 60, 240, 300, 300, 240, 360, 360 + 90_000):  # two writers may share a minute; a clock may jump
+        log.write({"minute": minute, "trades": 5, "writer": "rust"})
+    lines = [json.loads(line) for line in (tmp_path / "latency.jsonl").read_text().splitlines()]
+    assert [line["minute"] for line in lines] == [0, 60, 120, 180, 240, 300, 300, 240, 360, 90_360]
+    assert [line for line in lines if line.get("no_data")] == [
+        {"minute": minute, "trades": 0, "no_data": True, "writer": "rust"} for minute in (120, 180)]
+
+
+@needs_database
+@pytest.mark.asyncio
+async def test_a_late_trade_reaches_the_orderflow_state_from_the_store(database) -> None:  # noqa: F811
+    store, repository = DurableIngestionStore(database), MarketRepository(database)
+    for number in (10, 12):
+        await store.ingest_trade(trade("LATE", number))
+    tracker = live_state.LiveOrderflowTracker("LATE", 5.0)
+    since = await live_state.follow(tracker, repository, datetime.now(timezone.utc) - timedelta(days=1))
+    assert [gap[:2] for gap in tracker.missing()] == [(11, 11)] and tracker.ingested == 2
+    async with database.acquire() as connection:  # as a gap filler leaves it: stored below the cursor
+        await connection.execute("""INSERT INTO agg_trades (symbol,aggregate_trade_id,trade_time,price,quantity,buyer_is_maker,source)
+            SELECT symbol,11,trade_time,price,quantity,buyer_is_maker,source FROM agg_trades WHERE symbol='LATE' AND aggregate_trade_id=10
+            ON CONFLICT DO NOTHING""")
+    await live_state.follow(tracker, repository, since)
+    assert tracker.missing() == [] and tracker.ingested == 3

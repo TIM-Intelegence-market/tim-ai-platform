@@ -24,7 +24,7 @@ def _fresh_pit_history():
 
 
 def lage(direction: str, strength: int = 2, exhaustion: bool = False, price: float = 75000.0, at: datetime = T0) -> dict:
-    return {"schema": "orderflow-lage/2", "symbol": "BTCUSDT", "as_of": at.isoformat(), "price": price, "stale": False,
+    return {"schema": "orderflow-lage/2", "symbol": "BTCUSDT", "as_of": at.isoformat(), "last_trade_at": at.isoformat(), "price": price, "stale": False,
             "tempo": 1.8, "windows": {"1m": win(1.0, 0.0, delta=0.5),
                         "5m": win(10.0, 0.0, delta=3.0 if direction == "auf" else -3.0),
                         "15m": win(30.0, 0.0)},

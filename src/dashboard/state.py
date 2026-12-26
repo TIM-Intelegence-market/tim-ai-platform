@@ -13,6 +13,7 @@ from src.insights import ResearchInsightsEngine
 
 from src.dashboard.constants import ALLOWED_TIMELINE_EVENTS, CHART_CANDLE_LIMIT, DASHBOARD_VERSION, VISIBLE_LIMIT
 from src.dashboard.helpers import _parse_time
+from src.orderflow.live_state import DELAYED_SECONDS
 
 @dataclass(slots=True)
 class DashboardState:
@@ -384,8 +385,12 @@ class DashboardState:
         stream_running = str(system_health.get("stream", "")).lower() == "running"
         database_connected = str(system_health.get("database", "")).lower() == "connected"
         data_fresh = data_age is not None and 0 <= data_age <= 120
+        last_trade = _parse_time(system_health.get("last_trade_at"))
+        market_age = int((generated_at - last_trade).total_seconds()) if last_trade else None
+        # Delayed: arriving, but too old to be called live. Stored late and happened long ago are both late.
+        delayed = max(data_age or 0, market_age or 0) > DELAYED_SECONDS
         operational_health = {
-            "status": "GREEN" if stream_running and database_connected and data_fresh else "YELLOW" if database_connected else "RED",
+            "status": "GREEN" if stream_running and database_connected and data_fresh and not delayed else "YELLOW" if database_connected else "RED",
             "database": "GREEN" if database_connected else "RED",
             "stream": "GREEN" if stream_running and data_fresh else "RED",
             "dashboard": "GREEN",
@@ -394,6 +399,8 @@ class DashboardState:
             "last_candle_at": last_candle_at,
             "data_freshness_source": "DURABLE_RAW_CURSOR" if system_health.get("last_raw_persisted_at") else "COMPLETED_CANDLE",
             "data_age_seconds": data_age if data_age is not None else "MISSING:last_data_at",
+            "market_age_seconds": market_age,
+            "delayed": delayed,
             "checked_at": generated_at.isoformat(),
             "runtime_started_at": self.runtime_started_at,
             "queue_depth": int(system_health.get("queue_depth", 0)),

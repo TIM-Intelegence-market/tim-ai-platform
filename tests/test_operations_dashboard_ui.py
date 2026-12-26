@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib.error import HTTPError
@@ -7,6 +8,7 @@ from urllib.request import Request, urlopen
 import pytest
 
 from src.dashboard.app import DashboardServer, DashboardState, render
+from src.dashboard.operations import render_operations_page
 
 
 OPERATIONS_ROUTES = {
@@ -276,6 +278,16 @@ def test_each_operations_page_renders_required_real_or_unavailable_state(tmp_pat
     assert title in markup
     assert "OBSERVE-ONLY" in markup and "TRADING LOCKED" in markup
     assert "Demo" not in markup and "Lorem ipsum" not in markup
+
+
+@pytest.mark.parametrize("stored,traded,label", [(1, 1, "LIVE"), (45, 45, "DELAYED"), (1, 61, "DELAYED")])
+def test_the_overview_never_calls_delayed_market_data_live(tmp_path: Path, stored: int, traded: int, label: str) -> None:
+    state, now = _state(tmp_path), datetime.now(timezone.utc)
+    state.system_health.update(stream="running", database="connected", last_raw_persisted_at=(now - timedelta(seconds=stored)).isoformat(),
+                               last_trade_at=(now - timedelta(seconds=traded)).isoformat())
+    data = state.snapshot()["operations"]
+    markup = render_operations_page("Overview", data)
+    assert f">{label}<" in markup and (">LIVE<" in markup) is (label == "LIVE")
 
 
 def test_security_evidence_is_escaped_and_secret_values_are_never_serialized(tmp_path: Path) -> None:

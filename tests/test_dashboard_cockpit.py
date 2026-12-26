@@ -21,6 +21,7 @@ from src.dashboard.cockpit.page import AREAS, COCKPIT_CSP, SCRIPT, STYLE, lage_b
 from src.dashboard.cockpit.sources import BudgetedSources
 from src.dashboard.cockpit.tiles import NO_REASON, attention, make_tile, state_of
 from src.dashboard.server import DashboardServer
+from src.dashboard.layout import _strip_states
 from src.dashboard.state import DashboardState
 
 NOW = datetime(2026, 10, 24, 10, 0, tzinfo=timezone.utc)
@@ -181,6 +182,22 @@ def test_stale_market_data_is_yellow_not_green(tmp_path: Path) -> None:
     market = next(t for t in model["system"] if t["id"] == "market_data")
     assert market["state"] in {"warn", "fail"} and market["reason"]
     assert any(t["id"] == "market_data" for t in model["attention"])
+
+
+@pytest.mark.parametrize("stored,traded,shown", [(1, 1, "ok"), (45, 45, "warn"), (1, 61, "warn")])
+def test_delayed_market_data_are_never_shown_as_live(tmp_path: Path, stored: int, traded: int, shown: str) -> None:
+    """Review of 26.12.2026: 45 s old cursor, and trades stored just now that happened 61 s ago."""
+    now = datetime.now(timezone.utc)
+    state = _live_state(tmp_path, now)
+    state.system_health.update(last_raw_persisted_at=(now - timedelta(seconds=stored)).isoformat(),
+                               last_trade_at=(now - timedelta(seconds=traded)).isoformat())
+    model = build_lage(state, now=now, sources=BudgetedSources(cache_seconds=0))
+    market = next(t for t in model["system"] if t["id"] == "market_data")
+    assert market["state"] == shown and (shown == "ok" or "nicht live" in market["reason"])
+    data = state.snapshot()
+    assert (data["operational_health"]["status"] == "GREEN") is (shown == "ok")
+    strip = [entry for entry in _strip_states(data) if "LIVE" in entry or "DELAYED" in entry]
+    assert len(strip) == 1 and ("LIVE" in strip[0]) is (shown == "ok")
 
 
 def test_slow_snapshot_turns_system_grey_instead_of_blocking(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
