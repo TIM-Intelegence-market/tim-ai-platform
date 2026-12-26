@@ -769,15 +769,21 @@ def test_parallel_wrong_password_still_counts(server, tmp_path):
     assert codes == [401] * public_auth.FAIL_LIMIT + [429] * (7 - public_auth.FAIL_LIMIT)
 
 
-def test_an_emptied_stopped_live_account_is_an_ended_test_and_no_loss():
-    """Uzi 26.12.2026: he took the money out. The self-test found the page still showing a loss of 100 %."""
+def test_an_emptied_stopped_live_account_claims_neither_a_loss_nor_a_withdrawal():
+    """26.12.2026: the page showed a loss of 100 %, then a withdrawal; the balance alone proves neither (M1.1)."""
     from src.dashboard import selftest
     from src.dashboard.public_en import live_page
 
     ended = live_page(_live_status(equity_usd=0.0, stopped=True, auto_active=False))
-    assert "Test ended" in ended and "the owner took the money out" in ended and "the real-money test is over" in ended
+    assert "Test ended" in ended and "result unknown" in ended and "lost or taken out" in ended and "the real-money test is over" in ended
     assert "-100.00 %" not in ended and "waiting for a fresh" not in ended and "emergency stop" not in ended
     assert selftest.check_live({"pages": {("/live", "member"): ended}}) is None
+    assert "owner took" not in ended and "no trading result" not in ended
+    rest = live_page(_live_status(equity_usd=0.008, stopped=True, auto_active=False))
+    assert "result unknown" in rest and "-99.99 %" not in rest
+    partial = live_page(_live_status(equity_usd=39.0, stopped=True, auto_active=False))  # a measured loss stays visible
+    assert "-31.64 %" in partial and "Test ended" not in partial
+    assert "Test ended" not in live_page(_live_status(equity_usd=None, stopped=True))
     lost = live_page(_live_status(equity_usd=0.0, stopped=False))  # an account that ran empty while trading stays a loss
     assert "-100.00 %" in lost and "Test ended" not in lost
     held = live_page(_live_status(equity_usd=0.0, stopped=True, position={"side": "long", "size_btc": 0.001, "entry": 50000}))
