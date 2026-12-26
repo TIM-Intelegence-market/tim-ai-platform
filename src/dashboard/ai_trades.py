@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from src.dashboard import paper_pause
 from src.dashboard.helpers import _safe
 
 LOCAL = ZoneInfo("Europe/Berlin")
@@ -205,13 +206,15 @@ def _lagebild_card(trade: Mapping[str, Any], trades: list[Mapping[str, Any]], no
     side = str(trade.get("richtung") or "")
     running = trade.get("status") == "OFFEN"
     found = checks(trade, trades)
-    state = "running" if running else "closed"
+    since = paper_pause.since()  # nobody follows an open trade during the pause: say so and give no fresh verdict on it
+    frozen = running and since is not None
+    state = f"paused, not followed since {_when(since)}" if frozen else "running" if running else "closed"
     return (f"<article class='ai-card ai-card--{_safe(side.lower())}'><header>{_side(side)}"
             f"<span class='cc-note'>Market picture · {state} · since {_safe(_when(trade.get('eroeffnet')))}</span></header>"
             f"<h3>Why TIM entered</h3><p>{_safe(_why(trade))}</p>"
             f"<h3>The plan</h3>{_plan(trade)}"
             f"<h3>What happened since</h3><ul>{_leg_line('Fixed', trade.get('fest') or {})}{_leg_line('Runner', trade.get('laeufer') or {})}</ul>"
-            f"<h3>Does the idea still hold?</h3>{_thesis(trade, found, now if running else None)}</article>")
+            f"<h3>Does the idea still hold?</h3>{_thesis(trade, found, now if running and not frozen else None)}</article>")
 
 
 def _now(state: Mapping[str, Any]) -> str | None:
@@ -237,7 +240,8 @@ def _gehirn_card(trade: Mapping[str, Any], label: str = "AI brain") -> str:
     leg = _ai_leg(trade) or {}
     side = str(leg.get("richtung") or "")
     if leg.get("status") == "OFFEN":
-        result = "running"
+        since = paper_pause.since()
+        result = "running" if since is None else f"paused, not followed since {_when(since)}"
     else:
         result = (f"{EXIT_EN.get(str(leg.get('grund')), str(leg.get('grund') or '').lower())} at {_price(leg.get('ende_preis'))}, "
                   f"{_r(leg.get('netto_r'))} after costs")

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import html
 import math
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Sequence
 from zoneinfo import ZoneInfo
@@ -488,6 +489,21 @@ def _break(closed: Sequence[Mapping[str, Any]], oi: Mapping[str, Any], level: fl
         change = (points[-1][1] / start - 1) * 100 if start else None
     state = "confirmed" if n >= 2 and change is not None and change >= OI_STEP else "holding" if n else "open"
     return {"level": level, "side": side, "closes": n, "oi_pct": change, "state": state}
+
+
+def stale_since(desk: Mapping[str, Any], now: float | None = None) -> float | None:
+    """Since when the read is out of date (epoch seconds): not recomputed for 20 minutes, or built on a last 1h candle
+    that ended more than 15 minutes ago. None while it is fresh."""
+    now = time.time() if now is None else now
+    try:
+        made = datetime.fromisoformat(str(desk["generated_at"])).timestamp()
+    except (KeyError, ValueError):
+        return None
+    if now - made > 1200:
+        return made
+    candles = desk.get("candles") or []
+    end = float(candles[-1][0]) + 3600 if candles else None
+    return end if end is not None and now - end > 900 else None
 
 
 def build(model: Mapping[str, Any], htf_4h: str | None = None, gamma: Mapping[str, Any] | None = None,

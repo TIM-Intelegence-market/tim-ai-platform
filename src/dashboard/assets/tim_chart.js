@@ -428,16 +428,15 @@
             if (!tpo.visible || !tpo.chart || !model || !model.tpo || !model.tpo.length) return;
             target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
               const scale = tpo.chart.timeScale();
-              const count = model.candles.length;
               const firstTime = local(model.candles[0].time);
-              const leftEdge = scale.logicalToCoordinate(0);
+              const leftEdge = scale.timeToCoordinate(firstTime);
               for (const day of model.tpo) {
                 const start = local(Date.parse(day.start) / 1000);
                 const end = local(Date.parse(day.end) / 1000);
                 let x0 = scale.timeToCoordinate(start);
                 if (x0 === null) { if (start < firstTime && leftEdge !== null) x0 = leftEdge; else continue; }
                 let x1 = scale.timeToCoordinate(end);
-                if (x1 === null) x1 = day.running ? scale.logicalToCoordinate(count - 1) : null;
+                if (x1 === null) x1 = day.running ? scale.logicalToCoordinate(lastSlot()) : null;
                 if (x1 === null) x1 = mediaSize.width;
                 if (x1 < 0 || x0 > mediaSize.width) continue;
                 x0 = Math.max(0, x0);  // a day that began left of the view keeps its profile at the left edge
@@ -498,13 +497,12 @@
             if (!vp.visible || !vp.chart || !model || !model.volume_profile || !model.volume_profile.length) return;
             target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
               const scale = vp.chart.timeScale();
-              const count = model.candles.length;
               for (const day of model.volume_profile) {
                 const start = local(Date.parse(day.start) / 1000);
                 const end = local(Date.parse(day.end) / 1000);
                 let x0 = scale.timeToCoordinate(start);
                 let x1 = scale.timeToCoordinate(end);
-                if (x1 === null) x1 = day.running ? scale.logicalToCoordinate(count - 1) : null;
+                if (x1 === null) x1 = day.running ? scale.logicalToCoordinate(lastSlot()) : null;
                 if (x1 === null) x1 = mediaSize.width;
                 if (x0 === null) x0 = 0;
                 if (x1 < 0 || x0 > mediaSize.width) continue;
@@ -572,7 +570,7 @@
             target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
               const scale = liq.chart.timeScale();
               const firstTime = local(model.candles[0].time);
-              const right = scale.logicalToCoordinate(model.candles.length - 1 + 8);
+              const right = scale.logicalToCoordinate(lastSlot() + 8);
               const max = Math.max(1, heat.max_usd);
               for (const cell of heat.cells) {
                 const start = local(cell.start), end = cell.end == null ? null : local(cell.end);
@@ -627,7 +625,7 @@
               const scale = fib.chart.timeScale();
               let x0 = scale.timeToCoordinate(local(leg.start));
               const xEnd = scale.timeToCoordinate(local(leg.end));
-              const x1 = scale.logicalToCoordinate(model.candles.length - 1 + 3);
+              const x1 = scale.logicalToCoordinate(lastSlot() + 3);
               if (x0 === null) x0 = local(leg.start) < local(model.candles[0].time) ? 0 : null;
               if (x0 === null || x1 === null || x1 < 0 || x0 > mediaSize.width) return;
               const left = Math.max(0, x0), right = Math.min(mediaSize.width, x1);
@@ -2510,16 +2508,25 @@
     ahead.setMarkers(events.map(ev => ({ time: local(ev.time), position: 'aboveBar', color: '#8491a3', shape: 'square', size: 0.6,
                                          text: macroText(ev) })));
   }
+  // Place of the newest candle on the time axis. Lines with points between the candles (daily marks, plan times) take
+  // places of their own, so it is not the number of candles: on 1h it was 32 places further right (26.12.2026).
+  function lastSlot() {
+    const n = model && model.candles.length;
+    if (!n) return 0;
+    const scale = chart.timeScale(), x = scale.timeToCoordinate(local(model.candles[n - 1].time));
+    const slot = x === null ? null : scale.coordinateToLogical(x);
+    return slot === null ? n - 1 : slot;
+  }
   // Right edge of the default view: the newest candle, or the next release date if it lies close enough
   // (within a third of the view) that the candles stay readable. Farther dates are named in the status line.
   function viewRange(width) {
-    const count = model.candles.length;
+    const count = lastSlot() + 1;
     let to = count + 8;
     if (shownGroups().has('vp_range')) to = count + EXO.vp.offset + EXO.vp.width + 3;  // room for the profile right of the last candle
     if (shownGroups().has('gex')) to = Math.max(to, count + Math.round(width * 0.25));  // room for the three option columns at the right edge
     if (shownGroups().has('depth')) to = Math.max(to, count + Math.round(width * 0.25));  // room for the order book at the right edge
     const ev = shownGroups().has('macro') && (model.macro_ahead || [])[0];
-    const step = model.interval_seconds, last = count ? model.candles[count - 1] : null;
+    const step = model.interval_seconds, last = model.candles.length ? model.candles[model.candles.length - 1] : null;
     if (ev && step && last) {
       const edge = count - 1 + Math.round((ev.time - last.time) / step) + 4;
       if (edge > to && edge - to <= width / 3) to = edge;
@@ -2797,6 +2804,7 @@
       if (ticket !== request) return;
       if (reloadOnNewVersion(next.app_version)) return;
       const keep = first ? null : chart.timeScale().getVisibleLogicalRange();
+      const slotBefore = lastSlot();
       const sameView = model && model.symbol === next.symbol && model.timeframe === next.timeframe;
       model = next;
       fp.byTime = new Map(model.candles.map(c => [c.time, c]));
@@ -2814,7 +2822,9 @@
         chart.timeScale().setVisibleLogicalRange(viewRange(activeLayout() === 'tim:ai' ? 34 : (start && start.view) || 168));
         first = false;
       } else if (keep) {
-        chart.timeScale().setVisibleLogicalRange(keep);
+        // With the newest candle in view the chart moves on with it; a look at the past stays where it is.
+        const by = keep.to >= slotBefore ? lastSlot() - slotBefore : 0;
+        chart.timeScale().setVisibleLogicalRange({ from: keep.from + by, to: keep.to + by });
       }
       setLegend(null);
       showDayLight();
@@ -2893,7 +2903,7 @@
       saveGroups(groups); applyVisibility(groups); layoutChanged();
     }
     if (action.dataset.action === 'footprint' && model) {  // the last candles, about 70 px each: room for bid × ask numbers
-      const count = model.candles.length;
+      const count = lastSlot() + 1;
       const shown = Math.max(3, Math.floor((box.clientWidth - 80) / 70));  // 80 px: price axis
       chart.timeScale().setVisibleLogicalRange({ from: Math.max(0, count - shown), to: count + 1 });
       if (!fp.visible) {
@@ -2919,6 +2929,42 @@
   };
   }
   start('');
+  // The text under the chart is written by the server: fetch it again every two minutes, and say so when that fails, so
+  // an old text never looks new (Uzi 26.12.2026).
+  const TEXT_EVERY_MS = 120000, TEXT_OLD_MS = 300000;
+  function keepTextFresh() {
+    const textBox = document.getElementById('tc-text'), textAge = document.getElementById('tc-text-age');
+    if (!textBox || !textAge) return;
+    let textAt = Date.now(), textBusy = false;
+    const de = host.dataset.lang !== 'en';
+    const showAge = () => {
+      const old = Date.now() - textAt > TEXT_OLD_MS;
+      const at = new Date(textAt).toLocaleString(de ? 'de-DE' : 'en-GB', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+      textAge.hidden = false;
+      textAge.className = old ? 'sev sev--warn' : 'cc-note';
+      textAge.textContent = old ? (de ? `Achtung: Text veraltet, zuletzt geladen ${at}.` : `Note: this text is out of date, last loaded ${at}.`)
+        : (de ? `Text geladen ${at}, alle zwei Minuten neu.` : `Text loaded ${at}, refreshed every two minutes.`);
+    };
+    const refreshText = async () => {
+      if (document.hidden || textBusy) return;
+      textBusy = true;
+      try {
+        const response = await fetch(location.pathname + location.search, { cache: 'no-store' });
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        const next = new DOMParser().parseFromString(await response.text(), 'text/html').getElementById('tc-text');
+        if (!next || !next.querySelector('.tc-summary')) throw new Error('no text');
+        const open = [...textBox.querySelectorAll('details')].map(node => node.open);
+        next.querySelectorAll('details').forEach((node, i) => { node.open = !!open[i]; });
+        textBox.replaceChildren(...next.childNodes);
+        textAt = Date.now();
+      } catch (error) { /* the age line says it */ } finally { textBusy = false; showAge(); }
+    };
+    showAge();
+    setInterval(refreshText, TEXT_EVERY_MS);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden && Date.now() - textAt > TEXT_EVERY_MS) refreshText(); });
+  }
+  // The text stands after this script in the page, so wait until the page is read.
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', keepTextFresh); else keepTextFresh();
   let split = false;
   try { split = localStorage.getItem(SPLIT_STORE) === '1'; } catch (error) { /* ignore */ }
   if (split) setSplit(true);

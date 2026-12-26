@@ -208,3 +208,46 @@ def test_contents_link_only_parts_that_are_on_the_page() -> None:
     for anchor in ("earlier", "tests", "backtests"):
         assert (f"href='#{anchor}'" in page) == (f"id='{anchor}'" in page)
     assert "href='#running'" in page and "id='running'" in page
+
+
+def _sniper(**extra) -> dict:
+    trades = [{"setup": "A", "net_r": -1.0}] * 10 + [{"setup": "BASE", "net_r": -1.0}] * 70
+    return {"trades": trades, "stopped": [], "pending": [], "last_s": NOW, "_seen": NOW, **extra}
+
+
+def test_sniper_control_group_is_not_counted_as_sniper() -> None:
+    card = journal_active.methods({"sniper": _sniper()}, NOW)
+    assert "10 finished trades" in card and "70 trades of the control group" in card
+    rows = journal_active._running_tests({"sniper": _sniper()}, NOW)
+    assert "setup A" in rows and "10 / 150" in rows and "80 / 150" not in rows
+
+
+def test_sniper_status_comes_from_the_loss_rule_and_the_age_of_the_data() -> None:
+    def rows(**extra) -> str:
+        return journal_active._running_tests({"sniper": _sniper(**extra)}, NOW).split("News pause")[0]
+
+    assert "Collecting" in rows() and "Stopped: lost too much" not in rows()
+    assert "Stopped: lost too much" in rows(stopped=["A"])
+    assert "Stopped: lost too much" in rows(trades=[{"setup": "A", "net_r": r} for r in [-1.0, -0.5] * 38])
+    old = rows(_seen=NOW - 4 * 86400)
+    assert "No new data since" in old and "Collecting" not in old
+    line = json.dumps({"kind": "abbruch", "variant": "HAUPT", "setup": "A", "at_ms": 1797311000000})
+    assert journal_active.sniper_summary(line)["stopped"] == ["A"]
+
+
+def test_pause_is_visible_everywhere_and_nothing_looks_running(tmp_path, monkeypatch) -> None:
+    from src.dashboard import paper_pause, public_en
+
+    trade = {"id": "x", "status": "OFFEN", "richtung": "SHORT", "eroeffnet": "2026-12-22T09:00:00Z"}
+    active = {"lagebild": {"trades": [trade], "updated_at": "2026-12-22T11:00:00Z", "bilder": [{"lage": "SHORT"}]},
+              "sniper": _sniper(), "shadows": [{"key": "lsob", "status": "SAMMELT", "n": 3, "target": 30}]}
+    running = public_en.journal_page({}, active=active)
+    assert "Paused since" not in running and "Strategies running now" in running
+    monkeypatch.setattr(paper_pause, "PAUSE_FILE", tmp_path / "PAPIER_AUS")
+    paper_pause.PAUSE_FILE.write_text("")
+    page = public_en.journal_page({}, active=active)
+    assert "<b>Paused since" in page and "running now</h2>" not in page and "Strategies running now" not in page
+    assert "paused, not followed since" in page and "The idea still holds" not in page
+    assert "Collecting" not in journal_active._running_tests({"shadows": active["shadows"]}, NOW)
+    for rule in ("trend", "sniper", "mid"):
+        assert "<b>Paused since" in public_en.journal_page({}, rule, active=active), rule

@@ -128,3 +128,52 @@ def test_v1_nah_limit_one_tick_passive_from_last_close():
     assert s47_live._variant_sig(m, {**sig, "dir": 1}, v)["limit"] == 101.0 - s47.TICK
     assert s47_live._variant_sig(m, sig, s47_live.VARIANTS["HAUPT"]) is sig
     assert "V1_LIMIT" not in s47_live.VARIANTS
+
+
+def _results(log, setup, nets, variant="HAUPT"):
+    records = s47_live.read_log(log)
+    for i, r in enumerate(nets):
+        s47_live.append_log(log, {"kind": "ergebnis", "setup": setup, "variant": variant, "signal_hash": f"{setup}{i}",
+                                  "trade": {"net_r": r}}, records)
+
+
+def test_loss_rule_needs_enough_trades_a_clear_loss_and_the_main_rule(tmp_path):
+    clear, close = [-1.0, -0.5] * 38, [-1.9, 1.4] * 38
+    assert s47_live.rejected(clear) and not s47_live.rejected(clear[:74]) and not s47_live.rejected(close)
+    log = tmp_path / "journal.jsonl"
+    _results(log, "A", clear, variant="V2_WEIT")
+    _results(log, "BASE", clear)
+    records = s47_live.read_log(log)
+    assert s47_live.stop_rejected(log, records, 1) == set()   # variants do not count, the baseline alone never stops
+
+
+def test_a_stopped_setup_stays_stopped_and_the_baseline_ends_with_the_last_one(tmp_path):
+    log = tmp_path / "journal.jsonl"
+    _results(log, "A", [-1.0, -0.5] * 38)
+    assert s47_live.stop_rejected(log, s47_live.read_log(log), 5) == {"A"}
+    _results(log, "A", [300.0])                               # a late winner does not switch it on again
+    assert s47_live.stop_rejected(log, s47_live.read_log(log), 6) == {"A"}
+    assert [r["trades"] for r in s47_live.read_log(log) if r["kind"] == "abbruch"] == [76]   # written once
+    _results(log, "B", [-1.0, -0.5] * 38)
+    _results(log, "C", [-1.0, -0.5] * 38)
+    assert s47_live.stop_rejected(log, s47_live.read_log(log), 7) == {"A", "B", "C", "BASE"}
+
+
+def test_step_writes_no_signal_for_a_stopped_setup(tmp_path, monkeypatch):
+    """Every bar gives a signal in every setup; A has lost enough, so it stays silent in all variants, the others go on."""
+    rec = s47_live.LiveFootprint(tmp_path, fetch=lambda *_: [])
+    first = date(2026, 12, 3)
+    i = 0
+    for d in (first, first + timedelta(days=1), first + timedelta(days=2)):
+        for ts, p, q, side in _trades(d):
+            i += 1
+            rec.add(i, ts, p, q, side == -1)
+    rec.save()
+    last = json.loads((tmp_path / "state.json").read_text())["last_ms"]
+    (tmp_path / "runner.json").write_text(json.dumps({"last_done_end": last - 3_600_000}))
+    _results(tmp_path / "journal.jsonl", "A", [-1.0, -0.5] * 38)
+    monkeypatch.setattr(s47, "detect", lambda m, setup, k: {"setup": setup, "dir": 1, "end": m.bars[k]["end"]})
+    out = s47_live.step(tmp_path, last + 30_000)
+    signals = {(r["setup"], r["variant"]) for r in s47_live.read_log(tmp_path / "journal.jsonl") if r["kind"] == "signal"}
+    assert out["stopped"] == ["A"]
+    assert signals == {(s, v) for s in ("B", "C", "BASE") for v in s47_live.VARIANTS}

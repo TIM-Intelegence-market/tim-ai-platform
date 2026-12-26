@@ -238,9 +238,9 @@ def _card(kind: str, view: Mapping[str, Any], when: str, warn: str, pic: str, pr
             + (f"<h3>{t('Marken', 'Levels')}</h3><table class='bv-lv'><tbody>{levels}</tbody></table>" if levels else "") + "</article>")
 
 
-def page(desk: Mapping[str, Any] | None, other: Mapping[str, Any] | None, lang: str, now: float | None = None) -> str:
+def page(desk: Mapping[str, Any] | None, other: Mapping[str, Any] | None, lang: str, now: float | None = None, named: bool = True) -> str:
     """The Bitcoin category: one line that compares, then the two views, each with its own picture, plan and levels."""
-    from src.dashboard.public_en import READING_DISCLAIMER, shell
+    from src.dashboard.public_en import READING_DISCLAIMER, _old_note, shell
 
     de, now = lang == "de", now or time.time()
     t = (lambda d, e: d) if de else (lambda d, e: e)
@@ -255,7 +255,7 @@ def page(desk: Mapping[str, Any] | None, other: Mapping[str, Any] | None, lang: 
     price, candles = desk["price"], desk["candles"]
     voice = None
     if other:
-        voice = {**other, "name": other["name"] or t("Zweite Sicht", "Second view"), "text": other["text"][lang],
+        voice = {**other, "name": (other["name"] if named else "") or t("Zweite Sicht", "Second view"), "text": other["text"][lang],
                  "paths": [{**p, "text": p["text"][lang]} for p in other["paths"]],
                  "levels": [{"price": x["price"], "label": KINDS[x["kind"]][0 if de else 1],
                              "note": KINDS[x["kind"]][0 if de else 1] + (": " + x["note"][lang] if x["note"][lang] else "")} for x in other["levels"]]}
@@ -283,7 +283,7 @@ def page(desk: Mapping[str, Any] | None, other: Mapping[str, Any] | None, lang: 
                    t("Mindestens eine der beiden Sichten hat gerade keine klare Richtung.", "At least one of the two views has no clear direction right now."))
     else:
         cards.append("<article class='bv-card bv-card--other'><p class='bv-text'>" + t("Die zweite Sicht ist gerade nicht verfügbar.", "The second view is not available right now.") + "</p></article>")
-    body = (f"<section class='cc-section'>{bar}<div class='bv-top'><h1>{title}</h1><span class='bv-px'>{md._k(price)}</span>"
+    body = (_old_note(md.stale_since(desk, now), 0, de) + f"<section class='cc-section'>{bar}<div class='bv-top'><h1>{title}</h1><span class='bv-px'>{md._k(price)}</span>"
             f"<p class='bv-soft'>{t('Zwei getrennte Sichten, gleicher Chart, gleiche Preisskala', 'Two separate views, same chart, same price scale')} · {_stamp(made)} Berlin</p></div>"
             + (f"<p class='bv-cmp'>{compare}</p>" if compare else "") + f"<div class='bv-two'>{''.join(cards)}</div></section>")
     return shell(title, "/bitcoin", body, extra_css=PAGE_CSS, disclaimer=READING_DISCLAIMER)

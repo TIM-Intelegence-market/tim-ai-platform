@@ -34,6 +34,9 @@ Dieser Plan wurde eingefroren, bevor ein Live-Signal vorlag.
   - Profit-Faktor ≥ 1,3.
 - **Abbruch nach 75 Trades:** Netto < −0,2 R und obere 95-%-Grenze < 0 bedeutet Setup verworfen. Gemeldet wird das im
   Wochenbericht.
+- **Seit 26.12.2026 stoppt der Abbruch von selbst** (Schwellen unverändert): Ein verworfenes Setup bekommt eine Zeile
+  `abbruch` im Protokoll und danach keine neuen Signale mehr, auch nicht in den Varianten. Offene Papier-Trades werden
+  noch abgerechnet. Die Basis ist der Vergleichsmaßstab und läuft, solange noch eines von A, B, C läuft.
 - **Notbremse:** Liegt der Sammler mehr als 10 Minuten zurück, gibt es keine neuen Signale. Was in der Pause passiert ist, wird auch später nicht nachträglich bewertet. Id-Lücken stehen im
   Sammlerstand.
 

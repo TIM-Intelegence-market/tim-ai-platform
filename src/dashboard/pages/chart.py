@@ -632,13 +632,14 @@ def render_chart_page(state: Any, timeframe: str | None = None, levels_mode: str
     view = timeframe if timeframe in VIEW_TIMEFRAMES else DEFAULT_TIMEFRAME
     data = state.snapshot()
     body = _hero("TIM-Chart", "BTC, ETH, SOL, XMR und Gold in jedem Zeitrahmen: zoomen, verschieben, Fadenkreuz. Level als beschriftete Strecken ab ihrer Entstehung.")
-    body += _summary_section(state)
+    body += "<div id='tc-text'>" + _summary_section(state)
     if symbol == "BTCUSDT":
         body += _moves_section(state)
         body += _levels_section(state)
         body += _verdict_section(state)
         body += _patterns_section(state)
         body += _orderflow_section(state)
+    body += "</div><p id='tc-text-age' class='cc-note' hidden></p>"
     body += _live_section(symbol, view)
     if symbol != "BTCUSDT":
         body += ("<section class='cc-section'><p class='cc-note'>Steckbrief, Szenarien, Level-Pläne und Plan-Journale gibt es nur für BTC. "

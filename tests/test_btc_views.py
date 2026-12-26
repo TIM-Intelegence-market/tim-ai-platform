@@ -127,3 +127,20 @@ def test_tims_rules_are_marked_as_untested_on_card_market_read_and_chart_lines()
     assert "Untested" not in btc_views._card("other", view, "", "", "", 1.0, t)
     for lang, word in (("en", "untested"), ("de", "ungetestet")):
         assert all(word in md.LINE_NAMES[lang][key] for key in ("trigger", "t_short", "t_long"))
+
+
+def test_name_of_the_outside_view_is_for_the_owner_only(tmp_path):
+    desk = _desk()
+    _write(tmp_path, _raw(desk["price"]))
+    html = btc_views.page(desk, btc_views.load(tmp_path), "en", now=NOW.timestamp(), named=False)
+    assert "Autor A" not in html and "Second view" in html
+
+
+def test_an_old_read_says_so_on_both_pages():
+    desk = _desk()
+    made = NOW.timestamp()
+    assert market_desk.stale_since({**desk, "candles": []}, made + 60) is None
+    assert market_desk.stale_since(desk, made + 1300) == made
+    fresh_calculation_old_candles = {**desk, "candles": [[made - 4 * 3600, 1, 1, 1, 1]]}
+    assert market_desk.stale_since(fresh_calculation_old_candles, made) == made - 3 * 3600
+    assert "Note: out of date, as of" in btc_views.page(desk, None, "en", now=made + 3600)

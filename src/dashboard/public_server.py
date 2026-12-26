@@ -401,7 +401,7 @@ class PublicDashboardServer:
                 trades = dict(getattr(self.state, "footprint", None) or {})
             text = render_en(build_summary(self.state.chart_series(), load_plan_journals(self.journal_paths()) if member else {}, trades=trades or None))
             if not member:  # nothing about plans for a visitor without login, not even "none open"
-                text = text.replace("<p>No open paper plans: TIM is waiting.</p>", "")
+                text = text.replace("<p>No open paper plans: TIM is waiting.</p>", "").replace("<p>Paper trading is paused.</p>", "")
         except Exception:  # noqa: BLE001 - the public chart must still render
             return ""
         try:
@@ -424,6 +424,14 @@ class PublicDashboardServer:
         return data if isinstance(data, dict) else None
 
     def render_page(self, path: str, query: dict[str, str], member: bool = False, owner: bool = False) -> str | None:
+        page = self._page(path, query, member, owner)
+        if page and owner:
+            from src.dashboard.public_en import owner_nav
+
+            return owner_nav(page, path)
+        return page
+
+    def _page(self, path: str, query: dict[str, str], member: bool, owner: bool) -> str | None:
         from src.dashboard import public_en
 
         if path == "/chart":
@@ -435,11 +443,12 @@ class PublicDashboardServer:
         if path == "/reading":
             return self.reading_page(query)
         if path == "/desk":  # Uzi 16.12.2026: price, auction and flow on one page with a live paper reading
-            return public_en.desk_page(self.desk, "de" if query.get("lang") == "de" else "en")
+            desk = self.desk if owner or not self.desk else {**self.desk, "group_mood": None}  # the group's mood is private too
+            return public_en.desk_page(desk, "de" if query.get("lang") == "de" else "en")
         if path == "/bitcoin":  # Uzi 22.12.2026: TIM's view and the second view of Bitcoin, side by side, never mixed
             from src.dashboard import btc_views
 
-            return btc_views.page(self.desk, btc_views.load(self.group_view_dir), "de" if query.get("lang") == "de" else "en")
+            return btc_views.page(self.desk, btc_views.load(self.group_view_dir), "de" if query.get("lang") == "de" else "en", named=owner)
         if path == "/analyses":  # Uzi 15.12.2026: one place per market; the reading archive keeps writing, unshown
             from src.dashboard import watch_board
 

@@ -26,6 +26,7 @@ from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from src.dashboard import paper_pause
 from src.dashboard.helpers import _safe
 
 SCHEMA = "analysis_summary/1"
@@ -255,6 +256,8 @@ def _plan_text(plans: Sequence[Mapping[str, Any]], de: bool) -> str:
         name = p["name"] if de else JOURNALS_EN.get(p["name"], p["name"])
         return f"{_safe(p['direction'])} {_safe(name)} {'ab' if de else 'from'} {_safe(price(p['entry']))}"
 
+    if not plans and paper_pause.paused():
+        return "Papierhandel ist pausiert." if de else "Paper trading is paused."
     if not plans:
         return ("Keine offenen Papier-Pläne: TIM wartet." if de else "No open paper plans: TIM is waiting.")
     parts = []
@@ -312,7 +315,7 @@ def _render(summary: Mapping[str, Any], de: bool) -> str:
     if summary.get("weekly_confirms"):
         bias += ", Woche bestätigt" if de else ", week confirms"
     location = (LOCATION_DE if de else LOCATION_EN).get(summary.get("location"))
-    stamp = _local(summary["last_close_time"], with_day=False)
+    stamp = _local(summary["last_close_time"])
     moment = _as_datetime(summary["last_close_time"])
     zone = moment.astimezone(LOCAL).tzname() if moment else ""
     if de:
@@ -323,7 +326,7 @@ def _render(summary: Mapping[str, Any], de: bool) -> str:
         structure_head = "Struktur je Zeitrahmen (BOS/MSS wie im Chart, nur per Schlusskurs):"
         source = ("Tages-Value aus TIMs echten Trades (wie Chart und Level-Übersicht)" if summary.get("profile_source") == "echte Trades"
                   else "Tages-Value aus Kerzen geschätzt (Trade-Speicher nicht verfügbar)")
-        footer = (f"Automatisch aus TIMs Analyse, neu bei jedem Laden der Seite. {source}. Nur Beobachtung und Papier, keine Order, keine Empfehlung.")
+        footer = (f"Automatisch aus TIMs Analyse, alle zwei Minuten neu. {source}. Nur Beobachtung und Papier, keine Order, keine Empfehlung.")
         stale = "<p class='sev sev--warn'>Achtung: Daten veraltet, die Zusammenfassung ist nicht aktuell.</p>" if summary.get("stale") else ""
     else:
         head = f"BTC ${_safe(price(summary['last']))} (30m close {_safe(stamp)} {_safe(zone)}). Higher timeframes: {_safe(bias)}."
@@ -333,7 +336,7 @@ def _render(summary: Mapping[str, Any], de: bool) -> str:
         structure_head = "Structure per timeframe (BOS/MSS as drawn in the chart, closes only):"
         source = ("Day value from TIM's own trades (as in the chart)" if summary.get("profile_source") == "echte Trades"
                   else "Day value estimated from candles (trade store not available)")
-        footer = f"Generated automatically from TIM's analysis, refreshed on every page load. {source}. Observation and paper tracking only: no orders, not advice."
+        footer = f"Generated automatically from TIM's analysis, refreshed every two minutes. {source}. Observation and paper tracking only: no orders, not advice."
         stale = "<p class='sev sev--warn'>Note: data is stale, this summary is not current.</p>" if summary.get("stale") else ""
     structure = _structure_items(summary.get("structure") or [], de)
     return (

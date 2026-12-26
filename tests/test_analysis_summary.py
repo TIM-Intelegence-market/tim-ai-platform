@@ -140,3 +140,13 @@ def test_chart_pages_show_the_summary(tmp_path, monkeypatch):
     monkeypatch.setattr("src.dashboard.analysis_summary.build_summary", lambda *a, **k: 1 / 0)
     assert "What TIM's analysis says now" not in public.render_page("/chart", {"symbol": "BTCUSDT"})
     assert "Zusammenfassung nicht verfügbar" in render_chart_page(state, symbol="ETHUSDT")
+
+
+def test_no_waiting_claim_while_paper_trading_is_paused(tmp_path, monkeypatch):
+    from src.dashboard import analysis_summary, paper_pause
+
+    assert "wartet" in analysis_summary._plan_text([], True)
+    monkeypatch.setattr(paper_pause, "PAUSE_FILE", tmp_path / "PAPIER_AUS")
+    paper_pause.PAUSE_FILE.write_text("")
+    assert analysis_summary._plan_text([], True) == "Papierhandel ist pausiert."
+    assert analysis_summary._plan_text([], False) == "Paper trading is paused."

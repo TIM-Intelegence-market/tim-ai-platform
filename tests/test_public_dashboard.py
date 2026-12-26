@@ -331,7 +331,7 @@ def _live_status(**over):
     return status
 
 
-def test_live_page_shows_account_and_is_linked(server, tmp_path):
+def test_live_page_shows_account_and_is_off_the_menu(server, tmp_path):
     public, base = server
     public.live_status_file = tmp_path / "live_status.json"
     status, headers, body = _get(base + "/live")
@@ -345,7 +345,7 @@ def test_live_page_shows_account_and_is_linked(server, tmp_path):
     assert "real-money test account" in body and "running" in body
     assert "script-src 'none'" in headers["Content-Security-Policy"]
     _, _, chart = _get(base + "/chart")
-    assert "href='/live'" in chart
+    assert "href='/live'" not in chart  # Uzi 26.12.2026: no real money for now
 
 
 def test_live_page_flags_stale_stop_and_broken_files(tmp_path):
@@ -586,7 +586,8 @@ def test_group_page_needs_login_and_shows_the_local_view(server, tmp_path):
     style = re.search(r"<style>(.*?)</style>", body, re.S).group(1)
     assert base64.b64encode(hashlib.sha256(style.encode()).digest()).decode() in headers["Content-Security-Policy"]
     assert "Group mood" in _get(base + "/group?lang=xx")[2]
-    assert "href='/group'" in _get(base + "/chart")[2]
+    assert "<a href='/group' aria-current='page'>" in body and body.count("<a href='/group'") == 1
+    assert "href='/group'" not in _get(base + "/chart", headers={"Authorization": ""})[2]
 
 
 def test_member_login_opens_chart_analyses_journal_but_not_live_or_group(server, tmp_path):
@@ -601,8 +602,9 @@ def test_member_login_opens_chart_analyses_journal_but_not_live_or_group(server,
         assert _get(base + path, headers=member)[0] in (200, 404), path  # 404 only for the unknown trade id
     assert _get(base + "/journal", headers=member)[0] == 200 and _get(base + "/analyses", headers=member)[0] == 200
     assert _get(base + "/analyses/img/btc-2.png", headers=member)[0] == 200
-    assert _get(base + "/group", headers={**member, "Cookie": public_auth.make_device_cookie("Max")[0]})[0] == 200
-    for path in ("/live", "/logins"):
+    assert "href='/group'" not in _get(base + "/journal", headers=member)[2]  # no link to the private page
+    assert "href='/group'" in _get(base + "/journal", headers=_login())[2]
+    for path in ("/live", "/logins", "/group"):
         status, _, body = _get(base + path, headers=member)
         assert status == 401 and "No live data" not in body, path  # 401: the browser offers another login
     assert "plans" in _get(base + "/api/chart/live?symbol=BTCUSDT&tf=30m", headers=member)[2]
@@ -635,7 +637,7 @@ def test_member_file_rules(tmp_path, monkeypatch):
     (tmp_path / public_auth.MEMBERS_FILE_NAME).write_text("{broken")
     assert public_auth.load_members() == []  # a broken file lets no member in
     assert public_auth.may_open("owner", "/live") and not public_auth.may_open("member", "/live")
-    assert public_auth.may_open("member", "/group") and public_auth.may_open("member", "/journal")
+    assert not public_auth.may_open("member", "/group") and public_auth.may_open("member", "/journal")
     assert not public_auth.may_open("member", "/logins") and public_auth.may_open("member", "/chart")
 
 

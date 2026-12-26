@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from src.dashboard import ai_trades
+from src.dashboard import ai_trades, paper_pause
 from src.dashboard.helpers import _safe
 
 MAX_FILE_BYTES = 5_000_000
@@ -189,6 +189,8 @@ def _card(key: str, title: str, what: str, state: Mapping[str, Any] | None, link
     open_count = int((state or {}).get("open") or 0)
     if state is None:
         pill = "<span class='ja-pill ja-pill--none'>No data on this computer</span>"
+    elif open_count and paper_pause.since() is not None:
+        pill = f"<span class='ja-pill ja-pill--stale'>Paused, {open_count} trade{'s' if open_count != 1 else ''} left open</span>"
     elif open_count:
         pill = f"<span class='ja-pill ja-pill--run'>{open_count} trade{'s' if open_count != 1 else ''} open</span>"
     else:

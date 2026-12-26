@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import re
+import time
 from datetime import datetime
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
@@ -20,7 +21,7 @@ from zoneinfo import ZoneInfo
 from src.dashboard.ai_trades import CSS as AI_TRADES_CSS
 from src.dashboard.journal_active import CSS as JOURNAL_ACTIVE_CSS
 from src.dashboard import journal_more
-from src.dashboard.journal_active import METHOD_KEYS, METHODS, method_body
+from src.dashboard.journal_active import METHOD_KEYS, METHODS, method_body, pause_banner
 from src.dashboard.journal_active import page_body as active_page_body
 from src.dashboard.chart_live import SYMBOL_NAMES, SYMBOLS, VIEW_TIMEFRAMES, tab_label
 from src.dashboard.chart_model import _time
@@ -36,7 +37,8 @@ DISCLAIMER = ("Research, not financial advice. Observation and paper tracking on
 # Uzi 07.12.2026 ("die seite rausnehmen"): the chart reading page is switched off, not deleted. True brings back
 # its menu entry and the page; the AI overlay layout, its data and the analysis log (/analyses) stay as they are.
 READING_PAGE_ON = False
-NAV = (("/chart", "Chart"), ("/guide", "Layout guide"), ("/bitcoin", "Bitcoin analysis"), ("/desk", "Market read"), ("/reading", "Chart reading"), ("/analyses", "Analysis log"), ("/group", "Group view"), ("/journal", "Paper journal"), ("/live", "Live account"))
+NAV = (("/chart", "Chart"), ("/guide", "Layout guide"), ("/bitcoin", "Bitcoin analysis"), ("/desk", "Market read"), ("/reading", "Chart reading"), ("/analyses", "Analysis log"), ("/journal", "Paper journal"))
+# Not in the menu: /group is Uzi's alone (26.12.2026, "Gruppe privat"; owner_nav adds it), /live is off the menu (no real money for now).
 REPO = "https://github.com/TIM-Intelegence-market/tim-ai-platform"
 
 GROUPS_EN = {
@@ -339,6 +341,20 @@ def shell(title: str, active: str, body: str, extra_css: str = "", disclaimer: s
     )
 
 
+def owner_nav(page: str, path: str) -> str:
+    """The owner's menu has the private group view too; a member never sees the link."""
+    link = "<a href='/group'" + (" aria-current='page'" if path == "/group" else "") + ">Group view</a>"
+    return page.replace("<a href='/journal'", link + "<a href='/journal'", 1)
+
+
+def _old_note(seconds: float | None, limit: float, de: bool) -> str:
+    """A visible warning when what the page shows is older than it should be."""
+    if seconds is None or time.time() - seconds <= limit:
+        return ""
+    when = _board_stamp(datetime.fromtimestamp(seconds, ZoneInfo("Europe/Berlin")).isoformat())
+    return (f"<p class='sev sev--warn'>{'Achtung: veraltet, Stand' if de else 'Note: out of date, as of'} {_safe(when)}.</p>")
+
+
 def _hero(title: str, text: str) -> str:
     return f"<div class='hero'><div><h1>{_safe(title)}</h1><p>{_safe(text)}</p></div><div class='observe'>OBSERVE • READ-ONLY</div></div>"
 
@@ -409,10 +425,11 @@ def chart_page(symbol: str | None, timeframe: str | None, summary: str = "") -> 
     )
     if summary:
         lead, cut, moves = summary.partition("<section class='cc-section tc-moves'")
-        body += lead
+        body += "<div id='tc-text'>" + lead
         if cut:
             body += ("<details class='pub-fold pub-moves'><summary>Why did the price move? Recent large moves explained</summary>"
                      + cut + moves + "</details>")
+        body += "</div><p id='tc-text-age' class='cc-note' hidden></p>"
     return shell("Chart", "/chart", body)
 
 
@@ -758,15 +775,15 @@ def journal_page(journals: Mapping[str, Mapping[str, Any]], shown: str | None = 
     if active is not None and shown in METHOD_KEYS:  # one strategy's own journal (Uzi 16.12.2026)
         title = next(t for k, t, _ in METHODS if k == shown)
         body = _hero(f"Journal · {title}", "All trades of this one strategy, on paper. No real money, no orders.")
-        return shell(f"Journal · {title}", "/journal", body + method_body(shown, active), extra_css=JOURNAL_CSS)
+        return shell(f"Journal · {title}", "/journal", body + pause_banner() + method_body(shown, active), extra_css=JOURNAL_CSS)
     if active is not None and shown in journal_more.KEYS and isinstance(active.get("more"), Mapping) and shown in active["more"]:  # Uzi 17.12.2026
         title = next(s[1] for s in journal_more.SYSTEMS if s[0] == shown)
         body = _hero(f"Journal · {title}", "All paper trades of this one system. No real money, no orders.")
-        return shell(f"Journal · {title}", "/journal", body + journal_more.body(shown, active.get("more")), extra_css=JOURNAL_CSS)
+        return shell(f"Journal · {title}", "/journal", body + pause_banner() + journal_more.body(shown, active.get("more")), extra_css=JOURNAL_CSS)
     known = ALIASES.get(shown, shown) in JOURNAL_KEYS if shown else False
     if active is not None and not known:
         keyed, _ = _normal(journals, DEFAULT_JOURNAL)
-        body = _hero("Paper journal", "TIM's paper trades: the methods running now first, older methods in the archive.")
+        body = _hero("Paper journal", "TIM's paper trades: the methods in the test first, older methods in the archive.")
         return shell("Paper journal", "/journal", body + active_page_body(active, _archive(keyed)), extra_css=JOURNAL_CSS)
     journals, shown = _normal(journals, shown or DEFAULT_JOURNAL)
     horizon_tabs = "".join(_tab(key, name, text, journals.get(key), key == shown) for key, name, text in HORIZONS_EN
@@ -777,7 +794,7 @@ def journal_page(journals: Mapping[str, Mapping[str, Any]], shown: str | None = 
     name, rule_text = next(((n, t) for k, n, t in HORIZONS_EN + EARLIER_EN if k == shown), ("", ""))
     body = _hero("Paper journal", "TIM writes down long and short plans by itself and follows each one on 1-minute candles, "
                  "in three timeframes. Paper only, no orders. 1 R = distance from entry to stop; net = after 0.05 % fees and "
-                 "0.03 % slippage per side.")
+                 "0.03 % slippage per side.") + pause_banner()
     if active is not None:  # a rule journal opened from the archive
         body += ("<p class='ja-banner'><b>Archive.</b> This is an older rule-based method, no longer one of TIM's active "
                  "tests. <a href='/journal'>← Back to the active methods</a></p>")
@@ -1262,7 +1279,7 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
         stamp = datetime.fromisoformat(str(desk["generated_at"])).astimezone(ZoneInfo("Europe/Berlin")).strftime("%d.%m. %H:%M")
     except (TypeError, ValueError):
         stamp = "?"
-    head = (f"<div class='dk-head'><h1>{_safe(title)}</h1><span class='dk-px'>{desk['price']:,.0f}</span>"
+    head = _old_note(md.stale_since(desk), 0, de) + (f"<div class='dk-head'><h1>{_safe(title)}</h1><span class='dk-px'>{desk['price']:,.0f}</span>"
             f"<span class='dk-stamp'>{t('TIM-Lesart von', 'TIM read of')} {_safe(stamp)} Berlin · "
             f"{t('neu gerechnet alle 5 Minuten und sofort, wenn der Kurs eine Linie kreuzt', 'recomputed every 5 minutes and at once when the price crosses a line')}</span></div>")
     cards = [("dk-a", t("1 Auktion", "1 Auction"), r["auction"]), ("dk-f", t("2 Flow", "2 Flow"), r["flow"]),
@@ -1493,6 +1510,8 @@ def board_page(board: Mapping[str, Any], market: str | None, lang: str) -> str:
     bar = "<div class='rd-bar'>" + link("en", "English", not de) + link("de", "Deutsch", de) + "</div>"
     img = lambda name, alt: f"<img class='wb-img' src='/analyses/img/{_safe(name)}' alt='{_safe(alt)}' loading='lazy'>"
     if current:  # the deeper analysis of one market
+        if _board_old(current["as_of"], every):
+            bar += f"<p class='sev sev--warn'>{'Achtung: veraltet, Stand' if de else 'Note: out of date, as of'} {_board_stamp(current['as_of'])}.</p>"
         m, t = current, current["text"]["de" if de else "en"]
         name = m["name"]["de" if de else "en"]
         pics = "".join(img(n, name) for n in m["images"])
@@ -1636,7 +1655,8 @@ def group_page(view: Mapping[str, Any], lang: str) -> str:
         extra.append(f"<section class='cc-section wb-card'><div class='wb-head'><h2>{_safe(sec['title'][lg])}</h2>{stamp}</div>"
                      + (f"<p class='wb-p'>{_group_lean(sec['lean'], de)}</p>" if sec.get("lean") else "")
                      + (f"<p class='gv-sum'>{_safe(sec['text'][lg])}</p>" if sec["text"][lg] else "") + lists + "</section>")
-    body = (_hero(title, intro) + f"<section class='cc-section'>{bar}</section>{head}" + "".join(extra)
+    old = _old_note(view["built"], 2 * 3600 * (every or 12), de)
+    body = (_hero(title, intro) + old + f"<section class='cc-section'>{bar}</section>{head}" + "".join(extra)
             + (f"<section class='cc-section'><h2>{'Aktuelle Coins' if de else 'Current coins'}</h2><div class='wb-grid'>{''.join(coins)}</div></section>" if coins else "")
             + (f"<section class='cc-section'><h2>{'Stimmen' if de else 'Voices'}</h2><div class='wb-grid'>{''.join(voices)}</div></section>" if voices else ""))
     return shell(title, "/group", body, extra_css=ARCHIVE_CSS, disclaimer=READING_DISCLAIMER)

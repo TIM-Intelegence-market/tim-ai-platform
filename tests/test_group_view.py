@@ -73,3 +73,13 @@ def test_extra_sections_are_kept_escaped_and_bounded(tmp_path):
 def test_view_without_sections_still_renders(tmp_path):
     view = group_view.load(write_view(tmp_path))
     assert view["sections"] == [] and "Autor A" in public_en.group_page(view, "en")
+
+
+def test_an_old_group_view_says_so():
+    import time
+
+    from src.dashboard import group_view, public_en
+
+    view = {**group_view.EMPTY, "every_h": 2.0, "built": time.time()}
+    assert "out of date" not in public_en.group_page(view, "en")
+    assert "out of date" in public_en.group_page({**view, "built": time.time() - 5 * 3600}, "en")
