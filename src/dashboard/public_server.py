@@ -452,7 +452,14 @@ class PublicDashboardServer:
             from src.dashboard import watch_board
 
             lang = query.get("lang") if query.get("lang") in ("en", "de") else "en"
-            return public_en.board_page(watch_board.load(self.watch_board_dir), query.get("m"), lang)
+            from src.dashboard import market_stand
+
+            stand = market_stand.line(self.desk, lang, note=(
+                "TIMs Stand für BTC, gleich wie auf Markt-Read. Die Einträge unten schreibt ein eigener Lauf zu festen Zeiten: "
+                "Sie sind Kontext mit eigenem Datum, kein zweites Urteil." if lang == "de" else
+                "TIM's stand for BTC, the same as on Market read. The entries below are written by a separate job at fixed "
+                "times: they are context with their own date, not a second verdict."))
+            return public_en.board_page(watch_board.load(self.watch_board_dir), query.get("m"), lang, stand)
         if path == "/group":  # Uzi 16.12.2026: the group's theses and lean, prepared by a local job, behind the login
             from src.dashboard import group_view
 

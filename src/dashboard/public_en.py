@@ -1492,7 +1492,7 @@ def _board_paths(text: Mapping[str, str]) -> str:
     return "<ul class='wb-paths'>" + "".join(rows) + "</ul>"
 
 
-def board_page(board: Mapping[str, Any], market: str | None, lang: str) -> str:
+def board_page(board: Mapping[str, Any], market: str | None, lang: str, stand: str = "") -> str:
     """TIM's watch board (Uzi 15.12.2026): one place per market with the chart and TIM's current observation;
     a click opens the deeper version (all pictures, background, what happened since) that the local job prepared."""
     from src.dashboard.watch_board import grouped
@@ -1514,7 +1514,7 @@ def board_page(board: Mapping[str, Any], market: str | None, lang: str) -> str:
         extra = f"m={_safe(current['market'])}&amp;" if current else ""
         return f"<a href='/analyses?{extra}lang={lg}'" + (" aria-current='page'" if on else "") + f">{_safe(label)}</a>"
 
-    bar = "<div class='rd-bar'>" + link("en", "English", not de) + link("de", "Deutsch", de) + "</div>"
+    bar = "<div class='rd-bar'>" + link("en", "English", not de) + link("de", "Deutsch", de) + "</div>" + stand
     img = lambda name, alt: f"<img class='wb-img' src='/analyses/img/{_safe(name)}' alt='{_safe(alt)}' loading='lazy'>"
     if current:  # the deeper analysis of one market
         if _board_old(current["as_of"], every):

@@ -66,3 +66,16 @@ def test_the_chart_text_starts_with_the_stand_for_members_only():
     words = market_stand.text(market_stand.build(server.desk), "en").split(" · read of")[0]
     assert words.replace("'", "&#x27;") in server.summary_html(member=True) or words in server.summary_html(member=True)
     assert "ms-line" not in server.summary_html(member=False)
+
+
+def test_analysis_log_shows_the_stand_and_calls_its_entries_context():
+    from src.dashboard.public_server import PublicDashboardServer
+    from src.dashboard.state import DashboardState
+
+    server = PublicDashboardServer(DashboardState(), "127.0.0.1", 0)
+    server.desk = _desk()
+    words = market_stand.text(market_stand.build(server.desk), "de").split(" · Stand")[0]
+    page = server.render_page("/analyses", {"lang": "de"}, member=True)
+    assert words in page and "kein zweites Urteil" in page
+    server.desk = None
+    assert "ms-line" not in server.render_page("/analyses", {}, member=True).split("</style>")[-1]
