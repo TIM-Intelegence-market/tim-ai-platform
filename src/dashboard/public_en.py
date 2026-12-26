@@ -325,9 +325,12 @@ def shell(title: str, active: str, body: str, extra_css: str = "", disclaimer: s
                   if href != "/reading" or READING_PAGE_ON)
     # Design 05.12.2026: slim top bar with the pages as tabs (as in the Control Center), the disclaimer as one
     # quiet line under it, so the content (above all the chart) starts high up, also on a phone.
+    # An open tab must not show yesterday as today (26.12.2026): pages with the chart script refresh themselves, all others
+    # have no script and reload every five minutes.
+    reload = "" if "<script" in body else "<meta http-equiv='refresh' content='300'>"
     return (
         "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
-        "<meta name='color-scheme' content='dark'><meta name='robots' content='noindex,nofollow'>"
+        f"<meta name='color-scheme' content='dark'><meta name='robots' content='noindex,nofollow'>{reload}"
         f"{PWA_HEAD_TAGS}"
         f"<title>{_safe(title)} · TIM</title><style>{CSS}{EXTRA_CSS}{extra_css}</style></head><body class='pub'>"
         "<a class='skip-link' href='#main-content'>Skip to content</a>"
@@ -418,7 +421,7 @@ def chart_page(symbol: str | None, timeframe: str | None, summary: str = "") -> 
     )
     if summary:
         lead, cut, moves = summary.partition("<section class='cc-section tc-moves'")
-        body += "<div id='tc-text'>" + lead
+        body += "<div id='tc-text' data-fresh>" + lead
         if cut:
             body += ("<details class='pub-fold pub-moves'><summary>Why did the price move? Recent large moves explained</summary>"
                      + cut + moves + "</details>")
@@ -1404,8 +1407,8 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
         + (f"<table class='dk-table'>{liq}</table>" if liq else "<p class='dk-none'>–</p>") + "</div>"
         f"<div class='dk-box'><h3>Funding</h3><p class='dk-none'>{'–' if fund is None else format(fund, '+.4f') + ' % / 8h'}</p>"
         f"{md.spark(s['funding'], '#c084fc', height=50, zero=True, label=lambda v: format(v, '+.4f') + ' %')}</div></div>")
-    body = (f"<section class='cc-section'>{bar}{head}{desk_now(desk, t)}{read}</section>" + chart +
-            f"<section class='cc-section'><div class='dk-cols'>{auction}{flow}{position}</div></section>")
+    body = (f"<section class='cc-section'>{bar}<div id='tc-text' data-fresh>{head}{desk_now(desk, t)}{read}</div><p id='tc-text-age' class='cc-note' hidden></p></section>" + chart +
+            f"<section class='cc-section'><div class='dk-cols' id='tc-more' data-fresh>{auction}{flow}{position}</div></section>")
     return shell(title, "/desk", body, extra_css=DESK_CSS, disclaimer=READING_DISCLAIMER)
 
 

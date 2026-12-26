@@ -485,6 +485,7 @@ SHADOW_EN = {
 }
 STATUS_EN = {"SAMMELT": ("wait", "Collecting"), "URTEIL_FAELLIG": ("run", "Verdict due, being checked"),
              "URTEIL_DA": ("run", "Verdict in"), "BEENDET": ("none", "Stopped early"), "FEHLER": ("stale", "File unreadable")}
+BROKEN_EN = {"fehlt": "File missing", "veraltet": "No new data", "widerspruch": "Data contradicts itself"}  # lernschleife.FEHLERARTEN
 STOP_RESULT_EN = {"BESSER": "better", "SCHLECHTER": "worse", "GLEICH": "no difference"}
 BACKTEST_GROUPS = (
     ("confirmed", "Confirmed", "True, but they describe the market. Neither is a trade rule.", True),
@@ -527,6 +528,7 @@ def _shadow_row(fam: Mapping[str, Any], paused: str | None = None) -> str:
     key = str(fam.get("key") or "")
     name, what = SHADOW_EN.get(key, (key.replace("_", " ").capitalize() or "Shadow test", ""))
     kind, label = STATUS_EN.get(str(fam.get("status")), ("none", str(fam.get("status") or "–")))
+    label = BROKEN_EN.get(str(fam.get("fehlerart")), label)
     note = ""
     numbers = fam.get("numbers") if fam.get("status") == "URTEIL_DA" else None
     if key == "stop_15m" and isinstance(numbers, Mapping):
@@ -535,7 +537,7 @@ def _shadow_row(fam: Mapping[str, Any], paused: str | None = None) -> str:
         note = ", ".join(parts)
     target = fam.get("target")
     progress = _progress(int(fam.get("n") or 0), int(target)) if isinstance(target, int) and target > 0 else "–"
-    return _test_row(name, what, progress, paused if paused and fam.get("status") == "SAMMELT" else _pill(kind, label), note)
+    return _test_row(name, what, progress, paused if paused and (fam.get("status") == "SAMMELT" or fam.get("fehlerart") == "veraltet") else _pill(kind, label), note)
 
 
 def _sniper_tests(sniper: Mapping[str, Any], now: float) -> list[str]:
@@ -578,7 +580,7 @@ def _running_tests(active: Mapping[str, Any], now: float | None = None) -> str:
         if isinstance(fam, Mapping):
             rows.append(ai_trades._guard(_shadow_row, fam, paused) or "")
     rows.append(_test_row("News pause", "Would TIM do better by not trading around big news? Written down only, slows nothing.",
-                          "–", paused or _pill("wait", f"Checked on {NEWS_SHADOW_CHECK}")))
+                          "–", paused or _pill("wait", f"Will be checked on {NEWS_SHADOW_CHECK}")))
     return ("<section class='cc-section' id='tests'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>4 · Tests</p>"
             f"<h2>Live and shadow tests{'' if since is not None else ' running now'}</h2><p class='cc-section__note'>A shadow test runs a changed rule next to "
             "the real one, on the same moments, on paper. Results are shown only once a test reaches its target number: "

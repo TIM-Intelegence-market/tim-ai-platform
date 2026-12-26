@@ -32,7 +32,7 @@
   const START_LAYOUT = host.dataset.layout || '';
   // Named lines the page hands over (the market read on /desk, Uzi 16.12.2026: every line says what it is):
   // [{price, title, color, dashed, width}], drawn on the candles with the name beside the price axis.
-  const PAGE_LINES = (() => { try { const v = JSON.parse(host.dataset.lines || '[]'); return Array.isArray(v) ? v : []; } catch (error) { return []; } })();
+  const pageLines = raw => { try { const v = JSON.parse(raw || '[]'); return Array.isArray(v) ? v : []; } catch (error) { return []; } };
   const PANE2_STORE = 'tim-chart-pane2-v1';
   let secondPane = null;
   function setSplit(on) {
@@ -175,11 +175,13 @@
   });
   const volume = chart.addHistogramSeries({ priceScaleId: 'vol', priceFormat: { type: 'volume' }, lastValueVisible: false, priceLineVisible: false });
   chart.priceScale('vol').applyOptions({ scaleMargins: { top: 0.84, bottom: 0 } });
-  if (!PANE) for (const line of PAGE_LINES) {
-    if (!Number.isFinite(line.price)) continue;
-    candles.createPriceLine({ price: line.price, color: line.color || '#c3cad6', lineWidth: line.width === 2 ? 2 : 1,
-      lineStyle: line.dotted ? LWC.LineStyle.Dotted : line.dashed ? LWC.LineStyle.Dashed : LWC.LineStyle.Solid, axisLabelVisible: true, title: String(line.title || '').slice(0, 48) });
-  }
+  let drawnLines = [];
+  const drawPageLines = list => {
+    drawnLines.forEach(line => candles.removePriceLine(line));
+    drawnLines = list.filter(line => Number.isFinite(line.price)).map(line => candles.createPriceLine({ price: line.price, color: line.color || '#c3cad6', lineWidth: line.width === 2 ? 2 : 1,
+      lineStyle: line.dotted ? LWC.LineStyle.Dotted : line.dashed ? LWC.LineStyle.Dashed : LWC.LineStyle.Solid, axisLabelVisible: true, title: String(line.title || '').slice(0, 48) }));
+  };
+  if (!PANE) drawPageLines(pageLines(host.dataset.lines));
 
   // Indicator windows under the chart: CVD spot vs. perp (each on its own scale, perp volume is 8-12x spot),
   // delta, open interest with its 7.5-day Z-score, funding, premium, dominance. Lightweight Charts 4 has no
@@ -2923,18 +2925,19 @@
   load();
   tick();
   return {
+    lines: drawPageLines,
     shown: () => running,
     pause() { running = false; request += 1; clearTimeout(timer); clearTimeout(tickTimer); depth.stop(); },
     resume() { running = true; load(); tick(); },
   };
   }
-  start('');
-  // The text under the chart is written by the server: fetch it again every two minutes, and say so when that fails, so
+  const firstPane = start('');
+  // The text around the chart (every element with data-fresh) and the lines of /desk are written by the server: fetch it again every two minutes, and say so when that fails, so
   // an old text never looks new (Uzi 26.12.2026).
   const TEXT_EVERY_MS = 120000, TEXT_OLD_MS = 300000;
   function keepTextFresh() {
-    const textBox = document.getElementById('tc-text'), textAge = document.getElementById('tc-text-age');
-    if (!textBox || !textAge) return;
+    const boxes = [...document.querySelectorAll('[data-fresh]')], textAge = document.getElementById('tc-text-age');
+    if (!boxes.length || !textAge) return;
     let textAt = Date.now(), textBusy = false;
     const de = host.dataset.lang !== 'en';
     const showAge = () => {
@@ -2951,11 +2954,16 @@
       try {
         const response = await fetch(location.pathname + location.search, { cache: 'no-store' });
         if (!response.ok) throw new Error('HTTP ' + response.status);
-        const next = new DOMParser().parseFromString(await response.text(), 'text/html').getElementById('tc-text');
-        if (!next || !next.querySelector('.tc-summary')) throw new Error('no text');
-        const open = [...textBox.querySelectorAll('details')].map(node => node.open);
-        next.querySelectorAll('details').forEach((node, i) => { node.open = !!open[i]; });
-        textBox.replaceChildren(...next.childNodes);
+        const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+        const fresh = boxes.map(box => page.getElementById(box.id));
+        if (fresh.some(node => !node || !node.textContent.trim())) throw new Error('no text');
+        boxes.forEach((box, n) => {
+          const open = [...box.querySelectorAll('details')].map(node => node.open);
+          fresh[n].querySelectorAll('details').forEach((node, i) => { node.open = !!open[i]; });
+          box.replaceChildren(...fresh[n].childNodes);
+        });
+        const live = page.getElementById('tc-live');
+        if (host.dataset.lines && live && live.dataset.lines && firstPane) firstPane.lines(pageLines(live.dataset.lines));
         textAt = Date.now();
       } catch (error) { /* the age line says it */ } finally { textBusy = false; showAge(); }
     };

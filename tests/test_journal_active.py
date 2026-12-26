@@ -251,3 +251,24 @@ def test_pause_is_visible_everywhere_and_nothing_looks_running(tmp_path, monkeyp
     assert "Collecting" not in journal_active._running_tests({"shadows": active["shadows"]}, NOW)
     for rule in ("trend", "sniper", "mid"):
         assert "<b>Paused since" in public_en.journal_page({}, rule, active=active), rule
+
+
+def test_an_old_shadow_file_is_not_called_unreadable(tmp_path, monkeypatch) -> None:
+    from src.dashboard import paper_pause
+
+    old, broken = ({"key": k, "status": "FEHLER", "fehlerart": a} for k, a in (("lsob", "veraltet"), ("pullback", "defekt")))
+    html = journal_active._running_tests({"shadows": [old, broken]}, NOW)
+    assert "No new data" in html and html.count("File unreadable") == 1 and "Will be checked on" in html
+    monkeypatch.setattr(paper_pause, "PAUSE_FILE", tmp_path / "PAPIER_AUS")
+    paper_pause.PAUSE_FILE.write_text("")
+    html = journal_active._running_tests({"shadows": [old, broken]}, NOW)
+    assert "Paused since" in html and "No new data" not in html and html.count("File unreadable") == 1
+
+
+def test_open_tabs_do_not_grow_old() -> None:
+    from src.dashboard import public_en
+
+    reload = "<meta http-equiv='refresh' content='300'>"
+    assert reload in public_en.journal_page({}, active={})
+    chart = public_en.chart_page("BTCUSDT", "1h", "<section class='tc-summary'>x</section>")
+    assert reload not in chart and "id='tc-text' data-fresh" in chart and "id='tc-text-age'" in chart

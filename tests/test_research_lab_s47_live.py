@@ -139,7 +139,7 @@ def _results(log, setup, nets, variant="HAUPT"):
 
 def test_loss_rule_needs_enough_trades_a_clear_loss_and_the_main_rule(tmp_path):
     clear, close = [-1.0, -0.5] * 38, [-1.9, 1.4] * 38
-    assert s47_live.rejected(clear) and not s47_live.rejected(clear[:74]) and not s47_live.rejected(close)
+    assert s47_live.rejected(clear[:75]) and s47_live.rejected(clear) and not s47_live.rejected(clear[:74]) and not s47_live.rejected(close)
     log = tmp_path / "journal.jsonl"
     _results(log, "A", clear, variant="V2_WEIT")
     _results(log, "BASE", clear)
