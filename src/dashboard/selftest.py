@@ -7,7 +7,9 @@ owner sees it on the journal page. A check only reads rendered pages and state; 
 """
 from __future__ import annotations
 
+import html
 import json
+import logging
 import re
 import time
 from datetime import datetime, timezone
@@ -15,28 +17,41 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 EVERY_S = 6 * 3600.0
+RETRY_S = 600.0  # after a failed check: look again soon, so a start-up gap does not stay red for hours
 FIRST_AFTER_S = 180.0  # the runtime needs its first candles and the first market read
 RESULT_FILE = Path("data/operational/selftest.json")
 CANDLE_OLD_S = 300.0
 PAGES = ("/journal", "/group", "/bitcoin", "/desk", "/live", "/chart")
+NAME_PAGES = ("/group", "/bitcoin")  # also rendered in German for the name check
+GUARD_TEXT = "could not be shown"  # what a page writes in place of a part that failed
 PAUSE_WORDS = ("still running",)
-DONE_DATE = re.compile(r"Checked on (\d{1,2} [A-Z][a-z]{2} \d{4})")
-MIN_NAME = 4  # shorter names would match ordinary words
+DONE_DATE = re.compile(r"(?<!will be )checked\s+on\s+(\d{1,2} [A-Z][a-z]{2} \d{4})", re.IGNORECASE)
+MIN_NAME = 3  # shorter names say too little to search for
 
 
-def _text(html: str) -> str:
-    return re.sub(r"<[^>]+>", " ", html)
+def _text(page: str) -> str:
+    """What a reader sees: no styles, no scripts, no tags, entities as characters."""
+    page = re.sub(r"<(style|script)\b.*?</\1>", " ", page, flags=re.DOTALL | re.IGNORECASE)
+    return html.unescape(re.sub(r"<[^>]+>", " ", page))
 
 
 def check_render(ctx: Mapping[str, Any]) -> str | None:
-    missing = [f"{path} ({role})" for (path, role), html in ctx["pages"].items() if not html]
-    return "no page for " + ", ".join(sorted(missing)) if missing else None
+    missing = [f"{path} ({role})" for (path, role), page in ctx["pages"].items() if not page]
+    if missing:
+        return "no page for " + ", ".join(sorted(missing))
+    holes = sorted({path for (path, _), page in ctx["pages"].items() if GUARD_TEXT in page})
+    return "a part is missing on " + ", ".join(holes) if holes else None
 
 
 def check_names(ctx: Mapping[str, Any]) -> str | None:
-    seen = [f"{path}: {name}" for path in ("/group", "/bitcoin") for name in ctx["names"]
-            if name.lower() in _text(ctx["pages"].get((path, "member")) or "").lower()]
-    return "members can read " + ", ".join(seen) if seen else None
+    if ctx["names"] is None:
+        return "the group files could not be read"
+    seen = set()
+    for (path, role), page in ctx["pages"].items():
+        if path in NAME_PAGES and role.startswith("member"):
+            text = _text(page or "")
+            seen |= {f"{path}: {name}" for name in ctx["names"] if re.search(rf"(?<!\w){re.escape(name)}(?!\w)", text, re.IGNORECASE)}
+    return "members can read " + ", ".join(sorted(seen)) if seen else None
 
 
 def check_pause(ctx: Mapping[str, Any]) -> str | None:
@@ -51,8 +66,8 @@ def check_pause(ctx: Mapping[str, Any]) -> str | None:
 
 def check_future(ctx: Mapping[str, Any]) -> str | None:
     late = []
-    for (path, _), html in ctx["pages"].items():
-        for found in DONE_DATE.findall(html or ""):
+    for (path, _), page in ctx["pages"].items():
+        for found in DONE_DATE.findall(_text(page or "")):
             try:
                 day = datetime.strptime(found, "%d %b %Y").replace(tzinfo=timezone.utc).timestamp()
             except ValueError:
@@ -75,7 +90,7 @@ def check_live(ctx: Mapping[str, Any]) -> str | None:
 
 
 CHECKS: tuple[tuple[str, str, Callable[[Mapping[str, Any]], str | None]], ...] = (
-    ("render", "Every page can be built", check_render),
+    ("render", "The main pages can be built, no part missing", check_render),
     ("names", "Members see no names from the group", check_names),
     ("pause", "The pause is visible in the journal", check_pause),
     ("future", "Nothing in the future is shown as done", check_future),
@@ -101,11 +116,15 @@ def _names(server: Any) -> list[str]:
 
     view, other = group_view.load(server.group_view_dir), btc_views.load(server.group_view_dir)
     names = [v["name"] for v in view.get("voices") or []] + ([other["name"]] if other and other.get("name") else [])
+    for coin in view.get("coins") or []:  # "who" lists the people behind a coin
+        names += re.split(r"[,;/&]| und | and ", coin.get("who") or "")
     return sorted({n.strip() for n in names if len(n.strip()) >= MIN_NAME})
 
 
 def _candle_age(server: Any, now: float) -> float | None:
-    newest = [rows[-1]["close_time"] for rows in server.state.chart_series().values() if rows]
+    series = server.state.chart_series()
+    series = {"1m": series["1m"]} if series.get("1m") else series  # the live stream; other frames are also filled by request
+    newest = [rows[-1]["close_time"] for rows in series.values() if rows]
     return now - max(datetime.fromisoformat(t).timestamp() for t in newest) if newest else None
 
 
@@ -120,7 +139,27 @@ def context(server: Any, now: float | None = None) -> dict[str, Any]:
                 pages[(path, role)] = server.render_page(path, {}, member=True, owner=role == "owner")
             except Exception:  # noqa: BLE001 - a page that cannot be built is what the first check reports
                 pages[(path, role)] = None
-    return {"now": now, "pages": pages, "names": _names(server), "paused": paper_pause.since(), "candle_age": _candle_age(server, now)}
+    for path in NAME_PAGES:
+        try:
+            pages[(path, "member-de")] = server.render_page(path, {"lang": "de"}, member=True, owner=False)
+        except Exception:  # noqa: BLE001
+            pages[(path, "member-de")] = None
+
+    def read(what: Callable[[], Any]) -> Any:
+        try:  # a broken file is a finding of its check, never the end of the run
+            return what()
+        except Exception:  # noqa: BLE001
+            return None
+
+    return {"now": now, "pages": pages, "names": read(lambda: _names(server)), "paused": paper_pause.since(),
+            "candle_age": read(lambda: _candle_age(server, now))}
+
+
+def run_failed(exc: BaseException, now: float | None = None) -> dict[str, Any]:
+    """The result when the run itself broke: shown as a failure, never as "not run yet" or as the last good result."""
+    logging.getLogger(__name__).warning("self-test run failed", exc_info=exc)
+    row = {"key": "run", "title": "The self-test ran", "ok": False, "problem": f"run failed: {type(exc).__name__}"}
+    return {"at": time.time() if now is None else now, "passed": 0, "total": len(CHECKS), "checks": [row]}
 
 
 def run(server: Any, path: Path | None = None, now: float | None = None) -> dict[str, Any]:

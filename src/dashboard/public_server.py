@@ -603,9 +603,9 @@ class PublicDashboardServer:
         while not self.desk_stop.wait(wait):
             try:
                 self.selftest = selftest.run(self)
-            except Exception:  # noqa: BLE001 - the check must never stop the server
-                pass
-            wait = selftest.EVERY_S
+            except Exception as exc:  # noqa: BLE001 - the check must never stop the server
+                self.selftest = selftest.run_failed(exc)
+            wait = selftest.EVERY_S if self.selftest["passed"] == self.selftest["total"] else selftest.RETRY_S
 
     def start(self) -> None:
         self.thread.start()

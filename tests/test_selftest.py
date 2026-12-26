@@ -29,15 +29,20 @@ def test_a_clean_state_passes_every_check():
 
 def test_each_review_finding_is_caught():
     assert "render" in failed(selftest.evaluate(ctx(pages={("/desk", "owner"): None})))
-    names = failed(selftest.evaluate(ctx(pages={("/group", "member"): "<p>says <b>bron</b>cx</p>"})))
-    assert "names" not in names  # tags split the word on purpose: only readable text counts
+    assert "group files" in failed(selftest.evaluate(ctx(names=None)))["names"]
+    assert "/journal" in failed(selftest.evaluate(ctx(pages={("/journal", "owner"): "<p>One entry could not be shown</p>"})))["render"]
     assert "Broncx" in failed(selftest.evaluate(ctx(pages={("/bitcoin", "member"): "<h2>BRONCX view</h2>"})))["names"]
     assert "names" not in failed(selftest.evaluate(ctx(pages={("/bitcoin", "owner"): "<h2>Broncx view</h2>"})))
+    assert "/group: Broncx" in failed(selftest.evaluate(ctx(pages={("/group", "member-de"): "sagt Broncx"})))["names"]
+    quiet = {("/group", "member"): "<style>.mark{border:solid}</style><nav>Market read</nav><p>Marks & Co</p>"}
+    assert "names" not in failed(selftest.evaluate(ctx(names=["Mark", "solid"], pages=quiet)))  # whole words of the text only
+    assert "O'Neil" in failed(selftest.evaluate(ctx(names=["O'Neil"], pages={("/group", "member"): "by O&#x27;Neil"})))["names"]
     assert "does not say so" in failed(selftest.evaluate(ctx(pages={("/journal", "member"): "<p>3 trades</p>"})))["pause"]
     assert "still running" in failed(selftest.evaluate(ctx(pages={("/journal", "member"): "Paused since x. Runner still running"})))["pause"]
     assert "pause" not in failed(selftest.evaluate(ctx(paused=None, pages={("/journal", "member"): "Runner still running"})))
     assert "24 Jan 2027" in failed(selftest.evaluate(ctx(pages={("/journal", "owner"): "Checked on 24 Jan 2027"})))["future"]
-    assert "future" not in failed(selftest.evaluate(ctx(pages={("/journal", "owner"): "Checked on 24 Dec 2026, Check planned for 24 Jan 2027"})))
+    assert "24 Jan 2027" in failed(selftest.evaluate(ctx(pages={("/journal", "owner"): "<b>checked</b> on 24 Jan 2027"})))["future"]
+    assert "future" not in failed(selftest.evaluate(ctx(pages={("/journal", "owner"): "Checked on 24 Dec 2026. Will be checked on 24 Jan 2027"})))
     assert "7 min" in failed(selftest.evaluate(ctx(candle_age=420.0)))["candles"]
     assert "no candles" in failed(selftest.evaluate(ctx(candle_age=None)))["candles"]
     assert "live" in failed(selftest.evaluate(ctx(pages={("/live", "member"): "<b>-100.00 %</b>"})))
@@ -46,6 +51,52 @@ def test_each_review_finding_is_caught():
 def test_a_broken_check_counts_as_failed_and_hides_no_other():
     result = selftest.evaluate({"now": NOW, "pages": {}, "names": [], "paused": None})  # no candle_age
     assert failed(result) == {"candles": "check failed: KeyError"}
+
+
+def test_a_broken_group_file_is_a_finding_and_a_broken_run_is_shown(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    server = PublicDashboardServer(DashboardState(), "127.0.0.1", 0)
+    server.group_view_dir = tmp_path
+    (tmp_path / "view.json").write_text(json.dumps({"coins": {"not": "a list"}}), encoding="utf-8")
+    problems = failed(selftest.run(server, tmp_path / "selftest.json"))
+    assert "/group" in problems["render"] and problems["names"] == "the group files could not be read"
+    broken = selftest.run_failed(RuntimeError("x"), NOW)
+    assert broken["passed"] == 0 and "run failed: RuntimeError" in selftest.box(broken, journal_active._when, journal_active._safe)
+
+
+def test_the_loop_survives_a_broken_run_and_looks_again_soon_after_a_failure(monkeypatch):
+    server = PublicDashboardServer(DashboardState(), "127.0.0.1", 0)
+    waits, results = [], iter([RuntimeError("x"), {"passed": 5, "total": 6, "checks": []}, {"passed": 6, "total": 6, "checks": []}])
+
+    def wait(seconds):
+        waits.append(seconds)
+        return len(waits) > 3  # stop after three runs
+
+    def run(_server):
+        item = next(results)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(server.desk_stop, "wait", wait)
+    monkeypatch.setattr(selftest, "run", run)
+    server.selftest_loop()
+    assert waits == [selftest.FIRST_AFTER_S, selftest.RETRY_S, selftest.RETRY_S, selftest.EVERY_S]
+    assert server.selftest == {"passed": 6, "total": 6, "checks": []}
+
+
+def test_candle_age_reads_the_live_minute_stream():
+    def at(seconds):
+        return datetime.fromtimestamp(NOW - seconds, timezone.utc).isoformat()
+
+    class State:
+        def chart_series(self):
+            return {"1m": [{"close_time": at(900)}], "15m": [{"close_time": at(30)}]}
+
+    class Server:
+        state = State()
+
+    assert selftest._candle_age(Server(), NOW) == 900
 
 
 def test_run_on_the_real_server_writes_the_result_and_only_the_owner_sees_it(tmp_path, monkeypatch):
