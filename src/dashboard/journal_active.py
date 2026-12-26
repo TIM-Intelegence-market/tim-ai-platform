@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from src.dashboard import ai_trades, journal_more, paper_pause
+from src.dashboard import ai_trades, journal_more, paper_pause, selftest
 from src.dashboard.helpers import _safe
 
 MAX_FILE_BYTES = 5_000_000
@@ -466,7 +466,8 @@ def _contents(more: str, archive: str, tests: str, backtests: str) -> str:
 def page_body(active: Mapping[str, Any], archive: str, now: float | None = None) -> str:
     """Everything below the page title: active methods, running trades, coins, finished trades, archive."""
     now = time.time() if now is None else now
-    body = pause_banner() + ("<p class='ja-lead'>What TIM is testing, on paper. No real money, no orders. Each method is "
+    own = selftest.box(active["selftest"], _when, _safe) if "selftest" in active else ""
+    body = own + pause_banner() + ("<p class='ja-lead'>What TIM is testing, on paper. No real money, no orders. Each method is "
             "judged only after enough finished trades (about 30); a few trades say little.</p>"
             "<p class='ja-r'><b>How to read the numbers:</b> R = the amount risked on one trade. "
             "+2 R means it won twice what it risked, −1 R means it lost what it risked. Costs are already taken off.</p>")

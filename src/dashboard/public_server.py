@@ -141,6 +141,7 @@ class PublicDashboardServer:
         self.desk: dict[str, Any] | None = None  # the market read for /desk, refreshed by desk_loop
         self.desk_stop = threading.Event()
         self.desk_thread: threading.Thread | None = None
+        self.selftest: dict[str, Any] | None = None  # TIM's check of its own pages (Uzi 26.12.2026), owner only
         self.recorder = None
         outer = self
 
@@ -389,6 +390,8 @@ class PublicDashboardServer:
         short = journal.get("short")  # the zone verdict lies next to the horizon journals
         more = dict(paths, zones=Path(short).parent / "tim_zonen_urteil.json" if short is not None else None)
         found["more"], found["owner"] = journal_more.load_all(more, owner), owner
+        if owner:
+            found["selftest"] = self.selftest or {}
         return found
 
     def summary_html(self, member: bool = False) -> str:
@@ -592,10 +595,23 @@ class PublicDashboardServer:
             last_px = px or last_px
             self.desk_stop.wait(DESK_TICK)
 
+    def selftest_loop(self) -> None:
+        """TIM checks its own pages after the start and then every few hours; a failure of the run only leaves the old result."""
+        from src.dashboard import selftest
+
+        wait = selftest.FIRST_AFTER_S
+        while not self.desk_stop.wait(wait):
+            try:
+                self.selftest = selftest.run(self)
+            except Exception:  # noqa: BLE001 - the check must never stop the server
+                pass
+            wait = selftest.EVERY_S
+
     def start(self) -> None:
         self.thread.start()
         self.desk_thread = threading.Thread(target=self.desk_loop, name="tim-public-desk", daemon=True)
         self.desk_thread.start()
+        threading.Thread(target=self.selftest_loop, name="tim-public-selftest", daemon=True).start()
         from src.dashboard import depth_profile, depth_stream  # live order book, only with TIM_DEPTH_STREAM=1
         depth_stream.start(depth_profile.CACHE)
 
