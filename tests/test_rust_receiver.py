@@ -132,7 +132,9 @@ def test_the_program_runs_with_the_address_in_its_environment_and_its_cursor_is_
     assert not _alive(start["pid"])
     assert seen[-1].last_aggregate_trade_id > seen[0].last_aggregate_trade_id >= 1000
     # The line of the minute as the latency log writes its own, and nothing else the program printed.
-    assert (folder / "latency.jsonl").read_text() == json.dumps({"bundles": 1, "minute": 0, "trades": 7, "writer": "rust"}, sort_keys=True) + "\n"
+    # The program does not measure the last two: null, not 0.
+    line = {"bundles": 1, "minute": 0, "trades": 7, "writer": "rust", "failed_trades": None, "duplicate_trades": None}
+    assert (folder / "latency.jsonl").read_text() == json.dumps(line, sort_keys=True) + "\n"
 
 
 def test_a_program_that_keeps_ending_is_given_up_after_five_starts(folder: Path, caplog: pytest.LogCaptureFixture) -> None:
@@ -333,10 +335,12 @@ def test_the_cursor_is_published_as_a_stored_trade_publishes_it() -> None:
     from main import TIMApplication
 
     app = _app(None, [])
+    app._publish_trade_time = lambda cursor: TIMApplication._publish_trade_time(app, cursor)
     at = datetime(2026, 12, 25, 15, 0, 1, 250000, tzinfo=timezone.utc)
     TIMApplication._publish_cursor(app, CursorState("BINANCE", "SPOT", "BTCUSDT", "AGG_TRADE", 77, at, at, at, 1, "", "GAP_DETECTED", at))
     assert app.dashboard_state.system_health == {
-        "cursor_trade_id": 77, "recovery_state": "GAP_DETECTED", "last_raw_persisted_at": "2026-12-25T15:00:01.250000+00:00"}
+        "cursor_trade_id": 77, "recovery_state": "GAP_DETECTED", "last_raw_persisted_at": "2026-12-25T15:00:01.250000+00:00",
+        "last_trade_at": "2026-12-25T15:00:01.250000+00:00"}
 
 
 def test_the_switch_is_one_variable_and_without_it_nothing_changes(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:

@@ -1016,6 +1016,8 @@ def build_operations_snapshot(
             "status": live.get("status"),
             "last_data_at": live.get("last_data_at"),
             "data_age_seconds": live.get("data_age_seconds"),
+            "market_age_seconds": live.get("market_age_seconds"),
+            "delayed": live.get("delayed"),
             "checked_at": live.get("checked_at"),
             "runtime_started_at": live.get("runtime_started_at"),
             "queue_depth": live.get("queue_depth"),
@@ -1185,7 +1187,7 @@ def _pipeline_stages(data: dict[str, Any]) -> list[tuple[str, Any, str, str]]:
     readiness = data["readiness"]
     freshness = live.get("data_age_seconds")
     fresh = isinstance(freshness, (int, float)) and 0 <= freshness <= 120
-    candle_status = "PASS" if fresh and live.get("stream") == "GREEN" else ("WARN" if live.get("stream") == "GREEN" else "FAIL")
+    candle_status = "PASS" if fresh and not live.get("delayed") and live.get("stream") == "GREEN" else ("WARN" if live.get("stream") == "GREEN" else "FAIL")
     rolling = data["datasets"][-1]
     return [
         ("Source", live.get("stream", UNAVAILABLE), "public market feed", f"stream={live.get('stream', UNAVAILABLE)}"),
@@ -1246,7 +1248,9 @@ def _overview(data: dict[str, Any]) -> str:
     freshness = live.get("data_age_seconds")
     stream_raw = live.get("stream", UNAVAILABLE)
     fresh = isinstance(freshness, (int, float)) and 0 <= freshness <= 120
-    if stream_raw == "GREEN" and fresh:
+    if stream_raw == "GREEN" and fresh and live.get("delayed"):
+        data_label = "DELAYED"
+    elif stream_raw == "GREEN" and fresh:
         data_label = "LIVE"
     elif stream_raw == "GREEN":
         data_label = "STALE"

@@ -155,3 +155,20 @@ def test_the_database_probe_reports_its_error_and_duration(monkeypatch, tmp_path
     observed = asyncio.run(module.IndependentWatchdog(tmp_path, "postgresql:///x")._database())
     assert observed["database_healthy"] is False and observed["database_error_type"] == "TimeoutError"
     assert isinstance(observed["database_seconds"], float) and observed["database_seconds"] >= 0
+
+
+def test_old_market_data_are_never_called_live() -> None:
+    """Review of 26.12.2026: a cursor 45 s old and trades that reached TIM 61 s late looked like live data.
+
+    The checks themselves keep their bounds: they restart the runtime and hold the diagnosis (180 s)."""
+    def seen(stored, traded, cursor):
+        report = evaluate_watchdog({**healthy_observation(), "data_age_seconds": stored, "market_age_seconds": traded,
+                                    "cursor_age_seconds": cursor}, WatchdogThresholds())
+        assert report["checks"]["data_age"]["value"] == stored
+        return report["realtime"]["status"], report["status"]
+
+    assert seen(1.0, 1.2, 1.0) == ("LIVE", "GREEN")
+    assert seen(45.0, 45.2, 45.0) == ("DELAYED", "GREEN")
+    assert seen(0.5, 61.0, 0.5) == ("DELAYED", "GREEN")
+    assert seen(181.0, 181.0, 181.0) == ("DELAYED", "RED")
+    assert seen(None, None, None) == ("UNKNOWN", "RED")

@@ -196,7 +196,8 @@ class RustReceiver:
                 except ValueError:
                     line = None
                 if isinstance(line, dict) and line.get("writer") == "rust" and isinstance(line.get("minute"), int):
-                    self.on_minute(line)
+                    # The program does not count these two and writes a constant 0. Null says so: not measured.
+                    self.on_minute({**line, "failed_trades": None, "duplicate_trades": None})
                 else:
                     log.warning("Rust trade receiver: unexpected output ignored")
         except asyncio.CancelledError:

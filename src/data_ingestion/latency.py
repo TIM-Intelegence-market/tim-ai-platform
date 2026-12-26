@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 log = logging.getLogger(__name__)
 DEFAULT_PATH = Path("data/operational/ingest_latency.jsonl")
+MAX_NO_DATA_SECONDS = 86_400  # a clock that jumped further would write lines without end
 STAGES = ("exchange_to_receive", "receive_to_start", "start_to_connection", "connection_to_lock", "lock_to_commit",
           "exchange_to_commit")
 
@@ -32,6 +33,7 @@ class LatencyLog:
         self.path = path
         self.clock = clock  # wall seconds, for trades that reach no commit
         self._minute: int | None = None
+        self._written: int | None = None  # minute of the newest line, epoch seconds
         self._reset()
 
     def _reset(self) -> None:
@@ -91,7 +93,17 @@ class LatencyLog:
         return line
 
     def write(self, line: dict[str, Any]) -> None:
-        """One line of a minute into the file: this log's own, or the one the Rust receiver measured (rust_receiver.py)."""
+        """One line of a minute into the file: this log's own, or the one the Rust receiver measured (rust_receiver.py).
+
+        A minute in which nothing was stored gets a line of its own (``no_data``) once the next one is written: an outage
+        must not vanish from the record. A restart of TIM starts anew, so the minutes it was down are not in the file."""
+        if self._written is not None and line["minute"] - self._written <= MAX_NO_DATA_SECONDS:
+            for minute in range(self._written + 60, line["minute"], 60):
+                self._append({"minute": minute, "trades": 0, "no_data": True, **({"writer": line["writer"]} if "writer" in line else {})})
+        self._written = line["minute"] if self._written is None else max(self._written, line["minute"])
+        self._append(line)
+
+    def _append(self, line: dict[str, Any]) -> None:
         if self.path is not None:
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
