@@ -48,7 +48,7 @@ def test_missing_broken_or_huge_view_is_empty(tmp_path):
 
 def test_page_escapes_text_and_shows_an_empty_state(tmp_path):
     view = group_view.load(write_view(tmp_path, _view(summary={"de": "<script>x</script>"}, title={"de": "Meine Gruppe"})))
-    page = public_en.group_page(view, "de")
+    page = public_en.group_page(view, "de", owner=True)
     assert "<script>x" not in page and "&lt;script&gt;" in page and "Meine Gruppe" in page and "Eher bärisch" in page
     assert "Gemischt" in page and "Interesse 10/10" in page
     empty = public_en.group_page(group_view.load(tmp_path / "none"), "en")
@@ -65,11 +65,25 @@ def test_extra_sections_are_kept_escaped_and_bounded(tmp_path):
     assert len(group_view.load(write_view(tmp_path, _view(sections=[good] * 6)))["sections"]) == 4
     first = view["sections"][0]
     assert first["items"]["en"] == ["43.700 Zone"] and first["title"]["en"] == "Autor A zu BTC" and first["lean"] == "down"
-    page = public_en.group_page(view, "de")
+    page = public_en.group_page(view, "de", owner=True)
     assert "Autor A zu BTC" in page and "Eher abwärts &lt;b&gt;" in page and "<li>Unter 43.700: 40k</li>" in page
     assert "<b>" not in page.split("Eher abwärts")[1][:20]
 
 
 def test_view_without_sections_still_renders(tmp_path):
     view = group_view.load(write_view(tmp_path))
-    assert view["sections"] == [] and "Autor A" in public_en.group_page(view, "en")
+    assert view["sections"] == [] and "Autor A" in public_en.group_page(view, "en", owner=True)
+
+
+def test_a_member_sees_no_name_and_no_group_text(tmp_path):
+    """Uzi 26.12.2026 "gruppe privat": names and what people wrote (who bought how much) are for the owner only."""
+    section = {"title": {"de": "Autor A zu BTC"}, "text": {"de": "bought 10k LIT at $2"}}
+    view = group_view.load(write_view(tmp_path, _view(sections=[section])))
+    for lang in ("de", "en"):
+        page = public_en.group_page(view, lang)
+        for private in ("Autor A", "Short am Band", "Waits for a retest", "vorsichtig", "careful", "Bärenmarkt", "Bear market", "10k LIT"):
+            assert private not in page, private
+        assert "BTC" in page and ("Interesse 10/10" in page or "Interest 10/10" in page)
+    assert "sieht nur der Betreiber" in public_en.group_page(view, "de") and "Eher bärisch" in public_en.group_page(view, "de")
+    full = public_en.group_page(view, "de", owner=True)
+    assert "Autor A" in full and "10k LIT" in full and "sieht nur der Betreiber" not in full

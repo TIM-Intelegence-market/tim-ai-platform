@@ -448,7 +448,7 @@ class PublicDashboardServer:
         if path == "/group":  # Uzi 16.12.2026: the group's theses and lean, prepared by a local job, behind the login
             from src.dashboard import group_view
 
-            return public_en.group_page(group_view.load(self.group_view_dir), "de" if query.get("lang") == "de" else "en")
+            return public_en.group_page(group_view.load(self.group_view_dir), "de" if query.get("lang") == "de" else "en", owner)
         if path == "/logins":  # Uzi 16.12.2026: who logged in with which device, owner only
             return public_en.logins_page(public_auth.read_login_log())
         if path == "/journal/trade":

@@ -601,7 +601,12 @@ def test_member_login_opens_chart_analyses_journal_but_not_live_or_group(server,
         assert _get(base + path, headers=member)[0] in (200, 404), path  # 404 only for the unknown trade id
     assert _get(base + "/journal", headers=member)[0] == 200 and _get(base + "/analyses", headers=member)[0] == 200
     assert _get(base + "/analyses/img/btc-2.png", headers=member)[0] == 200
-    assert _get(base + "/group", headers={**member, "Cookie": public_auth.make_device_cookie("Max")[0]})[0] == 200
+    from tests.test_group_view import write_view
+
+    public.group_view_dir = write_view(tmp_path / "group")
+    status, _, body = _get(base + "/group", headers={**member, "Cookie": public_auth.make_device_cookie("Max")[0]})
+    assert status == 200 and "Group mood" in body and "Autor A" not in body  # Uzi 26.12.2026: no names for members
+    assert "Autor A" in _get(base + "/group")[2]  # the owner's own cache entry keeps them
     for path in ("/live", "/logins"):
         status, _, body = _get(base + path, headers=member)
         assert status == 401 and "No live data" not in body, path  # 401: the browser offers another login
