@@ -409,7 +409,12 @@ def chart_page(symbol: str | None, timeframe: str | None, summary: str = "") -> 
     )
     if summary:
         lead, cut, moves = summary.partition("<section class='cc-section tc-moves'")
-        body += lead
+        # Review 26.12.2026: the chart above keeps updating, this text is from the page load. An open tab showed an
+        # old LONG text beside live prices. The note appears by itself after 15 minutes and the text fades.
+        loaded = datetime.now(ZoneInfo("Europe/Berlin")).strftime("%d %b %H:%M")
+        body += (f"<p class='pub-age sev sev--warn'>This text was written at {loaded} (Central European time), when the page "
+                 "was loaded, and is now more than 15 minutes old. The chart above keeps updating, this text does not: "
+                 f"reload the page before you rely on it.</p><div class='pub-sum'>{lead}</div>")
         if cut:
             body += ("<details class='pub-fold pub-moves'><summary>Why did the price move? Recent large moves explained</summary>"
                      + cut + moves + "</details>")

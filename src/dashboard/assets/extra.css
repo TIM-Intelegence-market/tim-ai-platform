@@ -168,3 +168,8 @@ caption{text-align:left;padding:11px 13px;color:var(--muted);font-size:11px;back
 .pub-title p{display:none}.pub-disclaimer{font-size:11px;margin-bottom:8px}
 .pub .tc-tabs,.pub .tc-live__actions{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;margin-right:-14px;padding-right:14px}.pub .tc-tabs::-webkit-scrollbar,.pub .tc-live__actions::-webkit-scrollbar{display:none}
 .pub .tc-tab{flex:none}.pub .tc-live__bar{gap:6px}.pub .tc-live__layoutbox{width:100%}.pub .tc-live__layouts select{flex:1 1 100%;width:100%;min-width:0}}
+/* A text written at page load beside a live chart (review 26.12.2026): after 15 minutes it fades and a note appears. No script. */
+.pub-age{max-height:0;margin:0;padding:0 14px;overflow:hidden;opacity:0;animation:pub-age 1s linear 900s forwards}
+@keyframes pub-age{to{max-height:160px;margin:0 0 12px;padding:10px 14px;opacity:1}}
+.pub-sum{animation:pub-sum 1s linear 900s forwards}
+@keyframes pub-sum{to{opacity:.5}}

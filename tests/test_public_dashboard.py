@@ -773,3 +773,22 @@ def test_parallel_wrong_password_still_counts(server, tmp_path):
     with ThreadPoolExecutor(7) as pool:
         codes = sorted(pool.map(lambda _: _get(base + "/analyses/img/btc-2.png", headers=_login("wrong"))[0], range(7)))
     assert codes == [401] * public_auth.FAIL_LIMIT + [429] * (7 - public_auth.FAIL_LIMIT)
+
+
+def test_chart_text_carries_its_time_and_an_age_note():
+    """Review 26.12.2026: an open tab showed an old text beside live prices. The text names day and time of its
+    writing, and a note that appears by itself after 15 minutes (CSS only, the page allows no inline script)."""
+    import re
+
+    from src.dashboard import analysis_summary, public_en
+    from src.dashboard.layout import EXTRA_CSS
+
+    page = public_en.chart_page("BTCUSDT", "30m", "<section class='cc-section tc-summary'><p>LONG</p></section>"
+                                "<section class='cc-section tc-moves'><p>moves</p></section>")
+    note = re.search(r"<p class='pub-age sev sev--warn'>This text was written at \d\d \w{3} \d\d:\d\d \(Central European time\)", page)
+    assert note and "reload the page before you rely on it" in page
+    assert "<div class='pub-sum'><section class='cc-section tc-summary'><p>LONG</p></section></div>" in page
+    assert page.index("pub-sum") < page.index("pub-moves")  # only the analysis text fades, not the folded move list
+    assert "animation:pub-age 1s linear 900s forwards" in EXTRA_CSS and "@keyframes pub-sum{to{opacity:.5}}" in EXTRA_CSS
+    assert "class='pub-age" not in public_en.chart_page("BTCUSDT", "30m", "")
+    assert analysis_summary._local("2026-12-25T15:00:00+00:00") == "25.12. 16:00"  # the 30m close is named with its day

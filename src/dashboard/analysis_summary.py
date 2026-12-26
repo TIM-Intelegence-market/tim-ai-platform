@@ -312,7 +312,7 @@ def _render(summary: Mapping[str, Any], de: bool) -> str:
     if summary.get("weekly_confirms"):
         bias += ", Woche bestätigt" if de else ", week confirms"
     location = (LOCATION_DE if de else LOCATION_EN).get(summary.get("location"))
-    stamp = _local(summary["last_close_time"], with_day=False)
+    stamp = _local(summary["last_close_time"])  # with the day: "16:00" alone hid a text from yesterday (review 26.12.2026)
     moment = _as_datetime(summary["last_close_time"])
     zone = moment.astimezone(LOCAL).tzname() if moment else ""
     if de:
