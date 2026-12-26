@@ -767,3 +767,18 @@ def test_parallel_wrong_password_still_counts(server, tmp_path):
     with ThreadPoolExecutor(7) as pool:
         codes = sorted(pool.map(lambda _: _get(base + "/analyses/img/btc-2.png", headers=_login("wrong"))[0], range(7)))
     assert codes == [401] * public_auth.FAIL_LIMIT + [429] * (7 - public_auth.FAIL_LIMIT)
+
+
+def test_an_emptied_stopped_live_account_is_an_ended_test_and_no_loss():
+    """Uzi 26.12.2026: he took the money out. The self-test found the page still showing a loss of 100 %."""
+    from src.dashboard import selftest
+    from src.dashboard.public_en import live_page
+
+    ended = live_page(_live_status(equity_usd=0.0, stopped=True, auto_active=False))
+    assert "Test ended" in ended and "the owner took the money out" in ended and "the real-money test is over" in ended
+    assert "-100.00 %" not in ended and "waiting for a fresh" not in ended and "emergency stop" not in ended
+    assert selftest.check_live({"pages": {("/live", "member"): ended}}) is None
+    lost = live_page(_live_status(equity_usd=0.0, stopped=False))  # an account that ran empty while trading stays a loss
+    assert "-100.00 %" in lost and "Test ended" not in lost
+    held = live_page(_live_status(equity_usd=0.0, stopped=True, position={"side": "long", "size_btc": 0.001, "entry": 50000}))
+    assert "Test ended" not in held and "emergency stop is set" in held
