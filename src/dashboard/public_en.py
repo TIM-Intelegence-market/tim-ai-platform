@@ -1700,10 +1700,11 @@ def live_page(status: Mapping[str, Any] | None, now: Any = None) -> str:
         pos_note = f"{pos.get('size_btc')} BTC at {_price(pos.get('entry'))}"
     else:
         pos_text, pos_note = "<strong>none</strong>", f"flat, waiting for a fresh {tf_text} plan"
-    # Uzi 26.12.2026: the test is over and the money was taken out. An empty, stopped account is no trading loss.
-    ended = bool(status.get("stopped")) and eq == 0 and not pos
+    # M1.1: the status file has no deposits or withdrawals, so an empty, stopped account proves neither a loss nor a
+    # withdrawal. Less than the 1 $ risk of a single trade counts as empty.
+    ended = bool(status.get("stopped")) and isinstance(eq, (int, float)) and 0 <= eq < 1 and not pos
     if ended:
-        change, pct = None, "no trading result: the owner took the money out"
+        change, pct = None, "result unknown: the balance does not show whether money was lost or taken out"
         pos_note = "the test has ended"
     if status.get("stopped"):
         auto, auto_note = ("ended", "the real-money test is over") if ended else ("stopped", "emergency stop is set")
