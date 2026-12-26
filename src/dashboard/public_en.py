@@ -326,8 +326,8 @@ def shell(title: str, active: str, body: str, extra_css: str = "", disclaimer: s
     # Design 05.12.2026: slim top bar with the pages as tabs (as in the Control Center), the disclaimer as one
     # quiet line under it, so the content (above all the chart) starts high up, also on a phone.
     # An open tab must not show yesterday as today (26.12.2026): pages with the chart script refresh themselves, all others
-    # have no script and reload every five minutes.
-    reload = "" if "<script" in body else "<meta http-equiv='refresh' content='300'>"
+    # have no script and reload every five minutes. Not a page with a form: the reload would eat what is being typed.
+    reload = "" if "<script" in body or "<form" in body else "<meta http-equiv='refresh' content='300'>"
     return (
         "<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
         f"<meta name='color-scheme' content='dark'><meta name='robots' content='noindex,nofollow'>{reload}"

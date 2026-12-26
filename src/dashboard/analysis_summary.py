@@ -256,8 +256,12 @@ def _plan_text(plans: Sequence[Mapping[str, Any]], de: bool) -> str:
         name = p["name"] if de else JOURNALS_EN.get(p["name"], p["name"])
         return f"{_safe(p['direction'])} {_safe(name)} {'ab' if de else 'from'} {_safe(price(p['entry']))}"
 
-    if not plans and paper_pause.paused():
-        return "Papierhandel ist pausiert." if de else "Paper trading is paused."
+    if paper_pause.paused():
+        text = "Papierhandel ist pausiert." if de else "Paper trading is paused."
+        if plans:
+            text += (f" Offene Pläne von vorher: {len(plans)}, sie werden gerade nicht verfolgt." if de else
+                     f" Open plans from before: {len(plans)}, not followed right now.")
+        return text
     if not plans:
         return ("Keine offenen Papier-Pläne: TIM wartet." if de else "No open paper plans: TIM is waiting.")
     parts = []

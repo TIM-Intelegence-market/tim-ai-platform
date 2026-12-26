@@ -150,3 +150,5 @@ def test_no_waiting_claim_while_paper_trading_is_paused(tmp_path, monkeypatch):
     paper_pause.PAUSE_FILE.write_text("")
     assert analysis_summary._plan_text([], True) == "Papierhandel ist pausiert."
     assert analysis_summary._plan_text([], False) == "Paper trading is paused."
+    plan = {"status": "FILLED", "direction": "LONG", "name": "x", "entry": 1.0}
+    assert analysis_summary._plan_text([plan], False) == "Paper trading is paused. Open plans from before: 1, not followed right now."

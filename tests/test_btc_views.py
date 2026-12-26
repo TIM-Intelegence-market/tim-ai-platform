@@ -133,7 +133,11 @@ def test_name_of_the_outside_view_is_for_the_owner_only(tmp_path):
     desk = _desk()
     _write(tmp_path, _raw(desk["price"]))
     html = btc_views.page(desk, btc_views.load(tmp_path), "en", now=NOW.timestamp(), named=False)
-    assert "Autor A" not in html and "Second view" in html
+    assert "Autor A" not in html and "Second view" in html and "Only direction and levels" in html
+    words = ("Holds", "must hold", "If won back, higher.", "Old idea.")
+    assert not any(w in html for w in words)
+    owner = btc_views.page(desk, btc_views.load(tmp_path), "en", now=NOW.timestamp())
+    assert all(w in owner for w in words)
 
 
 def test_an_old_read_says_so_on_both_pages():

@@ -327,7 +327,9 @@ def _gehirn_card(state: Mapping[str, Any] | None, now: float, title: str, what: 
     foot = f"Asked at {len(asked)} zone{'s' if len(asked) != 1 else ''} so far."
     if twin:
         foot += f" A coin-flip twin trading the same moments: {_safe(_r(sum(twin)))}."
-    return _card(title, what, _status(running, state.get("_seen"), now, "Watching, mostly waits"), _numbers(len(closed), sum(closed)), foot)
+    since = paper_pause.since()
+    status = _status(running, state.get("_seen"), now, "Watching, mostly waits") if since is None else _pill("stale", f"Paused since {_when(since)}")
+    return _card(title, what, status, _numbers(len(closed), sum(closed)), foot)
 
 
 def _sniper_card(state: Mapping[str, Any] | None, now: float) -> str:

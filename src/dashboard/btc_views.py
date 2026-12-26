@@ -223,6 +223,8 @@ def _lean_word(lean: str | None, t: Any, weak: bool = False) -> str:
 def _card(kind: str, view: Mapping[str, Any], when: str, warn: str, pic: str, price: float, t: Any) -> str:
     rows = []
     for p in sorted(view["paths"], key=lambda p: _done(p, price)):
+        if not p["text"]:
+            continue  # a member's version carries no words of the outside view
         done = _done(p, price)
         tag = t("Ziel schon erreicht: ", "Target already reached: ") if done else ""
         if kind == "other" and not p["target"] and _crossed(p, price):
@@ -255,10 +257,12 @@ def page(desk: Mapping[str, Any] | None, other: Mapping[str, Any] | None, lang: 
     price, candles = desk["price"], desk["candles"]
     voice = None
     if other:
-        voice = {**other, "name": (other["name"] if named else "") or t("Zweite Sicht", "Second view"), "text": other["text"][lang],
-                 "paths": [{**p, "text": p["text"][lang]} for p in other["paths"]],
+        # Members get direction and levels only, no name and no sentence a person wrote (rule of the group view, 26.12.2026).
+        voice = {**other, "name": (other["name"] if named else "") or t("Zweite Sicht", "Second view"),
+                 "text": other["text"][lang] if named else t("Hier stehen nur Richtung und Marken.", "Only direction and levels are shown here."),
+                 "paths": [{**p, "text": p["text"][lang] if named else ""} for p in other["paths"]],
                  "levels": [{"price": x["price"], "label": KINDS[x["kind"]][0 if de else 1],
-                             "note": KINDS[x["kind"]][0 if de else 1] + (": " + x["note"][lang] if x["note"][lang] else "")} for x in other["levels"]]}
+                             "note": KINDS[x["kind"]][0 if de else 1] + (": " + x["note"][lang] if named and x["note"][lang] else "")} for x in other["levels"]]}
     words = (t("Wenn-Dann", "If-then"), t("Ziel", "Target"))
     span = scale(candles, price, (tim, voice))
     made = datetime.fromisoformat(str(desk["generated_at"])).timestamp()

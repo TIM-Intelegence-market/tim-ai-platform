@@ -271,4 +271,16 @@ def test_open_tabs_do_not_grow_old() -> None:
     reload = "<meta http-equiv='refresh' content='300'>"
     assert reload in public_en.journal_page({}, active={})
     chart = public_en.chart_page("BTCUSDT", "1h", "<section class='tc-summary'>x</section>")
+    assert reload not in public_en.name_page()
     assert reload not in chart and "id='tc-text' data-fresh" in chart and "id='tc-text-age'" in chart
+
+
+def test_the_ai_card_is_paused_too(tmp_path, monkeypatch) -> None:
+    from src.dashboard import paper_pause
+
+    state = {"trades": [{"status": "OFFEN", "richtung": "LONG"}], "fragen": [], "_seen": NOW}
+    monkeypatch.setattr(paper_pause, "PAUSE_FILE", tmp_path / "PAPIER_AUS")
+    assert "Paused" not in journal_active._gehirn_card(state, NOW, "x", "y")
+    paper_pause.PAUSE_FILE.write_text("")
+    html = journal_active._gehirn_card(state, NOW, "x", "y")
+    assert "Paused since" in html and " open" not in html
