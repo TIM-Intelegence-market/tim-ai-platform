@@ -403,6 +403,11 @@ class PublicDashboardServer:
             with self.state.lock:
                 trades = dict(getattr(self.state, "footprint", None) or {})
             text = render_en(build_summary(self.state.chart_series(), load_plan_journals(self.journal_paths()) if member else {}, trades=trades or None))
+            if member:  # the one stand of the market first (Uzi 26.12.2026); the text below is context of its own timeframes
+                from src.dashboard import market_stand
+
+                text = market_stand.line(self.desk, "en", note="This is TIM's one stand for BTC. The text below describes single "
+                                         "timeframes and is context, not a second verdict.") + text
             if not member:  # nothing about plans for a visitor without login, not even "none open"
                 text = text.replace("<p>No open paper plans: TIM is waiting.</p>", "").replace("<p>Paper trading is paused.</p>", "")
         except Exception:  # noqa: BLE001 - the public chart must still render

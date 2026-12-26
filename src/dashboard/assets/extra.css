@@ -168,3 +168,7 @@ caption{text-align:left;padding:11px 13px;color:var(--muted);font-size:11px;back
 .pub-title p{display:none}.pub-disclaimer{font-size:11px;margin-bottom:8px}
 .pub .tc-tabs,.pub .tc-live__actions{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;margin-right:-14px;padding-right:14px}.pub .tc-tabs::-webkit-scrollbar,.pub .tc-live__actions::-webkit-scrollbar{display:none}
 .pub .tc-tab{flex:none}.pub .tc-live__bar{gap:6px}.pub .tc-live__layoutbox{width:100%}.pub .tc-live__layouts select{flex:1 1 100%;width:100%;min-width:0}}
+
+/* One stand per market (26.12.2026): the same line on every page. */
+.ms-line{margin:0 0 14px;padding:10px 14px;border:1px solid var(--line-strong);border-radius:10px;font-weight:600;line-height:1.5}
+.ms-line small{display:block;font-weight:400;color:var(--text-soft)}
