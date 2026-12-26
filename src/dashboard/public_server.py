@@ -389,6 +389,12 @@ class PublicDashboardServer:
         short = journal.get("short")  # the zone verdict lies next to the horizon journals
         more = dict(paths, zones=Path(short).parent / "tim_zonen_urteil.json" if short is not None else None)
         found["more"], found["owner"] = journal_more.load_all(more, owner), owner
+        from src.dashboard import paper_pause
+
+        try:  # Uzi's pause switch (22.12.2026): the page says "paused since", not "running now"
+            found["paused"] = (journal_active.REPO / paper_pause.PAUSE_FILE).stat().st_mtime
+        except OSError:
+            found["paused"] = None
         return found
 
     def summary_html(self, member: bool = False) -> str:

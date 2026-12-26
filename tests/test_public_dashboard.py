@@ -360,6 +360,12 @@ def test_live_page_flags_stale_stop_and_broken_files(tmp_path):
     assert "older than expected" not in fresh and "none" in fresh
     assert "No live data right now." in live_page({"schema": "other"})
     assert "<script" not in live_page(_live_status(symbol="<script>x</script>"))
+    # Uzi 26.12.2026: money taken out. An emptied, stopped account is an ended test, not -100 % that waits for plans.
+    ended = live_page(_live_status(stopped=True, equity_usd=0.0, auto_active=False), now=later)
+    assert "Test ended" in ended and "the owner took the money out" in ended and "Until the test ended, TIM traded" in ended
+    assert "-100.00 %" not in ended and "waiting for a fresh" not in ended and "-57.05" not in ended
+    lost = live_page(_live_status(stopped=False, equity_usd=0.0), now=later)  # without the stop it stays a plain account view
+    assert "Test ended" not in lost and "-100.00 %" in lost
 
     public = PublicDashboardServer(DashboardState(), "127.0.0.1", 0)
     try:

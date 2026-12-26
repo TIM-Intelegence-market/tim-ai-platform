@@ -1684,14 +1684,21 @@ def live_page(status: Mapping[str, Any] | None, now: Any = None) -> str:
         pos_note = f"{pos.get('size_btc')} BTC at {_price(pos.get('entry'))}"
     else:
         pos_text, pos_note = "<strong>none</strong>", f"flat, waiting for a fresh {tf_text} plan"
-    if status.get("stopped"):
+    # Uzi 26.12.2026: he took the money out, real money rests. An emptied, stopped account is an ended test, not a
+    # loss of 100 % that still "waits" for plans (review 26.12.2026).
+    ended = bool(status.get("stopped")) and not pos and isinstance(eq, (int, float)) and abs(eq) < 0.005
+    if ended:
+        pos_note, change, pct = "test ended, no plan is traded", None, "no trading result: the owner took the money out"
+        auto, auto_note = "ended", "emergency stop stays set"
+        body = body.replace("TIM trades its", "Until the test ended, TIM traded its", 1)
+    elif status.get("stopped"):
         auto, auto_note = "stopped", "emergency stop is set"
     elif status.get("auto_active"):
         auto, auto_note = "running", f"trades new {tf_text} plans automatically"
     else:
         auto, auto_note = "paused", "no valid release"
     tiles = (
-        ("Account value", f"<strong>{_safe(_usd(eq))}</strong>", f"{status.get('venue') or ''} · {status.get('symbol') or ''}"),
+        ("Account value", f"<strong>{_safe(_usd(eq))}</strong>", "money taken out by the owner" if ended else f"{status.get('venue') or ''} · {status.get('symbol') or ''}"),
         ("Since start", f"<strong class='{_tone(change)}'>{_safe((f'{change:+.2f} $' if change is not None else '–'))}</strong>",
          f"{pct} · start {_usd(start)} on {_when(status.get('start_at'))}"),
         ("Position", pos_text, pos_note),
@@ -1702,9 +1709,9 @@ def live_page(status: Mapping[str, Any] | None, now: Any = None) -> str:
         f"<div class='pj-kpi'><span>{label}</span>{value}<small>{_safe(note)}</small></div>" for label, value, note in tiles) + "</div>"
     note = (f"Updated {_when(status.get('updated_at'))} (Central European time)."
             + (" The data is older than expected; the Mac or the status job may be down." if stale else ""))
+    links = " and ".join(f"<a href='{LIVE_JOURNAL_LINK[tf]}'>{tf} paper journal</a>" for tf in tfs)
+    follow = f"The real-money test has ended and nothing is traded. The trades followed the {links}." if ended else f"The trades follow the {links}."
     body += ("<section class='cc-section'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>Real money</p>"
-             f"<h2>Account now</h2><p class='cc-section__note'>{_safe(note)} "
-             "The trades follow the " + " and ".join(f"<a href='{LIVE_JOURNAL_LINK[tf]}'>{tf} paper journal</a>" for tf in tfs)
-             + ".</p></div></div>"
+             f"<h2>{'Test ended' if ended else 'Account now'}</h2><p class='cc-section__note'>{_safe(note)} {follow}</p></div></div>"
              f"{kpis}</section>")
     return shell("Live account", "/live", body, extra_css=JOURNAL_CSS, disclaimer=LIVE_DISCLAIMER)

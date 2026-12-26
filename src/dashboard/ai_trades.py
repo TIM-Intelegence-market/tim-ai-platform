@@ -335,17 +335,17 @@ def closed_rows(lagebild: Mapping[str, Any] | None, gehirn: Mapping[str, Any] | 
 
 
 def section(lagebild: Mapping[str, Any] | None, gehirn: Mapping[str, Any] | None,
-            gehirn_v2: Mapping[str, Any] | None = None, with_closed: bool = True) -> str:
+            gehirn_v2: Mapping[str, Any] | None = None, with_closed: bool = True, paused: bool = False) -> str:
     """The "TIM AI trades" section: running trades explained as cards, then the latest closed ones."""
     try:
-        return _section(lagebild, gehirn, gehirn_v2, with_closed)
+        return _section(lagebild, gehirn, gehirn_v2, with_closed, paused)
     except Exception:  # noqa: BLE001 - files come from other processes; never break /journal
         return ("<section class='cc-section'><h2>TIM AI trades</h2>"
                 "<p class='pj-empty'>The TIM AI trades could not be read right now.</p></section>")
 
 
 def _section(lagebild: Mapping[str, Any] | None, gehirn: Mapping[str, Any] | None,
-             gehirn_v2: Mapping[str, Any] | None = None, with_closed: bool = True) -> str:
+             gehirn_v2: Mapping[str, Any] | None = None, with_closed: bool = True, paused: bool = False) -> str:
     lagebild, gehirn = lagebild or {}, gehirn or {}
     trades = [t for t in lagebild.get("trades") or [] if isinstance(t, Mapping)]
     now = _now(lagebild)
@@ -363,6 +363,11 @@ def _section(lagebild: Mapping[str, Any] | None, gehirn: Mapping[str, Any] | Non
         head = ("<section class='cc-section'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>Right now</p>"
                 "<h2>Open trades and the AI's latest view</h2><p class='cc-section__note'>Every open trade explained: why TIM "
                 "went in, the plan, and whether the idea still holds. Times in Central European time.</p></div></div>")
+        if paused:  # review 26.12.2026: a trade past its time limit still read "running"
+            head = ("<section class='cc-section'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>At the pause</p>"
+                    "<h2>Trades left open at the pause</h2><p class='cc-section__note'>These cards show the last state TIM wrote "
+                    "before the pause. Nothing has followed them since: stops, targets and time limits were not checked, so "
+                    "the outcome is unknown, not \"running\". Times in Central European time.</p></div></div>")
         body = head + (f"<div class='ai-grid'>{''.join(cards)}</div>" if cards else "<p class='pj-empty'>No trade open right now.</p>")
         return body + "</section>"
     body = ("<section class='cc-section'><div class='cc-section__head'><div><p class='cc-section__eyebrow'>TIM AI</p>"

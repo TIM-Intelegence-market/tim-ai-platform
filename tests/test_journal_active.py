@@ -208,3 +208,62 @@ def test_contents_link_only_parts_that_are_on_the_page() -> None:
     for anchor in ("earlier", "tests", "backtests"):
         assert (f"href='#{anchor}'" in page) == (f"id='{anchor}'" in page)
     assert "href='#running'" in page and "id='running'" in page
+
+
+def _setup_trades(setup: str, values: list[float]) -> list[dict]:
+    return [{"setup": setup, "net_r": v, "exit_ms": 1797000000000 + i * 60000} for i, v in enumerate(values)]
+
+
+def test_sniper_abort_rule_is_computed_per_setup_at_74_75_and_76() -> None:
+    """Review 26.12.2026: the rule stood on the page as a sentence. Now a program checks it, per setup as the plan says."""
+    losing = [-2.0, -1.0, 0.5] * 26  # mean -0.83 R
+    assert journal_active.sniper_rule(_setup_trades("A", losing[:74]))[0]["stopped_at"] is None
+    assert journal_active.sniper_rule(_setup_trades("A", losing[:75]))[0]["stopped_at"] == 75
+    assert journal_active.sniper_rule(_setup_trades("A", losing[:76]))[0]["stopped_at"] == 75  # the first moment stays
+    mild = [-1.0, 0.7] * 40  # mean -0.15 R: above the limit, no stop
+    assert journal_active.sniper_rule(_setup_trades("A", mild))[0]["stopped_at"] is None
+    wide = [-12.0, 11.0] * 40  # mean -0.5 R, but the 95 % bound is above zero: the plan does not stop it
+    assert journal_active.sniper_rule(_setup_trades("A", wide))[0]["stopped_at"] is None
+    late = [0.5] * 75 + [-3.0] * 40  # met only later: the stop moment is where it first held
+    assert journal_active.sniper_rule(_setup_trades("A", late))[0]["stopped_at"] > 75
+    # 81 losing trades spread over four setups: no setup has 75 of its own, so the rule has not been checked yet
+    spread = [t for name in "ABC" for t in _setup_trades(name, losing[:20])] + _setup_trades("BASE", losing[:21])
+    rule = journal_active.sniper_rule(spread)
+    assert [r["n"] for r in rule] == [20, 20, 21, 20] and not any(r["stopped_at"] for r in rule)
+    assert journal_active.sniper_rule([{"dir": 1}, 5, None]) == [] and journal_active.sniper_rule(None) == []
+
+
+def test_sniper_card_and_test_row_show_the_rule_state() -> None:
+    losing = [-2.0, -1.0, 0.5] * 26
+    stopped = {"trades": _setup_trades("A", losing) + _setup_trades("B", [1.0]), "pending": [], "last_s": NOW - 50, "_seen": NOW - 10}
+    card = journal_active.methods({"sniper": stopped}, NOW)
+    assert "Stopped by its own rule in 1 of 2 setups" in card and "Setup A: 78 trades" in card and "stopped by its rule at 75 trades" in card
+    assert "Setup B: 1 trade, +1.00 R each, rule checks from 75" in card and "Waiting for price" not in card
+    page = public_en.journal_page({}, active={"sniper": stopped, "paused": NOW - 3600})
+    assert "Stopped by its own rule" in page and ">Collecting<" not in page  # the rule wins over the pause
+    open_one = {"trades": _setup_trades("A", [1.0]), "pending": [], "last_s": NOW - 50, "_seen": NOW - 10}
+    page = public_en.journal_page({}, active={"sniper": open_one})
+    assert ">Collecting<" in page and "after 75 of its own trades" in page and "Check planned for" in page
+    assert "Checked on" not in page  # a date in the future is a plan, not a finished check
+
+
+def test_a_pause_is_shown_as_a_pause_everywhere() -> None:
+    """Review 26.12.2026: four of five strategies stood under "running now" although paper trading rests since 22.12."""
+    lagebild = {"trades": [{"status": "OFFEN"}], "updated_at": "2026-12-15T10:00:00Z", "bilder": [{"lage": "SHORT"}]}
+    gehirn = {"trades": [], "fragen": [], "_seen": NOW - 10}
+    coins = {"BTW": {"ts": NOW - 100, "price": 1.0, "paper": True}}
+    active = {"lagebild": lagebild, "gehirn": gehirn, "gehirn_v2": gehirn, "coins": coins,
+              "sniper": {"trades": [], "pending": [NOW - 60], "_seen": NOW - 10}, "paused": NOW - 86400}
+    page = public_en.journal_page({}, active=active)
+    assert "Strategies paused" in page and "Strategies running now" not in page and "Paper trading is paused." in page
+    assert "Trades left open at the pause" in page and "Open trades and the AI's latest view" not in page
+    assert page.count("Paused since") >= 7  # banner, five cards, test rows
+    assert "1 trade left open, outcome not tracked" in page
+    for wrong in ("Watching, no trade open", "Watching, mostly waits", "paper short open</span>", "order waiting or running",
+                  ">Collecting<", "TIM's trend picture right now"):
+        assert wrong not in page, wrong
+    assert "Live and shadow tests paused" in page and "Check planned for" not in page
+    assert "Paused since" in journal_active.method_body("trend", active, NOW)
+    running = public_en.journal_page({}, active={**active, "paused": None})
+    assert "Strategies running now" in running and "Paused since" not in running and "Open trades and the AI's latest view" in running
+    assert "so a stopped trade ends below −1 R" in running
