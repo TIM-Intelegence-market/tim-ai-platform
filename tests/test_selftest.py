@@ -13,7 +13,7 @@ NOW = datetime(2026, 12, 26, 18, 0, tzinfo=timezone.utc).timestamp()
 def ctx(**change):
     pages = {(path, role): "<p>ok</p>" for path in selftest.PAGES for role in ("member", "owner")}
     pages[("/journal", "member")] = "<p><b>Paused since 22 Dec.</b></p>"
-    base = {"now": NOW, "pages": pages, "names": ["Broncx"], "paused": NOW - 3600, "candle_age": 20.0}
+    base = {"now": NOW, "pages": pages, "names": ["Tarnwort"], "paused": NOW - 3600, "candle_age": 20.0}
     base["pages"].update(change.pop("pages", {}))
     return {**base, **change}
 
@@ -31,9 +31,9 @@ def test_each_review_finding_is_caught():
     assert "render" in failed(selftest.evaluate(ctx(pages={("/desk", "owner"): None})))
     assert "group files" in failed(selftest.evaluate(ctx(names=None)))["names"]
     assert "/journal" in failed(selftest.evaluate(ctx(pages={("/journal", "owner"): "<p>One entry could not be shown</p>"})))["render"]
-    assert "Broncx" in failed(selftest.evaluate(ctx(pages={("/bitcoin", "member"): "<h2>BRONCX view</h2>"})))["names"]
-    assert "names" not in failed(selftest.evaluate(ctx(pages={("/bitcoin", "owner"): "<h2>Broncx view</h2>"})))
-    assert "/group: Broncx" in failed(selftest.evaluate(ctx(pages={("/group", "member-de"): "sagt Broncx"})))["names"]
+    assert "Tarnwort" in failed(selftest.evaluate(ctx(pages={("/bitcoin", "member"): "<h2>TARNWORT view</h2>"})))["names"]
+    assert "names" not in failed(selftest.evaluate(ctx(pages={("/bitcoin", "owner"): "<h2>Tarnwort view</h2>"})))
+    assert "/group: Tarnwort" in failed(selftest.evaluate(ctx(pages={("/group", "member-de"): "sagt Tarnwort"})))["names"]
     quiet = {("/group", "member"): "<style>.mark{border:solid}</style><nav>Market read</nav><p>Marks & Co</p>"}
     assert "names" not in failed(selftest.evaluate(ctx(names=["Mark", "solid"], pages=quiet)))  # whole words of the text only
     assert "O'Neil" in failed(selftest.evaluate(ctx(names=["O'Neil"], pages={("/group", "member"): "by O&#x27;Neil"})))["names"]
