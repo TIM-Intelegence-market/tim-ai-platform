@@ -87,7 +87,9 @@ def test_only_a_really_empty_hour_counts_as_missing():
     hours = [NOW.timestamp() // 3600 * 3600 + i * 3600 for i in range(10)]
     assert market_stand.holes([]) == market_stand.holes(hours) == 0
     assert market_stand.holes([*hours, hours[4]]) == 0  # doubled
-    assert market_stand.holes([*hours[:4], hours[4] + 1800, *hours[5:]]) == 0  # shifted by half an hour
+    for shift in (-1800, -600, -1, 1, 600, 1800):  # shifted either way, inside and at both ends
+        for i in (0, 4, 9):
+            assert market_stand.holes([*hours[:i], hours[i] + shift, *hours[i + 1:]]) == 0
     assert market_stand.holes([*hours[:4], hours[3], *hours[5:]]) == 1  # a double does not hide the empty hour
     assert market_stand.holes(reversed([*hours[:4], *hours[6:]])) == 2
 

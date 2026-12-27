@@ -54,8 +54,9 @@ READ_HOURS = 168  # closed 1h candles market_desk.build reads structure and leve
 
 
 def holes(times: Iterable[float]) -> int:
-    """Hours without a candle between the first and the last one; a doubled or shifted candle still fills its hour."""
-    hours = {int(t // 3600) for t in times}
+    """Full hours with no candle within half an hour, between the first and the last one: a doubled candle or one
+    shifted by up to half an hour, either way, is no hole."""
+    hours = {int(h) for t in times for h in ((t + 1800) // 3600, -((1800 - t) // 3600))}
     return max(hours) - min(hours) + 1 - len(hours) if hours else 0
 
 
