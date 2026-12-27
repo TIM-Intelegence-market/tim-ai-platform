@@ -21,11 +21,15 @@ RETRY_S = 600.0  # after a failed check: look again soon, so a start-up gap does
 FIRST_AFTER_S = 180.0  # the runtime needs its first candles and the first market read
 RESULT_FILE = Path("data/operational/selftest.json")
 CANDLE_OLD_S = 300.0
-PAGES = ("/journal", "/group", "/bitcoin", "/desk", "/live", "/chart")
+PAGES = ("/journal", "/group", "/bitcoin", "/desk", "/live", "/chart", "/analyses", "/guide")
 NAME_PAGES = ("/group", "/bitcoin")  # also rendered in German for the name check
 GUARD_TEXT = "could not be shown"  # what a page writes in place of a part that failed
 PAUSE_WORDS = ("still running",)
 DONE_DATE = re.compile(r"(?<!will be )checked\s+on\s+(\d{1,2} [A-Z][a-z]{2} \d{4})", re.IGNORECASE)
+LIVE_PERCENT = re.compile(r"(?<!\w)[-−]\s?(\d[\d,]*(?:\.\d+)?)\s?%")
+LIVE_SCHEMA, LIVE_NO_DATA = "tim-live-status/1", "No live data right now."
+LIVE_UNKNOWN = "result unknown: the balance does not show whether money was lost or taken out"
+LIVE_CLAIM = re.compile(r"(?<!\w)[-−+]\s?\d[\d,.]*\s?[$%]|\b(?:lost|loss(?! per day)|losses|profits?|gain(?:s|ed)?|paid out|payouts?|taken out|withdr[ae]w\w*)\b", re.IGNORECASE)
 MIN_NAME = 3  # shorter names say too little to search for
 
 
@@ -84,9 +88,29 @@ def check_candles(ctx: Mapping[str, Any]) -> str | None:
     return f"newest chart candle is {age / 60:.0f} min old" if age > CANDLE_OLD_S else None
 
 
+def _live_ended(status: Mapping[str, Any]) -> bool:
+    """A stopped real-money account without a position that holds less than the 1 $ risk of one trade (as in ``live_page``)."""
+    equity, position = status.get("equity_usd"), status.get("position")
+    return bool(status.get("stopped")) and isinstance(equity, (int, float)) and 0 <= equity < 1 and not (isinstance(position, Mapping) and position)
+
+
 def check_live(ctx: Mapping[str, Any]) -> str | None:
-    page = _text(ctx["pages"].get(("/live", "member")) or "")
-    return "the live page shows a loss of 100 %" if "-100.00 %" in page or "−100.00 %" in page else None
+    """The account file has no deposits or withdrawals: an emptied, stopped account proves neither a loss nor a withdrawal."""
+    page = " ".join(_text(ctx["pages"].get(("/live", "member")) or "").split())
+    total = [p for p in LIVE_PERCENT.findall(page) if float(p.replace(",", "")) >= 99]
+    if total:
+        return f"the live page shows a loss of {total[0]} %"
+    status = ctx["live"]
+    if not status or status.get("schema") != LIVE_SCHEMA:
+        if ctx["live_file"]:
+            return "the account file is there but cannot be used"
+        return None if LIVE_NO_DATA in page else "there is no account file, the live page does not say so"
+    if not _live_ended(status):
+        return None
+    if LIVE_UNKNOWN not in page:
+        return "the account is empty and stopped, the live page does not say that the result is unknown"
+    claim = LIVE_CLAIM.search(page.replace(LIVE_UNKNOWN, ""))
+    return f"the account is empty and stopped, but the live page claims: {claim.group(0)}" if claim else None
 
 
 CHECKS: tuple[tuple[str, str, Callable[[Mapping[str, Any]], str | None]], ...] = (
@@ -95,7 +119,7 @@ CHECKS: tuple[tuple[str, str, Callable[[Mapping[str, Any]], str | None]], ...] =
     ("pause", "The pause is visible in the journal", check_pause),
     ("future", "Nothing in the future is shown as done", check_future),
     ("candles", "The chart has fresh candles", check_candles),
-    ("live", "The ended real-money test is not shown as a loss", check_live),
+    ("live", "The ended real-money test claims neither a loss nor a withdrawal", check_live),
 )
 
 
@@ -152,7 +176,7 @@ def context(server: Any, now: float | None = None) -> dict[str, Any]:
             return None
 
     return {"now": now, "pages": pages, "names": read(lambda: _names(server)), "paused": paper_pause.since(),
-            "candle_age": read(lambda: _candle_age(server, now))}
+            "live": read(server.live_status), "live_file": read(server.live_status_file.exists), "candle_age": read(lambda: _candle_age(server, now))}
 
 
 def run_failed(exc: BaseException, now: float | None = None) -> dict[str, Any]:
