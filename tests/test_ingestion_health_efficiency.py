@@ -256,3 +256,21 @@ def test_a_failing_state_rebuild_after_a_completed_replay_is_reported_separately
         assert recovery[0]['result_status'] == 'COMPLETED' and recovery[0]['restore_error'] == 'TimeoutError'
         assert 'terminal_blocker' not in app.dashboard_state.system_health
     asyncio.run(exercise())
+
+
+def test_a_measurement_that_cannot_be_stored_does_not_end_the_worker(monkeypatch):
+    """26.12.2026: the database answered too late for minutes. The worker builds the candles and has to go on after that."""
+    async def exercise():
+        app = application(monkeypatch, [100.0])
+        app.durable_store.record_metric = AsyncMock(side_effect=TimeoutError())
+        calls = 0
+        async def run_once():
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                app.worker_stop.set()
+            return {'claimed': 0, 'completed': 0, 'retried': 0, 'quarantined': 0}
+        app.enrichment_worker = SimpleNamespace(run_once=run_once)
+        await app._worker_loop()
+        assert calls == 3 and app.durable_store.record_metric.await_count == 3
+    asyncio.run(exercise())

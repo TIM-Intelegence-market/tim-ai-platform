@@ -6,7 +6,7 @@ of ``DurableIngestionStore``. Everything behind the raw trade stays Python: outb
 
 The program is believed nothing it does not show. Once a second this module reads the durable cursor, and the cursor
 alone says whether trades arrive. A cursor that cannot be read says nothing: TIM's own pool may be busy while the
-program stores, and after such a time the program gets the whole time again. A program that ends by itself is started again after a pause. When it cannot be started, keeps ending,
+program stores, so such a time does not count. A program that ends by itself is started again after a pause. When it cannot be started, keeps ending,
 lets the cursor stand still or would begin too far behind, ``run`` returns the reason and the caller's own stream takes
 over for the rest of the process. Never both at once: ``run`` returns only after the program has ended and was
 collected.
@@ -146,7 +146,7 @@ class RustReceiver:
     async def _watch(self, process: asyncio.subprocess.Process) -> tuple[str, bool]:
         """Until the program has ended, stop() was called or its cursor stands still: what happened, and whether it
         was the cursor."""
-        moved, last_id, blind = time.monotonic(), None, False
+        moved, last_id, blind_since = time.monotonic(), None, None
         ended = asyncio.create_task(process.wait())
         stopped = asyncio.create_task(self._stop.wait())
         try:
@@ -156,14 +156,18 @@ class RustReceiver:
                     return "stop requested", False
                 if ended in done:
                     return f"exit code {process.returncode}", False
+                asked = time.monotonic()
                 cursor = await self._cursor()
                 if cursor is _NO_ANSWER or cursor is None:
-                    blind = True
+                    blind_since = asked if blind_since is None else blind_since
                     continue  # nothing seen, nothing judged: handing over to a Python that cannot reach it would not help
                 self.on_cursor(cursor)
-                if cursor.last_aggregate_trade_id != last_id or blind:
-                    # After a time without an answer the program gets the whole time again: it was cut off as well.
-                    moved, last_id, blind = time.monotonic(), cursor.last_aggregate_trade_id, False
+                if blind_since is not None:
+                    # The time without an answer does not count, it was cut off as well. The time before it does: single
+                    # unread cursors must not keep a program that stands still.
+                    moved, blind_since = moved + time.monotonic() - blind_since, None
+                if cursor.last_aggregate_trade_id != last_id:
+                    moved, last_id = time.monotonic(), cursor.last_aggregate_trade_id
                 elif time.monotonic() - moved > STALL_SECONDS:
                     return f"no trade stored for {STALL_SECONDS:.0f} s", True
         finally:

@@ -245,7 +245,7 @@ def test_a_stop_while_the_next_start_waits_starts_nothing(folder: Path, monkeypa
 @pytest.mark.parametrize("mode", ["store", "idle"])
 def test_a_cursor_that_cannot_be_read_says_nothing_about_the_program(folder: Path, mode: str) -> None:
     """TIM's own pool may be busy while the program stores, and a Python that cannot reach the database would not store
-    either: the program stays. Once the cursor is read again it counts as ever, from that moment on."""
+    either: the program stays. That time does not count."""
     _plan(folder, mode)
     cursors, seen = Cursors(folder), []
 
@@ -259,7 +259,7 @@ def test_a_cursor_that_cannot_be_read_says_nothing_about_the_program(folder: Pat
         assert not task.done() and _alive(start["pid"])
         known = len(seen)
         cursors.answers = True
-        if mode == "idle":  # it was cut off as well and gets the whole time again, then it is given up
+        if mode == "idle":  # that time does not count, then it is given up
             await asyncio.sleep(0.5 * rust_receiver.STALL_SECONDS)
             assert not task.done()
             return await asyncio.wait_for(task, 6)
@@ -271,6 +271,23 @@ def test_a_cursor_that_cannot_be_read_says_nothing_about_the_program(folder: Pat
 
     assert asyncio.run(run()) == ("no trade stored for 2 s" if mode == "idle" else None)
     assert not _alive(_starts(folder)[0]["pid"])
+
+
+def test_single_unread_cursors_do_not_keep_a_program_that_stands_still(folder: Path) -> None:
+    """Every third cursor is not read: the cursor that is read never moves, so the program is given up all the same."""
+    _plan(folder, "idle")
+    cursors, asked = Cursors(folder), 0
+    read = cursors.get_cursor
+
+    async def sometimes(symbol: str) -> CursorState | None:
+        nonlocal asked
+        asked += 1
+        if asked > 1 and asked % 3 == 0:
+            raise ConnectionError("no database")
+        return await read(symbol)
+
+    cursors.get_cursor = sometimes
+    assert asyncio.run(asyncio.wait_for(_receiver(folder, cursors).run(), 15)) == "no trade stored for 2 s"
 
 
 class _Stream:
