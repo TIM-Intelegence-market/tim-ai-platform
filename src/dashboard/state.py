@@ -388,7 +388,9 @@ class DashboardState:
         last_trade = _parse_time(system_health.get("last_trade_at"))
         market_age = int((generated_at - last_trade).total_seconds()) if last_trade else None
         # Delayed: arriving, but too old to be called live. Stored late and happened long ago are both late.
-        delayed = max(data_age or 0, market_age or 0) > DELAYED_SECONDS
+        # Stored trades without a known trade time are not proven live either.
+        unknown = market_age is None and bool(system_health.get("last_raw_persisted_at"))
+        delayed = unknown or max(data_age or 0, market_age or 0) > DELAYED_SECONDS
         operational_health = {
             "status": "GREEN" if stream_running and database_connected and data_fresh and not delayed else "YELLOW" if database_connected else "RED",
             "database": "GREEN" if database_connected else "RED",

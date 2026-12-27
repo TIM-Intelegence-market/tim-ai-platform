@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from html import escape
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 from zoneinfo import ZoneInfo
 
 from src.dashboard import market_desk as md
@@ -50,6 +50,28 @@ def condition(trade: Mapping[str, Any], lang: str = "en") -> str:
     return t(f"ein Ausbruch über {k} scheitert", f"a break above {k} fails") if short else t(f"ein Ausbruch unter {k} scheitert", f"a break below {k} fails")
 
 
+READ_HOURS = 168  # closed 1h candles market_desk.build reads structure and levels from
+
+
+def holes(times: Iterable[float]) -> int:
+    """Full hours with no candle within half an hour, between the first and the last one: a doubled candle or one
+    shifted by up to half an hour, either way, is no hole."""
+    hours = {int(h) for t in times for h in ((t + 1800) // 3600, -((1800 - t) // 3600))}
+    return max(hours) - min(hours) + 1 - len(hours) if hours else 0
+
+
+def model_holes(model: Mapping[str, Any]) -> int:
+    """The holes in all candles the read was built on; the desk itself keeps only the last half of them."""
+    candles = [c for c in model.get("candles") or [] if c.get("high") is not None]
+    closed = [c for c in candles if c.get("closed", True)][-READ_HOURS:]
+    return holes(float(c["time"]) for c in candles if closed and c["time"] >= closed[0]["time"])
+
+
+def missing_hours(desk: Mapping[str, Any]) -> int:
+    known = desk.get("missing_hours")  # set by the server from the full model
+    return holes(float(c[0]) for c in desk.get("candles") or []) if known is None else int(known)
+
+
 def build(desk: Mapping[str, Any] | None, now: float | None = None) -> dict[str, Any] | None:
     """The stand of the market the desk was computed for; None while there is no read."""
     verdict = md.verdict(desk)
@@ -68,7 +90,8 @@ def build(desk: Mapping[str, Any] | None, now: float | None = None) -> dict[str,
             "lean": verdict["lean"], "strength": verdict["strength"], "votes": votes,
             # the pattern as the price card names it; a break of its level is told beside it, not folded into it
             "structure": {"tf": read["tf"], "side": {"down": -1, "up": 1}.get(read.get("structure"), 0), "broke": bool(read.get("break"))},
-            "idea": dict(trade) if trade else None, "made": made, "old_since": md.stale_since(desk, now)}
+            "idea": dict(trade) if trade else None, "made": made, "old_since": md.stale_since(desk, now),
+            "missing_hours": missing_hours(desk)}
 
 
 def text(stand: Mapping[str, Any], lang: str = "en", desk: Mapping[str, Any] | None = None) -> str:
@@ -88,6 +111,8 @@ def text(stand: Mapping[str, Any], lang: str = "en", desk: Mapping[str, Any] | N
     stamp = lambda ts: datetime.fromtimestamp(ts, BERLIN).strftime("%d.%m. %H:%M")  # noqa: E731
     when = stamp(stand["made"]) if stand["made"] else "?"
     old = (f" · ALT, Daten fehlen seit {stamp(stand['old_since'])}" if de else f" · OLD, no data since {stamp(stand['old_since'])}") if stand["old_since"] is not None else ""
+    if stand["missing_hours"]:
+        old += f" · UNVOLLSTÄNDIG, {stand['missing_hours']} Stunden fehlen in den Kerzen" if de else f" · INCOMPLETE, {stand['missing_hours']} hours are missing in the candles"
     return (f"{stand['market']} · {LEAN[stand['lean']][n]}{STRENGTH[stand['strength']][n]} · {plan} · "
             f"{'jetzt' if de else 'now'}: {STATUS[stand['status']][n]} · "
             f"{'die vier Stimmen dahinter' if de else 'the four voices behind it'}: {', '.join(voices)} · "

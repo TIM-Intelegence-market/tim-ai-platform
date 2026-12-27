@@ -240,3 +240,9 @@ def test_line_without_event_keeps_the_generation(tmp_path) -> None:  # Codex PR5
     t2 = t1 + 1000
     _write(tmp_path, "binance", [(t2, _binance(t2, "BUY", "74100", "2"))])
     assert len(le.events_of(path, "binance")) == 2 and le._cache[path][4] != gen
+
+
+def test_the_suite_never_reads_the_real_record_of_the_mac():
+    from src.research_lab.liquidations.store import DEFAULT_ROOT
+
+    assert le.default_root() != DEFAULT_ROOT

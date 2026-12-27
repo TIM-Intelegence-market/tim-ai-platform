@@ -81,6 +81,12 @@ def desk_now_file_in_tmp(monkeypatch: pytest.MonkeyPatch, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def liquidation_records_in_tmp(monkeypatch: pytest.MonkeyPatch, tmp_path):
+    """No test reads the real liquidation record of the Mac: it grows every day and slowed a chart test into its timeout."""
+    monkeypatch.setenv("TIM_S12_DATA_DIR", str(tmp_path / "no-liquidation-record"))
+
+
+@pytest.fixture(autouse=True)
 def enforce_database_isolation(monkeypatch: pytest.MonkeyPatch):
     """Reapply around test-local fakes while retaining the session guard."""
     _install_database_isolation(monkeypatch)

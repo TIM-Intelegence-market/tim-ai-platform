@@ -31,6 +31,7 @@ DXY = "DX-Y.NYB"
 # a move counts from these 24h changes (relative %); below that the market is "flat"
 MOVE = {"usdt_d": 0.8, "dxy": 0.2, "stocks": 0.5}
 STALE = 3 * 86400  # older points: no 24h change (weekend for DXY is fine, a dead source is not)
+MAX_AGE = 3600.0   # a build that keeps failing: after this the last good values are no longer handed out
 TTL = 240.0        # one fetch per 4 minutes at most; the desk loop may ask every minute
 
 Fetch = Callable[[str], bytes]
@@ -124,26 +125,28 @@ def build(fetch: Fetch = _http, usdt_samples: Sequence[Mapping[str, Any]] | None
 
 
 class Cache:
-    """At most one fetch per TTL; a failed build keeps the last good one."""
+    """At most one fetch per TTL; a failed build keeps the last good one for ``MAX_AGE``, then there is no value."""
 
     def __init__(self, build_fn: Callable[[], dict[str, Any]] = build, ttl: float = TTL) -> None:
         self.build_fn, self.ttl = build_fn, ttl
         self.value: dict[str, Any] | None = None
-        self.at = 0.0
+        self.at = self.good_at = 0.0
         self.lock = threading.Lock()
 
     def get(self) -> dict[str, Any] | None:
         if os.environ.get("TIM_RUNTIME_ENV") == "test" and self.build_fn is build:  # tests never go online
             return None
         with self.lock:
-            if self.value is None or time.time() - self.at >= self.ttl:
+            if time.time() - self.at >= self.ttl:
                 try:
                     fresh = self.build_fn()
                 except Exception:  # noqa: BLE001
                     fresh = None
                 if fresh and (fresh.get("status") == "OK" or self.value is None):
-                    self.value = fresh
+                    self.value, self.good_at = fresh, time.time()
                 self.at = time.time()
+            if time.time() - self.good_at > MAX_AGE:
+                self.value = None
             return self.value
 
 

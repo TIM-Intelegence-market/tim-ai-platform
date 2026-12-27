@@ -241,7 +241,7 @@ def _system_tiles(snap: SourceResult, backup: SourceResult, server: SourceResult
         worst_age = int(max(age, traded or 0))
         market = make_tile("market_data", "Marktdaten", human_age(worst_age), "WARN", source="Binance Spot über TIM-Runtime",
                            reason=f"Verzögert, nicht live: gespeichert {human_age(int(age))}"
-                                  + (f", an der Börse gehandelt {human_age(int(traded))}" if traded is not None else ""),
+                                  + (f", an der Börse gehandelt {human_age(int(traded))}" if traded is not None else ", Zeit des letzten Handels unbekannt"),
                            as_of=health.get("last_data_at"), max_age_seconds=MARKET_DATA_MAX_AGE, href="/data-quality", now=now)
     elif stream == "GREEN" and fresh:
         market = make_tile("market_data", "Marktdaten", human_age(int(age)), "PASS", source="Binance Spot über TIM-Runtime",
