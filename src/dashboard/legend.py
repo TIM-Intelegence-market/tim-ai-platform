@@ -44,6 +44,8 @@ BASICS: list[Mark] = [
     (("candle", GREEN), "Kerze grün: Schluss über Eröffnung", "Green candle: close above open"),
     (("candle", RED), "Kerze rot: Schluss unter Eröffnung", "Red candle: close below open"),
     (("bar", "rgba(38,166,154,0.5)"), "Balken unten: Volumen der Kerze (Farbe wie die Kerze)", "Bars at the bottom: candle volume (colour of the candle)"),
+    (("line", "#ffffff", "solid"), "EMA 200: gleitender Durchschnitt der letzten 200 Kerzen des gewählten Zeitrahmens (weiß, immer an, Wert in der Zeile oben)",
+     "EMA 200: moving average of the last 200 candles of the chosen timeframe (white, always on, value in the top row)"),
     (("text", "#c3cad6", "1D"), "Linienname = Zeitrahmen + Name, z. B. 1D VAH, 1W POC; ← = Beginn links außerhalb", "Line label = timeframe + name, e.g. 1D VAH, 1W POC; ← = starts left of the loaded candles"),
     (("text", "#c3cad6", "↔"), "Zeilen oben: Werte unter dem Fadenkreuz; Zeiten in deutscher Ortszeit", "Top row: values under the crosshair; times in Central European time"),
     (("text", "#ffb020", "●"), "Tages-Ampel (nur BTC): gelb = eher unruhig, blau = eher ruhig. Die Zahl ist der mittlere Abstand vom Morgen bis zum nächsten Morgen an solchen Tagen 2021–2022; "
