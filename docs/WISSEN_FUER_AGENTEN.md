@@ -30,6 +30,7 @@ beiden Einstiege nicht auseinander.
 | Multi-Agenten-System | `docs/MULTI_AGENTEN_SYSTEM.md` |
 | Kontext vor dem Coden (Graph, Serena) | `docs/tooling/agent-context-preflight.md`, `docs/tooling/tool-router.md`, `docs/tooling/serena.md` |
 | Forschung und Studien | `docs/research_lab/` (Register, Logbuch, Protokolle) |
+| Einen Trade durchrechnen, Coin-News mit starken Bewegungen | `src/coin_tools/` (Skills `tim-durchspielen`, `tim-news`) |
 | Datenqualität | `docs/DATA_QUALITY.md` |
 | Freie Datenquellen ohne Schlüssel (Funding, Open Interest, Liquidationen) | `docs/KRYPTO_DATENQUELLEN_OHNE_SCHLUESSEL.md` |
 | Kerzen-CSV prüfen, eigenes Journal auswerten | `docs/CSV_PRUEFER.md` |
