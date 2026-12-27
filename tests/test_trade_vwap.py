@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import json
 import random
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -114,6 +115,13 @@ def test_a_late_trade_reaches_the_value_and_whole_days_are_read_once(tmp_path) -
     repository.reads = []
     again = run(repository, later, path=path)
     assert tv.since(again, MONDAY, later)[0] == value and [start for start, _ in repository.reads] == [MONDAY + timedelta(days=2)]
+    # Changed sums with sound trade numbers, or a file without a checksum: not trusted, read again from the database.
+    saved = json.loads(path.read_text())
+    changed = json.loads(path.read_text())
+    changed["days"]["2026-12-22"]["rows"][0][2] *= 2
+    for stored in (changed, {k: v for k, v in saved.items() if k != "sha256"}):
+        path.write_text(json.dumps(stored))
+        assert run(repository, later, path=path)["days"].keys() == {"2026-12-22"}
     path.write_text("{broken")
     assert run(repository, later, path=path)["days"].keys() == {"2026-12-22"}
 
