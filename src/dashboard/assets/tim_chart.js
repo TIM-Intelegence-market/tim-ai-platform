@@ -2775,22 +2775,34 @@
     }
     return stay;
   }
+  // Korrektur zu Runde 4 (PRUEFUNG3): the library takes shape size and gap from the current candle gap, so fixed
+  // values were wrong once zoomed in. Its four steps, copied literally from the vendor file: xt makes an odd
+  // number, oi clamps the gap to 12..30 px first, ui an even one, ci is the gap (at least 3 px).
+  const libXt = t => { const i = Math.ceil(t); return i % 2 == 0 ? i - 1 : i; };
+  const libOi = (t, i) => libXt(Math.min(Math.max(t, 12), 30) * i);
+  const libUi = t => { const i = Math.ceil(libOi(t, 1)); return i % 2 != 0 ? i - 1 : i; };
+  const libCi = t => Math.max(libOi(t, .1), 3);
+  // The middle of a marker's text, in pixels from its price: aboveBar -(d + r + 0.6 * 12), belowBar d + 2 * r +
+  // 0.6 * 12, with d = ui(barSpacing) * size and r = ci(barSpacing), font 12 px. Pure, so a test holds it against
+  // the library's own functions with node.
+  function nameOffset(barSpacing, size, above) {
+    const d = libUi(barSpacing) * (typeof size === 'number' && isFinite(size) ? Math.max(size, 0) : 1), r = libCi(barSpacing);
+    return above ? -(d + r + 0.6 * 12) : d + 2 * r + 0.6 * 12;
+  }
   // Where the library (lightweight-charts 4.2.3) puts a marker's text, read in its code, see BAU.md: centred on the
   // bar's x; the row of the marker's own series at exactly this time gives the price (a level: one value, so
-  // high = low); aboveBar the middle of the text sits shape + 3 px + 0.6 line above it, belowBar shape + 6 px +
-  // 0.6 line below; the shape is 12 px times the marker's size (arrow 0.6, circle 0.4).
-  const NAME_SHAPE = { arrowUp: 7.2, arrowDown: 7.2, circle: 4.8 };
+  // high = low). Shape size and gap come from the current candle gap, see nameOffset, not from fixed values.
   let nameCtx = null;
   function hideCoveredNames(markers) {
-    const scale = chart.timeScale(), right = scale.width();
+    const scale = chart.timeScale(), right = scale.width(), barSpacing = scale.options().barSpacing;
     if (!nameCtx) nameCtx = document.createElement('canvas').getContext('2d');
     nameCtx.font = NAME_FONT;
     const rects = [];
     for (const m of markers.filter(m => m.text).sort((a, b) => Math.abs(a.price - model.last) - Math.abs(b.price - model.last))) {
       const x = scale.timeToCoordinate(m.marker.time), y = m.series.priceToCoordinate(m.price);
       if (x === null || y === null) continue;       // not to tell: the text stays as before
-      const w = nameCtx.measureText(m.marker.text).width, shape = NAME_SHAPE[m.marker.shape] || 0;
-      const mitte = y + (m.marker.position === 'aboveBar' ? -(shape + 3 + 0.6 * 12) : shape + 6 + 0.6 * 12);
+      const w = nameCtx.measureText(m.marker.text).width;
+      const mitte = y + nameOffset(barSpacing, m.marker.size, m.marker.position === 'aboveBar');
       rects.push({ x: x - w / 2, y: mitte - 6, w, h: 12, m });
     }
     const stay = new Set(visibleTexts(rects, 0, right));
