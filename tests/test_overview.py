@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from itertools import pairwise
@@ -9,11 +11,14 @@ from pathlib import Path
 
 import pytest
 
+from src.dashboard import chart_live
 from src.dashboard import overview as module
+from src.dashboard.app import DashboardState
 from src.dashboard.chart_live import KlineCache, build_live_chart
 from src.dashboard.overview import MAX_WIDTH, overview, zones
 from src.dashboard.pages.chart import _live_section
 from src.dashboard.public_en import chart_page, english_chart_model
+from src.dashboard.public_server import PublicDashboardServer
 from tests.test_chart_live import NOW, fake_fetch
 from tests.test_elliott import hours
 from tests.test_elliott import monday as monday_levels
@@ -169,3 +174,44 @@ def test_the_menu_is_sorted_by_time_and_topic_and_no_layout_is_gone():
     for target in SCRIPT[SCRIPT.index("const OVER_LAYERS"):].split("]];")[0].split("'tim:")[1:]:
         assert target.split("'")[0] in by["byTopic"]
     assert "Beschreibt nur die Lage, kein Signal." in SCRIPT and "Describes the situation, not a signal." in SCRIPT
+
+
+MENU_CHECK = """
+const { chromium } = require('playwright'), base = process.argv[1];
+(async () => {
+  const browser = await chromium.launch(), page = await browser.newPage(), seen = {}, menu = '#tc-live-layout';
+  const now = () => page.evaluate(() => [document.querySelector('#tc-live-layout').value, document.querySelector('#tc-live').dataset.tf]);
+  const open = async path => { await page.goto(base + path); await page.waitForSelector(menu); return now(); };
+  await open('/chart?symbol=BTCUSDT&tf=1h');
+  seen.mixed = await page.locator(menu + ' option[value="tim:pro"]').count();
+  await page.selectOption(menu, 'tim:four');
+  await page.waitForSelector("a[data-tf='4h'].tc-tab--active");
+  seen.coin = await page.getAttribute("a[data-symbol='ETHUSDT']", 'href');
+  seen.saved = await open('/chart?symbol=BTCUSDT');
+  seen.address = await open('/chart?symbol=BTCUSDT&tf=1d');
+  seen.none = await open('/chart?symbol=BTCUSDT&tf=30m');
+  await browser.close();
+  console.log(JSON.stringify(seen));
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+
+
+def test_browser_the_name_of_a_view_by_time_fits_the_candles(monkeypatch):
+    if not shutil.which("node") or subprocess.run(["node", "-e", "require('playwright')"], capture_output=True, timeout=30, check=False).returncode:
+        pytest.skip("node with playwright not installed")
+    monkeypatch.setattr(chart_live, "CACHE", KlineCache(fake_fetch()))
+    server = PublicDashboardServer(DashboardState(), "127.0.0.1", 0)
+    server.start()
+    try:
+        result = subprocess.run(["node", "-e", MENU_CHECK, f"http://127.0.0.1:{server.httpd.server_address[1]}"],
+                                capture_output=True, text=True, timeout=120, check=False)
+    finally:
+        server.stop()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout) == {"mixed": 0, "coin": "/chart?symbol=ETHUSDT&tf=4h", "saved": ["tim:four", "4h"],
+                                         "address": ["tim:daily", "1d"], "none": ["tim:overview", "30m"]}
+
+
+def test_a_page_with_its_own_layout_keeps_the_way_back_to_it():
+    rule = SCRIPT[SCRIPT.index("function listed("):SCRIPT.index("function matchTimeframe()")]
+    assert "item.id === START_LAYOUT" in rule and "hasTabs()" in rule and "symbol === 'USDTD'" in rule

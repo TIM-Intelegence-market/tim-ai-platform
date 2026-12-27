@@ -68,7 +68,12 @@
       node.classList.toggle('tc-tab--active', on);
       if (on) node.setAttribute('aria-current', 'page'); else node.removeAttribute('aria-current');
     });
-    if (!PANE) return;
+    if (!PANE) {  // another coin is another page here: its link takes the timeframe along
+      root.querySelectorAll('a[data-symbol]').forEach(node => {
+        const url = new URL(node.href); url.searchParams.set('tf', timeframe); node.href = url.pathname + url.search;
+      });
+      return;
+    }
     root.querySelectorAll('a[data-symbol]').forEach(node => {
       const on = node.dataset.symbol === symbol;
       node.classList.toggle('tc-tab--active', on);
@@ -1582,6 +1587,7 @@
     paneViews() { return [this.view]; },
     text() {
       const name = ELLIOTT_TF[model.timeframe], e = model.elliott;
+      if (symbol === 'USDTD') return EN ? 'Elliott wave: not for USDT.D' : 'Elliott Wave: nicht für USDT.D';
       if (!name) return EN ? 'Elliott wave: only on 1h, 4h and day' : 'Elliott Wave: nur auf 1h, 4h und Tag';
       if (!e) return EN ? `Elliott ${name}: no valid count right now` : `Elliott ${name}: gerade keine gültige Zählung`;
       return EN ? `Elliott ${name}: maybe wave ${e.wave}, no signal` : `Elliott ${name}: evtl. Welle ${e.wave}, kein Signal`;
@@ -2478,6 +2484,23 @@
     if (id.startsWith('own:')) { const own = ownLayouts().find(item => item.name === id.slice(4)); return own ? { ...own, id } : null; }
     return TIM_LAYOUTS.find(item => item.id === id) || null;
   }
+  const hasTabs = () => !!root.querySelector('a[data-tf]');  // /desk and /reading show one fixed timeframe
+  // In the menu: the views by time only where the timeframe can change; of the mixed ones the one that is on, the page's own
+  // layout (the way back on /desk and /reading) and the USDT.D view on the USDT.D tab, which has no other.
+  function listed(item, active) {
+    if (item.id === active || item.id === START_LAYOUT) return true;
+    if (item.part) return item.part !== 'byTime' || hasTabs();
+    return SHOW_MIXED || (item.id === 'tim:usdtd' && symbol === 'USDTD');
+  }
+  // The name of a view by time always fits the candles: a timeframe in the address picks its view (none for it: the
+  // overview), without one the saved view brings its own timeframe.
+  function matchTimeframe() {
+    const here = findLayout(activeLayout());
+    if (!here || here.part !== 'byTime' || here.tf === timeframe || !hasTabs()) return;
+    if (!PANE && !new URL(location.href).searchParams.has('tf')) { timeframe = host.dataset.tf = here.tf; markTabs(); return; }
+    const there = TIM_LAYOUTS.find(item => item.part === 'byTime' && item.tf === timeframe) || findLayout('tim:overview');
+    saveGroups(new Set(there.groups)); setActiveLayout(there.id);
+  }
   function buildLayouts() {
     if (!layoutBox) return;
     const active = activeLayout();
@@ -2493,7 +2516,7 @@
     };
     if (!findLayout(active)) add(select, '', '– ' + L.changed + ' –');
     for (const part of ['start', 'byTime', 'byTopic', 'more']) {
-      const items = TIM_LAYOUTS.filter(item => (item.part || 'more') === part && (item.part || SHOW_MIXED || item.id === active));
+      const items = TIM_LAYOUTS.filter(item => (item.part || 'more') === part && listed(item, active));
       if (!items.length) continue;
       const group = document.createElement('optgroup'); group.label = L[part];
       for (const item of items) add(group, item.id, item.name);
@@ -2537,6 +2560,7 @@
     const all = new Set(Object.keys(model.groups));
     const wanted = layout.id.startsWith('own:') ? layout.groups : layout.groups ? (layout.clean ? layout.groups : BASE.concat(layout.groups)) : model.default_groups;
     const groups = new Set(wanted.filter(key => all.has(key)));
+    const zones = groups.has('overview') && !shownGroups().has('overview');  // the zone names need room at the right edge
     const zoomed = (findLayout(activeLayout()) || {}).view;  // a close-up ends with its layout
     saveGroups(groups);
     setActiveLayout(id);
@@ -2558,7 +2582,7 @@
     applyVisibility(groups);
     // The AI overlay explains the last 24 candles: show those, with room for the boxes.
     if (layout.id === 'tim:ai' && model.candles.length) chart.timeScale().setVisibleLogicalRange(viewRange(34));
-    else if ((layout.view || zoomed) && model.candles.length) chart.timeScale().setVisibleLogicalRange(viewRange(layout.view || 168));
+    else if ((layout.view || zoomed || zones) && model.candles.length) chart.timeScale().setVisibleLogicalRange(viewRange(layout.view || 168));
     buildLayouts();
     const tab = layout.tf && layout.tf !== timeframe && !(layout.only || []).includes(timeframe) ? root.querySelector(`a[data-tf='${layout.tf}']`) : null;
     if (tab) tab.click(); else if (reload) { showMarket(); load(); }
@@ -2987,7 +3011,7 @@
     const lean = EN ? { 1: 'rather up', '-1': 'rather down', 0: 'no clear picture' } : { 1: 'eher aufwärts', '-1': 'eher abwärts', 0: 'kein klares Bild' };
     const count = EN ? `${o.up} up, ${o.down} down, ${o.neutral} neutral` : `${o.up} hoch, ${o.down} runter, ${o.neutral} neutral`;
     const view = EN ? { day: 'Today', week: 'This week', month: 'Month and quarter' } : { day: 'Heute', week: 'Diese Woche', month: 'Monat und Quartal' };
-    const head = make('b', 'tc-over__sum', `${view[o.view]}: ${lean[o.lean]} (${count})`);
+    const head = make('b', 'tc-over__sum', o.up + o.down + o.neutral ? `${view[o.view]}: ${lean[o.lean]} (${count})` : `${view[o.view]}: ${EN ? 'no values yet' : 'noch keine Werte'}`);
     const row = make('div', 'tc-over__row', '');
     for (const [key, name, target] of OVER_LAYERS) {
       if (!(key in o.votes)) continue;  // this layer says nothing at this distance
@@ -3007,7 +3031,7 @@
       const edge = fmt(up ? side[0].high : side[0].low), room = side[1] && fmt(up ? side[1].low : side[1].high);
       return `${EN ? (up ? 'Above' : 'Below') : (up ? 'Über' : 'Unter')} ${edge}: ${room ? (EN ? `next mark ${room}` : `nächste Marke ${room}`) : (EN ? 'no further mark' : 'dahinter keine Marke')}`;
     };
-    const note = (o.day_young ? (EN ? 'The day has just begun, today\'s values are missing. ' : 'Der Tag hat gerade erst begonnen, die Werte von heute fehlen noch. ') : '')
+    const note = (o.day_young ? (EN ? 'There are no values for today yet. ' : 'Für heute gibt es noch keine Werte. ') : '')
       + (EN ? 'Describes the situation, not a signal.' : 'Beschreibt nur die Lage, kein Signal.');
     const focused = [...overBox.querySelectorAll('button')].indexOf(document.activeElement);  // the 5 s refresh keeps the keyboard focus
     overBox.replaceChildren(head, row, make('span', 'tc-over__way', way(true)), make('span', 'tc-over__way', way(false)), make('span', 'tc-over__note', note));
@@ -3127,6 +3151,7 @@
       // Inside the timeframe views (1 hour, 4 hours, day) the tab brings the view of that timeframe, not only its candles.
       const here = findLayout(activeLayout()), there = TIM_LAYOUTS.find(item => item.part === 'byTime' && item.tf === tab.dataset.tf);
       if (here && here.part === 'byTime' && there && there !== here && model) { applyLayout(there.id); return; }
+      if (here && here.part === 'byTime' && !there && model) applyLayout('tim:overview');  // no view for this timeframe: its name must not stay
       timeframe = tab.dataset.tf;
       markTabs();
       if (PANE) rememberPane();
@@ -3191,6 +3216,7 @@
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) { load(); tick(); } else { clearTimeout(timer); clearTimeout(tickTimer); }
   });
+  matchTimeframe();
   load();
   tick();
   return {
