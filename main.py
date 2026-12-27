@@ -305,8 +305,9 @@ class TIMApplication:
     async def _enrich_trade(self, trade: Trade) -> list[dict]:
         candidate_aggregator = copy.deepcopy(self.aggregator)
         completed_summary: list[dict] = []
+        close_candle = getattr(self.repository, "close_candle", None) or self.repository.upsert_candle
         for candle in candidate_aggregator.add_trade(trade):
-            saved = await self.repository.upsert_candle(candle)
+            saved = await close_candle(candle)
             if isinstance(saved, Candle):
                 candle = saved
             if candle.timeframe=="1m":
@@ -466,6 +467,7 @@ class TIMApplication:
             log.warning("Optional Ollama explanation unavailable: %s", exc)
 
     async def restore_persisted_state(self, *, reset: bool = False)->None:
+        self._state_restored=False
         if reset:
             self.aggregator = CandleAggregator(settings.timeframes)
             self.observations = ObservationEngine()
@@ -488,15 +490,25 @@ class TIMApplication:
         # are written by the outbox worker, and an unbounded replay scanned tens
         # of millions of trades on every start (tim-core-01, 2026-11-01).
         latest_persisted=[candles[-1].open_time for candles in self.history.values() if candles]
-        recovery_start=startup_replay_start(latest_persisted,settings.timeframes,datetime.now(timezone.utc))
+        now=datetime.now(timezone.utc)
+        reference=now
+        # Not with reconcile_parents: it refuses a candle over minutes that still wait, and the start would fail.
+        if hasattr(self,"durable_store") and hasattr(self.durable_store,"resume_time") and not getattr(self.repository,"reconcile_parents",False):
+            # The candles that were open at the last finished trade still have to be closed, also when the clock has passed
+            # their end (stop just before the hour, waiting work). One day bounds the read.
+            resume=await self.durable_store.resume_time(settings.symbol,"CANDLE_V1")
+            if resume is not None:
+                reference=min(now,max(resume,now-timedelta(days=1)))
+        recovery_start=startup_replay_start(latest_persisted,settings.timeframes,reference)
         if hasattr(self, "durable_store") and hasattr(self.durable_store, "processed_trades_since"):
             recovery_trades = await self.durable_store.processed_trades_since(settings.symbol, recovery_start)
         else:
             recovery_trades=await self.repository.agg_trades_since(settings.symbol,recovery_start) if hasattr(self.repository,"agg_trades_since") else []
+        close_candle=getattr(self.repository,"close_candle",None) or getattr(self.repository,"upsert_candle",None)
         for trade in recovery_trades:
             for recovered in self.aggregator.add_trade(trade):
-                if hasattr(self.repository,"upsert_candle"):
-                    await self.repository.upsert_candle(recovered)
+                if close_candle is not None:
+                    await close_candle(recovered)
         self.cases.cases={case.case_id:case for case in persisted_cases}
         self.observations.restore_seen([str(item.observation_id) for item in historical])
         with self.dashboard_state.lock:
@@ -514,6 +526,7 @@ class TIMApplication:
             # downgrade a running stream back to "starting" for good.
             if self.dashboard_state.system_health.get("stream")!="running":
                 self.dashboard_state.system_health["stream"]="starting"
+        self._state_restored=True
         if hasattr(self.repository,"save_orderflow_observation_with_case"):
             latest_complete=bucket_start(datetime.now(timezone.utc),"1m")
             await self.process_orderflow_window(latest_complete-timedelta(minutes=1),latest_complete)
@@ -615,12 +628,19 @@ class TIMApplication:
             }
         return {**self._ingestion_health_snapshot, **self._health_labels(monotonic(), cached=True)}
 
+    async def run_worker_once(self) -> dict:
+        if not getattr(self, "_state_restored", True):
+            # The last restore failed before the candle state was complete: finish it first, or the open candles are lost.
+            # Before any work is claimed, so the failure is not charged to a trade.
+            await self.restore_persisted_state(reset=True)
+        return await self.enrichment_worker.run_once()
+
     async def _worker_loop(self) -> None:
         loop = asyncio.get_running_loop()
         next_probe = loop.time()
         while not self.worker_stop.is_set():
             try:
-                result = await self.enrichment_worker.run_once()
+                result = await self.run_worker_once()
                 terminal_blocked = result.get("status") == "TERMINAL_BLOCKED"
                 if terminal_blocked:
                     with self.dashboard_state.lock:

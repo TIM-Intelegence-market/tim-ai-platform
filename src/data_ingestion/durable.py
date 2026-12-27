@@ -865,6 +865,35 @@ class DurableIngestionStore:
                     row = await self._cursor_row(connection, symbol, lock=True)
         return CursorState.from_row(row) if row else None
 
+    async def resume_time(self, symbol: str, worker_name: str) -> datetime | None:
+        """Trade time from which candles may still be open: that of the last finished trade before the waiting work.
+
+        None if there is neither. Finished means the same as in ``processed_trades_since``.
+        """
+        async with self.database.acquire() as connection:
+            head = await connection.fetchval(
+                f"""SELECT aggregate_trade_id FROM ingestion_outbox
+                   WHERE worker_name=$1 AND symbol=$2 AND {ACTIVE_OUTBOX_SQL}
+                   ORDER BY aggregate_trade_id,created_at,outbox_id LIMIT 1""",
+                worker_name,
+                symbol,
+            )
+            return await connection.fetchval(
+                """SELECT min(trade_time) FROM (
+                       (SELECT raw.trade_time FROM agg_trades raw
+                        WHERE raw.symbol=$1 AND ($2::bigint IS NULL OR raw.aggregate_trade_id<$2)
+                        AND NOT EXISTS (
+                            SELECT 1 FROM ingestion_outbox work
+                            WHERE work.worker_name=$3 AND work.aggregate_trade_id=raw.aggregate_trade_id
+                              AND work.symbol=raw.symbol AND work.status<>'COMPLETED')
+                        ORDER BY raw.aggregate_trade_id DESC LIMIT 1)
+                       UNION ALL
+                       SELECT trade_time FROM agg_trades WHERE symbol=$1 AND aggregate_trade_id=$2) edge""",
+                symbol,
+                head,
+                worker_name,
+            )
+
     async def processed_trades_since(self, symbol: str, since: datetime) -> list[Trade]:
         """Replay only legacy or acknowledged raw work; pending work stays pending.
 

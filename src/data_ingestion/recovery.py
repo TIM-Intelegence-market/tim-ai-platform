@@ -38,11 +38,12 @@ class PersistedTradeReplayService:
         completed: list[dict] = []
         target_seen = False
         write_seconds = 0.0
+        close_candle = getattr(self.repository, "close_candle", self.repository.upsert_candle)
         for persisted in trades:
             target_seen = target_seen or persisted.trade_id == trade.trade_id
             for candle in aggregator.add_trade(persisted):
                 write_started = time.perf_counter()
-                await self.repository.upsert_candle(candle)
+                await close_candle(candle)
                 write_seconds += time.perf_counter() - write_started
                 completed.append(
                     {
@@ -54,6 +55,9 @@ class PersistedTradeReplayService:
                 )
         if not target_seen:
             raise RuntimeError("replay target missing from durable raw input")
+        if hasattr(self.repository, "refresh_candles"):
+            # The trade that closed them may still wait for its acknowledgement and is then not part of the replay.
+            await self.repository.refresh_candles(trade, settings.timeframes)
         replay_total_seconds = time.perf_counter() - replay_started
         self.last_metrics = {
             "replay_trade_count": len(trades),
@@ -181,8 +185,9 @@ class PreparedBatchReplay:
             time.perf_counter() - compute_started
         )
         write_started = time.perf_counter()
+        close_candle = getattr(self.repository, "close_candle", self.repository.upsert_candle)
         for candle in candles:
-            await self.repository.upsert_candle(candle)
+            await close_candle(candle)
         write_seconds = time.perf_counter() - write_started
         self.metrics["write_seconds"] = float(self.metrics["write_seconds"]) + write_seconds
         self.metrics["candle_replay_count"] = int(self.metrics["candle_replay_count"]) + len(completed)
