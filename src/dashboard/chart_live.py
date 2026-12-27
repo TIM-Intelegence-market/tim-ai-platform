@@ -1776,6 +1776,10 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
             model["footprint"]["note"] = f"Volume Profile und Footprint aus echten Trades gibt es nur für {footprint.get('symbol')}: TIM sammelt nur dort Trades."
         else:
             model["footprint"]["note"] = "Noch keine Trades aus der TIM-Datenbank (Runtime liefert sie alle 2 Minuten)."
+    elif timeframe == "1d" and (spot_trades or perp_trades):  # buying minus selling per day, as far back as trades are kept
+        from src.dashboard.footprint_data import cvd_lines
+
+        model["cvd"] = cvd_lines(spot_trades, perp_trades, times, INTERVAL_SECONDS[timeframe])
     if not any(d["group"] in ("day", "week") for d in model["drawings"]):
         model["notes"].append("Keine Tages-/Wochenlevel: zu wenige geschlossene 30m- und 1h-Kerzen.")
     from src.dashboard import elliott

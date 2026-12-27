@@ -45,6 +45,8 @@ MARKS: dict[str, dict[tuple[str, str, str, str], tuple[str, str]]] = {
         ("tpo", "tpo_month", "1M", "TVAL lfd."): ("Zeit-Unterkante Monat", "Month's time value low"),
         ("vwap", "vwap", "1W", "VWAP"): ("Wochenschnitt", "Weekly average"),
         ("vwap", "vwap", "1M", "VWAP"): ("Monatsschnitt", "Monthly average"),
+        ("auction", "monday", "", "Montag Hoch"): ("Hoch Montag", "Monday's high"),
+        ("auction", "monday", "", "Montag Tief"): ("Tief Montag", "Monday's low"),
     },
     "month": {
         ("auction", "month", "1M", "High"): ("Hoch Vormonat", "Last month's high"),
@@ -61,6 +63,7 @@ MARKS: dict[str, dict[tuple[str, str, str, str], tuple[str, str]]] = {
         ("vwap", "vwap", "1Y", "VWAP"): ("Jahresschnitt", "Yearly average"),
     },
 }
+NAKED = {"nPOC": ("vp", "Offener Schwerpunkt", "Untouched POC"), "tPOC": ("tpo", "Offener TPO-Schwerpunkt", "Untouched TPO POC")}
 WALLS = {"call_wall": ("Call-Wand", "Call wall"), "put_wall": ("Put-Wand", "Put wall")}
 
 Mark = tuple[float, float, str, tuple[str, str]]
@@ -91,6 +94,13 @@ def _average(last: float, prices: Prices, tf: str, flat: float) -> int | None:
 def _flow(profiles: list[Mapping[str, Any]]) -> int | None:
     total = sum(p["total"] for p in profiles)
     return _side(sum(p["delta"] for p in profiles), -total * FLOW_FLAT, total * FLOW_FLAT) if total else None
+
+
+def _flow_days(model: Mapping[str, Any]) -> int | None:
+    """Net buying of the days with stored trades (about two weeks) against what the day candles traded."""
+    points = (model.get("cvd") or {}).get("spot") or []
+    traded = {c["time"]: c["volume"] for c in model.get("candles") or []}
+    return _flow([{"delta": points[-1][1], "total": sum(traded.get(t, 0) for t, _ in points)}]) if points else None
 
 
 def _name(drawing: Mapping[str, Any]) -> str:
@@ -171,10 +181,17 @@ def overview(model: Mapping[str, Any]) -> dict[str, Any] | None:
             votes = {"auction": _against(last, prices, "month", "1M"),
                      "tpo": _against(tpoc, prices, "tpo_month", "1M", "TVAL", "TVAH"),
                      "vp": _against(prices.get(("month", "1M", "POC")), prices, "quarter", "1Q"),
-                     "vwap": _average(last, prices, "1Q", VWAP_FLAT[view])}
+                     "vwap": _average(last, prices, "1Q", VWAP_FLAT[view]),
+                     "flow": _flow_days(model)}
         # an open Strong Low exists only in an uptrend, a Strong High only in a downtrend (market_structure)
         strong = {_name(d) for d in drawings if d.get("group") == "structure"}
         votes["structure"] = 1 if "Strong Low" in strong else -1 if "Strong High" in strong else None
+    if view != "month":  # old POCs the price has not touched since: often the next place it looks for
+        for d in drawings:
+            kind, _, day = str(d.get("name")).partition(" ")
+            if d.get("group") == "naked" and kind in NAKED:
+                layer, german, english = NAKED[kind]
+                marks.append((float(d["price"]), float(d["price"]), layer, (f"{german} {day}".strip(), f"{english} {day}".strip())))
     marks += [(d["price"] * (1 - WALL_HALF), d["price"] * (1 + WALL_HALF), "gamma", WALLS[d["key"]])
               for d in drawings if d.get("group") == "gamma" and d.get("key") in WALLS]
     said = [v for v in votes.values() if v is not None]

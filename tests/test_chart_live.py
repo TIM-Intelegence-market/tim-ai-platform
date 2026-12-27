@@ -405,7 +405,7 @@ def test_layers_are_sorted_in_named_layouts():
     assert "layout.groups ? (layout.clean ? layout.groups : BASE.concat(layout.groups)) : model.default_groups" in script
     layouts = script[script.index("const TIM_LAYOUTS = ["):script.index("function ownLayouts()")]
     assert re.findall(r"id: '(tim:[a-z]+)'", layouts) == [
-        "tim:" + name for name in ("overview hour four daily auction tpo vp vwap orderflow footprint elliott structure gex positioning macro "
+        "tim:" + name for name in ("overview quarter hour four daily auction tpo vp vwap orderflow footprint elliott structure gex positioning macro "
                                    "read trades pro exo exovp exotpo usdtd gammazones desk ai tape mine nasdaq order standard").split()]
     used = set(re.findall(r"'([a-z_]+)'", "".join(re.findall(r"groups: \[([^\]]*)\]", layouts))))
     assert used <= set(chart_live.GROUP_NAMES)

@@ -17,17 +17,29 @@ LAYOUTS: tuple[tuple[str, str, str, str, str, str, str], ...] = (
      "Die nächsten Zonen über und unter dem Preis, an denen wichtige Preise mehrerer Ebenen dicht beieinander liegen (hell: "
      "mehrere Ebenen, blass: eine). Über dem Chart ein Pfeil je Ebene (Auktion, TPO, Volume Profile, VWAP, Orderflow) und die Summe in einer Zeile.",
      "Everything at a glance; the chart starts here.", "Start: alles auf einen Blick."),
+    ("tim:quarter", "15 minutes: who is pushing", "15 Minuten: wer drückt",
+     "The overview for today with order flow: large orders as bubbles, places hit again and again, real forced closes, US dates, and below "
+     "buying minus selling per candle, summed up (CVD) and open positions.",
+     "Das Gesamtbild für heute mit Orderflow: große Orders als Blasen, mehrfach getroffene Preise, echte Zwangsschließungen, US-Termine und unten "
+     "Kauf minus Verkauf je Kerze, aufsummiert (CVD) und offene Positionen.",
+     "The timing: who is pushing right now.", "Das Timing: wer macht gerade Druck."),
     ("tim:hour", "1 hour: today", "1 Stunde: heute",
-     "The overview for today: the next zones, where most was traded each day (bars) and buying minus selling per candle below.",
-     "Das Gesamtbild für heute: die nächsten Zonen, wo an jedem Tag am meisten gehandelt wurde (Balken) und unten Kauf minus Verkauf je Kerze.",
+     "The overview for today: the next zones, where most was traded each day (bars), large orders as bubbles, real forced closes, US dates; "
+     "below buying minus selling, CVD and open positions.",
+     "Das Gesamtbild für heute: die nächsten Zonen, wo an jedem Tag am meisten gehandelt wurde (Balken), große Orders als Blasen, echte "
+     "Zwangsschließungen, US-Termine; unten Kauf minus Verkauf, CVD und offene Positionen.",
      "The view for today.", "Der Blick auf heute."),
     ("tim:four", "4 hours: this week", "4 Stunden: diese Woche",
-     "The overview for the week: zones from last week, this week and the month, breaks of the structure (BOS / MSS) and one possible Elliott count.",
-     "Das Gesamtbild für die Woche: Zonen aus Vorwoche, dieser Woche und dem Monat, Strukturbrüche (BOS / MSS) und eine mögliche Elliott-Zählung.",
+     "The overview for the week: zones from last week, this week and the month, breaks of the structure (BOS / MSS), one possible Elliott "
+     "count, large orders as bubbles, US dates; below buying minus selling, CVD and open positions.",
+     "Das Gesamtbild für die Woche: Zonen aus Vorwoche, dieser Woche und dem Monat, Strukturbrüche (BOS / MSS), eine mögliche "
+     "Elliott-Zählung, große Orders als Blasen, US-Termine; unten Kauf minus Verkauf, CVD und offene Positionen.",
      "The view for the next days.", "Der Blick auf die nächsten Tage."),
     ("tim:daily", "Day: month and quarter", "Tag: Monat und Quartal",
-     "The overview from far away: zones from last month, last quarter and the average prices, structure, one possible Elliott count, US dates (CPI, FOMC).",
-     "Das Gesamtbild aus der Ferne: Zonen aus Vormonat, Vorquartal und den Durchschnittspreisen, Struktur, eine mögliche Elliott-Zählung, US-Termine (CPI, FOMC).",
+     "The overview from far away: zones from last month, last quarter and the average prices, structure, one possible Elliott count, US "
+     "dates (CPI, FOMC); below buying minus selling per day (about two weeks back), open positions and funding.",
+     "Das Gesamtbild aus der Ferne: Zonen aus Vormonat, Vorquartal und den Durchschnittspreisen, Struktur, eine mögliche "
+     "Elliott-Zählung, US-Termine (CPI, FOMC); unten Kauf minus Verkauf je Tag (etwa zwei Wochen zurück), offene Positionen und Funding.",
      "The big direction.", "Die große Richtung."),
     ("tim:auction", "Auction", "Auktion",
      "High, low and fair-price area of yesterday and last week, the trading hours of Asia, London and New York, the first 90 minutes, last weekend and Monday.",

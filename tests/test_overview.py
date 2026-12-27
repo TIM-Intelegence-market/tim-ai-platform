@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from datetime import UTC, datetime, timedelta
 from itertools import pairwise
 from pathlib import Path
 
@@ -14,6 +15,8 @@ from src.dashboard.overview import MAX_WIDTH, overview, zones
 from src.dashboard.pages.chart import _live_section
 from src.dashboard.public_en import chart_page, english_chart_model
 from tests.test_chart_live import NOW, fake_fetch
+from tests.test_elliott import hours
+from tests.test_elliott import monday as monday_levels
 
 SCRIPT = (Path(__file__).resolve().parents[1] / "src/dashboard/assets/tim_chart.js").read_text(encoding="utf-8")
 
@@ -107,10 +110,30 @@ def test_4h_looks_at_the_week_and_the_day_chart_at_month_and_quarter():
     week = overview(far(14400, volume_profile=flow))
     assert week["view"] == "week" and week["votes"] == {"auction": 1, "tpo": -1, "vp": 1, "vwap": 1, "flow": 1, "structure": -1}
     month = overview(far(86400))
-    assert month["view"] == "month" and month["votes"] == {"auction": -1, "tpo": -1, "vp": 0, "vwap": -1, "structure": -1}
+    assert month["view"] == "month" and month["votes"] == {"auction": -1, "tpo": -1, "vp": 0, "vwap": -1, "flow": None, "structure": -1}
     assert month["lean"] == -1 and not month["day_young"]
     names = {name for z in month["zones"] for name in z["de"]}
     assert "Hoch Vormonat" in names and "Hoch Vorwoche" not in names  # the name carries the month, the mark is found anyway
+
+
+def test_the_day_chart_weighs_the_days_with_stored_trades():
+    """Net 8 bought of 100 traded on the two days that have trades; the third candle has none and does not count."""
+    candles = [{"time": t, "volume": 50.0} for t in (0, 86400)] + [{"time": 172800, "volume": 9000.0}]
+    assert overview(far(86400, candles=candles, cvd={"spot": [[0, 3.0], [86400, 8.0]], "perp": []}))["votes"]["flow"] == 1
+    assert overview(far(86400, candles=candles, cvd={"spot": [[0, 3.0], [86400, 1.0]], "perp": []}))["votes"]["flow"] == 0
+
+
+def test_every_timeframe_view_carries_order_flow():
+    rows = {row.split("'")[1][4:]: row for row in SCRIPT.splitlines() if "part: 'byTime'" in row}
+    assert all("'delta'" in row and "'oi'" in row for row in rows.values())
+    assert [name for name, row in rows.items() if "'bubbles'" in row] == ["quarter", "hour", "four"]
+
+
+def test_untouched_pocs_are_marks_of_the_day_and_the_week():
+    near = model()
+    near["drawings"] += [level("naked", "1D", "nPOC 22.12.", 90.0), level("naked", "1D", "tPOC 22.12.", 90.05)]
+    zone = next(z for z in overview(near)["zones"] if "Offener Schwerpunkt 22.12." in z["de"])
+    assert zone["layers"] == ["tpo", "vp"] and zone["en"] == ["Untouched POC 22.12.", "Untouched TPO POC 22.12."]
 
 
 def test_a_poor_high_is_still_a_high():
@@ -128,16 +151,19 @@ def test_every_mark_of_the_far_views_is_a_drawing_the_chart_really_makes():
     drawn = {(d["group"], d["tf"], module._name(d)) for tf in ("4h", "1d") for d in build_live_chart(
         "BTCUSDT", tf, cache=KlineCache(fake_fetch()), now=NOW, liquidation_root=False)["drawings"]}
     missing = {key[1:] for view in ("week", "month") for key in module.MARKS[view]} - drawn
-    assert not {key for key in missing if key[1] != "1Q"}, missing  # the test candles reach back less than a quarter
+    # The test candles reach back less than a quarter, and on their Monday evening Monday is not over yet: a day later it is.
+    start = datetime(2026, 10, 24, tzinfo=UTC)
+    after = {("monday", "", name) for name in monday_levels(hours(start, 72), start + timedelta(days=3, hours=1))}
+    assert not {key for key in missing if key[1] != "1Q"} - after, missing
 
 
 def test_the_menu_is_sorted_by_time_and_topic_and_no_layout_is_gone():
     start = SCRIPT[SCRIPT.index("const START_V2"):SCRIPT.index("function activeLayout()")]
     assert "=== 'tim:read'" in start and "removeItem" in start and "own:" not in start
     rows = [row for row in SCRIPT.splitlines() if "{ id: 'tim:" in row]
-    assert len(rows) == 30  # the 22 from before, the overview, three by time and auction, VWAP, Elliott, structure
+    assert len(rows) == 31  # the 22 from before, the overview, four by time and auction, VWAP, Elliott, structure
     by = {part: [row.split("'")[1][4:] for row in rows if f"part: '{part}'" in row] for part in ("start", "byTime", "byTopic")}
-    assert by == {"start": ["overview"], "byTime": ["hour", "four", "daily"],
+    assert by == {"start": ["overview"], "byTime": ["quarter", "hour", "four", "daily"],
                   "byTopic": ["auction", "tpo", "vp", "vwap", "orderflow", "footprint", "elliott", "structure", "gex", "positioning", "macro"]}
     assert all("clean: true" in row for row in rows if "part:" in row)  # only its own subject
     for target in SCRIPT[SCRIPT.index("const OVER_LAYERS"):].split("]];")[0].split("'tim:")[1:]:

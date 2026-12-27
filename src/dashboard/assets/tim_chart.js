@@ -2342,7 +2342,7 @@
         ask: 'Name of the layout:', taken: 'This name belongs to a TIM layout.', confirm: name => `Delete layout "${name}"?`,
         fpDelta: 'Footprint: delta bars', fpCells: 'Footprint: bid × ask', fpProfile: 'Footprint: profile', other: 'Other', footprint: 'Footprint', tpo: 'TPO', vp: 'Volume profile',
         overview: 'TIM overview (start)', start: 'Start', byTime: 'By timeframe', byTopic: 'By topic', more: 'More (combined views)',
-        hour: '1 hour: today', four: '4 hours: this week', daily: 'Day: month and quarter', auction: 'Auction', elliott: 'Elliott wave',
+        quarter: '15 minutes: who is pushing', hour: '1 hour: today', four: '4 hours: this week', daily: 'Day: month and quarter', auction: 'Auction', elliott: 'Elliott wave',
         standard: 'TIM standard (all default layers)', read: 'Read (few layers, start)', pro: 'Orderflow Pro (BTC 15m perp)', orderflow: 'Orderflow', profile: 'Profiles (VP, TPO)', levels: 'Levels',
         vwap: 'VWAP', structure: 'Structure', positioning: 'Positioning', macro: 'Macro', trades: "TIM's trades",
         exo: 'Exo workspace: VWAP, bubbles, OI, CVD', exoVp: 'Exo profile: VP range, VPOC', exoTpo: 'Exo TPO: sessions and profiles', usdtd: 'USDT.D (dominance)', gammaZones: 'Gamma zones (BTC 30m): zones, reaction, no signal', desk: 'Market read (BTC 1h): day profiles, naked POCs, CVD, OI', ai: 'TIM AI overlay (BTC 30m): reading in boxes, no signal', tape: 'Tape & order book (BTC 1m perp): big orders, live book', mine: 'My trading (BTC 15m): zones, big orders, order book', nasdaq: 'Nasdaq (5m): levels, volume, buying vs. selling estimated, no gamma yet', order: 'My order (BTC 30m): auction, TPO, volume profile, VWAP, order flow', gex: 'Options (BTC 1h): open interest, model GEX, volume per strike, no signal' }
@@ -2350,7 +2350,7 @@
         ask: 'Name des Layouts:', taken: 'Dieser Name gehört zu einem TIM-Layout.', confirm: name => `Layout "${name}" löschen?`,
         fpDelta: 'Footprint: Delta-Balken', fpCells: 'Footprint: Bid × Ask', fpProfile: 'Footprint: Profil', other: 'Sonstiges', footprint: 'Footprint', tpo: 'TPO', vp: 'Volume Profile',
         overview: 'TIM Gesamtbild (Start)', start: 'Start', byTime: 'Nach Zeit', byTopic: 'Nach Thema', more: 'Mehr (gemischte Ansichten)',
-        hour: '1 Stunde: heute', four: '4 Stunden: diese Woche', daily: 'Tag: Monat und Quartal', auction: 'Auktion', elliott: 'Elliott Wave',
+        quarter: '15 Minuten: wer drückt', hour: '1 Stunde: heute', four: '4 Stunden: diese Woche', daily: 'Tag: Monat und Quartal', auction: 'Auktion', elliott: 'Elliott Wave',
         standard: 'TIM Standard (alle Standard-Ebenen)', read: 'Lesen (wenige Ebenen, Start)', pro: 'Orderflow Pro (BTC 15m Perp)', orderflow: 'Orderflow', profile: 'Profile (VP, TPO)', levels: 'Level',
         vwap: 'VWAP', structure: 'Struktur', positioning: 'Positionierung', macro: 'Makro', trades: 'TIMs Trades',
         exo: 'Exo-Workspace: VWAP, Bubbles, OI, CVD', exoVp: 'Exo-Profil: VP-Range, VPOC', exoTpo: 'Exo-TPO: Sessions und Profile', usdtd: 'USDT.D (Dominanz)', gammaZones: 'Gamma-Zonen (BTC 30m): Zonen, Reaktion, kein Signal', desk: 'Markt-Read (BTC 1h): Tagesprofile, nackte POCs, CVD, OI', ai: 'TIM-KI-Deutung (BTC 30m): Erklärung in Kästen, kein Signal', tape: 'Tape & Orderbuch (BTC 1m Perp): Großorders, Orderbuch live', mine: 'Mein Trading (BTC 15m): Zonen, Großorders, Orderbuch', nasdaq: 'Nasdaq (5m): Level, Volumen, Kauf/Verkauf geschätzt, Gamma fehlt noch', order: 'Meine Reihenfolge (BTC 30m): Auktion, TPO, Volume Profile, VWAP, Orderflow', gex: 'Optionen (BTC 1h): Bestand, Modell-GEX, Volumen je Preisstufe, kein Signal' };
@@ -2382,10 +2382,13 @@
     { id: 'tim:overview', name: L.overview, part: 'start', clean: true, groups: ['overview'] },
     // One view per timeframe (Uzi 28.12.2026: "eine 4 Stunden, 1 Stunden und eine Tagesansicht ... mit den richtigen
     // Indikatoren und der richtigen Sichtweise"): the overview looks at the day, the week or month and quarter, and only
-    // what helps at that distance joins it. Orderflow counts on 1h, structure and wave count on 4h and day.
-    { id: 'tim:hour', name: L.hour, part: 'byTime', tf: '1h', clean: true, groups: ['overview', 'vp', 'delta'] },
-    { id: 'tim:four', name: L.four, part: 'byTime', tf: '4h', clean: true, groups: ['overview', 'structure', 'elliott'] },
-    { id: 'tim:daily', name: L.daily, part: 'byTime', tf: '1d', clean: true, groups: ['overview', 'structure', 'elliott', 'macro'] },
+    // what helps at that distance joins it. Structure and wave count on 4h and day, order flow in every one of them (Uzi
+    // 28.12.2026: "Volume Bubbles ... und Order Flow allgemein fehlt mir"). 15m is for the timing: who is pushing right now.
+    // TIM keeps the single trades for 14 days: no bubbles on the day chart, they would lie on 14 candles.
+    { id: 'tim:quarter', name: L.quarter, part: 'byTime', tf: '15m', market: 'perp', clean: true, groups: ['overview', 'bubbles', 'absorb', 'liqev', 'macro', 'delta', 'cvd', 'oi'] },
+    { id: 'tim:hour', name: L.hour, part: 'byTime', tf: '1h', clean: true, groups: ['overview', 'vp', 'bubbles', 'liqev', 'macro', 'delta', 'cvd', 'oi'] },
+    { id: 'tim:four', name: L.four, part: 'byTime', tf: '4h', clean: true, groups: ['overview', 'structure', 'elliott', 'bubbles', 'macro', 'delta', 'cvd', 'oi'] },
+    { id: 'tim:daily', name: L.daily, part: 'byTime', tf: '1d', clean: true, groups: ['overview', 'structure', 'elliott', 'macro', 'delta', 'oi', 'funding'] },
     // One view per topic, in his order of reading (Uzi 28.12.2026: "ein Layout für Auction, eins für TPO, eins für Footprint"):
     // clean, only the topic itself. only: the timeframes the topic exists on; elsewhere the view goes to its tf.
     { id: 'tim:auction', name: L.auction, part: 'byTopic', tf: '30m', only: INTRADAY, clean: true, groups: ['day', 'week', 'session', 'ib', 'monday'] },
@@ -2501,7 +2504,7 @@
     select.addEventListener('change', () => { if (select.value) applyLayout(select.value); });
     caption.append(select);
     if (overBox) {  // one click to the start view and to the three timeframe views from any layout
-      const quick = EN ? { overview: 'TIM overview', hour: '1 hour', four: '4 hours', daily: 'Day' } : { overview: 'TIM Gesamtbild', hour: '1 Stunde', four: '4 Stunden', daily: 'Tag' };
+      const quick = EN ? { overview: 'TIM overview', quarter: '15 min', hour: '1 hour', four: '4 hours', daily: 'Day' } : { overview: 'TIM Gesamtbild', quarter: '15 Min', hour: '1 Stunde', four: '4 Stunden', daily: 'Tag' };
       for (const [key, name] of Object.entries(quick)) {
         const node = document.createElement('button'), on = active === 'tim:' + key;
         node.type = 'button'; node.className = 'tc-tab' + (on ? ' tc-tab--active' : ''); node.textContent = name;
