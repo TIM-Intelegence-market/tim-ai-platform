@@ -2,7 +2,7 @@
 
 | Feld | Wert |
 |---|---|
-| Stand | 26.12.2026, **Version 0.3, Entwurf, noch nicht eingefroren.** Kein Ergebnis gerechnet, kein Code gebaut. 0.2 → 0.3: 15 Funde des `studien-pruefer` eingearbeitet |
+| Stand | 27.12.2026, **Version 0.4, Entwurf, noch nicht eingefroren.** Kein Fall gezählt, kein Ergebnis gerechnet. 0.2 → 0.3: 15 Funde des `studien-pruefer` eingearbeitet. 0.3 → 0.4: Klarstellungen aus Bau und Code-Prüfung, siehe Abschnitt 13 |
 | Auftrag | Uzi 26.12.2026: Testplan für die neue 8-Quellen-Regel gegen Market read und Zufall, nach TIMs Forschungsprotokoll, Training 2020–2023, Validierung 2024, Holdout ab 2025 gesperrt, so genau, dass Codex ihn ohne Rückfragen umsetzen kann |
 | Protokoll | `../PROTOKOLL.md` 1.3. Abweichung nur für diese Studie: Training bis 2023-12-31 statt 2022-12-31, Validierung nur 2024 (Uzis Teilung, wie S55). Das macht 2023 zum Trainingsjahr und die Validierung kürzer; der Bericht nennt es als Lockerung. `protocol.py` und `split_of` bleiben unverändert und werden für die Teilung **nicht** benutzt |
 | Register | Eigene Familie mit 2 Hypothesen, nicht in `REGISTER.jsonl` (wie S34–S61) |
@@ -180,7 +180,7 @@ Fenster: die letzten 500 geschlossenen Kerzen je Ebene, bei 1D alle seit 2020-01
 - Range: `C ≤ val × 1,005` → +1, `C ≥ vah × 0,995` → −1, sonst 0. An einem Setup stimmt dieser Wert immer für die Richtung des Setups.
 - Wertzone heute: laufendes Profil von `D` gegen das Profil des Vortags. `val` und `vah` beide höher +1, beide tiefer −1, sonst 0. Weniger als 4 volle Stunden an `D`: 0. **[Setzung]**
 - Offener POC: `poc_mid` der fertigen Tage 2 bis 14 Tage vor `D` (gestern zählt wie im Chart nicht). Offen, wenn seit dem Ende jenes Tages bis `t` keine 1m-Kerze
-  `low < poc + step` und `high ≥ poc` hatte. Der dem Kurs nächste offene POC innerhalb 15 %: über `C` +1, unter `C` −1. Keiner: 0.
+  `low < poc + step` und `high ≥ poc` hatte (`poc` = Unterkante der Zeile, wie im Chart). Fehlende Minutenkerzen zählen nicht als Berührung. Abstand und Richtung gelten ab `poc_mid`. Der dem Kurs nächste offene POC innerhalb 15 %: über `C` +1, unter `C` −1. Keiner: 0.
 - Tages-VWAP ab 00:00 von `D`, Wochen-VWAP ab Montag 00:00 der Woche von `D`: Summe((h+l+c)/3 × Volumen) / Summe(Volumen) der 1m-Kerzen bis `t`. `C` darüber +1, darunter −1.
 
 **Orderflow**
@@ -273,7 +273,7 @@ Verworfen heißt: auf 2020–2024 nicht mit anderen Schwellen, Zonen oder Stops 
 ## 10. Umsetzung für Codex
 
 **Neue Dateien, sonst nichts ändern:** `src/research_lab/studies/s63_daten.py` (Laden, Datenreife), `src/research_lab/studies/s63.py` (Rahmen, Stimmen, Arme, Zählen, Auswerten),
-`tests/test_research_lab_s63.py`. Alle Zahlen dieses Dokuments als benannte Konstanten oben in `s63.py`. Vorhandene Funktionen wie oben importieren, nicht kopieren. Keine neue Abhängigkeit.
+`tests/test_research_lab_s63.py`, `tests/test_research_lab_s63_daten.py`. Alle Zahlen dieses Dokuments als benannte Konstanten oben in `s63.py`. Vorhandene Funktionen wie oben importieren, nicht kopieren. Keine neue Abhängigkeit.
 
 ```
 python -m src.research_lab.studies.s63_daten laden      --data DIR   # fortsetzbar
@@ -283,11 +283,11 @@ python -m src.research_lab.studies.s63 evaluate --data DIR --abschnitt training 
 python -m src.research_lab.studies.s63 evaluate --data DIR --abschnitt validierung --count count.json --training training.json --out validierung.json
 ```
 
-- `count` importiert keine Simulation und gibt nur Zahlen aus: Setups je Abschnitt, Jahr, Richtung; je Arm; je Vorsprung 1, 2, 3; Ablehnungen je Grund (keine Balance, Zone, 2R, Doppelkerze, unvollständiger Tag); Stimmen je Wert
+- `count` importiert keine Simulation und gibt nur Zahlen aus: Setups je Abschnitt, Jahr, Richtung; je Arm; je Vorsprung 1, 2, 3; Ablehnungen je Grund (keine Balance, Zone, 2R, Doppelkerze, unvollständiger Tag, Lücke in den letzten 15 Kerzen, kein brauchbares Ziel); Stimmen je Wert
   (+1/0/−1/fehlt) und je Quelle; Datenhashes. **Keine** Kurse nach `t`, Renditen, Trefferquoten oder Ausstiege.
 - `count.json` enthält die SHA-256 von `s63.py`, `s63_daten.py` und allen Datendateien. Vor der Rechnung legt `evaluate` im Datenordner `evaluate_<abschnitt>.lock` an (Commit, Zeit). Gibt es sie schon, wird der Lauf unabhängig von `--out` verweigert.
 - `evaluate` bricht ab, wenn das Gate nicht bestanden ist, ein Hash von `count.json` abweicht, `s63.py` oder dieses Dokument nicht unverändert im aktuellen Commit liegen, dieses Dokument nicht Version 1.0 trägt oder die
-  Ausgabedatei schon existiert. `validierung` verlangt zusätzlich H1 bestanden in `training.json` und dort dieselben Hashes. Beim Training werden Kerzen ab 2024-01-01 vor der Rechnung abgeschnitten.
+  Ausgabedatei schon existiert. `validierung` verlangt zusätzlich H1 bestanden in `training.json` und dort dieselben Hashes und denselben Commit. Beim Training werden Kerzen ab 2024-01-01 vor der Rechnung abgeschnitten.
 - Ausgabe je Arm (A, B, Rahmen ohne Urteil): Zahl, Mittel brutto und netto R, Stress, Trefferquote, Summe, Rückgang, Jahre, Long/Short, Ausstiegsgründe; dazu alle p-Werte, Holm, Intervall, Zahl offener Trades am
   Abschnittsende, Commit, Datenhash, `UNIVERSE_LIMITATION`. Brutto = dieselben Signale mit `CostModel(0, 0, 0)` und ohne Funding.
 - Einzelne Trades und Rohdaten bleiben im Datenordner, nicht im Repo.
@@ -328,3 +328,12 @@ Findet Codex beim Bauen einen Widerspruch zwischen diesem Dokument und dem Code,
 - Der Coin-Korb für die USDT-Dominanz stammt aus dem heutigen Katalog; untergegangene Coins können fehlen.
 - Mengen in BTC (Schwelle 400 BTC für Kaufzonen) bedeuteten 2020 etwas anderes als 2024.
 - Ähnliche Regeln aus Indikatoren, Orderflow und Range-Rändern hatten in S24, S26, S28, S40 und S55 keinen Vorteil. Ein Durchfallen wäre keine Überraschung.
+
+## 13. Klarstellungen 0.3 → 0.4 (27.12.2026, vor dem Zähllauf, ohne Blick auf echte Fälle)
+
+- **Offener POC:** Band ab der Unterkante der Zeile, siehe Abschnitt 6. Der erste Code prüfte ab der Mitte und verwarf einen POC schon bei einer fehlenden Minute; beides ist behoben.
+- **Ablehnungen:** „keine Balance“ und „unvollständiger Tag“ zählen Tage, „Lücke in den letzten 15 Kerzen“ zählt Stunden, die übrigen Gründe zählen Auslöser. Ein erneuter Bruch nach einem Setup am selben Rand wird nicht gezählt, weil das den Verlauf nach `t` verriete.
+- **Gleiche Sicht:** `count` lädt je Abschnitt nur Daten bis zum Abschnittsende, genau wie `evaluate`. `evaluate` vergleicht die Fallzahlen vor der Sperre; erst die Rechnung selbst verbraucht den Lauf.
+- **Saubere Arbeitskopie:** `evaluate` verlangt, dass keine versionierte Datei ohne Commit geändert ist. Einzelne Trades liegen danach als `trades_<abschnitt>.json` im Datenordner.
+- **Datenreife:** Ein OI-Tag zählt ab 260 von 288 Schnappschüssen. Ein Ausfall von MA, UD oder GO zeigt sich als nicht geladene Datei oder verfehlte Datenreife; beides stoppt die Studie vor dem Zähllauf.
+- **Auslegungen beim Bau:** Die Range eines Tages wird beim ersten auswertbaren Stundenschluss bestimmt und gilt bis Tagesende. Schließt die Bruchkerze genau am Rand, zählt sie als Bruchkerze. Doppelkerzen werden vor Zone und 2R verworfen. Gleich weit entfernte offene POCs auf beiden Seiten stimmen 0. Ist Arm A in Z2 leer, gilt p = 1.
