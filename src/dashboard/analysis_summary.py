@@ -45,6 +45,12 @@ BIAS_DE = {"LONG": "Long-Bias (1D und 4h aufwärts)", "SHORT": "Short-Bias (1D u
            "NEUTRAL": "kein klarer Bias (1D und 4h uneins)", "UNKNOWN": "Bias unbekannt (zu wenig 1D/4h-Kerzen)"}
 BIAS_EN = {"LONG": "long bias (1D and 4h up)", "SHORT": "short bias (1D and 4h down)",
            "NEUTRAL": "no clear bias (1D and 4h disagree)", "UNKNOWN": "bias unknown (too few 1D/4h candles)"}
+NEUTRAL_DE = {"disagree": "kein klarer Bias (1D und 4h uneins)",
+              "one_no_trend": "kein klarer Bias (1D oder 4h noch ohne Trend)",
+              "both_no_trend": "kein klarer Bias (1D und 4h noch ohne Trend)"}
+NEUTRAL_EN = {"disagree": "no clear bias (1D and 4h disagree)",
+              "one_no_trend": "no clear bias (1D or 4h has no trend yet)",
+              "both_no_trend": "no clear bias (1D and 4h have no trend yet)"}
 LOCATION_DE = {"ABOVE_ACCEPTED": "über dem Vortages-Value und dort angenommen",
                "ABOVE_NOT_ACCEPTED": "über dem Vortages-VAH, aber noch nicht angenommen",
                "IN_VALUE": "im Vortages-Value", "BELOW_NOT_ACCEPTED": "unter dem Vortages-VAL, aber noch nicht angenommen",
@@ -111,6 +117,23 @@ def _structure(series: Mapping[str, Sequence[Mapping[str, Any]]], now: datetime)
     return rows
 
 
+def _bias_from_structure(rows: Sequence[Mapping[str, Any]]) -> tuple[str, str | None]:
+    trends = {str(row.get("timeframe", "")).lower(): row.get("trend") for row in rows}
+    if "1d" not in trends or "4h" not in trends:
+        return "UNKNOWN", None
+    daily, four = trends["1d"], trends["4h"]
+    if daily == four == "UP":
+        return "LONG", None
+    if daily == four == "DOWN":
+        return "SHORT", None
+    known = {"UP", "DOWN"}
+    if daily in known and four in known:
+        return "NEUTRAL", "disagree"
+    if daily not in known and four not in known:
+        return "NEUTRAL", "both_no_trend"
+    return "NEUTRAL", "one_no_trend"
+
+
 def _levels(references: Sequence[Mapping[str, Any]], last: float) -> dict[str, list[dict[str, Any]]]:
     main = [r for r in references if r.get("price") and str(r.get("label", "")).startswith(MAIN_LEVEL_PREFIXES)]
 
@@ -170,16 +193,19 @@ def build_summary(series: Mapping[str, Sequence[Mapping[str, Any]]], journals: M
     except (KeyError, TypeError, ValueError):  # a broken store falls back to the candle estimate
         profiles = None
     prep = build_session_map(clean, now, profiles=profiles)
+    structure = _structure(clean, now)
+    bias, bias_detail = _bias_from_structure(structure)
+    weekly_state = (prep.get("htf") or {}).get("1W", "UNKNOWN")
     result.update(
         profile_source=prep.get("profile_source", "Kerzen-Schätzung"),
         available=True, last=float(last["close"]), last_close_time=_iso(last["close_time"]), age_seconds=age,
         stale=age > STALE_SECONDS,
-        bias=(prep.get("bias") or {}).get("bias") or "UNKNOWN",
-        weekly_confirms=bool((prep.get("bias") or {}).get("weekly_confirms")),
+        bias=bias, bias_detail=bias_detail,
+        weekly_confirms=((bias == "LONG" and weekly_state == "UP") or (bias == "SHORT" and weekly_state == "DOWN")),
         htf={label: (info or {}).get("state", "UNKNOWN") for label, info in (prep.get("htf") or {}).items()},
         location=(prep.get("location") or {}).get("state", "UNKNOWN"),
         value_context=_value_context(prep.get("value_context") or {}),
-        structure=_structure(clean, now),
+        structure=structure,
         levels=_levels(prep.get("levels") or [], float(last["close"])),
         plans=_plans(journals or {}),
     )
@@ -315,8 +341,13 @@ def _render(summary: Mapping[str, Any], de: bool) -> str:
                 else "No BTC candles from the runtime yet: no summary.")
         return f"<section class='cc-section tc-summary' data-summary='{SCHEMA}'><p class='cc-section__eyebrow'>{eyebrow}</p><p class='empty'>{text}</p></section>"
     price = _price_de if de else _price_en
-    bias = (BIAS_DE if de else BIAS_EN).get(summary["bias"], summary["bias"])
-    if summary.get("weekly_confirms"):
+    bias = summary["bias"]
+    if bias == "NEUTRAL":
+        bias = (NEUTRAL_DE if de else NEUTRAL_EN).get(summary.get("bias_detail") or "disagree",
+                                                       (BIAS_DE if de else BIAS_EN)[bias])
+    else:
+        bias = (BIAS_DE if de else BIAS_EN).get(bias, bias)
+    if summary.get("weekly_confirms") and summary["bias"] in ("LONG", "SHORT"):
         bias += ", Woche bestätigt" if de else ", week confirms"
     location = (LOCATION_DE if de else LOCATION_EN).get(summary.get("location"))
     stamp = _local(summary["last_close_time"])

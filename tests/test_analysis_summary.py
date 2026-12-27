@@ -76,6 +76,26 @@ def test_structure_follows_the_chart_bos_mss():
     assert "keins (Kurs über allen Hauptleveln)" in render_de(summary) and "none (price above all main levels)" in render_en(summary)
 
 
+def test_bias_sentence_uses_the_same_structure_rows_as_the_list(monkeypatch):
+    from src.dashboard import analysis_summary
+
+    def rows(daily, four):
+        return [{"timeframe": "4h", "trend": four, "last_event": None},
+                {"timeframe": "1d", "trend": daily, "last_event": None}]
+
+    cases = [
+        ("UP", "UP", "LONG", "Long-Bias (1D und 4h aufwärts)", "long bias (1D and 4h up)"),
+        ("UP", "DOWN", "NEUTRAL", "kein klarer Bias (1D und 4h uneins)", "no clear bias (1D and 4h disagree)"),
+        ("UP", None, "NEUTRAL", "kein klarer Bias (1D oder 4h noch ohne Trend)", "no clear bias (1D or 4h has no trend yet)"),
+        (None, None, "NEUTRAL", "kein klarer Bias (1D und 4h noch ohne Trend)", "no clear bias (1D and 4h have no trend yet)"),
+    ]
+    for daily, four, bias, de, en in cases:
+        monkeypatch.setattr(analysis_summary, "_structure", lambda *args, _rows=rows(daily, four), **kwargs: _rows)
+        summary = build_summary(_runtime_series(), {}, NOW)
+        assert summary["bias"] == bias
+        assert de in render_de(summary) and en in render_en(summary)
+
+
 def test_stale_data_is_flagged():
     summary = build_summary(_runtime_series(), {}, NOW + timedelta(hours=3))
     assert summary["stale"]
