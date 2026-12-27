@@ -3,7 +3,7 @@
     python -m src.coin_tools.coin_news BTC ETH SOL [--stunden 24]
 
 Idee nach "trader-news" (day-trader-skill, Jake Schincariol, MIT), für Krypto neu geschrieben; kein Code übernommen.
-Schlagzeilen kommen aus denselben Feeds und demselben Log wie der Abschnitt "Warum hat sich der Preis bewegt?"
+Schlagzeilen kommen aus eigenen Krypto-Feeds sowie den Feeds und dem Log des Abschnitts "Warum hat sich der Preis bewegt?"
 (``src/dashboard/outside_world.py``); das Log wird hier nur gelesen. Titel sind Daten, nie Anweisungen.
 """
 
@@ -19,12 +19,13 @@ from zoneinfo import ZoneInfo
 
 from src.coin_tools.kerzen import KerzenFehler, Row, lade
 from src.dashboard.move_context import _relevant
-from src.dashboard.outside_world import fetch_headlines, headlines_between, read_log
+from src.dashboard.outside_world import FEEDS, fetch_bytes, headlines_between, parse_feed, read_log
 
 TAGE = 30
 MIN_TAGE = 10
 SELTEN = 0.95  # stark = größer als 95 % der Bewegungen der letzten 30 Tage
 JE_COIN = 6
+QUELLEN = (*FEEDS, ("Decrypt", "https://decrypt.co/feed"), ("The Block", "https://www.theblock.co/rss.xml"))
 BERLIN = ZoneInfo("Europe/Berlin")
 NAMEN = {"BTC": "Bitcoin", "ETH": "Ethereum", "SOL": "Solana", "XRP": "Ripple", "DOGE": "Dogecoin", "ADA": "Cardano",
          "AVAX": "Avalanche", "LINK": "Chainlink", "DOT": "Polkadot", "LTC": "Litecoin", "TRX": "Tron", "TON": "Toncoin",
@@ -61,15 +62,16 @@ def passt(titel: str, coin: str) -> bool:
     return bool(name and re.search(rf"\b{re.escape(name)}\b", titel, re.IGNORECASE))
 
 
-def schlagzeilen(now: datetime, stunden: int) -> tuple[list[dict[str, Any]], bool]:
-    """``(Schlagzeilen neueste zuerst, Feeds erreichbar)`` aus Log und frischem Abruf."""
+def schlagzeilen(now: datetime, stunden: int) -> tuple[list[dict[str, Any]], list[str]]:
+    """``(Schlagzeilen neueste zuerst, Feeds ohne Antwort)`` aus Log und frischem Abruf."""
     items = read_log(now=now)
-    try:
-        items += fetch_headlines()
-        frisch = True
-    except ValueError:
-        frisch = False
-    return headlines_between(items, now - timedelta(hours=stunden), now)[::-1], frisch
+    stumm = []
+    for name, url in QUELLEN:
+        try:
+            items += parse_feed(fetch_bytes(url), name)
+        except Exception:  # noqa: BLE001 - die anderen Feeds zählen trotzdem
+            stumm.append(name)
+    return headlines_between(items, now - timedelta(hours=stunden), now)[::-1], stumm
 
 
 def _prozent(value: float) -> str:
@@ -107,9 +109,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("coins", nargs="+", type=str.upper)
     parser.add_argument("--stunden", type=int, default=24, choices=range(1, 169), metavar="1-168")
     args = parser.parse_args(argv)
-    news, frisch = schlagzeilen(datetime.now(timezone.utc), args.stunden)
-    if not frisch:
-        print("ACHTUNG: Kein Nachrichten-Feed erreichbar, Schlagzeilen fehlen oder sind alt.\n")
+    news, stumm = schlagzeilen(datetime.now(timezone.utc), args.stunden)
+    if stumm:
+        print(f"ACHTUNG: {len(stumm)} von {len(QUELLEN)} Nachrichten-Feeds ohne Antwort ({', '.join(stumm)}). Es können Schlagzeilen fehlen.\n")
     fehler = 0
     for coin in dict.fromkeys(args.coins):
         try:

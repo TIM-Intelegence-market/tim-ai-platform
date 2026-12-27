@@ -177,14 +177,18 @@ def test_coin_block_markiert_starke_bewegung_und_nennt_quelle():
     assert "STARKE BEWEGUNG" in text and "27.12. 11:00  CoinDesk: Bitcoin drops  https://x.test/a" in text
 
 
-def test_schlagzeilen_ohne_feed_sind_als_alt_gemeldet(monkeypatch):
+def test_schlagzeilen_nennen_feeds_ohne_antwort(monkeypatch):
     now = datetime(2026, 12, 27, 12, tzinfo=timezone.utc)
     alt = [{"id": str(h), "feed": "F", "title": f"t{h}", "link": "", "time": (now - timedelta(hours=h)).isoformat()} for h in (1, 5, 30)]
     monkeypatch.setattr(coin_news, "read_log", lambda now: list(alt))
 
-    def tot():
-        raise ValueError("no feed answered")
+    def feed(url):
+        if "theblock" not in url:
+            raise OSError("429")
+        return (b"<rss><channel><item><title>neu</title><link>https://x.test/n</link>"
+                b"<pubDate>Sun, 27 Dec 2026 11:30:00 GMT</pubDate></item></channel></rss>")
 
-    monkeypatch.setattr(coin_news, "fetch_headlines", tot)
-    news, frisch = coin_news.schlagzeilen(now, 24)
-    assert [n["title"] for n in news] == ["t1", "t5"] and not frisch
+    monkeypatch.setattr(coin_news, "fetch_bytes", feed)
+    news, stumm = coin_news.schlagzeilen(now, 24)
+    assert [n["title"] for n in news] == ["neu", "t1", "t5"]
+    assert "CoinDesk" in stumm and "The Block" not in stumm and len(stumm) == len(coin_news.QUELLEN) - 1
