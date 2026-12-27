@@ -38,8 +38,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      # Isolated test database only (tests/conftest.py refuses any other target): the PostgreSQL 16 that is
-      # installed on the GitHub machine, on port 5434, database tim_test, role tim. The password is CI-only.
+      # Isolated test database only (tests/conftest.py refuses any other target): the PostgreSQL that is
+      # installed on the GitHub machine (18 on ubuntu-latest in December 2026, like TIM on the Mac; the last line of the
+      # step prints it), on port 5434, database tim_test, role tim. The password is CI-only.
       # No image is pulled: registries refused the shared machines ("Data limit exceeded", 7 red runs on 26.12.2026).
       - name: Start the test database
         run: |
