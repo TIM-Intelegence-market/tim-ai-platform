@@ -425,6 +425,20 @@ async def test_a_late_trade_corrects_a_candle_closed_by_a_trade_that_is_not_ackn
 
 
 @pytest.mark.asyncio
+async def test_a_restart_with_parent_reconciliation_does_not_go_back_over_waiting_minutes(runtime) -> None:
+    await _feed(runtime, (1, 0, 100.0, 1.0))
+    await runtime.ingest_trade(Trade("BTCUSDT", 101.0, 1.0, HOUR + timedelta(seconds=70), 2, False))
+    await runtime.ingest_trade(Trade("BTCUSDT", 103.0, 1.0, HOUR + timedelta(seconds=300), 3, False))
+    async with runtime.database.acquire() as connection:  # finished apart from the worker
+        await connection.execute(
+            """UPDATE ingestion_outbox SET status='COMPLETED',completed_at=now(),output_hash=repeat('0',64)
+               WHERE aggregate_trade_id=3"""
+        )
+    runtime.repository.reconcile_parents = True
+    await runtime.restore_persisted_state(reset=True)
+
+
+@pytest.mark.asyncio
 async def test_a_restart_looks_past_deferred_trades_for_the_last_finished_one(runtime) -> None:
     await _feed(runtime, (1, 0, 100.0, 1.0), (2, 10, 101.0, 2.0))
     await runtime.ingest_trade(Trade("BTCUSDT", 103.0, 1.0, HOUR + timedelta(seconds=300), 3, False))

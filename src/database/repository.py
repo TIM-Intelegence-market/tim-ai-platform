@@ -298,7 +298,9 @@ class MarketRepository:
         return stored
 
     async def refresh_candles(self, trade: Trade, timeframes: tuple[str, ...]) -> None:
-        """Recompute the stored candles that ``trade`` belongs to; one that is not stored yet is closed later."""
+        """Recompute the stored candles that ``trade`` belongs to. A candle that is missing is not created here."""
+        if self.reconcile_parents:
+            return
         async with self.database.acquire() as con:
             rows = await con.fetch(
                 """SELECT * FROM candles WHERE symbol=$1 AND timeframe=ANY($2::text[]) AND closed

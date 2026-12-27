@@ -492,7 +492,8 @@ class TIMApplication:
         latest_persisted=[candles[-1].open_time for candles in self.history.values() if candles]
         now=datetime.now(timezone.utc)
         reference=now
-        if hasattr(self,"durable_store") and hasattr(self.durable_store,"resume_time"):
+        # Not with reconcile_parents: it refuses a candle over minutes that still wait, and the start would fail.
+        if hasattr(self,"durable_store") and hasattr(self.durable_store,"resume_time") and not getattr(self.repository,"reconcile_parents",False):
             # The candles that were open at the last finished trade still have to be closed, also when the clock has passed
             # their end (stop just before the hour, waiting work). One day bounds the read.
             resume=await self.durable_store.resume_time(settings.symbol,"CANDLE_V1")
