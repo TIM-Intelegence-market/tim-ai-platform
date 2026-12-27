@@ -345,6 +345,7 @@
   function layoutBands(groups) {
     const shown = ['delta', 'cvd', 'oi', 'funding', 'premium', 'dominance'].filter(key => groups.has(key) && bandHasData(key));
     // One window of SUB_ROW px per shown indicator, stacked in the lower chart; the candles keep their full height.
+    const opened = subBox.hidden && shown.length > 0;
     subBox.hidden = !shown.length;
     subBox.style.height = shown.length * SUB_ROW + 'px';
     const share = 1 / Math.max(1, shown.length);
@@ -353,6 +354,8 @@
       for (const id of BAND_SCALES[key]) sub.priceScale(id).applyOptions({ scaleMargins: margins, visible: false });
     });
     subLines.lines = shown.length;
+    // Data set while the lower chart was hidden stayed invisible until the next refresh: draw it again once it has a size.
+    if (opened) setTimeout(() => { syncSubTimes(); drawBands(); alignSub(); }, 60);
     setTimeout(alignSub, 0); setTimeout(alignSub, 120);  // after the lower chart took its new size
     deltaBars.applyOptions({ visible: shown.includes('delta') });
     cvdSpot.applyOptions({ visible: shown.includes('cvd') });
