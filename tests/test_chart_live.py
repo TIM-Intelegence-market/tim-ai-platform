@@ -79,11 +79,18 @@ def test_live_chart_draws_labelled_segments_from_their_origin() -> None:
     assert any(label.startswith("1M High · Vormonat ") for label in labels), labels
     assert any(label.startswith("1M Low · Vormonat ") for label in labels), labels
     times = [c["time"] for c in model["candles"]]
+    market = chart_live.tab_label(model["symbol"])
     for d in model["drawings"]:
-        assert d["label"].startswith(d["tf"]) and d["label"].strip()
+        assert (d["label"].startswith(d["tf"]) or d["label"].startswith(f"{market} {d['tf']} ")) and d["label"].strip()
+        if d["group"] in ("structure", "trend"):
+            assert d["label"].startswith(f"{market} {d['tf']} "), d["label"]
+        if d["group"] == "structure":
+            assert "Struktur" in d["label"], d["label"]
         assert d["t1"] in times and d["t2"] in times and d["t1"] < d["t2"], d
         if d["group"] not in ("trend", "structure") and not d.get("curve"):  # a VWAP line runs with price
             assert d["t2"] == times[-1] and d["p1"] == d["p2"] == d["price"]
+    if model["fib"]:
+        assert model["fib"]["market"] == market and model["fib"]["tf"] == model["timeframe"]
     # Levels are segments, not lines across the chart: the previous day starts yesterday, not at the first candle.
     day = next(d for d in model["drawings"] if d["label"] == "1D VAH")
     assert day["t1"] == int(datetime(2026, 10, 25, tzinfo=timezone.utc).timestamp()) and not day["clipped"]
@@ -157,8 +164,9 @@ def test_trend_line_ends_where_a_close_breaks_it() -> None:
     highs = [10, 11, 12, 20, 12, 11, 10, 11, 12, 18, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 25, 26, 27]
     candles = [{"open_time": start + timedelta(hours=i), "open": h - 1, "high": h, "low": h - 2, "close": h - 0.5, "closed": True}
                for i, h in enumerate(highs)]
-    lines = trend_drawings(candles, "1h", width=2)
+    lines = trend_drawings(candles, "1h", width=2, market="BTC")
     upper = next(d for d in lines if "Hochs" in d["label"])
+    assert upper["label"].startswith("BTC 1h ")
     assert upper["start_price"] == 20 and upper["anchor_price"] == 18 and upper["broken"] and "gebrochen" in upper["label"]
     assert upper["end"] == candles[20]["open_time"].isoformat()  # first close above the falling line
     times = [int(c["open_time"].timestamp()) for c in candles]
@@ -329,10 +337,12 @@ def test_structure_drawings_show_open_levels_and_labels() -> None:
     path = [100, 120, 140, 160, 150, 140, 130, 140, 160, 180, 200, 190, 180, 185, 195, 205, 215]
     candles = _path(path)
     candles.append({**candles[-1], "open_time": candles[-1]["open_time"] + timedelta(hours=1), "close": 400, "high": 410, "closed": False})
-    drawings = structure_drawings(candles, "1h")
+    drawings = structure_drawings(candles, "1h", market="BTC")
     names = [d["name"] for d in drawings]
     assert "Strong Low" in names
-    assert all(d["label"].startswith("1h ") for d in drawings)
+    assert all(d["label"].startswith("BTC 1h Struktur ") for d in drawings)
+    from src.dashboard.public_en import english_text
+    assert all("Structure" in english_text(d["label"]) for d in drawings)
     for d in drawings:
         assert d["price"] < 400  # the open candle never sets a level
     finished = [d for d in drawings if not d.get("open")]
@@ -368,6 +378,22 @@ def test_trades_are_drawn_as_position_boxes_and_the_moved_stop_stays_a_step_line
         assert text in script
     assert "lineType: LWC.LineType.WithSteps" in script and "title: T.slNow" in script
     assert "positions.groups = groups;" in script  # the box follows the plan layer's checkbox
+    # Paper trades say paper, market and timeframe on every label/marker (B2), without doubling a timeframe already in the name.
+    assert "function paperPlanName(plan)" in script and "`${EN ? 'Paper' : 'Papier'} · BTC · ${plan.label}${tf}`" in script
+    assert script.count("paperPlanName(plan)") >= 4
+    assert "`${paperPlanName(plan)} ${long ? 'Long' : 'Short'}`" in script
+    assert "String(plan.label || '').toLowerCase().includes(String(plan.timeframe).toLowerCase())" in script
+
+
+def test_tape_order_book_and_gex_labels_name_method_market_and_time():
+    """B2: orderflow and options marks name what they are, which market and which time/window."""
+    script = (Path(__file__).resolve().parents[1] / "src/dashboard/assets/tim_chart.js").read_text(encoding="utf-8")
+    assert "Tape ${model.timeframe || '?'} · ${TAPE_T.window} · ${z.hits}× ${who}" in script
+    assert "window: `last ${TAPE.spanCandles} candles`" in script and "window: `letzte ${TAPE.spanCandles} Kerzen`" in script
+    assert "book: 'Order book', at: 'as of'" in script and "book: 'Orderbuch', at: 'Stand'" in script
+    assert "${DEPTH_T.book} · ${b.ask ? DEPTH_T.sell : DEPTH_T.buy} ${where} · ${shortQty(b.qty)} ${unit}" in script
+    assert "book.as_of.slice(11, 16)} UTC" in script
+    assert "Deribit, ${gexUnit} index" in script and "stamp.slice(0, 10)} ${stamp.slice(11, 16)} UTC" in script
 
 
 def test_lines_on_the_same_spot_share_one_name_and_one_axis_box():
@@ -544,6 +570,8 @@ def test_lagebild_and_gehirn_trades_become_chart_plans(tmp_path) -> None:
     plans = chart_live.plan_overlays(journals, times)
     assert {p["group"] for p in plans} == {"plans_lagebild", "plans_gehirn"}
     assert next(p for p in plans if p["id"] == "l1")["stop_now"] == 100.14
+    assert next(p for p in plans if p["id"] == "l1")["timeframe"] == "1D/4h"
+    assert next(p for p in plans if p["id"] == "g1")["timeframe"] == "4h/15m/1m"
 
 
 def test_plan_limit_is_per_layer_and_gehirn_says_perp() -> None:

@@ -649,7 +649,7 @@
                 ctx.strokeStyle = color; ctx.lineWidth = 1; ctx.setLineDash([]);
                 ctx.beginPath(); ctx.moveTo(left, Math.round(y) + 0.5); ctx.lineTo(right, Math.round(y) + 0.5); ctx.stroke();
                 ctx.fillStyle = color;
-                const text = `${level.ratio} (${fmt(level.price)})` + (level.ratio === 0 ? ` · Fib ${leg.tf}` : '');
+                const text = `${level.ratio} (${fmt(level.price)})` + (level.ratio === 0 ? ` · ${leg.market ? `${leg.market} ` : ''}Fib ${leg.tf}` : '');
                 ctx.fillText(text, inside ? left + 4 : left - 6, inside ? y - 7 : y);
               });
               // the swing itself: from its start (level 1) to its end (level 0)
@@ -1026,8 +1026,10 @@
     return 10 * power;
   };
   const shortQty = q => q >= 1000 ? (q / 1000).toFixed(1) + 'K' : q >= 100 ? q.toFixed(0) : q >= 10 ? q.toFixed(1) : q.toFixed(2);
-  const TAPE_T = EN ? { buys: 'big buys', sells: 'big sells', mixed: 'big orders, mixed', sellersAbs: 'sellers absorbed', buyersAbs: 'buyers absorbed', broken: 'later broken' }
-    : { buys: 'große Käufe', sells: 'große Verkäufe', mixed: 'große Orders, gemischt', sellersAbs: 'Verkäufer aufgesaugt', buyersAbs: 'Käufer aufgesaugt', broken: 'später durchbrochen' };
+  const TAPE_T = EN ? { buys: 'big buys', sells: 'big sells', mixed: 'big orders, mixed', sellersAbs: 'sellers absorbed', buyersAbs: 'buyers absorbed', broken: 'later broken',
+                        window: `last ${TAPE.spanCandles} candles` }
+    : { buys: 'große Käufe', sells: 'große Verkäufe', mixed: 'große Orders, gemischt', sellersAbs: 'Verkäufer aufgesaugt', buyersAbs: 'Käufer aufgesaugt', broken: 'später durchbrochen',
+        window: `letzte ${TAPE.spanCandles} Kerzen` };
   // BEGIN tapeVerdict (absorb-zone/1, Uzi 09.12.2026 "go bubble": 491 BTC of big orders near 49,380 on 1m held, then up)
   // Absorption verdict of a big order zone, display only. Sellers absorbed: at least 40 % of the zone's big orders were
   // sells, and from the candle of the LAST big sell on no finished candle closed more than one row below the zone,
@@ -1128,7 +1130,7 @@
                 // Plain words (Uzi 06.12.2026: "3× | 0%" was not understandable): who hit the price, how often, how much.
                 const who = share >= 0.6 ? TAPE_T.buys : share <= 0.4 ? TAPE_T.sells : TAPE_T.mixed;
                 const verdictText = v ? ` · ${v.side < 0 ? TAPE_T.sellersAbs : TAPE_T.buyersAbs}${v.broken ? `, ${TAPE_T.broken}` : ''}` : '';
-                const label = `${z.hits}× ${who} · ${shortQty(z.qty)} ${unit}${verdictText}`;
+                const label = `Tape ${model.timeframe || '?'} · ${TAPE_T.window} · ${z.hits}× ${who} · ${shortQty(z.qty)} ${unit}${verdictText}`;
                 const w = ctx.measureText(label).width + 8;
                 // No room right of the bar (phone, order book at the edge): the label goes left of the bar.
                 const lx = x2 + 3 + w <= mediaSize.width - 60 ? x2 + 3 : Math.max(0, x1 - 3 - w);
@@ -1158,8 +1160,8 @@
   const DEPTH = { everyMs: 1000, maxShare: 0.22, maxPx: 200, labels: 6, gap: 15,
     symbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XMRUSDT', 'PAXGUSDT'], store: 'tim-chart-depth-filter-v1' };
   const DEPTH_T = EN
-    ? { important: 'Order book: important only', all: 'Order book: all', title: 'Important = several times the orders around it, standing for at least a minute (outlined: younger, may be pulled)', min: 'min', hour: 'h', fresh: 'new', least: '≥', sell: 'Sell', buy: 'Buy', spot: 'Spot book', perp: 'Perp book', moved: 'moved to perp', ends: 'book data ends', ago: 'as of', s: 's', pulled: 'pulled', eaten: 'eaten', vanished: 'gone', live: 'live stream' }
-    : { important: 'Orderbuch: nur wichtige', all: 'Orderbuch: alle', title: 'Wichtig = ein Mehrfaches der Aufträge drumherum, steht seit mindestens einer Minute (nur Umriss: jünger, kann wieder verschwinden)', min: 'Min', hour: 'Std', fresh: 'neu', least: '≥', sell: 'Verkauf', buy: 'Kauf', spot: 'Spot-Orderbuch', perp: 'Perp-Orderbuch', moved: 'auf Perp-Kurs verschoben', ends: 'Ende der Buchdaten', ago: 'Stand vor', s: 's', pulled: 'weggezogen', eaten: 'gefressen', vanished: 'verschwunden', before: 'vor', live: 'Live-Strom' };
+    ? { important: 'Order book: important only', all: 'Order book: all', title: 'Important = several times the orders around it, standing for at least a minute (outlined: younger, may be pulled)', min: 'min', hour: 'h', fresh: 'new', least: '≥', sell: 'Sell', buy: 'Buy', book: 'Order book', at: 'as of', spot: 'Spot book', perp: 'Perp book', moved: 'moved to perp', ends: 'book data ends', ago: 'as of', s: 's', pulled: 'pulled', eaten: 'eaten', vanished: 'gone', live: 'live stream' }
+    : { important: 'Orderbuch: nur wichtige', all: 'Orderbuch: alle', title: 'Wichtig = ein Mehrfaches der Aufträge drumherum, steht seit mindestens einer Minute (nur Umriss: jünger, kann wieder verschwinden)', min: 'Min', hour: 'Std', fresh: 'neu', least: '≥', sell: 'Verkauf', buy: 'Kauf', book: 'Orderbuch', at: 'Stand', spot: 'Spot-Orderbuch', perp: 'Perp-Orderbuch', moved: 'auf Perp-Kurs verschoben', ends: 'Ende der Buchdaten', ago: 'Stand vor', s: 's', pulled: 'weggezogen', eaten: 'gefressen', vanished: 'verschwunden', before: 'vor', live: 'Live-Strom' };
   const standText = w => {
     const m = Math.floor((w.standing_s || 0) / 60);
     if (!w.confirmed) return DEPTH_T.fresh;
@@ -1243,6 +1245,7 @@
               const important = depth.filter === 'important';
               const shift = Number(book.shift) || 0, step = book.step;
               const unit = symbol.replace(/USDT$/, '');
+              const bookClock = book.as_of ? `${book.as_of.slice(11, 16)} UTC` : '';
               const y = price => depth.series.priceToCoordinate(price + shift);
               const right = mediaSize.width, H = mediaSize.height;
               const maxW = Math.min(DEPTH.maxPx, right * DEPTH.maxShare);
@@ -1299,7 +1302,9 @@
                   const w = b.wall;
                   // The book's own price (round numbers like 49 000 stay round); the bar itself sits at the perp price.
                   const where = w ? (w.low === w.high ? fmt(w.peak) : `${fmt(w.low)}–${fmt(w.high)}`) : fmt(b.ask ? b.top : b.bottom);
-                  const text = w ? `${b.ask ? DEPTH_T.sell : DEPTH_T.buy} ${where} · ${shortQty(b.qty)} ${unit} · ${standText(w)}` : `${where} · ${shortQty(b.qty)}`;
+                  const bookStamp = bookClock ? ` · ${DEPTH_T.at} ${bookClock}` : '';
+                  const text = w ? `${DEPTH_T.book} · ${b.ask ? DEPTH_T.sell : DEPTH_T.buy} ${where} · ${shortQty(b.qty)} ${unit} · ${standText(w)}${bookStamp}`
+                    : `${DEPTH_T.book} · ${where} · ${shortQty(b.qty)} ${unit}${bookStamp}`;
                   const tw = ctx.measureText(text).width + 8;
                   ctx.fillStyle = 'rgba(11,15,22,0.86)';
                   ctx.fillRect(col - tw, at - 7, tw, 14);
@@ -1528,7 +1533,8 @@
               ctx.fillStyle = '#e6e9f0'; ctx.font = '12px system-ui, sans-serif';
               ctx.fillText(`${regimeText}${mio === null ? '' : ` (${mio.toFixed(1)} ${EN ? 'M$' : 'Mio $'} / 1 %)`}`, 10, 32);
               ctx.fillStyle = '#8a94a6'; ctx.font = '10px system-ui, sans-serif';
-              ctx.fillText(`Deribit, index ${gex.spot ? Math.round(gex.spot).toLocaleString(EN ? 'en-US' : 'de-DE') : '?'}${stamp ? ` · ${stamp.slice(11, 16)} UTC` : ''} · ${EN ? 'blue calls, orange puts' : 'blau Calls, orange Puts'} · ${EN ? 'no signal' : 'kein Signal'}`, 10, 46);
+              const gexUnit = gex.currency || (model.symbol || 'BTC').replace(/USDT$/, '');
+              ctx.fillText(`Deribit, ${gexUnit} index ${gex.spot ? Math.round(gex.spot).toLocaleString(EN ? 'en-US' : 'de-DE') : '?'}${stamp ? ` · ${stamp.slice(0, 10)} ${stamp.slice(11, 16)} UTC` : ''} · ${EN ? 'blue calls, orange puts' : 'blau Calls, orange Puts'} · ${EN ? 'no signal' : 'kein Signal'}`, 10, 46);
             });
           },
         };
@@ -1800,6 +1806,11 @@
         now: 'Lagebild', own: 'eigene Trendlesart aus Tag EMA20 + 4h EMA50',
         standAt: 'Stand', sides: { LONG: 'Long', SHORT: 'Short', NEUTRAL: 'Neutral' },
         untested: 'ungetestet', notStand: 'nicht TIMs Stand' };
+  // Paper trade labels name paper, market and the journal's timeframe (B2); a timeframe already in the label is not doubled.
+  function paperPlanName(plan) {
+    const tf = plan.timeframe && !String(plan.label || '').toLowerCase().includes(String(plan.timeframe).toLowerCase()) ? ` (${plan.timeframe})` : '';
+    return `${EN ? 'Paper' : 'Papier'} · BTC · ${plan.label}${tf}`;
+  }
   const num = (v, digits) => EN ? v.toFixed(digits) : v.toFixed(digits).replace('.', ',');
   const signed = (v, digits) => (v > 0 ? '+' : v < 0 ? '−' : '') + num(Math.abs(v), digits);
   function positionGeometry(plan) {
@@ -1938,7 +1949,7 @@
                 if (!p || p.x2 - Math.max(0, p.x1) < 40) continue;
                 const g = p.g;
                 const x = Math.max(0, p.x1);
-                const name = `${plan.label} · ${g.long ? 'Long' : 'Short'}`;
+                const name = `${paperPlanName(plan)} · ${g.long ? 'Long' : 'Short'}`;
                 const top = Math.min(p.yTarget, p.yStop), bottom = Math.max(p.yTarget, p.yStop);
                 const targetText = `${name} · ${PT.target}: ${fmt(g.target)} (${signed(g.targetPct, 2)} %)`;
                 const stopText = `${PT.stop}: ${fmt(plan.stop)} (${signed(g.stopPct, 2)} %)`;
@@ -2430,6 +2441,8 @@
   function drawPlans(groups) {
     for (const plan of model.plans || []) {
       const long = plan.direction === 'LONG';
+      const name = paperPlanName(plan);
+      const side = long ? 'Long' : 'Short';
       const waiting = plan.status === 'OPEN';
       const closed = plan.status === 'CLOSED';
       // A running trade whose stop TIM already moved: the SL is drawn as steps up to where it stands now.
@@ -2449,7 +2462,7 @@
       // Box (zones, targets, labels): the positions primitive. A plan without targets keeps the old lines.
       // A boxed running or waiting plan keeps only its blue entry line on top of the box.
       const boxed = positionGeometry(plan) !== null;
-      const entryLeg = [plan.entry, '#70a7ff', 2, waiting ? 'dashed' : 'solid', `${plan.label} ${long ? 'L' : 'S'}`];
+      const entryLeg = [plan.entry, '#70a7ff', 2, waiting ? 'dashed' : 'solid', `${name} ${side}`];
       const legs = closed
         ? (boxed ? [] : [[plan.entry, long ? 'rgba(53,211,154,0.7)' : 'rgba(255,101,119,0.7)', 1, 'solid', '']])
         : boxed ? [entryLeg]
@@ -2476,7 +2489,7 @@
       // Closed trades: the arrow alone, the result sits at the exit dot (no stacked names).
       if (plan.fill_t != null) {
         marks.push({ time: local(plan.fill_t), position: long ? 'belowBar' : 'aboveBar', color: long ? '#35d39a' : '#ff6577',
-                     shape: long ? 'arrowUp' : 'arrowDown', size: 0.8, text: plan.status === 'CLOSED' ? '' : `${plan.label} ${long ? 'L' : 'S'}` });
+                     shape: long ? 'arrowUp' : 'arrowDown', size: 0.8, text: plan.status === 'CLOSED' ? '' : `${paperPlanName(plan)} ${long ? 'Long' : 'Short'}` });
       }
       if (plan.close_t != null && plan.net_r != null) {
         const r = Number(plan.net_r);

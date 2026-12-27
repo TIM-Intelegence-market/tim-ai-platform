@@ -86,7 +86,7 @@ def tim_view(desk: Mapping[str, Any] | None, lang: str) -> dict[str, Any] | None
     levels = [x for x in lines if any(abs(x["price"] / u - 1) <= md.LINE_MERGE for u in used)][:4]
     levels += near[:MAX_LEVELS - len(levels)]
     return {"name": "TIM", "lean": {"short": "down", "long": "up"}.get(verdict["lean"], "mixed"), "weak": verdict["strength"] == "weak", "text": text, "paths": paths,
-            "levels": [{"price": x["price"], "label": re.sub(r" \((HVN|LVN|PDH|PDL|untested|ungetestet)\)", "", x["title"].split(" · ")[0]), "note": x["title"]} for x in levels]}
+            "levels": [{"price": x["price"], "label": re.sub(r" \((HVN|LVN|PDH|PDL|untested|ungetestet)\)", "", re.sub(r"^(Markt-Read \(1h, BTC\): |Market read \(1h, BTC\): )", "", x["title"]).split(" · ")[0]), "note": x["title"]} for x in levels]}
 
 
 def _done(path: Mapping[str, Any], price: float) -> bool:

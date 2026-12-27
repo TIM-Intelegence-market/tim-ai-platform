@@ -819,6 +819,10 @@ LINE_NEAR = 0.08
 UNTESTED = {"en": "Untested: these rules are first estimates, not checked on past data. Not a signal.",
             "de": "Ungetestet: Die Regeln sind erste Schätzwerte, nicht an alten Daten geprüft. Kein Signal."}
 
+# Directional marks say which read, market and timeframe they belong to (B2). Levels stay plain names.
+READ_PREFIX = {"en": "Market read (1h, BTC): ", "de": "Markt-Read (1h, BTC): "}
+DIRECTION_KEYS = ("trigger", "t_short", "t_long", "imb_buy", "imb_sell", "abs_buying", "abs_selling", "ote")
+
 LINE_NAMES = {
     "en": {"trigger": "If-then level (untested)", "t_short": "Target short (untested)", "t_long": "Target long (untested)", "poc_y": "POC yesterday",
            "vah_y": "Value high yesterday", "val_y": "Value low yesterday", "r_high": "Range high", "r_low": "Range low",
@@ -846,12 +850,18 @@ def chart_lines(desk: Mapping[str, Any] | None, lang: str = "en") -> list[dict[s
     if not desk or desk.get("status") != "OK":
         return []
     names = LINE_NAMES["de" if lang == "de" else "en"]
+    prefix = READ_PREFIX["de" if lang == "de" else "en"]
+
+    def name(key: str, **fmt: Any) -> str:
+        title = names[key].format(**fmt) if fmt else names[key]
+        return prefix + title if key in DIRECTION_KEYS else title
+
     price = desk["price"]
     wanted: list[tuple[float | None, str, str, bool | str, int]] = []
     for plan in desk.get("plans") or []:
-        wanted.append((plan.get("level"), names["trigger"], "#e8ecf3", False, 2))
+        wanted.append((plan.get("level"), name("trigger"), "#e8ecf3", False, 2))
         side = "t_short" if plan["side"] == "short" else "t_long"
-        wanted.append((plan.get("target"), names[side], "#ef5350" if side == "t_short" else "#26a69a", True, 1))
+        wanted.append((plan.get("target"), name(side), "#ef5350" if side == "t_short" else "#26a69a", True, 1))
     a = desk["auction"]
     if a.get("range"):
         r = a["range"]
@@ -877,15 +887,15 @@ def chart_lines(desk: Mapping[str, Any] | None, lang: str = "en") -> list[dict[s
     if ote and ote["where"] != "broken":
         side = "Long" if ote["side"] == "long" else "Short"
         near, far = (ote["high"], ote["low"]) if ote["side"] == "long" else (ote["low"], ote["high"])
-        wanted += [(near, names["ote"].format(side=side, f="0.618"), "#ffb86b", "dotted", 1),
-                   (far, names["ote"].format(side=side, f="0.786"), "#ffb86b", "dotted", 1)]
+        wanted += [(near, name("ote", side=side, f="0.618"), "#ffb86b", "dotted", 1),
+                   (far, name("ote", side=side, f="0.786"), "#ffb86b", "dotted", 1)]
     for z in (desk.get("imbalances") or [])[:2]:
-        wanted.append(((z["low"] + z["high"]) / 2, names["imb_" + z["side"]], "#26a69a" if z["side"] == "buy" else "#ef5350", "dotted", 1))
+        wanted.append(((z["low"] + z["high"]) / 2, name("imb_" + z["side"]), "#26a69a" if z["side"] == "buy" else "#ef5350", "dotted", 1))
     nodes = a.get("nodes") or {}
     wanted += [(z["mid"], names["hvn"], "#7db4ff", False, 2) for z in nodes.get("hvn") or []]
     wanted += [(z["mid"], names["lvn"], "#f59e0b", "dotted", 1) for z in nodes.get("lvn") or []]
     for a_ in (desk.get("absorptions") or [])[-1:]:
-        wanted.append((a_["price"], names["abs_" + a_["kind"]], "#e8ecf3", True, 1))
+        wanted.append((a_["price"], name("abs_" + a_["kind"]), "#e8ecf3", True, 1))
     done_s = [x for x in desk.get("sessions") or [] if not x["running"]]
     if done_s:
         wanted.append((done_s[-1]["poc"], names["sess"].format(s=SESSION_NAMES[done_s[-1]["name"]]), "#f5c542", True, 1))
@@ -901,8 +911,9 @@ def chart_lines(desk: Mapping[str, Any] | None, lang: str = "en") -> list[dict[s
             continue
         twin = next((o for o in out if abs(o["price"] / value - 1) <= LINE_MERGE), None)
         if twin:
-            if title not in twin["title"]:
-                twin["title"] += " · " + title
+            add = title[len(prefix):] if title.startswith(prefix) and twin["title"].startswith(prefix) else title
+            if add not in twin["title"]:
+                twin["title"] += " · " + add
             continue
         out.append({"price": round(float(value), 1), "title": title, "color": color, "dashed": dashed is True,
                     "dotted": dashed == "dotted", "width": width})

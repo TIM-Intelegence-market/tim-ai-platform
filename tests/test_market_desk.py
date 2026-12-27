@@ -108,6 +108,8 @@ def test_desk_needs_login_members_see_it_and_csp_fits(server, tmp_path):  # noqa
     assert _get(base + "/desk", headers={"Authorization": ""})[0] == 401
     status, headers, body = _get(base + "/desk?lang=de")
     assert status == 200 and "Markt-Read BTC" in body and "MIT DEM TREND" in body
+    assert "Markt-Read (1h, BTC): Wenn-Dann-Marke aus den Karten oben" in body
+    assert "Markt-Read (1h, BTC): Ziel Short / Ziel Long" in body
     style = re.search(r"<style>(.*?)</style>", body, re.S).group(1)
     assert base64.b64encode(hashlib.sha256(style.encode()).digest()).decode() in headers["Content-Security-Policy"]
     assert public_auth.may_open("member", "/desk") and "/desk" in public_auth.PROTECTED
@@ -126,7 +128,12 @@ def test_chart_lines_name_every_level_and_merge_close_ones() -> None:
                             "liq": [{"label": "x", "price": 48975.0}]}}
     lines = market_desk.chart_lines(desk, "de")
     titles = {line["title"] for line in lines}
-    assert "Ziel Long (ungetestet) · POC gestern" in titles and "Wenn-Dann-Marke (ungetestet)" in titles
+    assert "Markt-Read (1h, BTC): Ziel Long (ungetestet) · POC gestern" in titles
+    assert "Markt-Read (1h, BTC): Wenn-Dann-Marke (ungetestet)" in titles
+    assert "POC gestern" not in titles  # only the merged directional line carries the prefix
+    english = {line["title"] for line in market_desk.chart_lines(desk)}
+    assert "Market read (1h, BTC): Target long (untested) · POC yesterday" in english
+    assert "POC yesterday" not in english
     assert sum(line["price"] == 44431.0 for line in lines) == 1
     assert not any(line["price"] == 60000.0 for line in lines)  # far away: only in the columns
     assert market_desk.chart_lines({"status": "EMPTY"}) == []
@@ -240,7 +247,7 @@ def test_marks_previous_day_ema_month_open_and_ote() -> None:
     assert few["ema_1h"] is None and few["ema_4h"] is None and few["month_open"] is None and few["ote"] is None
     desk = {"status": "OK", "price": 43_000.0, "plans": [], "auction": {}, "marks": marks}
     titles = {x["title"] for x in market_desk.chart_lines(desk, "de")}
-    assert {"OTE Long 0.618", "OTE Long 0.786"} <= titles
+    assert {"Markt-Read (1h, BTC): OTE Long 0.618", "Markt-Read (1h, BTC): OTE Long 0.786"} <= titles
     near_pd = {x["title"] for x in market_desk.chart_lines(dict(desk, price=49_000.0), "de")}
     assert {"Vortag-Hoch (PDH)", "Vortag-Tief (PDL)", "Monatsanfang"} <= near_pd
 
