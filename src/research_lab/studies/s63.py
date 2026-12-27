@@ -25,7 +25,6 @@ from src.dashboard import (
 )
 from src.research_lab import protocol
 from src.research_lab.backtest.indicators import atr
-from src.research_lab.studies import s55
 from src.research_lab.studies import s63_daten as data
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -44,6 +43,7 @@ MS = 1000
 MINUTE, HOUR, DAY = data.INTERVAL_MS["1m"], data.INTERVAL_MS["1h"], data.DAY_MS
 QUARTER, HALF = data.INTERVAL_MS["15m"], 30 * MINUTE
 WINDOW, ATR_PERIOD, TIME_STOP = 500, 14, 96
+PAIR_SLACK = 100  # so viele 30m-Paare dürfen wegen Lücken fehlen, ohne dass das Fenster schrumpft
 PROFILE_DAYS, COMPLETE, TICK, BINS = 14, 1426, 5, 40
 VALUE_HOURS, POC_DISTANCE = 4, 0.15
 ZONE, ATR_PAD, REWARD = 0.005, 0.25, 2
@@ -62,7 +62,7 @@ SOURCES = {
 }
 MISSING = {20, 21, 22, 27, 28, 29, 30, 31, 36, 37, 38}
 REJECTIONS = ("keine_balance", "zone", "2r", "doppelkerze", "unvollstaendiger_tag",
-              "luecke_15", "ziel", "rand_verbraucht")
+              "luecke_15", "ziel")
 
 
 @dataclass(frozen=True)
@@ -183,18 +183,11 @@ def _frames(quarters, hours, four, daily, t):
         frames[tf] = _chart(bars[0 if tf == "1D" else max(0, n - WINDOW):n])
     n15 = bisect_right(quarters, t - QUARTER, key=lambda b: b.open_time)
     pairs = []
-    for i in range(n15 - 1, 0, -1):
-        a, b = quarters[i - 1], quarters[i]
+    for a, b in pairwise(quarters[max(0, n15 - 2 * WINDOW - 2 * PAIR_SLACK):n15]):
         if a.open_time % HALF == 0 and b.open_time == a.open_time + QUARTER:
-            for bar in (b, a):
-                pairs.append({"t": bar.open_time, "o": bar.open, "h": bar.high, "l": bar.low, "c": bar.close,
-                              "v": bar.volume, "tbv": bar.taker_buy_volume, "delta": bar.delta})
-            if len(pairs) == 2 * WINDOW:
-                break
-    pairs.reverse()
-    frames["30m"] = [{"open_time": datetime.fromtimestamp(b["t"] / MS, UTC),
-                     "open": b["o"], "high": b["h"], "low": b["l"], "close": b["c"]}
-                    for b in s55.resample(pairs, HALF)][-WINDOW:]
+            pairs.append({"open_time": datetime.fromtimestamp(a.open_time / MS, UTC), "open": a.open,
+                          "high": max(a.high, b.high), "low": min(a.low, b.low), "close": b.close})
+    frames["30m"] = pairs[-WINDOW:]
     return frames
 
 
@@ -238,7 +231,6 @@ def _trigger(hours, day, limits, used, rejected):
         return None
     side, extreme = candidates[0]
     if side in used:
-        rejected["rand_verbraucht"] += 1
         return None
     edge = limits["val" if side == 1 else "vah"]
     if side * close > side * edge * (1 + side * ZONE):
@@ -275,14 +267,12 @@ def _auction(close, limits, profiles, minutes, day, t):
     for profile in profiles:
         if not profile["complete"] or profile["end"] * MS >= day:
             continue
-        poc = profile["poc_mid"]
-        if abs(poc - close) > POC_DISTANCE * close:
+        low, middle = profile["poc"], profile["poc_mid"]
+        if abs(middle - close) > POC_DISTANCE * close:
             continue
-        start = profile["end"] * MS
-        since = minutes[bisect_left(minutes, start, key=lambda b: b.open_time):]
-        if len(since) == (t - start) // MINUTE and not any(
-                b.low < poc + profile["step"] and b.high >= poc for b in since):
-            open_pocs.append(poc)
+        since = minutes[bisect_left(minutes, profile["end"] * MS, key=lambda b: b.open_time):]
+        if not any(b.low < low + profile["step"] and b.high >= low for b in since):
+            open_pocs.append(middle)
     if open_pocs:
         distance = min(abs(p - close) for p in open_pocs)
         signs = {_sign(p - close) for p in open_pocs if abs(p - close) == distance}
@@ -342,12 +332,32 @@ def _values(frames, hours, spot, oi, funding, orders, profiles, minutes, desk, m
     return votes
 
 
+class _OrderDays:
+    """Große Orders je UTC-Tag, erst beim Zugriff gelesen: alle Tage zugleich wären mehrere GB."""
+
+    def __init__(self, root, end):
+        self.first, self.end = data._day_ms(data.ORDER_FIRST_DAY) // DAY, end // DAY
+        self.read = lru_cache(maxsize=4)(lambda day: data.read_orders(root, date(1970, 1, 1) + timedelta(days=day)))
+
+    def get(self, day):
+        rows = self.read(day) if self.first <= day < self.end else None
+        _check_orders(day, rows)
+        return rows
+
+
+def _check_orders(day, rows):
+    if day * DAY >= protocol.HOLDOUT_START_MS or any(r[0] >= protocol.HOLDOUT_START_MS for r in rows or ()):
+        raise data.HoldoutRefused("Order ab 2025")
+    if any(r[0] // DAY != day for r in rows or ()):
+        raise ValueError("Order am falschen UTC-Tag")
+
+
 @dataclass
 class Inputs:
     bars: dict[str, list[data.Kline]]
     oi: list[data.OpenInterest]
     funding: list[data.FundingRate]
-    orders: dict[int, list | None]
+    orders: dict[int, list | None] | _OrderDays
     changes: dict[str, dict[date, float]]
 
     def __post_init__(self):
@@ -364,12 +374,9 @@ class Inputs:
                 raise ValueError("Zeitstempel doppelt oder unsortiert")
         if any(d > data.LAST_DAY for series in self.changes.values() for d in series):
             raise data.HoldoutRefused("Tageswert ab 2025")
-        for day, rows in self.orders.items():
-            if day * DAY >= protocol.HOLDOUT_START_MS or any(
-                    r[0] >= protocol.HOLDOUT_START_MS for r in rows or ()):
-                raise data.HoldoutRefused("Order ab 2025")
-            if any(r[0] // DAY != day for r in rows or ()):
-                raise ValueError("Order am falschen UTC-Tag")
+        if isinstance(self.orders, dict):
+            for day, rows in self.orders.items():
+                _check_orders(day, rows)
 
 
 def _load(root, end):
@@ -380,9 +387,7 @@ def _load(root, end):
         market = data.Market.SPOT if tf == "spot" else data.Market.USDM
         bars[tf] = data.read_klines(root, market, "1h" if tf == "spot" else tf)
     changes = {"usdt": data.usdt_changes(root), **data.makro_changes(root)}
-    orders = {data._day_ms(d) // DAY: data.read_orders(root, d)
-              for d in data.days(data.ORDER_FIRST_DAY, datetime.fromtimestamp(end / MS, UTC).date() - timedelta(days=1))}
-    inputs = Inputs(bars, data.read_oi(root), data.read_funding(root), orders, changes)
+    inputs = Inputs(bars, data.read_oi(root), data.read_funding(root), _OrderDays(root, end), changes)
     for series in bars.values():
         del series[bisect_left(series, end, key=lambda b: b.open_time):]
     for series in (inputs.oi, inputs.funding):
@@ -422,15 +427,14 @@ def setups(inputs, start, end, rejected):
             complete = all(p and p["complete"] for p in done[-2:])
             past = [p for p in done if p]
             checked = False
+            rejected["unvollstaendiger_tag"] += not complete
         if not complete:
-            rejected["unvollstaendiger_tag"] += 1
             continue
         history = hours[max(0, i + 1 - WINDOW):i + 1]
         if len(history) <= ATR_PERIOD or history[-1 - ATR_PERIOD].open_time != bar.open_time - ATR_PERIOD * HOUR:
             rejected["luecke_15"] += 1
             continue
         if checked and not limits:
-            rejected["keine_balance"] += 1
             continue
         trigger = _trigger(history, day, limits, used, rejected) if limits else None
         if checked and not trigger:
@@ -511,11 +515,10 @@ def count(root):
     hashes = _hashes(root)
     if not data.datenreife(root)["ok"]:
         raise ValueError("Datenreife verfehlt")
-    inputs = _load(root, protocol.HOLDOUT_START_MS)
     sections = {}
     for name, (start, end) in SECTIONS.items():
         rejected = Counter()
-        cases = list(setups(inputs, start, end, rejected))
+        cases = list(setups(_load(root, end), start, end, rejected))
         sections[name] = _counts(cases, rejected, name)
     if hashes != _hashes(root):
         raise ValueError("Daten oder Code während der Zählung geändert")
@@ -527,6 +530,8 @@ def _frozen():
         return subprocess.check_output(["git", *args], cwd=ROOT, stderr=subprocess.DEVNULL)
 
     commit = git("rev-parse", "HEAD").decode().strip()
+    if git("status", "--porcelain", "--untracked-files=no").strip():
+        raise ValueError("Arbeitskopie enthält Änderungen ohne Commit")
     for path in (CODE, LOADER, PLAN):
         if git("show", f"{commit}:{path.relative_to(ROOT)}") != path.read_bytes():
             raise ValueError(f"{path.name} weicht vom Commit ab")
@@ -650,7 +655,7 @@ def _evaluate(inputs, cases, name, carry_h2):
             "H1": "BESTANDEN" if h1 else "NICHT BESTANDEN" if enough else "KEIN URTEIL",
             "H2": ("NICHT MITGENOMMEN" if not carry_h2 else "KEIN URTEIL" if not enough or len(b) < MIN_TRADES[name]
                    else "BESTANDEN" if h2 else "NICHT BESTANDEN"),
-            "urteil": verdict, "seeds": [*SEEDS[name], CI_SEED], "ziehungen": RUNS}
+            "urteil": verdict, "seeds": [*SEEDS[name], CI_SEED], "ziehungen": RUNS}, trades
 
 
 def evaluate(root, name, counted, out, training=None):
@@ -659,6 +664,8 @@ def evaluate(root, name, counted, out, training=None):
     lock = root / f"evaluate_{name}.lock"
     if lock.exists() or out.exists():
         raise FileExistsError("Sperre oder Ausgabe existiert bereits")
+    if not out.parent.is_dir():
+        raise FileNotFoundError("Ordner für die Ausgabe fehlt")
     if counted["gate"] != 1 or not _gate(counted["abschnitte"]):
         raise ValueError("Gate verfehlt")
     hashes = _hashes(root)
@@ -671,15 +678,17 @@ def evaluate(root, name, counted, out, training=None):
                 or training["hashes"] != hashes or training["commit"] != commit):
             raise ValueError("Training fehlt, weicht ab oder H1 verfehlt")
         carry_h2 = training["H2"] == "BESTANDEN"
-    with lock.open("x") as handle:
-        json.dump({"commit": commit, "zeit": datetime.now(UTC).isoformat()}, handle)
     start, end = SECTIONS[name]
     inputs = _load(root, end)
     rejected = Counter()
     cases = list(setups(inputs, start, end, rejected))
     if _counts(cases, rejected, name) != counted["abschnitte"][name] or _hashes(root) != hashes:
         raise ValueError("Zählung oder Hashes weichen ab")
-    result = _evaluate(inputs, cases, name, carry_h2)
+    # Bis hier ist nichts gerechnet, was ein Ergebnis zeigt. Ab der Sperre ist der Lauf verbraucht.
+    with lock.open("x") as handle:
+        json.dump({"commit": commit, "zeit": datetime.now(UTC).isoformat()}, handle)
+    result, trades = _evaluate(inputs, cases, name, carry_h2)
+    (root / f"trades_{name}.json").write_text(json.dumps({arm: [asdict(t) for t in rows] for arm, rows in trades.items()}))
     result.update(studie="S63", abschnitt=name, commit=commit, hashes=hashes,
                   protokoll=protocol.PROTOCOL_VERSION, UNIVERSE_LIMITATION=protocol.UNIVERSE_LIMITATION,
                   kosten=asdict(protocol.BASE_COSTS), stresskosten=asdict(protocol.STRESS_COSTS))

@@ -29,8 +29,10 @@ def sample(days=1):
     minutes = [bar(t, (10001, 10001, 10151, 10151, 10151, 10301)[t // M % 6], M)
                for t in range(START - 3 * D, end, M)]
     bars = {"1m": minutes, "1h": hours, "spot": hours.copy()}
-    for tf, step in (("15m", H // 4), ("4h", 4 * H), ("1d", D)):
-        bars[tf] = [bar(t, step=step) for t in range(START - 5 * D, end, step)]
+    # Steigende Zickzackkurse mit genug Vorlauf, damit Struktur und EMA dieser Ebenen wirklich stimmen.
+    for tf, step, before in (("15m", H // 4, 5), ("4h", 4 * H, 60), ("1d", D, 150)):
+        bars[tf] = [bar(t, 9000 + i + 12 * abs(i % 24 - 12), step)
+                    for i, t in enumerate(range(START - before * D, end, step))]
     oi = [data.OpenInterest(t - 5 * M, 100 + i) for i, t in enumerate(range(START - 4 * D, end, H))]
     funding = [data.FundingRate(t, 0.0001) for t in range(START - D, end, 8 * H)]
     orders = {t // D: [(t + i * 1000, 10000, 150, 1) for i in range(3)]
@@ -43,6 +45,8 @@ def test_01_keine_zukunft():
     inputs = sample(21)
     cases = list(s.setups(inputs, START, START + 20 * D, Counter()))
     assert len(cases) == 20
+    for number in (1, 2, 4, 5, 7):
+        assert any(case.votes[number] for case in cases), number
     for case in cases:
         t = case.time + H
         assert set(case.votes) == set(range(1, 39))
@@ -90,6 +94,8 @@ def test_02_bekanntheit():
     frames = s._frames(quarters, [], [], [], START + 251 * H)
     assert len(frames["30m"]) == 500
     assert frames["30m"][-1]["open_time"].timestamp() == (START + 251 * H - H // 2) / 1000
+    earlier = s._frames(quarters, [], [], [], START + 100 * H)["30m"]
+    assert earlier[-1]["open_time"].timestamp() == (START + 100 * H - H // 2) / 1000
     orders[t // D - 1].extend((t - 1999 + i, 10000, 1e6, -1) for i in range(3))
     assert s._orders(orders, t) == 1
 
@@ -132,7 +138,6 @@ def test_04_ausloeser():
     inputs = sample()
     inputs.bars["1h"][-16] = bar(START + 8 * H, 10005, low=9999)
     assert len(list(s.setups(inputs, START, START + D, rejected))) == 1
-    assert rejected["rand_verbraucht"] == 1
     inputs.bars["1h"][-19] = replace(double, open_time=START + 5 * H)
     assert [x.time for x in s.setups(inputs, START, START + D, rejected)] == [START + 8 * H]
 
@@ -161,7 +166,7 @@ def test_06_stimmen_und_einheiten():
         if direction:
             orders[t // D] = [(t - 3000 - i, 10000, 150, direction) for i in range(3)]
         profiles = [{"start": (START - 2 * D) // 1000, "end": (START - D) // 1000,
-                     "poc_mid": price + 100 * direction, "step": 5, "complete": True},
+                     "poc": price + 100 * direction - 2.5, "poc_mid": price + 100 * direction, "step": 5, "complete": True},
                     {"end": START // 1000, "val": 9900, "vah": 10100, "complete": True},
                     {"end": t // 1000, "val": 9900 + direction, "vah": 10100 + direction, "complete": False}]
         minutes = [bar(x, price - 20 * direction, M) for x in range(START - D, t, M)]
@@ -203,7 +208,9 @@ def test_07_market_read(monkeypatch):
     verdict = Mock(wraps=s.market_desk.verdict)
     monkeypatch.setattr(s.market_desk, "build", build)
     monkeypatch.setattr(s.market_desk, "verdict", verdict)
-    cases = list(s.setups(sample(), START, START + D, Counter()))
+    inputs = sample()
+    inputs.bars["4h"] = [bar(b.open_time, step=4 * H) for b in inputs.bars["4h"]]  # ohne Trend, also neutral
+    cases = list(s.setups(inputs, START, START + D, Counter()))
     assert len(cases) == 1
     case = cases[0]
     desk = verdict.call_args.args[0]
@@ -277,8 +284,8 @@ def test_09_zufall_und_bootstrap():
         cases.append(s.Setup(i, bars[i].open_time, 1, 10000, entry - risk, 10000 + (risk - 3) * target_r,
                              0, 0, {}, {}, 3 if take else 0, None if take else "long", False))
     inputs = s.Inputs({"1h": bars}, [], [], {}, {})
-    result = s._evaluate(inputs, cases, "training", True)
-    assert result == s._evaluate(inputs, cases, "training", True)
+    result, trades = s._evaluate(inputs, cases, "training", True)
+    assert (result, trades) == s._evaluate(inputs, cases, "training", True)
     assert result["arme"]["A"]["netto"]["trades"] == 200
     assert result["arme"]["A"]["netto"]["expectancy_r"] == pytest.approx(0.5)
     assert result["p"]["H1"] < 0.05
@@ -330,13 +337,113 @@ def test_10_count_und_sperren(monkeypatch, tmp_path):
     out.touch()
     with pytest.raises(FileExistsError):
         s.evaluate(tmp_path, "training", counted, out)
+    # Fehler vor der Rechnung verbrauchen den einmaligen Lauf nicht.
+    with pytest.raises(FileNotFoundError):
+        s.evaluate(tmp_path, "training", counted, tmp_path / "fehlt" / "x.json")
+    other = json.loads(json.dumps(counted))
+    other["abschnitte"]["training"]["gesamt"]["Vorsprung_1"] += 1
+    with pytest.raises(ValueError, match="weichen ab"):
+        s.evaluate(tmp_path, "training", other, tmp_path / "x.json")
+    assert not (tmp_path / "evaluate_training.lock").exists()
     out = tmp_path / "first.json"
     s.evaluate(tmp_path, "training", counted, out)
     result = json.loads(out.read_text())
     assert result["hashes"] == counted["hashes"]
     assert result["H1"] == "KEIN URTEIL"
+    assert set(json.loads((tmp_path / "trades_training.json").read_text())) == set(s.ARMS)
     with pytest.raises(ValueError, match="Training"):
         s.evaluate(tmp_path, "validierung", counted, tmp_path / "val.json", result)
     assert json.loads((tmp_path / "evaluate_training.lock").read_text())["commit"] == "synthetic"
     with pytest.raises(FileExistsError):
         s.evaluate(tmp_path, "training", counted, tmp_path / "other.json")
+
+
+def test_11_offener_poc():
+    t = START + 5 * H
+    limits = {"val": 9000, "vah": 11000}
+    profiles = [{"end": (START - D) // 1000, "poc": 10100, "poc_mid": 10110, "step": 20, "complete": True},
+                {"end": START // 1000, "val": 1, "vah": 2, "complete": True}, {"val": 1, "vah": 2, "complete": False}]
+    calm = [bar(x, 10000, M) for x in range(START - D, t, M)]
+
+    def vote(minutes):
+        return s._auction(10000, limits, profiles, minutes, START, t)[11]
+
+    # Die Zeile reicht von 10100 bis unter 10120, wie im Chart; gezeichnet wird die Mitte 10110.
+    for low, high, expected in ((9999, 10099.9, 1), (9999, 10100, 0), (10119.9, 10130, 0), (10120, 10130, 1)):
+        assert vote([*calm[:-1], bar(t - M, 10000, M, low=low, high=high)]) == expected
+    assert vote(calm[:100] + calm[101:]) == 1
+
+
+def test_12_ablehnungen():
+    limits, rejected = {"val": 10000, "vah": 10300}, Counter()
+    prev = bar(START - H)
+    assert s._trigger([prev, prev, bar(START, 10051, low=9999)], START, limits, set(), rejected) is None
+    assert s._trigger([prev, prev, bar(START, 10248, high=10301)], START, limits, set(), rejected) is None
+    assert rejected["zone"] == 2
+    hours = [bar(START + i * H, 10000, low=9990, high=10010) for i in range(15)]
+    for target, ok in ((9918.01, False), (9917.99, True)):
+        desk = {"plans": [{"kind": "fail_up", "target": target}]}
+        assert bool(s._risk(hours, -1, 10010, desk, rejected)) is ok
+    assert rejected["2r"] == 1
+    for change, reason, number in (("tag", "unvollstaendiger_tag", 1), ("luecke", "luecke_15", 14), ("range", "keine_balance", 1)):
+        inputs, rejected = sample(), Counter()
+        if change == "tag":
+            del inputs.bars["1m"][-(2 * 1440):-(2 * 1440) + 15]
+        elif change == "luecke":
+            del inputs.bars["1h"][-25]
+        else:
+            inputs.bars["1m"] = [bar(b.open_time, 10010 + 500 * ((b.open_time - START) // D), M) for b in inputs.bars["1m"]]
+        assert not list(s.setups(inputs, START, START + D, rejected)), change
+        assert rejected[reason] == number, change
+
+
+def test_13_statistik_von_hand(monkeypatch):
+    from src.research_lab.stats import random_entry
+
+    results = {0: 1.0, 1: 0.0, 2: 0.0, 3: 0.0}
+    monkeypatch.setattr(random_entry, "simulate_trade_detail", lambda bars, index, *args: (results[index], "target"))
+    cases = [s.Setup(i, i, 1, 100, 99, 102, 0, 0, {}, {}, 3 if i == 0 else 0, None, False) for i in range(4)]
+    # Nur eine von vier Drehungen erreicht die beobachtete Summe.
+    assert s._z2([], cases, [], 1) == pytest.approx(1 / 4, abs=0.02)
+    trade = Mock(signal_time=START, r=1.0)
+    # A gewinnt nur in einem von 39 Monaten; fehlt er in der Ziehung, zählt sie gegen A.
+    assert s._h2([trade], [Mock(signal_time=START, r=0.0)], "training", 1) == pytest.approx((38 / 39) ** 39, abs=0.02)
+
+
+def test_14_laden_schneidet_am_abschnittsende(monkeypatch, tmp_path):
+    end = s.SECTIONS["training"][1]
+    read = []
+    monkeypatch.setattr(data, "read_klines", lambda root, market, tf: [
+        bar(end - data.INTERVAL_MS[tf], step=data.INTERVAL_MS[tf]), bar(end, step=data.INTERVAL_MS[tf])])
+    monkeypatch.setattr(data, "read_oi", lambda root: [data.OpenInterest(end - 1, 1), data.OpenInterest(end, 1)])
+    monkeypatch.setattr(data, "read_funding", lambda root: [data.FundingRate(end - 1, 0), data.FundingRate(end, 0)])
+    monkeypatch.setattr(data, "usdt_changes", lambda root: {date(2023, 12, 31): 1.0, date(2024, 1, 1): 1.0})
+    monkeypatch.setattr(data, "makro_changes", lambda root: {k: {date(2024, 1, 2): 1.0} for k in data.MAKRO})
+    monkeypatch.setattr(data, "read_orders", lambda root, day: read.append(day) or [])
+    inputs = s._load(tmp_path, end)
+    assert all(len(b) == 1 for b in inputs.bars.values()) and len(inputs.oi) == len(inputs.funding) == 1
+    assert inputs.changes == {"usdt": {date(2023, 12, 31): 1.0}, "dxy": {}, "qqq": {}, "spy": {}}
+    assert inputs.orders.get(end // D) is None and not read
+    assert inputs.orders.get(end // D - 1) == [] and read == [date(2023, 12, 31)]
+
+
+def test_15_einfrieren(monkeypatch, tmp_path):
+    def git(*args):
+        s.subprocess.run(["git", "-c", "user.name=x", "-c", "user.email=x@example.org", "-c", "commit.gpgsign=false",
+                          *args], cwd=tmp_path, check=True, capture_output=True)
+
+    files = {"CODE": "a.py", "LOADER": "b.py", "PLAN": "plan.md"}
+    for name, file in files.items():
+        (tmp_path / file).write_text("| Stand | Version 0.4, Entwurf |\n")
+        monkeypatch.setattr(s, name, tmp_path / file)
+    monkeypatch.setattr(s, "ROOT", tmp_path)
+    git("init", "-q")
+    git("add", ".")
+    git("commit", "-qm", "x")
+    with pytest.raises(ValueError, match="1.0"):
+        s._frozen()
+    (tmp_path / "plan.md").write_text("| Stand | 27.12.2026, **Version 1.0, eingefroren.** |\n")
+    with pytest.raises(ValueError, match="ohne Commit"):
+        s._frozen()
+    git("commit", "-qam", "y")
+    assert len(s._frozen()) == 40
