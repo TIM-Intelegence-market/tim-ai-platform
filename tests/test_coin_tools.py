@@ -4,12 +4,13 @@ from datetime import datetime, timedelta, timezone
 from http.client import IncompleteRead
 from urllib.error import HTTPError
 
-import numpy as np
 import pytest
 
-from src.coin_tools import coin_news, kerzen, trade_check
-from src.coin_tools.kerzen import KerzenFehler
-from src.coin_tools.trade_check import KOSTEN_NORMAL, KOSTEN_STOP, Plan
+np = pytest.importorskip("numpy")
+
+from src.coin_tools import coin_news, kerzen, trade_check  # noqa: E402
+from src.coin_tools.kerzen import KerzenFehler  # noqa: E402
+from src.coin_tools.trade_check import KOSTEN_NORMAL, KOSTEN_STOP, Plan  # noqa: E402
 
 START = 1_700_006_400  # volle Stunde
 
@@ -109,7 +110,7 @@ def test_menge_und_preis_ausgeschrieben_und_abgerundet():
 def test_kerzen_ohne_offene_kerze_mit_gefuellter_luecke():
     rows = [(i * 900, 10.0, 11.0, 9.0, 10.5) for i in range(100) if i != 50]
     k = kerzen.lueckenlos(rows, 900, 99 * 900)
-    assert len(k) == 99 and k[50, 1:].tolist() == [10.5] * 4
+    assert len(k) == 99 and k[50][1:] == (10.5,) * 4
     with pytest.raises(KerzenFehler, match="fehlende"):
         kerzen.lueckenlos(rows[:20] + rows[60:], 900, 99 * 900)
     with pytest.raises(KerzenFehler, match="Stunden alt"):
@@ -127,7 +128,7 @@ def test_lade_blaettert_und_weicht_aus():
 
     now = START + 20 * 86400 + 5
     k, quelle = kerzen.lade("BTC", "15m", 20, 20, now=now, request=binance)
-    assert quelle == "Binance" and len(k) == 20 * 96 and k[-1, 0] + 900 <= now
+    assert quelle == "Binance" and len(k) == 20 * 96 and k[-1][0] + 900 <= now
 
     def gesperrt(url, body):
         if body is None:
@@ -170,9 +171,9 @@ def test_coin_block_markiert_starke_bewegung_und_nennt_quelle():
     k[0, 1] = 100
     news = [{"id": "1", "feed": "CoinDesk", "title": "Bitcoin drops", "link": "https://x.test/a",
              "time": "2026-12-27T10:00:00+00:00"}]
-    assert "normal" in coin_news.coin_block("BTC", k, "Test", [])
+    assert "normal" in coin_news.coin_block("BTC", k.tolist(), "Test", [])
     k[-1, 4] = 90
-    text = coin_news.coin_block("BTC", k, "Test", news)
+    text = coin_news.coin_block("BTC", k.tolist(), "Test", news)
     assert "STARKE BEWEGUNG" in text and "27.12. 11:00  CoinDesk: Bitcoin drops  https://x.test/a" in text
 
 

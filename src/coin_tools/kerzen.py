@@ -13,8 +13,6 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-import numpy as np
-
 BINANCE = "https://fapi.binance.com/fapi/v1/klines"
 HYPERLIQUID = "https://api.hyperliquid.xyz/info"
 SECONDS = {"15m": 900, "1h": 3600}
@@ -57,7 +55,7 @@ def _hyperliquid(coin: str, tf: str, start: int, end: int, request: Request_) ->
     return [(int(r["t"]) // 1000, float(r["o"]), float(r["h"]), float(r["l"]), float(r["c"])) for r in page or []]
 
 
-def lueckenlos(rows: Sequence[Row], step: int, end: int) -> np.ndarray:
+def lueckenlos(rows: Sequence[Row], step: int, end: int) -> list[Row]:
     """Sortierte, geschlossene Kerzen ohne Lücke; Zeiten ohne Handel werden mit dem letzten Schlusskurs gefüllt."""
     closed = {r[0]: r for r in rows if r[0] % step == 0 and r[0] + step <= end}
     if not closed:
@@ -68,7 +66,8 @@ def lueckenlos(rows: Sequence[Row], step: int, end: int) -> np.ndarray:
     first, last = min(closed), max(closed)
     if last + step < end - MAX_ALTER:
         raise KerzenFehler(f"letzte Kerze ist {(end - last - step) / 3600:.0f} Stunden alt")
-    out, filled = [], 0
+    out: list[Row] = []
+    filled = 0
     for t in range(first, last + 1, step):
         row = closed.get(t)
         if row is None:
@@ -77,11 +76,11 @@ def lueckenlos(rows: Sequence[Row], step: int, end: int) -> np.ndarray:
         out.append(row)
     if filled > MAX_FILLED * len(out):
         raise KerzenFehler(f"zu viele fehlende Kerzen ({filled} von {len(out)})")
-    return np.array(out, dtype=float)
+    return out
 
 
 def lade(coin: str, tf: str, tage: int, min_tage: int, now: float | None = None,
-         request: Request_ = request_json) -> tuple[np.ndarray, str]:
+         request: Request_ = request_json) -> tuple[list[Row], str]:
     """``(Kerzen [Zeit, O, H, L, C], Quelle)`` der letzten ``tage`` Tage aus der ersten Quelle mit ``min_tage`` Tagen."""
     if not re.fullmatch(r"[A-Za-z0-9]{1,20}", coin):
         raise KerzenFehler(f"{coin!r} ist kein Coin-Kürzel")
@@ -100,5 +99,5 @@ def lade(coin: str, tf: str, tage: int, min_tage: int, now: float | None = None,
         except HTTPError as error:
             gruende.append(f"{name}: HTTP {error.code}")
         except (OSError, HTTPException, ValueError, KeyError, TypeError, IndexError) as error:
-            gruende.append(f"{name}: {type(error).__name__}")
+            gruende.append(f"{name}: {type(error).__name__} {getattr(error, 'reason', '')}".rstrip())
     raise KerzenFehler(f"keine Kerzen für {coin} ({'; '.join(gruende)})")

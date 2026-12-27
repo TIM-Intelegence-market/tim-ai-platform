@@ -17,9 +17,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
-import numpy as np
-
-from src.coin_tools.kerzen import KerzenFehler, lade
+from src.coin_tools.kerzen import KerzenFehler, Row, lade
 from src.dashboard.move_context import _relevant
 from src.dashboard.outside_world import fetch_headlines, headlines_between, read_log
 
@@ -37,12 +35,17 @@ ANDERE = {"BTC": r"Bitcoin (?:Cash|SV|Gold)", "ETH": r"Ethereum (?:Classic|Name 
 MEHRDEUTIG = {"DOT", "ONE", "GAS", "SUN", "MASK", "BOND", "BEST", "HIGH", "ACE", "NEAR", "LINK", "TON"}  # nur Name oder $KÜRZEL
 
 
-def bewegung(kerzen: np.ndarray, stunden: int) -> dict[str, Any]:
+def _selten(wert: float, frueher: Sequence[float]) -> bool:
+    """Größer als der Anteil ``SELTEN`` der früheren Werte."""
+    return wert > sorted(frueher)[int(SELTEN * (len(frueher) - 1))]
+
+
+def bewegung(kerzen: Sequence[Row], stunden: int) -> dict[str, Any]:
     """Letzte Bewegung über ``stunden`` und ob sie stärker war als 95 % der früheren gleich langen Bewegungen."""
-    close = kerzen[:, 4]
-    alle = close[stunden:] / close[:-stunden] - 1
-    frueher = np.abs(alle[:-stunden])  # ohne Überlappung mit der letzten Bewegung
-    return {"prozent": float(alle[-1] * 100), "stark": bool(abs(alle[-1]) > np.quantile(frueher, SELTEN))}
+    close = [k[4] for k in kerzen]
+    alle = [spaeter / vorher - 1 for vorher, spaeter in zip(close, close[stunden:])]
+    # frühere Bewegungen ohne Überlappung mit der letzten
+    return {"prozent": alle[-1] * 100, "stark": _selten(abs(alle[-1]), [abs(a) for a in alle[:-stunden]])}
 
 
 def passt(titel: str, coin: str) -> bool:
@@ -79,18 +82,19 @@ def _news_zeile(item: Mapping[str, Any]) -> str:
     return "".join(c for c in zeile if c.isprintable()).rstrip()  # keine Steuer- oder Schreibrichtungszeichen
 
 
-def coin_block(coin: str, kerzen: np.ndarray, quelle: str, news: Sequence[Mapping[str, Any]]) -> str:
+def coin_block(coin: str, kerzen: Sequence[Row], quelle: str, news: Sequence[Mapping[str, Any]]) -> str:
     stunde, tag = bewegung(kerzen, 1), bewegung(kerzen, 24)
-    je_stunde = np.abs(kerzen[:, 4] / kerzen[:, 1] - 1)
-    groesste = kerzen[-24:][np.argmax(je_stunde[-24:])]
-    tage = len(kerzen) // 24
-    je_tag = je_stunde[-tage * 24:].reshape(tage, 24).max(axis=1)  # größte Stunde je Tag
-    ausschlag = je_tag[-1] > np.quantile(je_tag[:-1], SELTEN)
+    def groesse(kerze: Row) -> float:
+        return abs(kerze[4] / kerze[1] - 1)
+
+    groesste = max(kerzen[-24:], key=groesse)
+    je_tag = [max(map(groesse, kerzen[ende - 24:ende])) for ende in range(len(kerzen) - 24, 23, -24)]
+    ausschlag = _selten(groesse(groesste), je_tag)
     beginn = datetime.fromtimestamp(groesste[0], BERLIN)
-    stand = datetime.fromtimestamp(kerzen[-1, 0] + 3600, BERLIN).strftime("%d.%m. %H:%M")
+    stand = datetime.fromtimestamp(kerzen[-1][0] + 3600, BERLIN).strftime("%d.%m. %H:%M")
     marke = "STARKE BEWEGUNG" if stunde["stark"] or tag["stark"] or ausschlag else "normal"
     eigene = [n for n in news if passt(n["title"], coin)]
-    zeilen = [f"{coin}: {kerzen[-1, 4]:.8g} ({quelle}, Stand {stand})  1 h {_prozent(stunde['prozent'])}, "
+    zeilen = [f"{coin}: {kerzen[-1][4]:.8g} ({quelle}, Stand {stand})  1 h {_prozent(stunde['prozent'])}, "
               f"24 h {_prozent(tag['prozent'])}  {marke}",
               f"  größte Stunde: {beginn:%d.%m. %H}–{(beginn + timedelta(hours=1)):%H} Uhr, "
               f"{_prozent((groesste[4] / groesste[1] - 1) * 100)}"]

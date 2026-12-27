@@ -2,6 +2,8 @@
 
     python -m src.coin_tools.trade_check BTC --einstieg 49800 --stop 49000 --ziel 51400 [--risiko 2] [--konto 100]
 
+Braucht numpy (nicht in TIMs Laufzeit-Umgebung, siehe Skill `tim-durchspielen`).
+
 Long oder Short ergibt sich aus Stop und Ziel. Idee nach "trader-timemachine" (day-trader-skill, Jake Schincariol, MIT),
 für Krypto neu geschrieben; kein Code übernommen.
 
@@ -253,7 +255,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         plan = Plan(args.einstieg, args.stop, args.ziel)
         kerzen, quelle = lade(args.coin, "15m", TAGE, MIN_TAGE)
-        print(bericht(args.coin, plan, kerzen, quelle, args.stunden, args.risiko, args.konto))
+        print(bericht(args.coin, plan, np.array(kerzen), quelle, args.stunden, args.risiko, args.konto))
     except (ValueError, KerzenFehler) as error:
         print(f"Nicht gerechnet: {error}", file=sys.stderr)
         return 2
