@@ -78,7 +78,7 @@ VIEW_LIMIT = 1000  # candles per view (Binance maximum per request)
 LEVEL_LIMIT = 500  # same depth as the runtime chart history
 INTERVAL_SECONDS = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "2h": 7200, "4h": 14400,
                     "6h": 21600, "12h": 43200, "1d": 86400, "3d": 259200, "1w": 604800, "1M": 2678400}
-INTRADAY_ONLY = ("session", "ib", "running")  # not drawn on 1d and above
+INTRADAY_ONLY = ("session", "ib", "running", "monday")  # not drawn on 1d and above
 MAX_STRUCTURE = 6  # newest BOS/MSS segments
 STRUCTURE_PIVOT = 3  # candles on each side of a structure swing (journals keep their own width)
 TREND_PIVOT = 5  # wider pivots for trend lines than for BOS: only clear swings
@@ -100,6 +100,7 @@ GROUP_STYLE = {
     "running": ("#5ec8d8", "dotted"),
     "session": ("#8a94a6", "dotted"),
     "ib": ("#8a94a6", "dashed"),
+    "monday": ("#9ccc65", "dashed"),
     "structure": ("#35d39a", "solid"),
     "trend": ("#e879c6", "solid"),
     "quarter": ("#f08c4a", "solid"),
@@ -145,6 +146,8 @@ GROUP_NAMES = {
     "usdtd_sr": "USDT.D: letzte Unterstützung und Widerstand",
     "usdtd_ema": "USDT.D: EMA 20 und EMA 50",
     "overview": "TIM Gesamtbild (Zonen aus allen Ebenen)",
+    "monday": "Wochenende und Montag (Hoch, Tief)",
+    "elliott": "Elliott Wave (eine mögliche Zählung, 1h, 4h, Tag)",
 }
 # Footprint, volume profile, delta and bubbles from spot or perp trades (Beirat 29.10.2026, F5); since 09.11.2026
 # the levels, value areas, TPO and VWAP follow the chosen market too (plans stay on spot).
@@ -544,6 +547,13 @@ def level_drawings(series: Mapping[str, Sequence[Mapping[str, Any]]], now: datet
     if ib:
         add("ib", "", "IB High", ib["high"], today, "Initial Balance (90 min ab 00:00 UTC)")
         add("ib", "", "IB Low", ib["low"], today, "Initial Balance (90 min ab 00:00 UTC)")
+    for name, begin, length in (("Wochenende", week - timedelta(days=2), 48), ("Montag", week, 24)):
+        part = [c for c in hours if begin <= c["open_time"] < begin + timedelta(hours=length)]
+        if len(part) == length:  # a missing or still running hour could hold the high or the low
+            end, note = begin + timedelta(hours=length), f"{name} {_short_day(begin.date())}"
+            for key, word, pick in (("high", "Hoch", max), ("low", "Tief", min)):
+                price = pick(c[key] for c in part)
+                add("monday", "", f"{name} {word}", price, _extreme_time(part, begin, end, price, key), note)
     if trades and trades.get("days"):
         out = trade_levels(out, trades, series, now, tpo_series)
     for profile in month_tpo_profiles(series, now):
@@ -1516,7 +1526,8 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
                              "markets": {"names": MARKETS, "active": DEFAULT_MARKET, "available": []}, "cvd": None, "oi": None,
                              "funding": None, "premium": None, "dominance": None, "macro": [], "macro_ahead": [], "liquidations": None,
                              "day_light": None,  # calm or restless BTC day (day_light.py), None = unknown or not BTC
-                             "overview": None,  # the one start view (overview.py), None = no day profiles
+                             "overview": None,  # the one start view (overview.py), None = no levels
+                             "elliott": None,  # one possible wave count (elliott.py)
                              "interval_seconds": INTERVAL_SECONDS.get(timeframe)}
     if symbol == "USDTD":
         return _usdt_dominance_model(model, timeframe, context, now)
@@ -1767,6 +1778,12 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
             model["footprint"]["note"] = "Noch keine Trades aus der TIM-Datenbank (Runtime liefert sie alle 2 Minuten)."
     if not any(d["group"] in ("day", "week") for d in model["drawings"]):
         model["notes"].append("Keine Tages-/Wochenlevel: zu wenige geschlossene 30m- und 1h-Kerzen.")
+    from src.dashboard import elliott
+
+    try:
+        model["elliott"] = elliott.count(model["candles"]) if timeframe in elliott.TIMEFRAMES else None
+    except Exception:  # noqa: BLE001 - a display layer must never break the chart
+        model["elliott"] = None
     from src.dashboard.overview import overview
 
     try:

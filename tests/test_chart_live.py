@@ -404,12 +404,13 @@ def test_layers_are_sorted_in_named_layouts():
     assert "const BASE = ['day', 'week', 'month', 'naked', 'structure', 'trend'];" in script
     assert "layout.groups ? (layout.clean ? layout.groups : BASE.concat(layout.groups)) : model.default_groups" in script
     layouts = script[script.index("const TIM_LAYOUTS = ["):script.index("function ownLayouts()")]
-    assert re.findall(r"id: '(tim:[a-z]+)'", layouts) == ["tim:overview", "tim:read", "tim:orderflow", "tim:footprint", "tim:tpo", "tim:vp", "tim:positioning",
-                                                          "tim:macro", "tim:trades", "tim:pro", "tim:exo", "tim:exovp", "tim:exotpo", "tim:usdtd", "tim:gammazones", "tim:desk", "tim:ai", "tim:tape", "tim:mine", "tim:nasdaq", "tim:order", "tim:gex", "tim:standard"]
+    assert re.findall(r"id: '(tim:[a-z]+)'", layouts) == [
+        "tim:" + name for name in ("overview hour four daily auction tpo vp vwap orderflow footprint elliott structure gex positioning macro "
+                                   "read trades pro exo exovp exotpo usdtd gammazones desk ai tape mine nasdaq order standard").split()]
     used = set(re.findall(r"'([a-z_]+)'", "".join(re.findall(r"groups: \[([^\]]*)\]", layouts))))
     assert used <= set(chart_live.GROUP_NAMES)
     # The footprint layout follows Uzi's reference (MMT "Footprint Delta"): delta bars per price row, delta per candle, open interest.
-    assert "id: 'tim:footprint', name: L.footprint, market: 'perp', fp: 'delta', groups: ['fp', 'bubbles', 'delta', 'oi']" in layouts
+    assert re.search(r"id: 'tim:footprint'.*market: 'perp', fp: 'delta',.*groups: \['fp', 'bubbles', 'delta', 'oi'\]", layouts)
     assert "id: 'tim:pro', name: L.pro, symbol: 'BTCUSDT', tf: '15m', market: 'perp', fp: 'profile', groups:" in layouts
     assert "if (fpStyle !== 'cells') { drawDeltaBars(ctx, mediaSize, scale, step, barWidth, perStep); return; }" in script
     assert "delta" in chart_live.GROUP_NAMES and "delta" not in chart_live.DEFAULT_GROUPS

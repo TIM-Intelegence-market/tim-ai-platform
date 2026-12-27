@@ -46,7 +46,7 @@ def test_close_marks_of_several_layers_become_one_zone_and_none_is_lost():
 
 def test_zones_stay_narrow_and_gamma_is_never_a_line():
     ladder = zones([(100 + i / 10, 100 + i / 10, "vp", ("a", "a")) for i in range(40)], 100.0)
-    assert len(ladder) > 1 and all(z["high"] - z["low"] <= 100 * MAX_WIDTH + 1e-9 for z in ladder)
+    assert len(ladder) > 1 and all(z["high"] - z["low"] <= 100 * MAX_WIDTH["day"] + 1e-9 for z in ladder)
     wall = next(z for z in overview(model())["zones"] if "gamma" in z["layers"])
     assert wall["high"] > wall["low"]
 
@@ -79,7 +79,7 @@ def test_chart_model_carries_it_and_a_failure_leaves_the_chart_alone(monkeypatch
     def build(tf):
         return build_live_chart("BTCUSDT", tf, cache=KlineCache(fake_fetch()), now=NOW, liquidation_root=False)
 
-    assert build("30m")["overview"]["zones"] and build("1d")["overview"] is None
+    assert [build(tf)["overview"]["view"] for tf in ("30m", "4h", "1d")] == ["day", "week", "month"]
     json.dumps(english_chart_model(build("30m"))["overview"])
     monkeypatch.setattr(module, "overview", lambda _model: 1 / 0)
     broken = build("30m")
@@ -91,8 +91,55 @@ def test_both_pages_have_the_block(html):
     assert "id='tc-live-overview'" in html and "id='tc-live-overview-2'" in html
 
 
-def test_the_old_start_moves_once_and_no_layout_is_gone():
+def far(seconds: int, **more) -> dict:
+    """A model as on 4h (14400) or 1d (86400), price 50."""
+    return {"last": 50.0, "interval_seconds": seconds, "tpo": [], "volume_profile": [], **more, "drawings": [
+        level("week", "1W", "High", 48.0), level("week", "1W", "VAH", 46.0), level("week", "1W", "VAL", 43.0), level("week", "1W", "POC", 45.0),
+        level("running", "1W", "POC lfd.", 49.0), level("month", "1M", "High · Vormonat 11.2026", 70.0), level("month", "1M", "VAH", 72.0),
+        level("month", "1M", "VAL", 57.0), level("month", "1M", "POC", 60.0), level("quarter", "1Q", "VAH", 78.0), level("quarter", "1Q", "VAL", 58.0),
+        level("tpo_month", "1M", "TVAH 11.26", 73.0), level("tpo_month", "1M", "TVAL 11.26", 56.0), level("tpo_month", "1M", "TPOC lfd.", 47.0),
+        level("tpo_month", "1M", "TPOC 2 lfd.", 44.0), level("vwap", "1M", "VWAP", 48.0), level("vwap", "1Q", "VWAP", 59.0),
+        level("structure", "4h", "Strong High", 55.0, open=True), level("structure", "4h", "BOS ↓", 60.0, finished=True)]}
+
+
+def test_4h_looks_at_the_week_and_the_day_chart_at_month_and_quarter():
+    flow = [{"delta": 5.0, "total": 100.0}] * 2
+    week = overview(far(14400, volume_profile=flow))
+    assert week["view"] == "week" and week["votes"] == {"auction": 1, "tpo": -1, "vp": 1, "vwap": 1, "flow": 1, "structure": -1}
+    month = overview(far(86400))
+    assert month["view"] == "month" and month["votes"] == {"auction": -1, "tpo": -1, "vp": 0, "vwap": -1, "structure": -1}
+    assert month["lean"] == -1 and not month["day_young"]
+    names = {name for z in month["zones"] for name in z["de"]}
+    assert "Hoch Vormonat" in names and "Hoch Vorwoche" not in names  # the name carries the month, the mark is found anyway
+
+
+def test_a_poor_high_is_still_a_high():
+    poor = model()
+    poor["drawings"][0]["name"] = "High (poor)"
+    assert any("Hoch gestern" in z["de"] for z in overview(poor)["zones"])
+
+
+def test_a_coin_without_levels_has_no_overview():
+    assert overview({"last": 5.0, "interval_seconds": 86400, "drawings": []}) is None
+
+
+def test_every_mark_of_the_far_views_is_a_drawing_the_chart_really_makes():
+    """A renamed level would silently vanish from the overview."""
+    drawn = {(d["group"], d["tf"], module._name(d)) for tf in ("4h", "1d") for d in build_live_chart(
+        "BTCUSDT", tf, cache=KlineCache(fake_fetch()), now=NOW, liquidation_root=False)["drawings"]}
+    missing = {key[1:] for view in ("week", "month") for key in module.MARKS[view]} - drawn
+    assert not {key for key in missing if key[1] != "1Q"}, missing  # the test candles reach back less than a quarter
+
+
+def test_the_menu_is_sorted_by_time_and_topic_and_no_layout_is_gone():
     start = SCRIPT[SCRIPT.index("const START_V2"):SCRIPT.index("function activeLayout()")]
     assert "=== 'tim:read'" in start and "removeItem" in start and "own:" not in start
-    assert SCRIPT.count("{ id: 'tim:") == 23  # the 22 from before and the overview
+    rows = [row for row in SCRIPT.splitlines() if "{ id: 'tim:" in row]
+    assert len(rows) == 30  # the 22 from before, the overview, three by time and auction, VWAP, Elliott, structure
+    by = {part: [row.split("'")[1][4:] for row in rows if f"part: '{part}'" in row] for part in ("start", "byTime", "byTopic")}
+    assert by == {"start": ["overview"], "byTime": ["hour", "four", "daily"],
+                  "byTopic": ["auction", "tpo", "vp", "vwap", "orderflow", "footprint", "elliott", "structure", "gex", "positioning", "macro"]}
+    assert all("clean: true" in row for row in rows if "part:" in row)  # only its own subject
+    for target in SCRIPT[SCRIPT.index("const OVER_LAYERS"):].split("]];")[0].split("'tim:")[1:]:
+        assert target.split("'")[0] in by["byTopic"]
     assert "Beschreibt nur die Lage, kein Signal." in SCRIPT and "Describes the situation, not a signal." in SCRIPT
