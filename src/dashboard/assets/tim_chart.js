@@ -70,6 +70,8 @@
     });
     if (!PANE) {  // another coin is another page here: its link takes the timeframe along
       root.querySelectorAll('a[data-symbol]').forEach(node => {
+        const missing = { NDX: ['3m', '6h', '12h', '3d'], USDTD: ['1m', '3m'] }[node.dataset.symbol];
+        if (missing && missing.includes(timeframe)) return;  // no candles there: keep the link of the page
         const url = new URL(node.href); url.searchParams.set('tf', timeframe); node.href = url.pathname + url.search;
       });
       return;
@@ -3167,7 +3169,7 @@
     const coin = PANE && event.target.closest && event.target.closest('a[data-symbol]');
     if (coin) {  // second pane: the coin changes in place, the page (and the first chart) stays
       event.preventDefault();
-      if (coin.dataset.symbol !== symbol) { symbol = coin.dataset.symbol; markTabs(); rememberPane(); load(); }
+      if (coin.dataset.symbol !== symbol) { symbol = coin.dataset.symbol; markTabs(); rememberPane(); buildLayouts(); load(); }
       return;
     }
     const action = event.target.closest && event.target.closest('[data-action]');
