@@ -322,6 +322,15 @@ async def test_a_late_trade_is_in_every_candle_it_belongs_to(runtime) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_restart_with_waiting_trades_of_an_earlier_candle_keeps_its_first_trades(runtime) -> None:
+    await _feed(runtime, (1, 0, 100.0, 1.0))
+    await runtime.ingest_trade(Trade("BTCUSDT", 101.0, 2.0, HOUR + timedelta(seconds=10), 2, False))
+    await runtime.restore_persisted_state(reset=True)
+    await _feed(runtime, (3, 300, 103.0, 1.0))
+    assert await _candle(runtime, "1m") == await _candle(runtime, "5m") == (100.0, 101.0, 100.0, 101.0, 3.0, 2)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('statuses', [[], ['COMPLETED'], ['PENDING', 'PROCESSING', 'RETRY', 'QUARANTINED', 'COMPLETED']])
 async def test_metrics_queue_population_and_oldest_ignore_completed(database, statuses):
     store = DurableIngestionStore(database)

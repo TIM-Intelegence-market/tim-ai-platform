@@ -865,6 +865,23 @@ class DurableIngestionStore:
                     row = await self._cursor_row(connection, symbol, lock=True)
         return CursorState.from_row(row) if row else None
 
+    async def oldest_active_trade_time(self, worker_name: str) -> datetime | None:
+        """Trade time of the head of the strict order, None if no work waits."""
+        async with self.database.acquire() as connection:
+            head = await connection.fetchrow(
+                f"""SELECT symbol,aggregate_trade_id FROM ingestion_outbox
+                   WHERE worker_name=$1 AND {ACTIVE_OUTBOX_SQL}
+                   ORDER BY aggregate_trade_id,created_at,outbox_id LIMIT 1""",
+                worker_name,
+            )
+            if head is None:
+                return None
+            return await connection.fetchval(
+                "SELECT trade_time FROM agg_trades WHERE symbol=$1 AND aggregate_trade_id=$2",
+                head["symbol"],
+                head["aggregate_trade_id"],
+            )
+
     async def processed_trades_since(self, symbol: str, since: datetime) -> list[Trade]:
         """Replay only legacy or acknowledged raw work; pending work stays pending.
 

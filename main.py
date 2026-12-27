@@ -497,7 +497,15 @@ class TIMApplication:
         # are written by the outbox worker, and an unbounded replay scanned tens
         # of millions of trades on every start (tim-core-01, 2026-11-01).
         latest_persisted=[candles[-1].open_time for candles in self.history.values() if candles]
-        recovery_start=startup_replay_start(latest_persisted,settings.timeframes,datetime.now(timezone.utc))
+        now=datetime.now(timezone.utc)
+        reference=now
+        if hasattr(self,"durable_store") and hasattr(self.durable_store,"oldest_active_trade_time"):
+            # Waiting trades may belong to an earlier bucket than now, for example after a restart just past the hour. That
+            # bucket has to be complete too, or it is overwritten with the waiting trades alone. One day bounds the read.
+            waiting=await self.durable_store.oldest_active_trade_time("CANDLE_V1")
+            if waiting is not None:
+                reference=min(now,max(waiting,now-timedelta(days=1)))
+        recovery_start=startup_replay_start(latest_persisted,settings.timeframes,reference)
         if hasattr(self, "durable_store") and hasattr(self.durable_store, "processed_trades_since"):
             recovery_trades = await self.durable_store.processed_trades_since(settings.symbol, recovery_start)
         else:
