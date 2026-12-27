@@ -40,7 +40,7 @@ Zu Uzi kommen nur fertige, geprüfte Ergebnisse, Blocker und die Entscheidungen 
 
 - **Normale PRs** (Chart, Deutung, Doku, Forschungscode, Betrieb ohne TIM 2.0): Gemergt wird, wenn alle
   Pflicht-Checks grün sind, kein Konflikt besteht und eine unabhängige Prüfung vorliegt
-  (Codex, Skill `tim-pruefen` oder ein zweiter Claude). Uzi sagte am 24.11.2026: keine Merge-Rückfragen mehr.
+  (Codex, Skill `tim-pruefen` in frischem Durchgang oder ein zweiter Claude). Uzi sagte am 24.11.2026: keine Merge-Rückfragen mehr.
 - **Wenn der Auto-Modus den Merge blockiert:** Uzi bekommt eine einzige Karte mit dem Wort `merge N`.
   Das ist kein Regelverstoß, sondern eine technische Sperre.
 - **TIM 2.0:** siehe Abschnitt 2, Punkt 4.
