@@ -29,6 +29,7 @@ def test_a_clean_state_passes_every_check():
 
 def test_each_review_finding_is_caught():
     assert "render" in failed(selftest.evaluate(ctx(pages={("/desk", "owner"): None})))
+    assert "/analyses" in failed(selftest.evaluate(ctx(pages={("/analyses", "member"): None})))["render"]
     assert "group files" in failed(selftest.evaluate(ctx(names=None)))["names"]
     assert "/journal" in failed(selftest.evaluate(ctx(pages={("/journal", "owner"): "<p>One entry could not be shown</p>"})))["render"]
     assert "Tarnwort" in failed(selftest.evaluate(ctx(pages={("/bitcoin", "member"): "<h2>TARNWORT view</h2>"})))["names"]
