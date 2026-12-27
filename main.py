@@ -299,10 +299,19 @@ class TIMApplication:
         }
 
     async def _replay_persisted_trade(self, item: OutboxItem, trade: Trade) -> list[dict]:
-        """Repair candle state from persisted chronological input, isolated from live state."""
-        return await PersistedTradeReplayService(self.durable_store, self.repository).replay(item, trade)
+        """Repair candles from persisted chronological input, independent of the live state, and continue from the result.
+
+        The candles still running have to know the late trade too: otherwise they are written without it when they close.
+        """
+        service = PersistedTradeReplayService(self.durable_store, self.repository)
+        completed = await service.replay(item, trade)
+        self.aggregator = service.aggregator
+        return completed
 
     async def _enrich_trade(self, trade: Trade) -> list[dict]:
+        if self.aggregator.ends_with(trade):
+            # Finished before, only its acknowledgement failed: a second run would count the trade twice.
+            return []
         candidate_aggregator = copy.deepcopy(self.aggregator)
         completed_summary: list[dict] = []
         for candle in candidate_aggregator.add_trade(trade):

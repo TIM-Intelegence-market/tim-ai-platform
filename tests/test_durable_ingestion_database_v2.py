@@ -242,6 +242,85 @@ async def test_real_runtime_reader_commits_before_separate_worker_enriches(datab
         app.dashboard.server.server_close()
 
 
+@pytest_asyncio.fixture
+async def runtime(database, monkeypatch):
+    """The real application on the test database, on 1m and 5m candles, without starting its services."""
+    monkeypatch.setenv("TIM_DATABASE_SECRET_PROVIDER", "url-env")
+    monkeypatch.setenv("TIM_ALLOW_DATABASE_URL_ENV_FOR_TESTS", "true")
+    monkeypatch.setenv("TIM_RUNTIME_ENV", "test")
+    monkeypatch.setenv("TIM_DURABLE_TEST_DATABASE_URL", DATABASE_URL)
+    import main
+    from src.data_ingestion import recovery
+
+    settings = replace(main.settings, dashboard_port=0, timeframes=("1m", "5m"))
+    monkeypatch.setattr(main, "settings", settings)
+    monkeypatch.setattr(recovery, "settings", settings)
+    app = main.TIMApplication()
+    await app.database.connect()
+    try:
+        await app.restore_persisted_state()
+        yield app
+    finally:
+        await app.database.close()
+        app.dashboard.server.server_close()
+
+
+# A full hour, so that 1m and 5m candles start on their own boundary.
+HOUR = BASE.replace(minute=0)
+
+
+async def _feed(app, *trades: tuple[int, int, float, float]) -> None:
+    """Store trades (id, seconds after HOUR, price, quantity), then let the worker finish them."""
+    for trade_id, seconds, price, quantity in trades:
+        await app.ingest_trade(Trade("BTCUSDT", price, quantity, HOUR + timedelta(seconds=seconds), trade_id, False))
+    for _ in range(3 * len(trades)):
+        await app.enrichment_worker.run_once()
+    async with app.database.acquire() as connection:
+        assert await connection.fetchval("SELECT count(*) FROM ingestion_outbox WHERE status<>'COMPLETED'") == 0
+
+
+async def _candle(app, timeframe: str) -> tuple:
+    async with app.database.acquire() as connection:
+        return tuple(await connection.fetchrow(
+            """SELECT open,high,low,close,volume,trade_count FROM candles
+               WHERE symbol='BTCUSDT' AND timeframe=$1 AND open_time=$2""",
+            timeframe, HOUR,
+        ))
+
+
+@pytest.mark.asyncio
+async def test_a_trade_whose_acknowledgement_failed_counts_once(runtime, monkeypatch) -> None:
+    store = runtime.durable_store
+    acknowledge, fail, failed = store.acknowledge, store.fail, []
+
+    async def acknowledge_fails_once(outbox_id, *args, **kwargs):
+        if not failed:
+            failed.append(outbox_id)
+            raise TimeoutError("TEST_ONLY database did not answer")
+        return await acknowledge(outbox_id, *args, **kwargs)
+
+    async def fail_without_wait(outbox_id, error, **kwargs):
+        return await fail(outbox_id, error, **{**kwargs, "retry_delay_seconds": 0})
+
+    monkeypatch.setattr(store, "acknowledge", acknowledge_fails_once)
+    monkeypatch.setattr(store, "fail", fail_without_wait)
+    await _feed(runtime, (1, 0, 100.0, 1.0), (2, 10, 101.0, 2.0), (3, 300, 102.0, 1.0))
+    assert len(failed) == 1
+    assert await _candle(runtime, "1m") == await _candle(runtime, "5m") == (100.0, 101.0, 100.0, 101.0, 3.0, 2)
+
+
+@pytest.mark.asyncio
+async def test_a_late_trade_is_in_every_candle_it_belongs_to(runtime) -> None:
+    # Trade 3 is older than trade 2: first within the running minute, then (trade 5) in a minute that is already closed
+    # while its 5m candle still runs.
+    await _feed(runtime, (1, 0, 100.0, 1.0), (2, 20, 101.0, 1.0), (3, 10, 90.0, 2.0))
+    await _feed(runtime, (4, 70, 102.0, 1.0))
+    assert await _candle(runtime, "1m") == (100.0, 101.0, 90.0, 101.0, 4.0, 3)
+    await _feed(runtime, (5, 30, 200.0, 4.0), (6, 300, 103.0, 1.0))
+    assert await _candle(runtime, "1m") == (100.0, 200.0, 90.0, 200.0, 8.0, 4)
+    assert await _candle(runtime, "5m") == (100.0, 200.0, 90.0, 102.0, 9.0, 5)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('statuses', [[], ['COMPLETED'], ['PENDING', 'PROCESSING', 'RETRY', 'QUARANTINED', 'COMPLETED']])
 async def test_metrics_queue_population_and_oldest_ignore_completed(database, statuses):
