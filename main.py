@@ -688,7 +688,12 @@ class TIMApplication:
             delay = max(0.0, next_probe - loop.time())
             await asyncio.sleep(delay)
             lag = max(0.0, loop.time() - next_probe)
-            await self.durable_store.record_metric("event_loop_lag", lag, kind="GAUGE")
+            try:
+                await self.durable_store.record_metric("event_loop_lag", lag, kind="GAUGE")
+            except Exception as error:
+                # Outside the block above: a database that does not answer would end the worker for good, and no candle
+                # would be built until the next start.
+                log.warning("event_loop_lag not recorded (%s)", type(error).__name__)
             if lag > 1.0:
                 next_probe = loop.time()
 

@@ -478,8 +478,9 @@ nur auf Uzis eigenes Wort.
     Start des Programms: Die 120 s laufen ab dem Start, und bis zum ersten gespeicherten Bündel verbindet es sich, liest den
     Stand und holt nach.
   - Lässt sich der Cursor im Lauf nicht lesen, wird nicht geurteilt: TIMs eigene Verbindungen können belegt sein, während das
-    Programm speichert, und ein Python, das die Datenbank nicht erreicht, würde auch nicht speichern. Danach beginnen die
-    120 s neu.
+    Programm speichert, und ein Python, das die Datenbank nicht erreicht, würde auch nicht speichern. Diese Zeit zählt
+    nicht mit, die Zeit davor schon (bis 27.12.2026 begannen die 120 s danach neu; einzelne ungelesene Cursor hätten ein
+    stehendes Programm so für immer gehalten).
   - Endet das Programm von selbst, wird es nach einer Pause neu gestartet (2 s, dann 4, 8 und 16 s), höchstens fünfmal in
     zehn Minuten.
   - Kein Start, wenn der Pfad nicht absolut ist oder keine ausführbare Datei nennt, wenn es keinen Cursor gibt, wenn er sich
