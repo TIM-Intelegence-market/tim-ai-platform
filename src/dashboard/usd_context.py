@@ -137,7 +137,7 @@ class Cache:
         if os.environ.get("TIM_RUNTIME_ENV") == "test" and self.build_fn is build:  # tests never go online
             return None
         with self.lock:
-            if self.value is None or time.time() - self.at >= self.ttl:
+            if time.time() - self.at >= self.ttl:
                 try:
                     fresh = self.build_fn()
                 except Exception:  # noqa: BLE001
@@ -145,8 +145,8 @@ class Cache:
                 if fresh and (fresh.get("status") == "OK" or self.value is None):
                     self.value, self.good_at = fresh, time.time()
                 self.at = time.time()
-                if self.at - self.good_at > MAX_AGE:
-                    self.value = None
+            if time.time() - self.good_at > MAX_AGE:
+                self.value = None
             return self.value
 
 

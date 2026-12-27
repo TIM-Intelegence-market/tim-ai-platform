@@ -65,12 +65,26 @@ def test_the_last_good_dollar_side_is_not_handed_out_forever(monkeypatch) -> Non
     cache = uc.Cache(build)
     assert cache.get()["vote"] == 1
     clock[0] += uc.MAX_AGE - 10
-    assert cache.get()["vote"] == 1
-    clock[0] += uc.TTL + 10
-    assert cache.get() is None
+    assert cache.get()["vote"] == 1  # this look fetched and failed, the next fetch is a full TTL away
+    clock[0] += 20
+    assert cache.get() is None  # the age limit does not wait for that fetch
     answers.append({"status": "OK", "vote": -1})
     clock[0] += uc.TTL
     assert cache.get()["vote"] == -1
+
+
+def test_a_dead_source_at_the_start_is_asked_once_per_ttl(monkeypatch) -> None:
+    clock, calls = [1_000.0], []
+
+    def build():
+        calls.append(clock[0])
+        raise OSError("down")
+
+    monkeypatch.setattr(uc.time, "time", lambda: clock[0])
+    cache = uc.Cache(build)
+    assert cache.get() is None and cache.get() is None and len(calls) == 1
+    clock[0] += uc.TTL
+    assert cache.get() is None and len(calls) == 2
 
 
 def test_desk_verdict_counts_the_dollar_side_as_fourth_vote() -> None:

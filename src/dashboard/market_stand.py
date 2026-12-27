@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from html import escape
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 from zoneinfo import ZoneInfo
 
 from src.dashboard import market_desk as md
@@ -50,10 +50,25 @@ def condition(trade: Mapping[str, Any], lang: str = "en") -> str:
     return t(f"ein Ausbruch über {k} scheitert", f"a break above {k} fails") if short else t(f"ein Ausbruch unter {k} scheitert", f"a break below {k} fails")
 
 
+READ_HOURS = 168  # closed 1h candles market_desk.build reads structure and levels from
+
+
+def holes(times: Iterable[float]) -> int:
+    """Hours without a candle between the first and the last one; a doubled or shifted candle still fills its hour."""
+    hours = {int(t // 3600) for t in times}
+    return max(hours) - min(hours) + 1 - len(hours) if hours else 0
+
+
+def model_holes(model: Mapping[str, Any]) -> int:
+    """The holes in all candles the read was built on; the desk itself keeps only the last half of them."""
+    candles = [c for c in model.get("candles") or [] if c.get("high") is not None]
+    closed = [c for c in candles if c.get("closed", True)][-READ_HOURS:]
+    return holes(float(c["time"]) for c in candles if closed and c["time"] >= closed[0]["time"])
+
+
 def missing_hours(desk: Mapping[str, Any]) -> int:
-    """Hours without a candle between the kept 1h candles: structure and levels were read across the hole."""
-    times = [float(c[0]) for c in desk.get("candles") or []]
-    return sum(max(0, round((b - a) / 3600) - 1) for a, b in zip(times, times[1:]))
+    known = desk.get("missing_hours")  # set by the server from the full model
+    return holes(float(c[0]) for c in desk.get("candles") or []) if known is None else int(known)
 
 
 def build(desk: Mapping[str, Any] | None, now: float | None = None) -> dict[str, Any] | None:

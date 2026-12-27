@@ -83,6 +83,26 @@ def test_a_hole_in_the_candles_is_named_even_when_the_last_candle_is_fresh():
     assert "UNVOLLSTÄNDIG, 2 Stunden fehlen" in market_stand.line(holed, "de", NOW.timestamp())
 
 
+def test_only_a_really_empty_hour_counts_as_missing():
+    hours = [NOW.timestamp() // 3600 * 3600 + i * 3600 for i in range(10)]
+    assert market_stand.holes([]) == market_stand.holes(hours) == 0
+    assert market_stand.holes([*hours, hours[4]]) == 0  # doubled
+    assert market_stand.holes([*hours[:4], hours[4] + 1800, *hours[5:]]) == 0  # shifted by half an hour
+    assert market_stand.holes([*hours[:4], hours[3], *hours[5:]]) == 1  # a double does not hide the empty hour
+    assert market_stand.holes(reversed([*hours[:4], *hours[6:]])) == 2
+
+
+def test_a_hole_older_than_the_kept_candles_is_named_too():
+    model = _model(FALLING)
+    assert market_stand.model_holes(model) == 0
+    gone = dict(model, candles=[*model["candles"][:20], *model["candles"][23:]])
+    desk = {**market_desk.build(gone, "DOWN", None, "down", now=NOW), "missing_hours": market_stand.model_holes(gone)}
+    assert market_stand.holes(c[0] for c in desk["candles"]) == 0 and "INCOMPLETE, 3 hours" in market_stand.line(desk, "en", NOW.timestamp())
+    before = dict(model, candles=[dict(model["candles"][0], time=model["candles"][0]["time"] - 200 * 3600), *[
+        dict(model["candles"][0], time=model["candles"][0]["time"] - i * 3600) for i in range(60, 0, -1)], *model["candles"]])
+    assert market_stand.model_holes(before) == 0  # outside the hours the read uses
+
+
 def test_the_same_line_stands_on_market_read_and_bitcoin():
     desk = _desk()
     for lang in ("en", "de"):
@@ -127,3 +147,16 @@ def test_analysis_log_shows_the_stand_and_calls_its_entries_context():
     assert "ms-line" not in server.render_page("/analyses", {"lang": "de", "m": "ETH"}, member=True).split("</style>")[-1]
     server.desk = None
     assert "ms-line" not in server.render_page("/analyses", {}, member=True).split("</style>")[-1]
+
+
+def test_the_server_hands_the_holes_of_the_full_model_to_the_stand(tmp_path):
+    import threading
+    from types import SimpleNamespace
+
+    from src.dashboard.public_server import PublicDashboardServer
+
+    model = _model(FALLING)
+    gone = dict(model, candles=[*model["candles"][:20], *model["candles"][23:]])
+    server = SimpleNamespace(english_model=lambda *a: gone, group_view_dir=tmp_path,
+                             state=SimpleNamespace(lock=threading.Lock(), gamma={}, chart_series=dict))
+    assert PublicDashboardServer.build_desk(server)["missing_hours"] == 3
