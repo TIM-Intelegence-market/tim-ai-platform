@@ -114,9 +114,9 @@
     return TIME_FMT.format(d);
   };
   const T = EN
-    ? { slNow: 'SL now', running: ' running', periods: ' periods', price: 'Price', loading: 'Loading…', candles: 'candles', lastCandle: (at, min) => `last candle ${at}, ${min} min ago`, stale: 'data stale', asOf: 'as of', next: 'Next release',
+    ? { slNow: 'SL now', running: ' running', periods: ' periods', price: 'Price', loading: 'Loading…', candles: 'candles', lastCandle: (at, min) => `last candle ${at}, ${min} min ago`, stale: 'data stale', asOf: 'as of', next: 'Next release', emaShort: n => `needs 200 candles (${n} so far)`, emaFixed: 'EMA 200: always on',
         failed: m => `Loading failed (${m}). Retrying in 30 s.` }
-    : { slNow: 'SL jetzt', running: ' lfd.', periods: ' Perioden', price: 'Kurs', loading: 'Lade…', candles: 'Kerzen', lastCandle: (at, min) => `letzte Kerze ${at}, vor ${min} min`, stale: 'Daten veraltet', asOf: 'Stand', next: 'Nächster Termin',
+    : { slNow: 'SL jetzt', running: ' lfd.', periods: ' Perioden', price: 'Kurs', loading: 'Lade…', candles: 'Kerzen', lastCandle: (at, min) => `letzte Kerze ${at}, vor ${min} min`, stale: 'Daten veraltet', asOf: 'Stand', next: 'Nächster Termin', emaShort: n => `braucht 200 Kerzen (erst ${n} da)`, emaFixed: 'EMA 200: immer an',
         failed: m => `Laden fehlgeschlagen (${m}). Neuer Versuch in 30 s.` };
   const P = EN
     ? { cvdSpot: 'CVD spot', cvdPerp: 'CVD perp', delta: 'Delta volume', oi: 'OI Binance (BTC)', oiBybit: 'OI Bybit (BTC)', oiZ: 'OI Z 7.5d (Binance only)', funding: 'Funding % / 8h', premium: 'Coinbase premium %', domBtc: 'BTC.D %', domUsdt: 'USDT.D %',
@@ -175,6 +175,47 @@
   });
   const volume = chart.addHistogramSeries({ priceScaleId: 'vol', priceFormat: { type: 'volume' }, lastValueVisible: false, priceLineVisible: false });
   chart.priceScale('vol').applyOptions({ scaleMargins: { top: 0.84, bottom: 0 } });
+  // EMA 200 of the shown candles (Uzi 27.12.2026: "200 ema linie in jedes Timeframe locked"): not a layer but part of the
+  // chart like the volume, so no layout, "Untick all" or saved choice can switch it off. The running candle counts, as on TradingView.
+  // BEGIN emaLine
+  function emaLine(bars, length) {
+    if (bars.length < length) return [];
+    let value = bars.slice(0, length).reduce((sum, bar) => sum + bar.close, 0) / length;  // starts from the plain average
+    const out = [{ time: bars[length - 1].time, value }];
+    for (const bar of bars.slice(length)) {
+      value += (bar.close - value) * 2 / (length + 1);
+      out.push({ time: bar.time, value });
+    }
+    return out;
+  }
+  // END emaLine
+  const EMA_LENGTH = 200, EMA_NAME_BARS = 30;  // the name sits this many candles left of the newest one
+  const EMA_SCALE = 1.5;  // the price axis makes room for the line up to this factor; farther away only the top row names it
+  let emaPoints = [], emaAtBar = null;  // emaAtBar: value at the candle under the mouse
+  const emaSeries = chart.addLineSeries({
+    color: '#ffffff', lineWidth: 2, lastValueVisible: false, priceLineVisible: false, crosshairMarkerVisible: false,
+    autoscaleInfoProvider: original => {
+      const info = original(), range = info && info.priceRange, seen = chart.timeScale().getVisibleRange();
+      if (!range || !seen || !model) return null;
+      let low = Infinity, high = -Infinity;
+      for (const c of model.candles) {
+        if (c.time < seen.from || c.time > seen.to) continue;
+        low = Math.min(low, c.low); high = Math.max(high, c.high);
+      }
+      const wide = Math.max(high, range.maxValue) - Math.min(low, range.minValue);
+      return high > low && wide <= (high - low) * EMA_SCALE ? info : null;
+    },
+  });
+  function drawEma() {
+    emaPoints = emaLine(model.candles, EMA_LENGTH);
+    emaSeries.setData(emaPoints.map(p => ({ time: local(p.time), value: p.value })));
+    const at = emaPoints[Math.max(0, emaPoints.length - 1 - EMA_NAME_BARS)];
+    emaSeries.setMarkers(at ? [{ time: local(at.time), position: at.value >= model.last ? 'aboveBar' : 'belowBar', color: '#ffffff', shape: 'circle', size: 0.4, text: 'EMA 200' }] : []);
+  }
+  function emaText(value) {
+    if (value == null && emaPoints.length) value = emaPoints[emaPoints.length - 1].value;
+    return ` · EMA 200 ${value == null ? T.emaShort(model.candles.length) : fmt(value)}`;
+  }
   let drawnLines = [];
   const drawPageLines = list => {
     drawnLines.forEach(line => candles.removePriceLine(line));
@@ -2413,6 +2454,9 @@
       for (const key of keys) tick(row, key);
       layers.append(row);
     }
+    const fixed = document.createElement('div'); fixed.className = 'tc-layercat';  // text, no tick: it cannot be switched off
+    const fixedName = document.createElement('span'); fixedName.className = 'tc-layercat__name'; fixedName.textContent = T.emaFixed;
+    fixed.append(fixedName); layers.append(fixed);
     layers.dataset.built = '1';
     buildLayouts();
   }
@@ -2728,9 +2772,9 @@
   function setLegend(bar) {
     if (!model) return;
     const head = `${model.symbol} · ${model.timeframe}`;
-    if (!bar) { legend.textContent = `${head} · ${T.price} ${fmt(model.last)}`; return; }
+    if (!bar) { legend.textContent = `${head} · ${T.price} ${fmt(model.last)}${emaText()}`; return; }
     const change = bar.open ? ((bar.close - bar.open) / bar.open * 100) : 0;
-    legend.textContent = `${head} · O ${fmt(bar.open)} H ${fmt(bar.high)} L ${fmt(bar.low)} C ${fmt(bar.close)} (${change >= 0 ? '+' : ''}${(EN ? change.toFixed(2) : change.toFixed(2).replace('.', ','))} %)`;
+    legend.textContent = `${head} · O ${fmt(bar.open)} H ${fmt(bar.high)} L ${fmt(bar.low)} C ${fmt(bar.close)} (${change >= 0 ? '+' : ''}${(EN ? change.toFixed(2) : change.toFixed(2).replace('.', ','))} %)${emaPoints.length && emaAtBar == null ? '' : emaText(emaAtBar)}`;
   }
 
   // Calm or restless BTC day (day_light.py, Uzi 24.12.2026 "ampel"): how far, never which way; hidden when unknown or over.
@@ -2758,6 +2802,8 @@
   chart.subscribeCrosshairMove(param => {
     const bar = param && param.time ? param.seriesData.get(candles) : null;
     hovering = !!bar;
+    const ema = bar && param.seriesData.get(emaSeries);
+    emaAtBar = ema ? ema.value : null;
     setLegend(bar || null);
   });
 
@@ -2785,6 +2831,8 @@
           candles.update({ time: local(t.time), open: t.open, high: t.high, low: t.low, close: t.close });
           volume.update({ time: local(t.time), value: t.volume, color: t.close >= t.open ? 'rgba(38,166,154,0.35)' : 'rgba(239,83,80,0.35)' });
           model.last = t.close;
+          emaPoints = emaLine(model.candles, EMA_LENGTH);
+          if (emaPoints.length) emaSeries.update({ time: local(t.time), value: emaPoints[emaPoints.length - 1].value });
           if (!hovering) setLegend(null);
         }
       } catch (error) { /* offline or a switch in between: the next second or the full refresh tries again */ }
@@ -2813,6 +2861,7 @@
       buildLayers();
       candles.setData(model.candles.map(c => ({ time: local(c.time), open: c.open, high: c.high, low: c.low, close: c.close })));
       volume.setData(model.candles.map(c => ({ time: local(c.time), value: c.volume, color: c.close >= c.open ? 'rgba(38,166,154,0.35)' : 'rgba(239,83,80,0.35)' })));
+      drawEma();
       syncSubTimes();
       drawLines();
       drawBands();
