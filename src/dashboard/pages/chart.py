@@ -450,7 +450,7 @@ def _card_section(card: dict[str, Any] | None) -> str:
     items = [
         item("symbol", "Symbol · Zeitrahmen", f"{_safe(card['symbol'])} · {_safe(card['timeframe'])}", _safe(data.get("provenance") or "")),
         item("structure", "Marktstruktur", _safe(structure.get("text")), f"Markt {_safe(structure.get('market_state') or '–')} · Auktion {_safe(structure.get('auction_state') or '–')}"),
-        item("trend", "Trendrichtung", f"1D/4h: {_safe(trend.get('htf_bias') or 'kein Bias')} · {_safe(card['timeframe'])}: {_safe(trend.get('tf_trend'))}",
+        item("trend", "Trendrichtung", f"1D/4h (Swing-Hochs/-Tiefs): {_safe(trend.get('htf_bias') or 'kein Bias')} · {_safe(card['timeframe'])}: {_safe(trend.get('tf_trend'))}",
              _safe(" · ".join(x for x in (trend.get("htf_text"), trend.get("location")) if x))),
         item("liquidity", "Liquiditätszonen", f"über dem Kurs:<br>{levels(liquidity.get('above') or [])}", f"unter dem Kurs:<br>{levels(liquidity.get('below') or [])}"),
         item("orderflow", "Orderflow-Beobachtungen", "<br>".join(_safe(o) for o in orderflow.get("observations") or []) or "–", _safe(orderflow.get("limits") or "")),

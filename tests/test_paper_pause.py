@@ -172,9 +172,11 @@ def test_chart_label_of_market_picture_names_method_market_time_and_not_tims_sta
     assert picture == {"market": "BTC", "side": "LONG", "as_of": "2026-12-24T15:00:00Z", "when": "24.12. 16:00"}
 
     script = (Path(__file__).resolve().parents[1] / "src/dashboard/assets/tim_chart.js").read_text(encoding="utf-8")
-    for text in ("Market picture", "Lagebild", "own trend reading from day EMA20 + 4h EMA50",
-                 "eigene Trendlesart aus Tag EMA20 + 4h EMA50", "not TIM's stand", "nicht TIMs Stand",
-                 "picture.when", "Berlin", "mediaSize.height - 36"):
+    for text in ("Market picture", "Lagebild", "trend from day EMA20 + 4h EMA50",
+                 "Trend aus Tag EMA20 + 4h EMA50", "not TIM's stand", "nicht TIMs Stand",
+                 "picture.when", "Berlin", "`${PT.now} · ${picture.market || 'BTC'} · ${PT.sides[picture.side]}`",
+                 "`${PT.standAt} ${when} Berlin`", "`${PT.untested} · ${PT.notStand}`",
+                 "mediaSize.height - (15 * lines.length + 3)"):
         assert text in script, text
     assert "`${PT.now}: ${PT.sides[picture.side]} (${PT.untested})`" not in script
-    assert "`${PT.now} (${PT.own}) · ${picture.market || 'BTC'}\\n`" in script
+    assert "`${PT.now} (${PT.own}) · ${picture.market || 'BTC'}\\n`" not in script

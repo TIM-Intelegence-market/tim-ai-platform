@@ -179,6 +179,8 @@ def test_card_section_renders_every_field(monkeypatch) -> None:
     for field in ("symbol", "structure", "trend", "liquidity", "orderflow", "entry", "stop", "targets", "r", "costs", "evidence", "data", "decision"):
         assert f"data-field='{field}'" in html, field
     assert "Warum kein Trade" in html and "data-plan='L1'" in html and "NO_TRADE" in html
+    # N3: the internal card names the swing-high/low method of the session-map trend line.
+    assert "1D/4h (Swing-Hochs/-Tiefs):" in html
     assert _card_section(None) == ""
 
 

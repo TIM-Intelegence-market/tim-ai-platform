@@ -1026,10 +1026,8 @@
     return 10 * power;
   };
   const shortQty = q => q >= 1000 ? (q / 1000).toFixed(1) + 'K' : q >= 100 ? q.toFixed(0) : q >= 10 ? q.toFixed(1) : q.toFixed(2);
-  const TAPE_T = EN ? { buys: 'big buys', sells: 'big sells', mixed: 'big orders, mixed', sellersAbs: 'sellers absorbed', buyersAbs: 'buyers absorbed', broken: 'later broken',
-                        window: `last ${TAPE.spanCandles} candles` }
-    : { buys: 'große Käufe', sells: 'große Verkäufe', mixed: 'große Orders, gemischt', sellersAbs: 'Verkäufer aufgesaugt', buyersAbs: 'Käufer aufgesaugt', broken: 'später durchbrochen',
-        window: `letzte ${TAPE.spanCandles} Kerzen` };
+  const TAPE_T = EN ? { buys: 'big buys', sells: 'big sells', mixed: 'big orders, mixed', sellersAbs: 'sellers absorbed', buyersAbs: 'buyers absorbed', broken: 'later broken' }
+    : { buys: 'große Käufe', sells: 'große Verkäufe', mixed: 'große Orders, gemischt', sellersAbs: 'Verkäufer aufgesaugt', buyersAbs: 'Käufer aufgesaugt', broken: 'später durchbrochen' };
   // BEGIN tapeVerdict (absorb-zone/1, Uzi 09.12.2026 "go bubble": 491 BTC of big orders near 49,380 on 1m held, then up)
   // Absorption verdict of a big order zone, display only. Sellers absorbed: at least 40 % of the zone's big orders were
   // sells, and from the candle of the LAST big sell on no finished candle closed more than one row below the zone,
@@ -1130,7 +1128,7 @@
                 // Plain words (Uzi 06.12.2026: "3× | 0%" was not understandable): who hit the price, how often, how much.
                 const who = share >= 0.6 ? TAPE_T.buys : share <= 0.4 ? TAPE_T.sells : TAPE_T.mixed;
                 const verdictText = v ? ` · ${v.side < 0 ? TAPE_T.sellersAbs : TAPE_T.buyersAbs}${v.broken ? `, ${TAPE_T.broken}` : ''}` : '';
-                const label = `Tape ${model.timeframe || '?'} · ${TAPE_T.window} · ${z.hits}× ${who} · ${shortQty(z.qty)} ${unit}${verdictText}`;
+                const label = `Tape ${model.timeframe || '?'} · ${z.hits}× ${who} · ${shortQty(z.qty)} ${unit}${verdictText}`;
                 const w = ctx.measureText(label).width + 8;
                 // No room right of the bar (phone, order book at the edge): the label goes left of the bar.
                 const lx = x2 + 3 + w <= mediaSize.width - 60 ? x2 + 3 : Math.max(0, x1 - 3 - w);
@@ -1160,8 +1158,8 @@
   const DEPTH = { everyMs: 1000, maxShare: 0.22, maxPx: 200, labels: 6, gap: 15,
     symbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XMRUSDT', 'PAXGUSDT'], store: 'tim-chart-depth-filter-v1' };
   const DEPTH_T = EN
-    ? { important: 'Order book: important only', all: 'Order book: all', title: 'Important = several times the orders around it, standing for at least a minute (outlined: younger, may be pulled)', min: 'min', hour: 'h', fresh: 'new', least: '≥', sell: 'Sell', buy: 'Buy', book: 'Order book', at: 'as of', spot: 'Spot book', perp: 'Perp book', moved: 'moved to perp', ends: 'book data ends', ago: 'as of', s: 's', pulled: 'pulled', eaten: 'eaten', vanished: 'gone', live: 'live stream' }
-    : { important: 'Orderbuch: nur wichtige', all: 'Orderbuch: alle', title: 'Wichtig = ein Mehrfaches der Aufträge drumherum, steht seit mindestens einer Minute (nur Umriss: jünger, kann wieder verschwinden)', min: 'Min', hour: 'Std', fresh: 'neu', least: '≥', sell: 'Verkauf', buy: 'Kauf', book: 'Orderbuch', at: 'Stand', spot: 'Spot-Orderbuch', perp: 'Perp-Orderbuch', moved: 'auf Perp-Kurs verschoben', ends: 'Ende der Buchdaten', ago: 'Stand vor', s: 's', pulled: 'weggezogen', eaten: 'gefressen', vanished: 'verschwunden', before: 'vor', live: 'Live-Strom' };
+    ? { important: 'Order book: important only', all: 'Order book: all', title: 'Important = several times the orders around it, standing for at least a minute (outlined: younger, may be pulled)', min: 'min', hour: 'h', fresh: 'new', least: '≥', sell: 'Sell', buy: 'Buy', spot: 'Spot book', perp: 'Perp book', moved: 'moved to perp', ends: 'book data ends', ago: 'as of', s: 's', pulled: 'pulled', eaten: 'eaten', vanished: 'gone', live: 'live stream' }
+    : { important: 'Orderbuch: nur wichtige', all: 'Orderbuch: alle', title: 'Wichtig = ein Mehrfaches der Aufträge drumherum, steht seit mindestens einer Minute (nur Umriss: jünger, kann wieder verschwinden)', min: 'Min', hour: 'Std', fresh: 'neu', least: '≥', sell: 'Verkauf', buy: 'Kauf', spot: 'Spot-Orderbuch', perp: 'Perp-Orderbuch', moved: 'auf Perp-Kurs verschoben', ends: 'Ende der Buchdaten', ago: 'Stand vor', s: 's', pulled: 'weggezogen', eaten: 'gefressen', vanished: 'verschwunden', before: 'vor', live: 'Live-Strom' };
   const standText = w => {
     const m = Math.floor((w.standing_s || 0) / 60);
     if (!w.confirmed) return DEPTH_T.fresh;
@@ -1245,7 +1243,6 @@
               const important = depth.filter === 'important';
               const shift = Number(book.shift) || 0, step = book.step;
               const unit = symbol.replace(/USDT$/, '');
-              const bookClock = book.as_of ? `${book.as_of.slice(11, 16)} UTC` : '';
               const y = price => depth.series.priceToCoordinate(price + shift);
               const right = mediaSize.width, H = mediaSize.height;
               const maxW = Math.min(DEPTH.maxPx, right * DEPTH.maxShare);
@@ -1302,9 +1299,7 @@
                   const w = b.wall;
                   // The book's own price (round numbers like 49 000 stay round); the bar itself sits at the perp price.
                   const where = w ? (w.low === w.high ? fmt(w.peak) : `${fmt(w.low)}–${fmt(w.high)}`) : fmt(b.ask ? b.top : b.bottom);
-                  const bookStamp = bookClock ? ` · ${DEPTH_T.at} ${bookClock}` : '';
-                  const text = w ? `${DEPTH_T.book} · ${b.ask ? DEPTH_T.sell : DEPTH_T.buy} ${where} · ${shortQty(b.qty)} ${unit} · ${standText(w)}${bookStamp}`
-                    : `${DEPTH_T.book} · ${where} · ${shortQty(b.qty)} ${unit}${bookStamp}`;
+                  const text = w ? `${b.ask ? DEPTH_T.sell : DEPTH_T.buy} ${where} · ${shortQty(b.qty)} ${unit} · ${standText(w)}` : `${where} · ${shortQty(b.qty)}`;
                   const tw = ctx.measureText(text).width + 8;
                   ctx.fillStyle = 'rgba(11,15,22,0.86)';
                   ctx.fillRect(col - tw, at - 7, tw, 14);
@@ -1799,11 +1794,11 @@
   // stays the orange step line drawn above the box, unchanged.
   const PT = EN
     ? { target: 'Target', stop: 'Stop', open: 'Open P&L', rr: 'Reward/Risk', wait: 'Waiting for entry',
-        now: 'Market picture', own: 'own trend reading from day EMA20 + 4h EMA50',
+        now: 'Market picture', own: 'trend from day EMA20 + 4h EMA50',
         standAt: 'as of', sides: { LONG: 'Long', SHORT: 'Short', NEUTRAL: 'Neutral' },
         untested: 'untested', notStand: "not TIM's stand" }
     : { target: 'Ziel', stop: 'Stop', open: 'Offener G&V', rr: 'Chance/Risiko', wait: 'Wartet auf Einstieg',
-        now: 'Lagebild', own: 'eigene Trendlesart aus Tag EMA20 + 4h EMA50',
+        now: 'Lagebild', own: 'Trend aus Tag EMA20 + 4h EMA50',
         standAt: 'Stand', sides: { LONG: 'Long', SHORT: 'Short', NEUTRAL: 'Neutral' },
         untested: 'ungetestet', notStand: 'nicht TIMs Stand' };
   // Paper trade labels name paper, market and the journal's timeframe (B2); a timeframe already in the label is not doubled.
@@ -1938,9 +1933,13 @@
               // Paper pause: no open trade is drawn, the current verdict stands in its place (Uzi 24.12.2026).
               if (picture && positions.groups.has('plans_lagebild')) {
                 const when = picture.when || (EN ? 'time unknown' : 'Zeit unbekannt');
-                const text = `${PT.now} (${PT.own}) · ${picture.market || 'BTC'}\n`
-                  + `${PT.sides[picture.side]} · ${PT.standAt} ${when} Berlin · ${PT.untested} · ${PT.notStand}`;
-                label(ctx, text, 0, mediaSize.height - 36, 'rgba(70,80,98,0.95)', mediaSize, placed);
+                const stamp = `${PT.standAt} ${when} Berlin`;
+                const trust = `${PT.untested} · ${PT.notStand}`;
+                const lines = [`${PT.now} · ${picture.market || 'BTC'} · ${PT.sides[picture.side]}`, PT.own];
+                const last = `${stamp} · ${trust}`;
+                if (last.length > 50) lines.push(stamp, trust);
+                else lines.push(last);
+                label(ctx, lines.join('\n'), 0, mediaSize.height - (15 * lines.length + 3), 'rgba(70,80,98,0.95)', mediaSize, placed);
               }
               // Newest trade first: its labels get the free spots.
               for (const plan of [...model.plans].reverse()) {
@@ -2441,7 +2440,6 @@
   function drawPlans(groups) {
     for (const plan of model.plans || []) {
       const long = plan.direction === 'LONG';
-      const name = paperPlanName(plan);
       const side = long ? 'Long' : 'Short';
       const waiting = plan.status === 'OPEN';
       const closed = plan.status === 'CLOSED';
@@ -2462,7 +2460,7 @@
       // Box (zones, targets, labels): the positions primitive. A plan without targets keeps the old lines.
       // A boxed running or waiting plan keeps only its blue entry line on top of the box.
       const boxed = positionGeometry(plan) !== null;
-      const entryLeg = [plan.entry, '#70a7ff', 2, waiting ? 'dashed' : 'solid', `${name} ${side}`];
+      const entryLeg = [plan.entry, '#70a7ff', 2, waiting ? 'dashed' : 'solid', `${plan.label} ${side}`];
       const legs = closed
         ? (boxed ? [] : [[plan.entry, long ? 'rgba(53,211,154,0.7)' : 'rgba(255,101,119,0.7)', 1, 'solid', '']])
         : boxed ? [entryLeg]

@@ -7,7 +7,8 @@ chart page show the same facts as a few sentences above the interactive chart.
 Every fact comes from code that already draws or plans on the chart, nothing is made up:
 
 - price and data age: last closed 30m candle of the runtime series,
-- higher-timeframe bias: ``session_map.htf_bias`` (1D and 4h decide, 1W confirms),
+- higher-timeframe bias: ``chart_live.market_structure`` (1D and 4h BOS/MSS decide; the 1W
+  confirmation still comes from ``session_map.htf_bias``),
 - structure per timeframe: ``chart_live.market_structure`` (the BOS/MSS drawn in the chart),
 - location against the prior day's value area: ``session_map.location``,
 - value context (today's developing value against the prior day's) and its playbook:

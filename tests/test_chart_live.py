@@ -380,19 +380,26 @@ def test_trades_are_drawn_as_position_boxes_and_the_moved_stop_stays_a_step_line
     assert "positions.groups = groups;" in script  # the box follows the plan layer's checkbox
     # Paper trades say paper, market and timeframe on every label/marker (B2), without doubling a timeframe already in the name.
     assert "function paperPlanName(plan)" in script and "`${EN ? 'Paper' : 'Papier'} · BTC · ${plan.label}${tf}`" in script
-    assert script.count("paperPlanName(plan)") >= 4
+    assert script.count("paperPlanName(plan)") >= 3
+    assert "const name = `${paperPlanName(plan)} · ${g.long ? 'Long' : 'Short'}`;" in script
     assert "`${paperPlanName(plan)} ${long ? 'Long' : 'Short'}`" in script
     assert "String(plan.label || '').toLowerCase().includes(String(plan.timeframe).toLowerCase())" in script
+    # N5: only the axis title of the entry line stays short; box labels and arrows keep the full name.
+    assert "const entryLeg = [plan.entry, '#70a7ff', 2, waiting ? 'dashed' : 'solid', `${plan.label} ${side}`];" in script
+    assert "const entryLeg = [plan.entry, '#70a7ff', 2, waiting ? 'dashed' : 'solid', `${name} ${side}`];" not in script
 
 
 def test_tape_order_book_and_gex_labels_name_method_market_and_time():
-    """B2: orderflow and options marks name what they are, which market and which time/window."""
+    """B2/N1/N2: Tape names its timeframe, order book keeps its old short marks, GEX names market and time."""
     script = (Path(__file__).resolve().parents[1] / "src/dashboard/assets/tim_chart.js").read_text(encoding="utf-8")
-    assert "Tape ${model.timeframe || '?'} · ${TAPE_T.window} · ${z.hits}× ${who}" in script
-    assert "window: `last ${TAPE.spanCandles} candles`" in script and "window: `letzte ${TAPE.spanCandles} Kerzen`" in script
-    assert "book: 'Order book', at: 'as of'" in script and "book: 'Orderbuch', at: 'Stand'" in script
-    assert "${DEPTH_T.book} · ${b.ask ? DEPTH_T.sell : DEPTH_T.buy} ${where} · ${shortQty(b.qty)} ${unit}" in script
-    assert "book.as_of.slice(11, 16)} UTC" in script
+    # N1: spanCandles only sizes the price rows, it is not the window of the zones.
+    assert "Tape ${model.timeframe || '?'} · ${z.hits}× ${who} · ${shortQty(z.qty)} ${unit}" in script
+    assert "TAPE_T.window" not in script and "spanCandles` candles" not in script and "spanCandles` Kerzen" not in script
+    # N2: buy/sell in the order book is a resting order, not a direction; the old short marks return exactly.
+    assert "book: 'Order book', at: 'as of'" not in script and "book: 'Orderbuch', at: 'Stand'" not in script
+    assert "bookClock" not in script and "bookStamp" not in script
+    assert "${DEPTH_T.book}" not in script and "DEPTH_T.at" not in script
+    assert "const text = w ? `${b.ask ? DEPTH_T.sell : DEPTH_T.buy} ${where} · ${shortQty(b.qty)} ${unit} · ${standText(w)}` : `${where} · ${shortQty(b.qty)}`;" in script
     assert "Deribit, ${gexUnit} index" in script and "stamp.slice(0, 10)} ${stamp.slice(11, 16)} UTC" in script
 
 
