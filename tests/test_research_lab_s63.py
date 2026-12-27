@@ -50,13 +50,13 @@ def test_01_keine_zukunft():
     for case in cases:
         t = case.time + H
         assert set(case.votes) == set(range(1, 39))
-        for extreme in (False, True):
+        for extreme in (None, 1_000_000, 10):  # gelöscht, extrem hoch, extrem tief
             bars = {}
             for tf, series in inputs.bars.items():
                 step = H if tf == "spot" else data.INTERVAL_MS[tf]
                 bars[tf] = [b for b in series if b.open_time + step <= t]
                 if extreme:
-                    bars[tf].extend(bar(b.open_time, 1_000_000, step, buy=0)
+                    bars[tf].extend(bar(b.open_time, extreme, step, buy=0)
                                     for b in series if b.open_time + step > t)
             oi = [x for x in inputs.oi if x.time <= t - 5 * M]
             funding = [x for x in inputs.funding if x.time <= t]
@@ -447,3 +447,22 @@ def test_15_einfrieren(monkeypatch, tmp_path):
         s._frozen()
     git("commit", "-qam", "y")
     assert len(s._frozen()) == 40
+
+
+def test_16_validierung_nach_bestandenem_training(monkeypatch, tmp_path):
+    inputs = sample()
+    hashes = {"synthetisch": "a"}
+    monkeypatch.setattr(s, "_hashes", lambda root: hashes)
+    monkeypatch.setattr(s, "_frozen", lambda: "commit")
+    monkeypatch.setattr(s, "_load", lambda root, end: inputs)
+    monkeypatch.setattr(s, "setups", lambda *args: iter(()))
+    seen = []
+    monkeypatch.setattr(s, "_evaluate", lambda inputs, cases, name, carry: seen.append((name, carry)) or ({}, {}))
+    monkeypatch.setattr(s, "_gate", lambda sections: True)
+    counted = {"gate": 1, "hashes": hashes, "abschnitte": {n: s._counts([], Counter(), n) for n in s.SECTIONS}}
+    training = {"abschnitt": "training", "H1": "BESTANDEN", "H2": "NICHT BESTANDEN", "hashes": hashes, "commit": "commit"}
+    with pytest.raises(ValueError, match="Training"):
+        s.evaluate(tmp_path, "validierung", counted, tmp_path / "v.json", training | {"commit": "anderer"})
+    s.evaluate(tmp_path, "validierung", counted, tmp_path / "v.json", training)
+    assert seen == [("validierung", False)]
+    assert json.loads((tmp_path / "v.json").read_text())["abschnitt"] == "validierung"
