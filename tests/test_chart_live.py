@@ -81,11 +81,11 @@ def test_live_chart_draws_labelled_segments_from_their_origin() -> None:
     times = [c["time"] for c in model["candles"]]
     market = chart_live.tab_label(model["symbol"])
     for d in model["drawings"]:
-        assert (d["label"].startswith(d["tf"]) or d["label"].startswith(f"{market} {d['tf']} ")) and d["label"].strip()
+        assert d["label"].startswith(d["tf"]) and d["label"].strip()
         if d["group"] in ("structure", "trend"):
-            assert d["label"].startswith(f"{market} {d['tf']} "), d["label"]
+            assert d["mark"].startswith(f"{market} {d['tf']} "), d["mark"]
         if d["group"] == "structure":
-            assert "Struktur" in d["label"], d["label"]
+            assert d["mark"].startswith(f"{market} {d['tf']} Struktur "), d["mark"]
         assert d["t1"] in times and d["t2"] in times and d["t1"] < d["t2"], d
         if d["group"] not in ("trend", "structure") and not d.get("curve"):  # a VWAP line runs with price
             assert d["t2"] == times[-1] and d["p1"] == d["p2"] == d["price"]
@@ -166,7 +166,7 @@ def test_trend_line_ends_where_a_close_breaks_it() -> None:
                for i, h in enumerate(highs)]
     lines = trend_drawings(candles, "1h", width=2, market="BTC")
     upper = next(d for d in lines if "Hochs" in d["label"])
-    assert upper["label"].startswith("BTC 1h ")
+    assert upper["label"] == "1h Trend Hochs ↓ gebrochen" and upper["mark"] == "BTC 1h Trend Hochs ↓ gebrochen"
     assert upper["start_price"] == 20 and upper["anchor_price"] == 18 and upper["broken"] and "gebrochen" in upper["label"]
     assert upper["end"] == candles[20]["open_time"].isoformat()  # first close above the falling line
     times = [int(c["open_time"].timestamp()) for c in candles]
@@ -340,9 +340,10 @@ def test_structure_drawings_show_open_levels_and_labels() -> None:
     drawings = structure_drawings(candles, "1h", market="BTC")
     names = [d["name"] for d in drawings]
     assert "Strong Low" in names
-    assert all(d["label"].startswith("BTC 1h Struktur ") for d in drawings)
+    assert all(d["label"].startswith("1h ") for d in drawings)
+    assert all(d["mark"].startswith("BTC 1h Struktur ") for d in drawings)
     from src.dashboard.public_en import english_text
-    assert all("Structure" in english_text(d["label"]) for d in drawings)
+    assert all("Structure" in english_text(d["mark"]) for d in drawings)
     for d in drawings:
         assert d["price"] < 400  # the open candle never sets a level
     finished = [d for d in drawings if not d.get("open")]
@@ -352,6 +353,32 @@ def test_structure_drawings_show_open_levels_and_labels() -> None:
         assert d["finished"] is (not d.get("open"))
         if not d.get("open"):
             assert d["t1"] < d["tm"] < d["t2"] or d["t2"] - d["t1"] <= 3600
+
+
+def test_market_only_adds_mark_and_keeps_old_labels_and_names() -> None:
+    path = [120, 110, 100, 110, 120, 130, 140, 130, 120, 110, 100, 110, 120, 130, 140, 150, 160, 150, 140, 130, 120, 110, 100]
+    candles = _path(path)
+    for build, pattern in (
+        (structure_drawings, r"^1h (BOS|MSS) [↑↓]$|^1h Strong (Low|High)$|^1h BOS-Ziel [↑↓]$"),
+        (trend_drawings, r"^1h Trend (Hochs|Tiefs) [↑↓→]( gebrochen)?$"),
+    ):
+        plain = build(candles, "1h")
+        with_market = build(candles, "1h", market="BTC")
+        assert plain and len(plain) == len(with_market)
+        assert [d["label"] for d in with_market] == [d["label"] for d in plain]
+        assert [d["name"] for d in with_market] == [d["name"] for d in plain]
+        assert all("mark" not in d for d in plain)
+        assert all(re.fullmatch(pattern, d["label"]) for d in plain), [d["label"] for d in plain]
+        method = "Struktur" if build is structure_drawings else "Trend"
+        assert all(d["mark"].startswith(f"BTC 1h {method} ") for d in with_market)
+    from src.dashboard.public_en import english_chart_model
+    drawings = structure_drawings(candles, "1h", market="BTC")
+    english = english_chart_model({"drawings": drawings})["drawings"]
+    assert all(d["mark"].startswith("BTC 1h Structure ") for d in english)
+    trend = trend_drawings(candles, "1h", market="BTC")
+    translated = {d["mark"] for d in english_chart_model({"drawings": trend})["drawings"]}
+    assert all(m.startswith("BTC 1h Trend ") for m in translated)
+    assert "mark" not in english_chart_model({"drawings": [{"label": "1h BOS ↑"}]})["drawings"][0]
 
 
 def test_running_plan_carries_its_stop_steps():
@@ -401,6 +428,7 @@ def test_tape_order_book_and_gex_labels_name_method_market_and_time():
     assert "${DEPTH_T.book}" not in script and "DEPTH_T.at" not in script
     assert "const text = w ? `${b.ask ? DEPTH_T.sell : DEPTH_T.buy} ${where} · ${shortQty(b.qty)} ${unit} · ${standText(w)}` : `${where} · ${shortQty(b.qty)}`;" in script
     assert "Deribit, ${gexUnit} index" in script and "stamp.slice(0, 10)} ${stamp.slice(11, 16)} UTC" in script
+    assert "const text = named.has(item) ? (d.mark || d.label) + (d.clipped ? ' ←' : '') : '';" in script
 
 
 def test_lines_on_the_same_spot_share_one_name_and_one_axis_box():

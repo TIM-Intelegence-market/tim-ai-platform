@@ -270,8 +270,12 @@ def english_note(note: Any) -> Any:
 def english_chart_model(model: Mapping[str, Any]) -> dict[str, Any]:
     out = dict(model)
     out["groups"] = {key: GROUPS_EN.get(key, value) for key, value in (model.get("groups") or {}).items()}
-    out["drawings"] = [{**d, "name": english_text(d.get("name")), "label": english_text(d.get("label")), "note": english_text(d.get("note"))}
-                       for d in model.get("drawings") or []]
+    out["drawings"] = []
+    for d in model.get("drawings") or []:
+        translated = {**d, "name": english_text(d.get("name")), "label": english_text(d.get("label")), "note": english_text(d.get("note"))}
+        if "mark" in d:
+            translated["mark"] = english_text(d["mark"])
+        out["drawings"].append(translated)
     out["notes"] = [english_note(n) for n in model.get("notes") or []]
     plan_labels = {"Struktur 30m": "Structure 30m", "Lagebild": "Market picture", "KI-Gehirn": "AI brain", "Regel": "Rule"}
 

@@ -2718,7 +2718,7 @@
       const structure = d.group === 'structure';
       const position = structure ? (d.direction === 'UP' ? 'aboveBar' : 'belowBar') : (d.p2 >= model.last ? 'aboveBar' : 'belowBar');
       // Uzi 21.11.2026: the names stand on the chart only; the price axis keeps the number without a name.
-      const text = named.has(item) ? d.label + (d.clipped ? ' ←' : '') : '';
+      const text = named.has(item) ? (d.mark || d.label) + (d.clipped ? ' ←' : '') : '';
       const marker = {
         time: local(mid ? d.tm : d.tl || d.t1), position,
         color: d.color, shape: structure ? (d.direction === 'UP' ? 'arrowUp' : 'arrowDown') : 'circle', size: structure ? 0.6 : 0.4,

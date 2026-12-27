@@ -784,8 +784,10 @@ def market_structure(candles: Sequence[Mapping[str, Any]], timeframe: str, width
     return {"events": events, "trend": trend, "protected": protected, "target": target}
 
 
-def _market_label(market: str, timeframe: str, name: str) -> str:
-    return f"{market} {timeframe} {name}" if market else f"{timeframe} {name}"
+def _with_mark(row: dict[str, Any], market: str, name: str) -> dict[str, Any]:
+    if market:
+        row["mark"] = f"{market} {row['tf']} {name}"
+    return row
 
 
 def structure_drawings(candles: Sequence[Mapping[str, Any]], timeframe: str, market: str = "") -> list[dict[str, Any]]:
@@ -800,24 +802,27 @@ def structure_drawings(candles: Sequence[Mapping[str, Any]], timeframe: str, mar
     for event in structure["events"][-MAX_STRUCTURE:]:
         arrow = "↑" if event["direction"] == "UP" else "↓"
         what = "Bruch des Swings" if event["kind"] == "BOS" else "Bruch des " + ("Strong Low" if event["direction"] == "DOWN" else "Strong High")
-        result.append({"group": "structure", "tf": timeframe, "name": f"{event['kind']} {arrow}", "label": _market_label(market, timeframe, f"Struktur {event['kind']} {arrow}"),
-                       "price": event["level"], "start": event["swing_time"], "end": event["break_time"],
-                       "direction": event["direction"], "note": f"{what}, per Schlusskurs (Docht zählt nicht)"})
+        row = {"group": "structure", "tf": timeframe, "name": f"{event['kind']} {arrow}", "label": f"{timeframe} {event['kind']} {arrow}",
+               "price": event["level"], "start": event["swing_time"], "end": event["break_time"],
+               "direction": event["direction"], "note": f"{what}, per Schlusskurs (Docht zählt nicht)"}
+        result.append(_with_mark(row, market, f"Struktur {event['kind']} {arrow}"))
     trend = structure["trend"]
     if trend:
         level = structure["protected"]
         name = "Strong Low" if trend == "UP" else "Strong High"
         if level:
-            result.append({"group": "structure", "tf": timeframe, "name": name, "label": _market_label(market, timeframe, f"Struktur {name}"), "open": True,
-                           "price": level["price"], "start": closed[level["index"]]["open_time"].isoformat(),
-                           "direction": "DOWN" if trend == "UP" else "UP",
-                           "note": f"Trend {'auf' if trend == 'UP' else 'ab'}wärts; Schlusskurs {'darunter' if trend == 'UP' else 'darüber'} = MSS"})
+            row = {"group": "structure", "tf": timeframe, "name": name, "label": f"{timeframe} {name}", "open": True,
+                   "price": level["price"], "start": closed[level["index"]]["open_time"].isoformat(),
+                   "direction": "DOWN" if trend == "UP" else "UP",
+                   "note": f"Trend {'auf' if trend == 'UP' else 'ab'}wärts; Schlusskurs {'darunter' if trend == 'UP' else 'darüber'} = MSS"}
+            result.append(_with_mark(row, market, f"Struktur {name}"))
         target = structure["target"]
         if target:
             arrow = "↑" if trend == "UP" else "↓"
-            result.append({"group": "structure", "tf": timeframe, "name": f"BOS-Ziel {arrow}", "label": _market_label(market, timeframe, f"Struktur BOS-Ziel {arrow}"), "open": True,
-                           "price": target["price"], "start": closed[target["index"]]["open_time"].isoformat(), "direction": trend,
-                           "note": f"Schlusskurs {'darüber' if trend == 'UP' else 'darunter'} = BOS"})
+            row = {"group": "structure", "tf": timeframe, "name": f"BOS-Ziel {arrow}", "label": f"{timeframe} BOS-Ziel {arrow}", "open": True,
+                   "price": target["price"], "start": closed[target["index"]]["open_time"].isoformat(), "direction": trend,
+                   "note": f"Schlusskurs {'darüber' if trend == 'UP' else 'darunter'} = BOS"}
+            result.append(_with_mark(row, market, f"Struktur BOS-Ziel {arrow}"))
     return result
 
 
@@ -851,11 +856,12 @@ def trend_drawings(candles: Sequence[Mapping[str, Any]], timeframe: str, width: 
             continue
         arrow = "↑" if slope > 0 else "↓" if slope < 0 else "→"
         suffix = " gebrochen" if broken else ""
-        result.append({"group": "trend", "tf": timeframe, "name": f"{name} {arrow}{suffix}", "label": _market_label(market, timeframe, f"{name} {arrow}{suffix}"),
-                       "price": end_price, "start": closed[first["index"]]["open_time"].isoformat(), "broken": broken,
-                       "end": closed[end]["open_time"].isoformat(), "start_price": first["price"],
-                       "anchor_time": closed[second["index"]]["open_time"].isoformat(), "anchor_price": second["price"],
-                       "note": f"durch die letzten zwei Swing-{'Hochs' if kind == 'HIGH' else 'Tiefs'} ({width} Kerzen je Seite)"})
+        row = {"group": "trend", "tf": timeframe, "name": f"{name} {arrow}{suffix}", "label": f"{timeframe} {name} {arrow}{suffix}",
+               "price": end_price, "start": closed[first["index"]]["open_time"].isoformat(), "broken": broken,
+               "end": closed[end]["open_time"].isoformat(), "start_price": first["price"],
+               "anchor_time": closed[second["index"]]["open_time"].isoformat(), "anchor_price": second["price"],
+               "note": f"durch die letzten zwei Swing-{'Hochs' if kind == 'HIGH' else 'Tiefs'} ({width} Kerzen je Seite)"}
+        result.append(_with_mark(row, market, f"{name} {arrow}{suffix}"))
     return result
 
 
