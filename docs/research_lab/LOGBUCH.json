@@ -1,8 +1,22 @@
 {
   "schema": "tim_research_logbook/1",
   "purpose": "Ein Eintrag je Studie: was geprüft wurde, was herauskam und warum sie beendet ist. Damit keine tote Idee unbemerkt zweimal getestet wird. Quelle der Wahrheit bleiben Präregistrierung und Bericht; dieses Logbuch fasst sie nur zusammen.",
-  "updated": "2026-12-25",
+  "updated": "2026-12-27",
   "entries": [
+    {
+      "id": "S63",
+      "title": "8-Quellen-Regel gegen Market read und Zufall an Range-Rändern, BTC",
+      "started": "2026-12-26",
+      "status": "not_testable",
+      "result": "Nicht prüfbar: 0 Fälle im Training 10/2020–2023 und 1 im Jahr 2024 (nötig 60 und 30), Market read 63 und 21. Nur gezählt, keine Ergebnisse gerechnet.",
+      "lesson": "Die Quellen folgen dem letzten Lauf, der Einstieg am Rand handelt dagegen: 3 einige Quellen zeigten fast immer gegen den Trade. Schwelle nicht nachträglich lockern.",
+      "doc": "docs/research_lab/berichte/S63_ACHT_QUELLEN.md",
+      "evidence": {
+        "path": "mac:~/Documents/TIM/s63-data/zaehlung.json",
+        "sha256": "13363626ae0dadb86e8f1fd3be3c90ee07de473cb2704238057322d965bbc88a"
+      },
+      "verdict_en": "Eight-source rule at range edges: too few trades to judge."
+    },
     {
       "id": "S61",
       "title": "Gamma-Wände mit Kaufmauer und mit Tagesmarken, BTC, Vorwärtsbeobachtung",

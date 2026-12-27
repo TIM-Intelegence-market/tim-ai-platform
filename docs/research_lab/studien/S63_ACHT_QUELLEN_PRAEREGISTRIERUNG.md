@@ -2,7 +2,7 @@
 
 | Feld | Wert |
 |---|---|
-| Stand | 27.12.2026, **Version 0.4, Entwurf, noch nicht eingefroren.** Kein Fall gezählt, kein Ergebnis gerechnet. 0.2 → 0.3: 15 Funde des `studien-pruefer` eingearbeitet. 0.3 → 0.4: Klarstellungen aus Bau und Code-Prüfung, siehe Abschnitt 13 |
+| Stand | 27.12.2026, **Version 0.4, beendet: KEIN URTEIL.** Zähllauf verfehlt das Gate (Arm A 0 und 1, Arm B 63 und 21 Fälle), nie eingefroren, kein Ergebnis gerechnet. Bericht: `../berichte/S63_ACHT_QUELLEN.md`. 0.2 → 0.3: 15 Funde des `studien-pruefer` eingearbeitet. 0.3 → 0.4: Klarstellungen aus Bau und Code-Prüfung, siehe Abschnitt 13 |
 | Auftrag | Uzi 26.12.2026: Testplan für die neue 8-Quellen-Regel gegen Market read und Zufall, nach TIMs Forschungsprotokoll, Training 2020–2023, Validierung 2024, Holdout ab 2025 gesperrt, so genau, dass Codex ihn ohne Rückfragen umsetzen kann |
 | Protokoll | `../PROTOKOLL.md` 1.3. Abweichung nur für diese Studie: Training bis 2023-12-31 statt 2022-12-31, Validierung nur 2024 (Uzis Teilung, wie S55). Das macht 2023 zum Trainingsjahr und die Validierung kürzer; der Bericht nennt es als Lockerung. `protocol.py` und `split_of` bleiben unverändert und werden für die Teilung **nicht** benutzt |
 | Register | Eigene Familie mit 2 Hypothesen, nicht in `REGISTER.jsonl` (wie S34–S61) |
