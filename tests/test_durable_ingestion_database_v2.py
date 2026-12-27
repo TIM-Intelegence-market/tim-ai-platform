@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 import pytest_asyncio
@@ -12,6 +13,7 @@ from src.database.connection import Database
 from src.models.market_data import Trade
 
 
+SRC = Path(__file__).resolve().parents[1] / "src"
 DATABASE_URL = os.getenv("TIM_DURABLE_TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(not DATABASE_URL, reason="isolated durable-ingestion PostgreSQL URL not provided")
 BASE = datetime.now(timezone.utc).replace(second=0, microsecond=0) - timedelta(hours=2)
@@ -255,6 +257,8 @@ async def runtime(database, monkeypatch):
     settings = replace(main.settings, dashboard_port=0, timeframes=("1m", "5m"))
     monkeypatch.setattr(main, "settings", settings)
     monkeypatch.setattr(recovery, "settings", settings)
+    async with database.acquire() as connection:  # a gap reads live_cutover_receipts
+        await connection.execute((SRC / "database/migrations/006_live_cutover_deferred.sql").read_text(encoding="utf-8"))
     app = main.TIMApplication()
     await app.database.connect()
     try:
@@ -274,7 +278,7 @@ async def _feed(app, *trades: tuple[int, int, float, float]) -> None:
     for trade_id, seconds, price, quantity in trades:
         await app.ingest_trade(Trade("BTCUSDT", price, quantity, HOUR + timedelta(seconds=seconds), trade_id, False))
     for _ in range(3 * len(trades)):
-        await app.enrichment_worker.run_once()
+        await app.run_worker_once()
     async with app.database.acquire() as connection:
         assert await connection.fetchval("SELECT count(*) FROM ingestion_outbox WHERE status<>'COMPLETED'") == 0
 
@@ -387,8 +391,48 @@ async def test_a_failed_restore_is_repeated_before_the_next_trade(runtime, monke
     monkeypatch.setattr(runtime.durable_store, "processed_trades_since", no_answer)
     with pytest.raises(TimeoutError):
         await runtime.restore_persisted_state(reset=True)
+    await runtime.ingest_trade(Trade("BTCUSDT", 101.0, 1.0, HOUR + timedelta(seconds=20), 3, False))
+    with pytest.raises(TimeoutError):
+        await runtime.run_worker_once()
+    async with runtime.database.acquire() as connection:  # the failure is not charged to the waiting trade
+        assert await connection.fetchval("SELECT attempts FROM ingestion_outbox WHERE aggregate_trade_id=3") == 0
     monkeypatch.setattr(runtime.durable_store, "processed_trades_since", read)
-    await _feed(runtime, (3, 300, 103.0, 1.0))
+    await _feed(runtime, (4, 300, 103.0, 1.0))
+    assert await _candle(runtime, "1m") == await _candle(runtime, "5m") == (100.0, 101.0, 100.0, 101.0, 4.0, 3)
+
+
+@pytest.mark.asyncio
+async def test_a_late_trade_corrects_a_candle_closed_by_a_trade_that_is_not_acknowledged(runtime, monkeypatch) -> None:
+    await _feed(runtime, (1, 0, 100.0, 1.0))
+    store = runtime.durable_store
+    acknowledge, fail = store.acknowledge, store.fail
+
+    async def no_answer(*_args, **_kwargs):
+        raise TimeoutError("TEST_ONLY database did not answer")
+
+    async def fail_without_wait(outbox_id, error, **kwargs):
+        return await fail(outbox_id, error, **{**kwargs, "retry_delay_seconds": 0})
+
+    monkeypatch.setattr(store, "acknowledge", no_answer)
+    monkeypatch.setattr(store, "fail", fail_without_wait)
+    # Through the store: the ingress would ask the exchange for the missing trade 2.
+    await store.ingest_trade(Trade("BTCUSDT", 103.0, 1.0, HOUR + timedelta(seconds=300), 3, False))
+    await runtime.run_worker_once()  # closes the candles, then the acknowledgement of trade 3 fails
+    monkeypatch.setattr(store, "acknowledge", acknowledge)
+    await store.ingest_trade(Trade("BTCUSDT", 90.0, 2.0, HOUR + timedelta(seconds=30), 2, False))
+    await _feed(runtime, (4, 310, 103.0, 1.0))
+    assert await _candle(runtime, "1m") == await _candle(runtime, "5m") == (100.0, 100.0, 90.0, 90.0, 3.0, 2)
+
+
+@pytest.mark.asyncio
+async def test_a_restart_looks_past_deferred_trades_for_the_last_finished_one(runtime) -> None:
+    await _feed(runtime, (1, 0, 100.0, 1.0), (2, 10, 101.0, 2.0))
+    await runtime.ingest_trade(Trade("BTCUSDT", 103.0, 1.0, HOUR + timedelta(seconds=300), 3, False))
+    async with runtime.database.acquire() as connection:
+        await connection.execute("UPDATE ingestion_outbox SET status='DEFERRED' WHERE aggregate_trade_id=3")
+    await runtime.ingest_trade(Trade("BTCUSDT", 104.0, 1.0, HOUR + timedelta(seconds=301), 4, False))
+    await runtime.restore_persisted_state(reset=True)
+    await runtime.run_worker_once()
     assert await _candle(runtime, "1m") == await _candle(runtime, "5m") == (100.0, 101.0, 100.0, 101.0, 3.0, 2)
 
 

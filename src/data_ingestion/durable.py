@@ -866,9 +866,9 @@ class DurableIngestionStore:
         return CursorState.from_row(row) if row else None
 
     async def resume_time(self, symbol: str, worker_name: str) -> datetime | None:
-        """Trade time from which candles may still be open: that of the last trade before the waiting work, None if empty.
+        """Trade time from which candles may still be open: that of the last finished trade before the waiting work.
 
-        Uses the strict-order head query of the worker, then two reads by primary key.
+        None if there is neither. Finished means the same as in ``processed_trades_since``.
         """
         async with self.database.acquire() as connection:
             head = await connection.fetchval(
@@ -880,12 +880,18 @@ class DurableIngestionStore:
             )
             return await connection.fetchval(
                 """SELECT min(trade_time) FROM (
-                       (SELECT trade_time FROM agg_trades WHERE symbol=$1 AND ($2::bigint IS NULL OR aggregate_trade_id<$2)
-                        ORDER BY aggregate_trade_id DESC LIMIT 1)
+                       (SELECT raw.trade_time FROM agg_trades raw
+                        WHERE raw.symbol=$1 AND ($2::bigint IS NULL OR raw.aggregate_trade_id<$2)
+                        AND NOT EXISTS (
+                            SELECT 1 FROM ingestion_outbox work
+                            WHERE work.worker_name=$3 AND work.aggregate_trade_id=raw.aggregate_trade_id
+                              AND work.symbol=raw.symbol AND work.status<>'COMPLETED')
+                        ORDER BY raw.aggregate_trade_id DESC LIMIT 1)
                        UNION ALL
                        SELECT trade_time FROM agg_trades WHERE symbol=$1 AND aggregate_trade_id=$2) edge""",
                 symbol,
                 head,
+                worker_name,
             )
 
     async def processed_trades_since(self, symbol: str, since: datetime) -> list[Trade]:

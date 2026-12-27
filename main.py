@@ -274,9 +274,6 @@ class TIMApplication:
 
     async def process_persisted_trade(self, item: OutboxItem, trade: Trade) -> dict:
         """Run enrichment outside the WebSocket reader for one durable raw event."""
-        if not getattr(self, "_state_restored", True):
-            # The last restore failed half way: finish it first, or the open candles are lost.
-            await self.restore_persisted_state(reset=True)
         try:
             completed = await self._enrich_trade(trade)
         except asyncio.CancelledError:
@@ -630,12 +627,19 @@ class TIMApplication:
             }
         return {**self._ingestion_health_snapshot, **self._health_labels(monotonic(), cached=True)}
 
+    async def run_worker_once(self) -> dict:
+        if not getattr(self, "_state_restored", True):
+            # The last restore failed before the candle state was complete: finish it first, or the open candles are lost.
+            # Before any work is claimed, so the failure is not charged to a trade.
+            await self.restore_persisted_state(reset=True)
+        return await self.enrichment_worker.run_once()
+
     async def _worker_loop(self) -> None:
         loop = asyncio.get_running_loop()
         next_probe = loop.time()
         while not self.worker_stop.is_set():
             try:
-                result = await self.enrichment_worker.run_once()
+                result = await self.run_worker_once()
                 terminal_blocked = result.get("status") == "TERMINAL_BLOCKED"
                 if terminal_blocked:
                     with self.dashboard_state.lock:

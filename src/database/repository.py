@@ -284,9 +284,7 @@ class MarketRepository:
         The state in memory only tells that the period is over. Its values can be wrong: a trade counted twice after a failed
         acknowledgement, a late trade missing, equal timestamps in another order, a start in the middle of the period.
         """
-        if self.reconcile_parents:
-            async with self.database.acquire() as con:
-                candle = await self._from_trades(con, candle)
+        if self.reconcile_parents:  # has its own rules which candle wins; unchanged
             return await self.upsert_candle(candle)
         _validate_candle_for_persistence(candle)
         async with self.database.acquire() as con:
@@ -298,6 +296,17 @@ class MarketRepository:
                 if stored != candle:
                     await self._write_candle(con, stored)
         return stored
+
+    async def refresh_candles(self, trade: Trade, timeframes: tuple[str, ...]) -> None:
+        """Recompute the stored candles that ``trade`` belongs to; one that is not stored yet is closed later."""
+        async with self.database.acquire() as con:
+            rows = await con.fetch(
+                """SELECT * FROM candles WHERE symbol=$1 AND timeframe=ANY($2::text[]) AND closed
+                   AND open_time<=$3 AND close_time>$3""",
+                trade.symbol, list(timeframes), trade.event_time,
+            )
+        for row in rows:
+            await self.close_candle(Candle(**dict(row)))
 
     @staticmethod
     async def _from_trades(con, candle: Candle) -> Candle:
