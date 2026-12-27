@@ -557,7 +557,7 @@ class PublicDashboardServer:
     def build_desk(self) -> dict[str, Any]:
         """The market read (BTC perp 1h) from the chart model TIM already builds, plus the 4h structure, the gamma
         snapshot and the group's lean in one word (no names, no texts)."""
-        from src.dashboard import group_view, market_desk
+        from src.dashboard import group_view, market_desk, market_stand
         from src.dashboard.gamma_data import prep_block
         from src.dashboard.session_map import build_session_map
 
@@ -572,7 +572,8 @@ class PublicDashboardServer:
         fresh = view.get("built") and time.time() - float(view["built"]) < 12 * 3600
         from src.dashboard import usd_context
 
-        return market_desk.build(model, htf, gamma, view.get("mood") if fresh else None, usd=usd_context.CACHE.get())
+        desk = market_desk.build(model, htf, gamma, view.get("mood") if fresh else None, usd=usd_context.CACHE.get())
+        return {**desk, "missing_hours": market_stand.model_holes(model)}
 
     def desk_price(self) -> float | None:
         from src.dashboard.shell import _last_price

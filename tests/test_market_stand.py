@@ -74,6 +74,37 @@ def test_an_old_read_says_since_when_and_no_read_gives_no_line():
     assert market_stand.line(None) == "" and market_stand.line({"status": "EMPTY"}) == ""
 
 
+def test_a_hole_in_the_candles_is_named_even_when_the_last_candle_is_fresh():
+    desk = _desk()
+    assert market_stand.missing_hours(desk) == 0 and "INCOMPLETE" not in market_stand.line(desk, "en", NOW.timestamp())
+    holed = dict(desk, candles=[*desk["candles"][:-6], *desk["candles"][-4:]])
+    assert market_stand.build(holed, NOW.timestamp())["old_since"] is None
+    assert "INCOMPLETE, 2 hours are missing in the candles" in market_stand.line(holed, "en", NOW.timestamp())
+    assert "UNVOLLSTÄNDIG, 2 Stunden fehlen" in market_stand.line(holed, "de", NOW.timestamp())
+
+
+def test_only_a_really_empty_hour_counts_as_missing():
+    hours = [NOW.timestamp() // 3600 * 3600 + i * 3600 for i in range(10)]
+    assert market_stand.holes([]) == market_stand.holes(hours) == 0
+    assert market_stand.holes([*hours, hours[4]]) == 0  # doubled
+    for shift in (-1800, -600, -1, 1, 600, 1800):  # shifted either way, inside and at both ends
+        for i in (0, 4, 9):
+            assert market_stand.holes([*hours[:i], hours[i] + shift, *hours[i + 1:]]) == 0
+    assert market_stand.holes([*hours[:4], hours[3], *hours[5:]]) == 1  # a double does not hide the empty hour
+    assert market_stand.holes(reversed([*hours[:4], *hours[6:]])) == 2
+
+
+def test_a_hole_older_than_the_kept_candles_is_named_too():
+    model = _model(FALLING)
+    assert market_stand.model_holes(model) == 0
+    gone = dict(model, candles=[*model["candles"][:20], *model["candles"][23:]])
+    desk = {**market_desk.build(gone, "DOWN", None, "down", now=NOW), "missing_hours": market_stand.model_holes(gone)}
+    assert market_stand.holes(c[0] for c in desk["candles"]) == 0 and "INCOMPLETE, 3 hours" in market_stand.line(desk, "en", NOW.timestamp())
+    before = dict(model, candles=[dict(model["candles"][0], time=model["candles"][0]["time"] - 200 * 3600), *[
+        dict(model["candles"][0], time=model["candles"][0]["time"] - i * 3600) for i in range(60, 0, -1)], *model["candles"]])
+    assert market_stand.model_holes(before) == 0  # outside the hours the read uses
+
+
 def test_the_same_line_stands_on_market_read_and_bitcoin():
     desk = _desk()
     for lang in ("en", "de"):
@@ -118,3 +149,16 @@ def test_analysis_log_shows_the_stand_and_calls_its_entries_context():
     assert "ms-line" not in server.render_page("/analyses", {"lang": "de", "m": "ETH"}, member=True).split("</style>")[-1]
     server.desk = None
     assert "ms-line" not in server.render_page("/analyses", {}, member=True).split("</style>")[-1]
+
+
+def test_the_server_hands_the_holes_of_the_full_model_to_the_stand(tmp_path):
+    import threading
+    from types import SimpleNamespace
+
+    from src.dashboard.public_server import PublicDashboardServer
+
+    model = _model(FALLING)
+    gone = dict(model, candles=[*model["candles"][:20], *model["candles"][23:]])
+    server = SimpleNamespace(english_model=lambda *a: gone, group_view_dir=tmp_path,
+                             state=SimpleNamespace(lock=threading.Lock(), gamma={}, chart_series=dict))
+    assert PublicDashboardServer.build_desk(server)["missing_hours"] == 3
