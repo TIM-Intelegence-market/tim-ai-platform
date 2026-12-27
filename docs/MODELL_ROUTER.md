@@ -23,6 +23,6 @@ escalate(r.stufe)              # nächste Stufe oder None
 
 Vorrang: privat > Bild > Reasoning > Aufgabenart > Masse > Standard. Fällt lokal aus, geht
 Nicht-Privates auf Cloud zurück; Privates bricht ab statt zu senden.
-Passt zu den Subagenten in `.claude/agents/` (Sonnet Routine, Opus Studien) und zum
+Passt zu den Subagenten in `.claude/agents/` (Haiku Suche, Opus Studien) und zum
 Qwen-Rückfall in `src/local_first/`. Änderungen der Zuordnung nur in `routes.json`.
 Prüfen: `pytest tests/test_model_router.py`.

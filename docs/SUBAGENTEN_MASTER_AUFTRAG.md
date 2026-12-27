@@ -1,5 +1,9 @@
 # TIM Master-Sitzung: Auftragstext (Stand 15.11.2026)
 
+> **Stand 27.12.2026:** Aktiv ist nur noch `studien-pruefer`. Die anderen sieben Agenten liegen in
+> `archiv/claude-werkzeuge/agents/`, ihre Aufgaben machen die TIM-Skills (Tabelle in der `README.md` dort).
+> Dieser Auftragstext ist damit nicht mehr zu benutzen.
+
 Einfügen in eine **Claude-Code-Sitzung auf dem Mac, gestartet im Ordner `~/TIM-live`** (Handy-App: Geräte > Uzeyirs-Mac-mini > Neue Sitzung > Ordner TIM-live). Modell: Sonnet. Der Studien-Prüfer läuft auf Opus.
 
 ```

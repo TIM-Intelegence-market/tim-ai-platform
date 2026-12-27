@@ -317,7 +317,7 @@ Modelle A0–A6 → Evidence Registry (`REGISTER.jsonl`, Gedächtnis G-Status) �
 | P5 | Präregistrierung S40 (H1–H3, Weg V) mit Schwellen, Stichprobenzielen, Abbruchkriterien | `docs/research_lab/studien/S40_..._PRAEREGISTRIERUNG.md` | Review `studien-pruefer`, Einfrieren nur auf Uzis Wort | nein |
 | P6 | Verfallstest G7 (BTC, vorwärts; historisch nur mit Uzis Wort) | `src/research_lab/fusion/expiry.py` | Unit-Tests | nein |
 | P7 | Recorder-Erweiterung ETH-Optionen, Vanna/IV je Strike mitschreiben | `src/research_lab/options_flow/recorder.py` | Tests, dann Mac-Dienst neu starten | **ja (Mac-Dienst)**, eigene Freigabe |
-| P8 | Schatten-Anzeige der Regime im Journal/Control Center | Dashboard | `control-center-pruefer` | **ja (Anzeige)**, eigene Freigabe |
+| P8 | Schatten-Anzeige der Regime im Journal/Control Center | Dashboard | Skill `tim-pruefen` | **ja (Anzeige)**, eigene Freigabe |
 
 Nicht-Ziele: kein Live-Signal, keine Risiko-Engine-Änderung, kein Kauf von Daten, kein Holdout, keine neue
 Orderflow-Rückschau ohne Uzis Wort.
