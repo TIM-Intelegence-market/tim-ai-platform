@@ -37,23 +37,19 @@ jobs:
     # Pull requests from forks never reach a self-hosted machine.
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    # Isolated test database only (tests/conftest.py refuses any other target): PostgreSQL 16 as a
-    # service container on port 5434, database tim_test, role tim. The password is CI-only.
-    services:
-      postgres:
-        # Official Docker library image via the AWS ECR Public mirror: Docker Hub rate-limits
-        # anonymous pulls on shared GitHub runners (429 on auth.docker.io, 16.12.2026).
-        image: public.ecr.aws/docker/library/postgres:16
-        env:
-          POSTGRES_USER: tim
-          POSTGRES_PASSWORD: tim_ci_only
-          POSTGRES_DB: tim_test
-        ports:
-          - 5434:5432
-        options: >-
-          --health-cmd "pg_isready -U tim -d tim_test"
-          --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
+      # Isolated test database only (tests/conftest.py refuses any other target): the PostgreSQL 16 that is
+      # installed on the GitHub machine, on port 5434, database tim_test, role tim. The password is CI-only.
+      # No image is pulled: registries refused the shared machines ("Data limit exceeded", 7 red runs on 26.12.2026).
+      - name: Start the test database
+        run: |
+          sudo systemctl start postgresql.service
+          sudo -u postgres psql -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SET port = 5434"
+          sudo systemctl restart postgresql.service
+          timeout 60 sh -c 'until pg_isready -h 127.0.0.1 -p 5434; do sleep 1; done'
+          sudo -u postgres psql -p 5434 -v ON_ERROR_STOP=1 -c "CREATE ROLE tim LOGIN SUPERUSER PASSWORD 'tim_ci_only'"
+          sudo -u postgres createdb -p 5434 -O tim tim_test
+          PGPASSWORD=tim_ci_only psql -h 127.0.0.1 -p 5434 -U tim -d tim_test -c "SELECT version()"
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
