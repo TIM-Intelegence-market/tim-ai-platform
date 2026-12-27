@@ -777,7 +777,7 @@ def test_an_emptied_stopped_live_account_claims_neither_a_loss_nor_a_withdrawal(
     ended = live_page(_live_status(equity_usd=0.0, stopped=True, auto_active=False))
     assert "Test ended" in ended and "result unknown" in ended and "lost or taken out" in ended and "the real-money test is over" in ended
     assert "-100.00 %" not in ended and "waiting for a fresh" not in ended and "emergency stop" not in ended
-    assert selftest.check_live({"pages": {("/live", "member"): ended}}) is None
+    assert selftest.check_live({"pages": {("/live", "member"): ended}, "live": _live_status(equity_usd=0.0, stopped=True, auto_active=False)}) is None
     assert "owner took" not in ended and "no trading result" not in ended
     rest = live_page(_live_status(equity_usd=0.008, stopped=True, auto_active=False))
     assert "result unknown" in rest and "-99.99 %" not in rest

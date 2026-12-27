@@ -13,7 +13,7 @@ NOW = datetime(2026, 12, 26, 18, 0, tzinfo=timezone.utc).timestamp()
 def ctx(**change):
     pages = {(path, role): "<p>ok</p>" for path in selftest.PAGES for role in ("member", "owner")}
     pages[("/journal", "member")] = "<p><b>Paused since 22 Dec.</b></p>"
-    base = {"now": NOW, "pages": pages, "names": ["Tarnwort"], "paused": NOW - 3600, "candle_age": 20.0}
+    base = {"now": NOW, "pages": pages, "names": ["Tarnwort"], "paused": NOW - 3600, "live": None, "candle_age": 20.0}
     base["pages"].update(change.pop("pages", {}))
     return {**base, **change}
 
@@ -48,8 +48,33 @@ def test_each_review_finding_is_caught():
     assert "live" in failed(selftest.evaluate(ctx(pages={("/live", "member"): "<b>-100.00 %</b>"})))
 
 
+def test_an_emptied_real_money_account_may_claim_no_result():
+    def problem(text, **status):
+        live = {"stopped": True, "equity_usd": 0.4, "position": None, **status}
+        return failed(selftest.evaluate(ctx(live=live, pages={("/live", "member"): text}))).get("live")
+
+    honest = "<b>Test ended</b><small>result unknown: the balance does not show whether money was lost or taken out · start 57.05 $</small>"
+    assert problem(honest) is None
+    assert "99.99 %" in problem("-99.99 %") and "100.88 %" in problem("−100.88 %")
+    assert "does not say" in problem("<b>Test ended</b>")
+    for claim in ("-56.65 $", "-98.90 %", "The money was withdrawn", "Everything was lost", "paid out"):
+        assert "claims" in problem(honest + f"<p>{claim}</p>"), claim
+    # a running account, a real position and a normal loss are no findings
+    assert problem("-12.30 %", stopped=False, equity_usd=50.0) is None
+    assert problem("-12.30 %", position={"side": "long"}) is None
+
+
+def test_the_real_live_page_passes_its_check(tmp_path):
+    server = PublicDashboardServer(DashboardState(), "127.0.0.1", 0)
+    server.live_status_file = tmp_path / "live.json"
+    server.live_status_file.write_text(json.dumps({"schema": "tim-live-status/1", "equity_usd": 0.4, "start_equity_usd": 57.05, "stopped": True,
+                                                   "position": None, "start_at": "2026-11-01T15:09:45+00:00"}), encoding="utf-8")
+    context = selftest.context(server, NOW)
+    assert selftest._live_ended(context["live"]) and selftest.check_live(context) is None
+
+
 def test_a_broken_check_counts_as_failed_and_hides_no_other():
-    result = selftest.evaluate({"now": NOW, "pages": {}, "names": [], "paused": None})  # no candle_age
+    result = selftest.evaluate({"now": NOW, "pages": {}, "names": [], "paused": None, "live": None})  # no candle_age
     assert failed(result) == {"candles": "check failed: KeyError"}
 
 
