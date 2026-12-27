@@ -49,8 +49,8 @@ jobs:
           sudo systemctl restart postgresql.service
           timeout 60 sh -c 'until pg_isready -h 127.0.0.1 -p 5434; do sleep 1; done'
           sudo -u postgres psql -p 5434 -v ON_ERROR_STOP=1 -c "CREATE ROLE tim LOGIN SUPERUSER PASSWORD 'tim_ci_only'"
-          sudo -u postgres createdb -p 5434 -O tim tim_test
-          PGPASSWORD=tim_ci_only psql -h 127.0.0.1 -p 5434 -U tim -d tim_test -c "SELECT version()"
+          sudo -u postgres createdb -p 5434 -O tim -E UTF8 tim_test
+          PGPASSWORD=tim_ci_only psql -h 127.0.0.1 -p 5434 -U tim -d tim_test -c "SELECT version(), current_setting('server_encoding')"
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
