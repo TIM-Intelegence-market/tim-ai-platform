@@ -1,5 +1,8 @@
 # Trading-Skills aus claude-trading-skills
 
+> **Archiviert am 27.12.2026:** Alle hier genannten Skills liegen jetzt in `archiv/claude-werkzeuge/skills/`. Die Pfade
+> unten zeigen den Stand davor.
+
 Stand 22.10.2026. Quelle: <https://github.com/tradermonty/claude-trading-skills>, Commit `cb0f3aa`
 (19.10.2026), MIT-Lizenz, Copyright (c) 2026 TraderMonty. Die Sammlung hat rund 75 Skills; viele sind auf
 US-Aktien, Dividenden und den kostenpflichtigen Datendienst FMP zugeschnitten. Übernommen wurden nur die zehn,

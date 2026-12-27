@@ -15,3 +15,4 @@
 # Herkunft: TIM-Subagenten (studien-pruefer, pr-reviewer, mac-server-waechter, daten-steward, journal-auswerter, quellen-abgleicher, chart-ui-pruefer, control-center-pruefer)
 
 - Eigene Entwürfe für TIM, keine fremden Prompts. Plan, Grenzen und Änderungen: `docs/SUBAGENTEN_PLAN.md`; Steuerung: `docs/SUBAGENTEN_MASTER_AUFTRAG.md`.
+- Seit 27.12.2026 ist nur noch `studien-pruefer` hier aktiv, die anderen sieben liegen in `archiv/claude-werkzeuge/agents/`.

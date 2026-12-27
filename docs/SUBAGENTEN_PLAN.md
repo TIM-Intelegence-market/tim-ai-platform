@@ -1,5 +1,8 @@
 # Subagenten-Plan für TIM
 
+> **Stand 27.12.2026:** Aktiv ist nur noch `studien-pruefer`. Die anderen sieben Agenten liegen in
+> `archiv/claude-werkzeuge/agents/`, ihre Aufgaben machen die TIM-Skills (Tabelle in der `README.md` dort).
+
 Stand 15.11.2026, **ENTWURF 0.3** (Auftrag: Uzi, 15.11.2026; 0.3: zwei UI-Prüfer ergänzt, Änderungen in Abschnitt 13). Ergänzt `docs/MULTI_AGENTEN_SYSTEM.md`: Dort stehen die
 Rollen der ganzen Kette, hier stehen acht konkrete Subagenten mit Grenzen, die man in einer Sitzung aufrufen kann.
 Die Definitionen liegen unter `.claude/agents/`.
