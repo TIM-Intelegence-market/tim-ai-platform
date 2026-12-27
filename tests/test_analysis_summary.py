@@ -76,24 +76,69 @@ def test_structure_follows_the_chart_bos_mss():
     assert "keins (Kurs über allen Hauptleveln)" in render_de(summary) and "none (price above all main levels)" in render_en(summary)
 
 
-def test_bias_sentence_uses_the_same_structure_rows_as_the_list(monkeypatch):
-    from src.dashboard import analysis_summary
+def test_bias_and_weekly_confirmation_come_from_the_session_map(monkeypatch):
+    from src.dashboard import analysis_summary, session_map
+    from src.dashboard.chart_model import analytical_series
 
-    def rows(daily, four):
-        return [{"timeframe": "4h", "trend": four, "last_event": None},
-                {"timeframe": "1d", "trend": daily, "last_event": None}]
+    series = _runtime_series()
+    prep = session_map.build_session_map(analytical_series(series, NOW), NOW)
+    expected = prep.get("bias") or {}
+    # The chart structure pretends the opposite; the summary must still use session_map's bias.
+    trend = "DOWN" if expected.get("bias") == "LONG" else "UP"
+    monkeypatch.setattr(analysis_summary, "_structure", lambda *args, **kwargs: [
+        {"timeframe": "1d", "trend": trend, "last_event": None},
+        {"timeframe": "4h", "trend": trend, "last_event": None},
+    ])
+    summary = build_summary(series, {}, NOW)
+    assert summary["bias"] == (expected.get("bias") or "UNKNOWN")
+    assert summary["weekly_confirms"] == bool(expected.get("weekly_confirms"))
+    assert not hasattr(analysis_summary, "_bias_from_structure")
+
+
+def test_bias_sentence_names_method_and_states(monkeypatch):
+    from src.dashboard import session_map
 
     cases = [
-        ("UP", "UP", "LONG", "Long-Bias (1D und 4h aufwärts)", "long bias (1D and 4h up)"),
-        ("UP", "DOWN", "NEUTRAL", "kein klarer Bias (1D und 4h uneins)", "no clear bias (1D and 4h disagree)"),
-        ("UP", None, "NEUTRAL", "kein klarer Bias (1D oder 4h noch ohne Trend)", "no clear bias (1D or 4h has no trend yet)"),
-        (None, None, "NEUTRAL", "kein klarer Bias (1D und 4h noch ohne Trend)", "no clear bias (1D and 4h have no trend yet)"),
+        ({"1D": "UP", "4h": "UP", "1W": "UP"}, "LONG", True,
+         "Übergeordnet (Trend-Bias aus den letzten Hochs und Tiefs, 1D und 4h): Long-Bias (1D und 4h aufwärts), Woche bestätigt.",
+         "Higher timeframes (trend bias from the last highs and lows, 1D and 4h): long bias (1D and 4h up), week confirms."),
+        ({"1D": "DOWN", "4h": "DOWN", "1W": "DOWN"}, "SHORT", True,
+         "Übergeordnet (Trend-Bias aus den letzten Hochs und Tiefs, 1D und 4h): Short-Bias (1D und 4h abwärts), Woche bestätigt.",
+         "Higher timeframes (trend bias from the last highs and lows, 1D and 4h): short bias (1D and 4h down), week confirms."),
+        ({"1D": "UP", "4h": "DOWN", "1W": "UNKNOWN"}, "NEUTRAL", False,
+         "Übergeordnet (Trend-Bias aus den letzten Hochs und Tiefs, 1D und 4h): kein klarer Bias, 1D und 4h uneins (1D aufwärts, 4h abwärts).",
+         "Higher timeframes (trend bias from the last highs and lows, 1D and 4h): no clear bias, 1D and 4h disagree (1D up, 4h down)."),
+        ({"1D": "UP", "4h": "RANGE", "1W": "UNKNOWN"}, "NEUTRAL", False,
+         "Übergeordnet (Trend-Bias aus den letzten Hochs und Tiefs, 1D und 4h): kein klarer Bias, einer von beiden ohne klaren Trend (1D aufwärts, 4h ohne klaren Trend).",
+         "Higher timeframes (trend bias from the last highs and lows, 1D and 4h): no clear bias, one of them without a clear trend (1D up, 4h without a clear trend)."),
+        ({"1D": "RANGE", "4h": "DOWN", "1W": "UNKNOWN"}, "NEUTRAL", False,
+         "Übergeordnet (Trend-Bias aus den letzten Hochs und Tiefs, 1D und 4h): kein klarer Bias, einer von beiden ohne klaren Trend (1D ohne klaren Trend, 4h abwärts).",
+         "Higher timeframes (trend bias from the last highs and lows, 1D and 4h): no clear bias, one of them without a clear trend (1D without a clear trend, 4h down)."),
+        ({"1D": "RANGE", "4h": "RANGE", "1W": "UP"}, "NEUTRAL", False,
+         "Übergeordnet (Trend-Bias aus den letzten Hochs und Tiefs, 1D und 4h): kein klarer Bias, 1D und 4h ohne klaren Trend.",
+         "Higher timeframes (trend bias from the last highs and lows, 1D and 4h): no clear bias, 1D and 4h without a clear trend."),
+        ({"1D": "UNKNOWN", "4h": "UP", "1W": "UP"}, "UNKNOWN", False,
+         "Übergeordnet (Trend-Bias aus den letzten Hochs und Tiefs, 1D und 4h): Bias unbekannt (1D zu wenig Kerzen, 4h aufwärts).",
+         "Higher timeframes (trend bias from the last highs and lows, 1D and 4h): bias unknown (1D too few candles, 4h up)."),
+        ({"1D": "UNKNOWN", "4h": "UNKNOWN", "1W": "UNKNOWN"}, "UNKNOWN", False,
+         "Übergeordnet (Trend-Bias aus den letzten Hochs und Tiefs, 1D und 4h): Bias unbekannt (1D zu wenig Kerzen, 4h zu wenig Kerzen).",
+         "Higher timeframes (trend bias from the last highs and lows, 1D and 4h): bias unknown (1D too few candles, 4h too few candles)."),
     ]
-    for daily, four, bias, de, en in cases:
-        monkeypatch.setattr(analysis_summary, "_structure", lambda *args, _rows=rows(daily, four), **kwargs: _rows)
+    for states, bias, weekly, de_sentence, en_sentence in cases:
+        def fake_map(series, now, profiles=None, _states=states):
+            return {"profile_source": "Kerzen-Schätzung", "bias": session_map.htf_bias(_states),
+                    "htf": {label: {"state": state} for label, state in _states.items()},
+                    "location": {"state": "UNKNOWN"}, "value_context": {"state": "UNKNOWN", "playbook": []},
+                    "levels": []}
+
+        monkeypatch.setattr(session_map, "build_session_map", fake_map)
         summary = build_summary(_runtime_series(), {}, NOW)
-        assert summary["bias"] == bias
-        assert de in render_de(summary) and en in render_en(summary)
+        assert summary["bias"] == bias and summary["weekly_confirms"] is weekly
+        de, en = render_de(summary), render_en(summary)
+        assert de_sentence in de, (states, de_sentence)
+        assert en_sentence in en, (states, en_sentence)
+    assert "Struktur je Zeitrahmen (BOS/MSS wie im Chart, nur per Schlusskurs). Das ist eine andere Messung als der Trend-Bias oben und darf davon abweichen:" in de
+    assert "Structure per timeframe (BOS/MSS as drawn in the chart, closes only). This is a different measurement from the trend bias above and may differ from it:" in en
 
 
 def test_stale_data_is_flagged():

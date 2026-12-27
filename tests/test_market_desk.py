@@ -150,6 +150,46 @@ def test_verdict_names_lean_trade_status_and_next_zone() -> None:
     assert market_desk.verdict({"status": "EMPTY"}) is None
 
 
+def test_verdict_stays_as_in_7e047b21_and_only_line_titles_get_the_prefix() -> None:
+    short = market_desk.build(_model([50_000, 49_000, 48_000, 47_000, 46_000, 45_000]), "DOWN", None, "down", now=NOW)
+    long = market_desk.build(_model([45_000, 46_000, 47_000, 48_000, 49_000, 50_000], drift=0.0006), "UP", None, "up", now=NOW)
+    neutral = market_desk.build(_model([45_000] * 6, wave=0.0, drift=0.0), None, None, None, now=NOW)
+    at_level = {**short, "price": 46673.27540908112}
+    cases = [
+        (short,
+         ("short", "strong", {"structure": -1, "value": -1, "flow": -1, "usd": 0}, {"side": "short", "kind": "with_trend",
+          "level": 46673.27540908112, "target": 45400.59447345636}, "wait", 1.7608965854554157),
+         (46050.0, "#7db4ff", False, False, 2), (45731.8, "#56c8f5", False, False, 1),
+         ("High-volume node (HVN)", "Previous day low (PDL)"), ("Volumen-Hoch (HVN)", "Vortag-Tief (PDL)")),
+        (long,
+         ("long", "strong", {"structure": 1, "value": 1, "flow": 1, "usd": 0}, {"side": "long", "kind": "with_trend",
+          "level": 54747.25889394139, "target": 55876.82760269359}, "wait", -1.368436273645605),
+         (55876.8, "#26a69a", True, False, 1), (55479.8, "#56c8f5", False, False, 1),
+         ("Market read (1h, BTC): Target long (untested)", "Previous day high (PDH)"),
+         ("Markt-Read (1h, BTC): Ziel Long (ungetestet)", "Vortag-Hoch (PDH)")),
+        (neutral,
+         ("neutral", "none", {"structure": 0, "value": 0, "flow": 0, "usd": 0}, {"side": "short", "kind": "fail_up",
+          "level": 45800.0, "target": 45000.0}, "wait", -8.4),
+         (50100.0, "#3ddc97", False, False, 1), (49900.0, "#ff6b6b", False, False, 1),
+         ("Monday high · Weekend high · Previous day high (PDH)", "Monday low · Weekend low · Previous day low (PDL)"),
+         ("Montag-Hoch · Wochenende oben · Vortag-Hoch (PDH)", "Montag-Tief · Wochenende unten · Vortag-Tief (PDL)")),
+        (at_level,
+         ("short", "strong", {"structure": -1, "value": -1, "flow": -1, "usd": 0}, {"side": "short", "kind": "with_trend",
+          "level": 46673.27540908112, "target": 45400.59447345636}, "at_level", 0.0),
+         (46673.3, "#e8ecf3", False, False, 2), (46400.9, "#ffb86b", False, True, 1),
+         ("Market read (1h, BTC): If-then level (untested)", "Market read (1h, BTC): OTE Short 0.786"),
+         ("Markt-Read (1h, BTC): Wenn-Dann-Marke (ungetestet)", "Markt-Read (1h, BTC): OTE Short 0.786")),
+    ]
+    for desk, expected, above, below, en_titles, de_titles in cases:
+        for lang, titles in (("en", en_titles), ("de", de_titles)):
+            v = market_desk.verdict(desk, lang)
+            assert (v["lean"], v["strength"], v["votes"], v["trade"], v["status"], v["distance_pct"]) == expected
+            for side, old_line, title in (("above", above, titles[0]), ("below", below, titles[1])):
+                line = v[side]
+                assert (line["price"], line["color"], line["dashed"], line["dotted"], line["width"]) == old_line
+                assert line["title"] == title
+
+
 def test_crossing_a_named_line_is_found() -> None:
     desk = market_desk.build(_model([50_000, 49_000, 48_000, 47_000, 46_000, 45_000]), "DOWN", None, "down", now=NOW)
     line = market_desk.chart_lines(desk)[0]
