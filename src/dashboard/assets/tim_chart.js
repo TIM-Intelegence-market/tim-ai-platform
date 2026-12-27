@@ -55,6 +55,7 @@
   const legend = document.getElementById('tc-live-legend' + PANE);
   const status = document.getElementById('tc-live-status' + PANE);
   const dayBox = document.getElementById('tc-live-day' + PANE);  // only on /chart
+  const overBox = document.getElementById('tc-live-overview' + PANE);  // only on /chart
   const layers = document.getElementById('tc-live-layers' + PANE);
   const STORE = 'tim-chart-layers-v1' + PANE + SPACE;
   const NAME_SHIFT = 20;  // candles a level's name sits inside its line (not centred on the line start)
@@ -1509,6 +1510,55 @@
   };
   candles.attachPrimitive(zoneFill);
 
+  // TIM overview (layer "overview", overview.py): the zone at the price and the two next ones above and below, across the
+  // chart, with their names at the right. Stronger colour = several layers meet there. Neutral colours, no direction.
+  const overview = {
+    chart: null, series: null, requestUpdate: null, visible: false,
+    attached(param) { this.chart = param.chart; this.series = param.series; this.requestUpdate = param.requestUpdate; },
+    detached() { this.chart = null; this.series = null; },
+    updateAllViews() {},
+    near() {
+      const all = (model && model.overview && model.overview.zones) || [], last = model && model.last;
+      return all.filter(z => z.high < last).slice(-2).concat(all.filter(z => z.low <= last && z.high >= last), all.filter(z => z.low > last).slice(0, 2));
+    },
+    autoscaleInfo() {  // the next zones stay in view, a far one never squeezes the candles
+      if (!this.visible) return null;
+      const close = this.near().filter(z => Math.abs(z.low / model.last - 1) < 0.04 && Math.abs(z.high / model.last - 1) < 0.04);
+      return close.length ? { priceRange: { minValue: Math.min(...close.map(z => z.low)), maxValue: Math.max(...close.map(z => z.high)) } } : null;
+    },
+    paneViews() { return [this.view]; },
+    view: {
+      zOrder() { return 'bottom'; },
+      renderer() {
+        return {
+          draw(target) {
+            if (!overview.visible || !overview.series || !model) return;
+            const shown = overview.near();
+            target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
+              ctx.font = '600 12px system-ui, sans-serif'; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+              let under = -Infinity;
+              for (const zone of shown.sort((a, b) => b.high - a.high)) {
+                const top = overview.series.priceToCoordinate(zone.high), bottom = overview.series.priceToCoordinate(zone.low);
+                if (top === null || bottom === null) continue;
+                const middle = (top + bottom) / 2, height = Math.max(5, bottom - top), several = zone.layers.length > 1;
+                ctx.fillStyle = several ? 'rgba(240,207,107,0.20)' : 'rgba(150,170,195,0.13)';
+                ctx.fillRect(0, middle - height / 2, mediaSize.width, height);
+                const names = EN ? zone.en : zone.de;
+                const text = names[0] + (names.length > 1 ? ` +${names.length - 1}` : '');
+                const y = Math.max(middle, under + 17); under = y;
+                if (middle < 0 || middle > mediaSize.height) continue;
+                const width = ctx.measureText(text).width;
+                ctx.fillStyle = 'rgba(11,15,22,0.82)'; ctx.fillRect(mediaSize.width - width - 14, y - 8, width + 10, 16);
+                ctx.fillStyle = several ? '#f0cf6b' : '#c3cad6'; ctx.fillText(text, mediaSize.width - 9, y);
+              }
+            });
+          },
+        };
+      },
+    },
+  };
+  candles.attachPrimitive(overview);
+
   // Options per strike (layer "gex", Gamma V2): three separate columns at the right edge, never on one scale:
   // open interest (observed, BTC), GEX (model, USD per 1 %) and 24 h option volume (observed, BTC).
   // Colour says the option type (calls blue, puts orange), not long or short. Display only, no signal.
@@ -2199,11 +2249,11 @@
       }
     } catch (error) { /* private window: defaults */ }
     if (!model) return new Set();
-    // First visit (nothing saved): the page's own layout if it has one, else the Lesen layout, not every default layer.
+    // First visit (nothing saved): the page's own layout if it has one, else the TIM overview, not every default layer.
     const all = new Set(Object.keys(model.groups));
     const fixed = START_LAYOUT && !PANE ? findLayout(START_LAYOUT) : null;
     if (fixed && fixed.groups) return new Set((fixed.clean ? fixed.groups : BASE.concat(fixed.groups)).filter(key => all.has(key)));
-    return new Set(BASE.concat(READ).filter(key => all.has(key)));
+    return new Set(['overview'].filter(key => all.has(key)));
   }
   function saveGroups(groups) {
     try {
@@ -2223,12 +2273,14 @@
     ? { label: 'Layout', tim: 'TIM layouts (each with levels and structure)', own: 'My layouts', changed: 'changed, not saved', save: 'Save as…', rename: 'Rename', remove: 'Delete',
         ask: 'Name of the layout:', taken: 'This name belongs to a TIM layout.', confirm: name => `Delete layout "${name}"?`,
         fpDelta: 'Footprint: delta bars', fpCells: 'Footprint: bid × ask', fpProfile: 'Footprint: profile', other: 'Other', footprint: 'Footprint', tpo: 'TPO', vp: 'Volume profile',
+        overview: 'TIM overview (start)', start: 'Start', more: 'More (single views)',
         standard: 'TIM standard (all default layers)', read: 'Read (few layers, start)', pro: 'Orderflow Pro (BTC 15m perp)', orderflow: 'Orderflow', profile: 'Profiles (VP, TPO)', levels: 'Levels',
         vwap: 'VWAP', structure: 'Structure', positioning: 'Positioning', macro: 'Macro', trades: "TIM's trades",
         exo: 'Exo workspace: VWAP, bubbles, OI, CVD', exoVp: 'Exo profile: VP range, VPOC', exoTpo: 'Exo TPO: sessions and profiles', usdtd: 'USDT.D (dominance)', gammaZones: 'Gamma zones (BTC 30m): zones, reaction, no signal', desk: 'Market read (BTC 1h): day profiles, naked POCs, CVD, OI', ai: 'TIM AI overlay (BTC 30m): reading in boxes, no signal', tape: 'Tape & order book (BTC 1m perp): big orders, live book', mine: 'My trading (BTC 15m): zones, big orders, order book', nasdaq: 'Nasdaq (5m): levels, volume, buying vs. selling estimated, no gamma yet', order: 'My order (BTC 30m): auction, TPO, volume profile, VWAP, order flow', gex: 'Options (BTC 1h): open interest, model GEX, volume per strike, no signal' }
     : { label: 'Layout', tim: 'TIM-Layouts (immer mit Level und Struktur)', own: 'Eigene Layouts', changed: 'geändert, nicht gespeichert', save: 'Speichern unter…', rename: 'Umbenennen', remove: 'Löschen',
         ask: 'Name des Layouts:', taken: 'Dieser Name gehört zu einem TIM-Layout.', confirm: name => `Layout "${name}" löschen?`,
         fpDelta: 'Footprint: Delta-Balken', fpCells: 'Footprint: Bid × Ask', fpProfile: 'Footprint: Profil', other: 'Sonstiges', footprint: 'Footprint', tpo: 'TPO', vp: 'Volume Profile',
+        overview: 'TIM Gesamtbild (Start)', start: 'Start', more: 'Mehr (einzelne Ansichten)',
         standard: 'TIM Standard (alle Standard-Ebenen)', read: 'Lesen (wenige Ebenen, Start)', pro: 'Orderflow Pro (BTC 15m Perp)', orderflow: 'Orderflow', profile: 'Profile (VP, TPO)', levels: 'Level',
         vwap: 'VWAP', structure: 'Struktur', positioning: 'Positionierung', macro: 'Makro', trades: 'TIMs Trades',
         exo: 'Exo-Workspace: VWAP, Bubbles, OI, CVD', exoVp: 'Exo-Profil: VP-Range, VPOC', exoTpo: 'Exo-TPO: Sessions und Profile', usdtd: 'USDT.D (Dominanz)', gammaZones: 'Gamma-Zonen (BTC 30m): Zonen, Reaktion, kein Signal', desk: 'Markt-Read (BTC 1h): Tagesprofile, nackte POCs, CVD, OI', ai: 'TIM-KI-Deutung (BTC 30m): Erklärung in Kästen, kein Signal', tape: 'Tape & Orderbuch (BTC 1m Perp): Großorders, Orderbuch live', mine: 'Mein Trading (BTC 15m): Zonen, Großorders, Orderbuch', nasdaq: 'Nasdaq (5m): Level, Volumen, Kauf/Verkauf geschätzt, Gamma fehlt noch', order: 'Meine Reihenfolge (BTC 30m): Auktion, TPO, Volume Profile, VWAP, Orderflow', gex: 'Optionen (BTC 1h): Bestand, Modell-GEX, Volumen je Preisstufe, kein Signal' };
@@ -2242,7 +2294,7 @@
     { name: L.structure, groups: ['structure', 'trend', 'fib'] },
     { name: L.positioning, groups: ['oi', 'funding', 'premium', 'liq', 'liqev', 'gamma', 'gamma_ob', 'gex'] },
     { name: L.macro, groups: ['dominance', 'macro'] },
-    { name: L.trades, groups: ['plans_lagebild', 'plans_gehirn', 'plans_short', 'plans_mid', 'plans_long', 'plans_old', 'reading', 'reading_de'] },
+    { name: L.trades, groups: ['plans_lagebild', 'plans_gehirn', 'plans_short', 'plans_mid', 'plans_long', 'plans_old', 'reading', 'reading_de', 'overview'] },
     { name: L.usdtd, groups: ['usdtd_swing', 'usdtd_sr', 'usdtd_ema'] },
   ];
   // The layouts are working views (Uzi 09.11.2026: one click for everything orderflow, TPO, footprint or
@@ -2251,9 +2303,12 @@
   // Uzi 10.11.2026 "footprint im OF Pro als Profil"); without fp a TIM layout shows bid × ask.
   const BASE = ['day', 'week', 'month', 'naked', 'structure', 'trend'];
   // Lesen (Hermes 17.11.2026: 21 of 35 layers were on at the first visit): the base levels, sessions, VWAP and
-  // TIM's mid-term plans, about nine layers. A first visit starts here; "TIM Standard" keeps every default layer.
+  // TIM's mid-term plans, about nine layers. The start until 27.12.2026, now the overview is; "TIM Standard" keeps every default layer.
   const READ = ['vwap', 'plans_lagebild', 'plans_gehirn'];  // Uzi 15.12.2026: Lagebild and KI-Gehirn instead of the old 1h rule
   const TIM_LAYOUTS = [
+    // TIM overview (Uzi 27.12.2026: so many indicators and layouts, "keine einheitliche Ansicht von TIM"): the start.
+    // Only the zones where several layers agree and one line per layer above the chart; the other layouts are "More".
+    { id: 'tim:overview', name: L.overview, clean: true, groups: ['overview'] },
     { id: 'tim:read', name: L.read, groups: READ },
     { id: 'tim:orderflow', name: L.orderflow, market: 'perp', groups: ['fp', 'bubbles', 'absorb', 'cvd', 'oi', 'liqev', 'vwap'] },
     { id: 'tim:footprint', name: L.footprint, market: 'perp', fp: 'delta', groups: ['fp', 'bubbles', 'delta', 'oi'] },
@@ -2313,13 +2368,21 @@
     } catch (error) { return []; }
   }
   function storeOwn(list) { try { localStorage.setItem(LAYOUT_STORE, JSON.stringify(list)); } catch (error) { /* ignore */ } }
-  // Nothing stored yet: a first visit shows the standard layout, a visitor with ticks from before the layouts has "changed".
+  // Nothing stored yet: a first visit shows the TIM overview, a visitor with ticks from before the layouts has "changed".
+  // Uzi 27.12.2026: whoever still sits on the old start (Lesen) gets the new one, once; every other choice stays.
+  const START_V2 = 'tim-chart-start-v2' + PANE + SPACE;
+  try {
+    if (!SPACE && !localStorage.getItem(START_V2)) {
+      if (localStorage.getItem(LAYOUT_ACTIVE) === 'tim:read') { localStorage.removeItem(LAYOUT_ACTIVE); localStorage.removeItem(STORE); }
+      localStorage.setItem(START_V2, '1');
+    }
+  } catch (error) { /* ignore */ }
   function activeLayout() {
     try {
       const id = localStorage.getItem(LAYOUT_ACTIVE);
-      if (id === null) return localStorage.getItem(STORE) === null ? (START_LAYOUT && !PANE ? START_LAYOUT : 'tim:read') : '';
+      if (id === null) return localStorage.getItem(STORE) === null ? (START_LAYOUT && !PANE ? START_LAYOUT : 'tim:overview') : '';
       return id === '-' ? '' : id;
-    } catch (error) { return START_LAYOUT && !PANE ? START_LAYOUT : 'tim:read'; }  // no storage: shownGroups shows the same layers
+    } catch (error) { return START_LAYOUT && !PANE ? START_LAYOUT : 'tim:overview'; }  // no storage: shownGroups shows the same layers
   }
   function setActiveLayout(id) { try { localStorage.setItem(LAYOUT_ACTIVE, id || '-'); } catch (error) { /* ignore */ } }
   function findLayout(id) {
@@ -2340,9 +2403,10 @@
       parent.append(option);
     };
     if (!findLayout(active)) add(select, '', '– ' + L.changed + ' –');
-    const tim = document.createElement('optgroup'); tim.label = L.tim;
-    for (const item of TIM_LAYOUTS) add(tim, item.id, item.name);
-    select.append(tim);
+    const begin = document.createElement('optgroup'); begin.label = L.start;
+    const tim = document.createElement('optgroup'); tim.label = L.more;
+    for (const item of TIM_LAYOUTS) add(item.id === 'tim:overview' ? begin : tim, item.id, item.name);
+    select.append(begin, tim);
     const own = ownLayouts();
     if (own.length) {
       const mine = document.createElement('optgroup'); mine.label = L.own;
@@ -2351,6 +2415,14 @@
     }
     select.addEventListener('change', () => { if (select.value) applyLayout(select.value); });
     caption.append(select);
+    if (overBox) {  // one click back to the start view from any layout
+      const home = document.createElement('button');
+      home.type = 'button'; home.className = 'tc-tab' + (active === 'tim:overview' ? ' tc-tab--active' : '');
+      home.textContent = EN ? 'TIM overview' : 'TIM Gesamtbild';
+      home.setAttribute('aria-pressed', active === 'tim:overview' ? 'true' : 'false');
+      home.addEventListener('click', () => applyLayout('tim:overview'));
+      layoutBox.append(home);
+    }
     layoutBox.append(caption);
     const button = (text, handler, enabled = true) => {
       const node = document.createElement('button');
@@ -2571,6 +2643,9 @@
     if (shownGroups().has('vp_range')) to = count + EXO.vp.offset + EXO.vp.width + 3;  // room for the profile right of the last candle
     if (shownGroups().has('gex')) to = Math.max(to, count + Math.round(width * 0.25));  // room for the three option columns at the right edge
     if (shownGroups().has('depth')) to = Math.max(to, count + Math.round(width * 0.25));  // room for the order book at the right edge
+    if (shownGroups().has('overview') && model.overview) {  // room for the names of the zones, never over the candles
+      to = Math.max(to, count + Math.ceil(width * Math.min(0.48, 175 / Math.max(1, box.clientWidth - 80))));
+    }
     const ev = shownGroups().has('macro') && (model.macro_ahead || [])[0];
     const step = model.interval_seconds, last = model.candles.length ? model.candles[model.candles.length - 1] : null;
     if (ev && step && last) {
@@ -2590,6 +2665,7 @@
     bubbles.exo = groups.has('bubbles_exo') && !groups.has('bubbles');
     vwapFill.visible = groups.has('vwap_bands');
     zoneFill.visible = groups.has('gamma_ob');
+    overview.visible = groups.has('overview');
     gexBars.visible = groups.has('gex');
     const rangeOn = groups.has('vp_range');
     const openRange = rangeOn && !vpr.visible && model && model.candles.length;  // newly switched on: make room right of the candles
@@ -2602,7 +2678,7 @@
     depth.visible = depthOn;
     if (openDepth) chart.timeScale().setVisibleLogicalRange(viewRange(168));
     if (depthOn) depth.poll(); else depth.stop();
-    for (const layer of [bubbles, vwapFill, zoneFill, gexBars, vpr, vpoc, tape, depth]) if (layer.requestUpdate) layer.requestUpdate();
+    for (const layer of [bubbles, vwapFill, zoneFill, overview, gexBars, vpr, vpoc, tape, depth]) if (layer.requestUpdate) layer.requestUpdate();
   }
   function applyVisibility(groups) {
     planMarkers(groups);
@@ -2621,6 +2697,7 @@
     reading.groups = groups;
     if (reading.requestUpdate) reading.requestUpdate();
     if (tpo.requestUpdate) tpo.requestUpdate();
+    showOverview();
   }
 
   function drawLines() {
@@ -2798,6 +2875,47 @@
     dayBox.replaceChildren(name, text);
   }
 
+  // TIM overview above the chart: the sum in one line, one button per layer (opens its own layout), the way up and down.
+  const OVER_LAYERS = [['auction', EN ? 'Auction' : 'Auktion', 'tim:read'], ['tpo', 'TPO', 'tim:tpo'], ['vp', 'Volume Profile', 'tim:vp'],
+    ['vwap', 'VWAP', 'tim:vp'], ['flow', 'Orderflow', 'tim:orderflow']];
+  function showOverview() {
+    if (!overBox) return;
+    overBox.hidden = !model || !shownGroups().has('overview');
+    if (overBox.hidden) return;
+    const o = model.overview;
+    const make = (tag, cls, text) => { const node = document.createElement(tag); node.className = cls; node.textContent = text; return node; };
+    if (!o) {
+      overBox.replaceChildren(make('span', 'tc-over__note', EN ? 'The overview needs day profiles: choose a coin and a timeframe up to 4h.' : 'Das Gesamtbild braucht Tagesprofile: bitte eine Münze und einen Zeitrahmen bis 4h wählen.'));
+      return;
+    }
+    const lean = EN ? { 1: 'Rather up', '-1': 'Rather down', 0: 'No clear picture' } : { 1: 'Eher aufwärts', '-1': 'Eher abwärts', 0: 'Kein klares Bild' };
+    const count = EN ? `${o.up} up, ${o.down} down, ${o.neutral} neutral` : `${o.up} hoch, ${o.down} runter, ${o.neutral} neutral`;
+    const head = make('b', 'tc-over__sum', `${lean[o.lean]}: ${count}`);
+    const row = make('div', 'tc-over__row', '');
+    for (const [key, name, target] of OVER_LAYERS) {
+      const v = o.votes[key];
+      const say = v === null || v === undefined ? (EN ? 'no data' : 'keine Daten') : v > 0 ? (EN ? 'up' : 'hoch') : v < 0 ? (EN ? 'down' : 'runter') : 'neutral';
+      const node = make('button', 'tc-over__layer tc-over__layer--' + (v > 0 ? 'up' : v < 0 ? 'down' : 'flat'), `${name} ${v > 0 ? '▲' : v < 0 ? '▼' : '–'}`);
+      node.type = 'button';
+      node.setAttribute('aria-label', `${name}: ${say}. ${EN ? 'Open the details' : 'Einzelheiten öffnen'}`);
+      node.title = EN ? 'Open the details' : 'Einzelheiten öffnen';
+      node.addEventListener('click', () => applyLayout(target));
+      row.append(node);
+    }
+    const way = up => {
+      const side = o.zones.filter(z => (up ? z.high > model.last : z.low < model.last));
+      if (!up) side.reverse();
+      if (!side.length) return EN ? `${up ? 'Above' : 'Below'}: no mark left` : `${up ? 'Oben' : 'Unten'}: keine Marke mehr`;
+      const edge = fmt(up ? side[0].high : side[0].low), room = side[1] && fmt(up ? side[1].low : side[1].high);
+      return `${EN ? (up ? 'Above' : 'Below') : (up ? 'Über' : 'Unter')} ${edge}: ${room ? (EN ? `next mark ${room}` : `nächste Marke ${room}`) : (EN ? 'no further mark' : 'dahinter keine Marke')}`;
+    };
+    const note = (o.day_young ? (EN ? 'The day has just begun, today\'s values are missing. ' : 'Der Tag hat gerade erst begonnen, die Werte von heute fehlen noch. ') : '')
+      + (EN ? 'Describes the situation, not a signal.' : 'Beschreibt nur die Lage, kein Signal.');
+    const focused = [...overBox.querySelectorAll('button')].indexOf(document.activeElement);  // the 5 s refresh keeps the keyboard focus
+    overBox.replaceChildren(head, row, make('span', 'tc-over__way', way(true)), make('span', 'tc-over__way', way(false)), make('span', 'tc-over__note', note));
+    if (focused >= 0) overBox.querySelectorAll('button')[focused].focus();
+  }
+
   let hovering = false;  // the legend shows the bar under the mouse: the live price must not overwrite it
   chart.subscribeCrosshairMove(param => {
     const bar = param && param.time ? param.seriesData.get(candles) : null;
@@ -2879,6 +2997,7 @@
       }
       setLegend(null);
       showDayLight();
+      showOverview();
       const notes = (model.notes || []).concat(model.footprint && model.footprint.note ? [model.footprint.note] : []).join(' · ');
       const trades = model.trades_updated_at ? ` · Trades: ${model.trade_source} (${T.asOf} ${new Date(model.trades_updated_at).toLocaleTimeString(LOCALE)})` : '';
       const h = model.perp_health;

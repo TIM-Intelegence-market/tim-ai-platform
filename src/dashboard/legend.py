@@ -202,6 +202,7 @@ LAYERS: dict[str, list[Mark]] = {
     ],
     "usdtd_swing": [(("line", "#e6e9ef", "solid"), "USDT.D: Swing-Hoch (Pfeil ab) und Swing-Tief (Pfeil auf) mit Wert, wie im TradingView-Bild", "USDT.D: swing high (arrow down) and swing low (arrow up) with value, as on the TradingView picture")],
     "usdtd_sr": [(("line", "#8a94a6", "dashed"), "USDT.D: letztes Swing-Hoch (Widerstand) und -Tief (Unterstützung), Marke, kein Signal", "USDT.D: latest swing high (resistance) and low (support), a mark, not a signal")],
+    "overview": [(("box", "rgba(240,207,107,0.30)", "none"), "TIM Gesamtbild: Zone aus mehreren Ebenen (blass: nur eine)", "TIM overview: zone from several layers (pale: only one)")],
     "usdtd_ema": [(("line", "#f5c542", "solid"), "USDT.D: EMA 20 (gelb) und EMA 50 (türkis)", "USDT.D: EMA 20 (yellow) and EMA 50 (teal)")],
     "macro": [
         (("square", "#f0b429"), "US-CPI oder FOMC, bereits veröffentlicht (gelbes Quadrat über der Kerze)", "US CPI or FOMC, already released (yellow square above the candle)"),

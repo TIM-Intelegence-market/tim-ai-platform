@@ -11,10 +11,16 @@ from src.dashboard.helpers import _safe
 
 # Layout id in tim_chart.js -> (English name on the page, German name, English: what you see, German, English: good for, German)
 LAYOUTS: tuple[tuple[str, str, str, str, str, str, str], ...] = (
+    ("tim:overview", "TIM overview", "TIM Gesamtbild",
+     "The next zones above and below the price, where important prices of several layers lie close together (bright: several "
+     "layers, pale: one). Above the chart one arrow per layer (auction, TPO, volume profile, VWAP, orderflow) and the sum in one line.",
+     "Die nächsten Zonen über und unter dem Preis, an denen wichtige Preise mehrerer Ebenen dicht beieinander liegen (hell: "
+     "mehrere Ebenen, blass: eine). Über dem Chart ein Pfeil je Ebene (Auktion, TPO, Volume Profile, VWAP, Orderflow) und die Summe in einer Zeile.",
+     "Everything at a glance; the chart starts here.", "Start: alles auf einen Blick."),
     ("tim:read", "Read", "Lesen",
      "The basic lines, the trading hours of Asia, London and New York, the average price (VWAP) and TIM's 1-hour plans.",
      "Grundlinien, Handelszeiten von Asien, London und New York, Durchschnittspreis (VWAP), TIMs Pläne auf 1 Stunde.",
-     "A calm overview; the chart starts here.", "Start, ruhiger Überblick."),
+     "A calm look at the basic lines.", "Ruhiger Blick auf die Grundlinien."),
     ("tim:orderflow", "Orderflow", "Orderflow",
      "Buying and selling at each price inside a candle (footprint), large single orders as bubbles, whether buyers or "
      "sellers push (CVD), open positions (open interest), real forced closes (liquidations), the average price.",
@@ -153,7 +159,7 @@ TEXT = {
                  "Above the chart there is <b>Layout</b> with a drop-down list. Tap it and choose a layout.",
                  "Some layouts switch coin, timeframe or market by themselves (for example to Bitcoin, 15 minutes, perp). "
                  "That is on purpose, so the picture fits.",
-                 "On your very first visit the chart starts with the layout <b>Read</b>."],
+                 "On your very first visit the chart starts with the layout <b>TIM overview</b>."],
         "market": "<b>Spot or perp:</b> spot is buying Bitcoin itself, perp are futures (trading with leverage). Some "
                   "displays look different on perp, because other people trade there.",
         "own_h": "Change and keep your own layout",
@@ -173,7 +179,7 @@ TEXT = {
                  "reached again since. The price often comes back to them.",
                  "<b>Structure</b> (BOS / MSS): marks when the trend goes on or turns.",
                  "<b>Trend lines</b>."],
-        "base_note": "Without these basic lines (\"clean\"): the three Exo layouts, USDT.D, Gamma zones and TIM AI overlay.",
+        "base_note": "Without these basic lines (\"clean\"): TIM overview, the three Exo layouts, USDT.D, Gamma zones and TIM AI overlay.",
         "table_h": "All layouts at a glance",
         "cols": ("Layout", "What you see", "Good for"),
         "know_h": "Good to know",
@@ -181,7 +187,7 @@ TEXT = {
                  "The <b>legend</b> below the chart (tap to open) explains every colour and symbol.",
                  "<b>Controls:</b> mouse wheel = zoom, drag = move. Phone: two fingers = zoom, one finger = move. "
                  "\"Go to now\" jumps to the last candle, \"Show all\" shows the whole history.",
-                 "<b>Tip to start:</b> Read for the overview, TIM's trades to see TIM's plans, Gamma zones or TIM AI "
+                 "<b>Tip to start:</b> TIM overview for the whole picture, TIM's trades to see TIM's plans, Gamma zones or TIM AI "
                  "overlay for an explanation on Bitcoin."],
     },
     "de": {
@@ -197,7 +203,7 @@ TEXT = {
                  "Über dem Chart steht <b>Layout</b> mit einem Auswahlfeld. Antippen und ein Layout wählen.",
                  "Manche Layouts stellen selbst Münze, Zeitrahmen oder Markt um (zum Beispiel auf Bitcoin, 15 Minuten, "
                  "Perp). Das ist gewollt, damit das Bild passt.",
-                 "Beim allerersten Besuch startet der Chart mit dem Layout <b>Lesen</b> (Read)."],
+                 "Beim allerersten Besuch startet der Chart mit dem Layout <b>TIM Gesamtbild</b> (TIM overview)."],
         "market": "<b>Spot oder Perp:</b> Spot ist der normale Kauf von Bitcoin, Perp sind die Futures (Handel mit Hebel). "
                   "Manche Anzeigen sehen auf Perp anders aus, weil dort andere Leute handeln.",
         "own_h": "Selbst anpassen und speichern",
@@ -218,7 +224,7 @@ TEXT = {
                  "Kurs seitdem nicht mehr erreicht hat. Der Kurs läuft oft dorthin zurück.",
                  "<b>Struktur</b> (BOS / MSS): Markierungen, wenn der Trend weiterläuft oder kippt.",
                  "<b>Trendlinien</b>."],
-        "base_note": "Ohne diese Grundlinien (\"sauber\"): die drei Exo-Layouts, USDT.D, Gamma-Zonen und TIM-KI-Deutung.",
+        "base_note": "Ohne diese Grundlinien (\"sauber\"): TIM Gesamtbild, die drei Exo-Layouts, USDT.D, Gamma-Zonen und TIM-KI-Deutung.",
         "table_h": "Alle Layouts auf einen Blick",
         "cols": ("Layout", "Was du siehst", "Gut für"),
         "know_h": "Wichtig zu wissen",
@@ -226,7 +232,7 @@ TEXT = {
                  "Die <b>Legende</b> unter dem Chart (aufklappen) erklärt jede Farbe und jedes Symbol.",
                  "<b>Bedienung:</b> Mausrad = zoomen, ziehen = verschieben. Am Handy: zwei Finger = zoomen, ein Finger = "
                  "verschieben. \"Zu jetzt\" (Go to now) springt zur letzten Kerze, \"Alles zeigen\" (Show all) zeigt den ganzen Verlauf.",
-                 "<b>Tipp zum Start:</b> Lesen für den Überblick, TIMs Trades um TIMs Pläne zu sehen, Gamma-Zonen oder "
+                 "<b>Tipp zum Start:</b> TIM Gesamtbild für den Überblick, TIMs Trades um TIMs Pläne zu sehen, Gamma-Zonen oder "
                  "TIM-KI-Deutung für eine Erklärung an Bitcoin."],
     },
 }

@@ -44,6 +44,7 @@ REPO = "https://github.com/TIM-Intelegence-market/tim-ai-platform"
 GROUPS_EN = {
     "usdtd_swing": "USDT.D: swing highs and lows with value", "usdtd_sr": "USDT.D: latest support and resistance",
     "usdtd_ema": "USDT.D: EMA 20 and EMA 50",
+    "overview": "TIM overview (zones from all layers)",
     "day": "Day (1D)", "week": "Week (1W)", "month": "Month (1M)", "quarter": "Quarter (1Q)", "year": "Year (1Y)",
     "vwap": "VWAP (week, month, quarter, year)", "vwap_bands": "VWAP bands week (±1σ, ±2σ, shaded)", "naked": "naked POC",
     "absorb": "Summed bubbles (orders at one price added up, as a line)",
@@ -387,6 +388,7 @@ def chart_page(symbol: str | None, timeframe: str | None, summary: str = "") -> 
             f"<button type='button' class='tc-tab' data-action='plans'>Only TIM's trades</button><button type='button' class='tc-tab' data-action='none'>Untick all</button><button type='button' class='tc-tab' data-action='reset'>Reset lines</button>{split}</div></div>"
             f"<div class='tc-live__frame'><p id='tc-live-legend{suffix}' class='tc-live__legend'></p>"
             f"<p id='tc-live-day{suffix}' class='tc-day' hidden></p>"
+            f"<div id='tc-live-overview{suffix}' class='tc-over' hidden></div>"
             f"<div id='tc-live-chart{suffix}' class='tc-live__chart' role='img' aria-label='Interactive candlestick chart'></div></div>"
             f"<p id='tc-live-status{suffix}' class='cc-note tc-live__status'>Chart loading… (needs JavaScript)</p></div>"
         )

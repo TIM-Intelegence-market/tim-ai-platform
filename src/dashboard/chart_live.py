@@ -144,6 +144,7 @@ GROUP_NAMES = {
     "usdtd_swing": "USDT.D: Swing-Hochs und -Tiefs mit Wert",
     "usdtd_sr": "USDT.D: letzte Unterstützung und Widerstand",
     "usdtd_ema": "USDT.D: EMA 20 und EMA 50",
+    "overview": "TIM Gesamtbild (Zonen aus allen Ebenen)",
 }
 # Footprint, volume profile, delta and bubbles from spot or perp trades (Beirat 29.10.2026, F5); since 09.11.2026
 # the levels, value areas, TPO and VWAP follow the chosen market too (plans stay on spot).
@@ -1515,6 +1516,7 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
                              "markets": {"names": MARKETS, "active": DEFAULT_MARKET, "available": []}, "cvd": None, "oi": None,
                              "funding": None, "premium": None, "dominance": None, "macro": [], "macro_ahead": [], "liquidations": None,
                              "day_light": None,  # calm or restless BTC day (day_light.py), None = unknown or not BTC
+                             "overview": None,  # the one start view (overview.py), None = no day profiles
                              "interval_seconds": INTERVAL_SECONDS.get(timeframe)}
     if symbol == "USDTD":
         return _usdt_dominance_model(model, timeframe, context, now)
@@ -1765,4 +1767,10 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
             model["footprint"]["note"] = "Noch keine Trades aus der TIM-Datenbank (Runtime liefert sie alle 2 Minuten)."
     if not any(d["group"] in ("day", "week") for d in model["drawings"]):
         model["notes"].append("Keine Tages-/Wochenlevel: zu wenige geschlossene 30m- und 1h-Kerzen.")
+    from src.dashboard.overview import overview
+
+    try:
+        model["overview"] = overview(model)
+    except Exception:  # noqa: BLE001 - a display block must never break the chart
+        model["overview"] = None
     return model
