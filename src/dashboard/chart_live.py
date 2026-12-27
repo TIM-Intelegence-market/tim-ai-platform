@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urlencode
 from urllib.request import urlopen
+from zoneinfo import ZoneInfo
 
 from src.dashboard.chart_model import _nice_step, analytical_series, clean_candles, structure_events, swing_points
 from src.options_gamma.snapshot import PROFILE_COLUMNS
@@ -1249,6 +1250,7 @@ def gehirn_entries(state: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 PLAIN_JOURNALS = {"lagebild": lagebild_entries, "gehirn": gehirn_entries}  # plain JSON files, no event log
 MARKET_PICTURE_MAX_AGE_S = 2 * 3600  # the runtime writes a new picture at least every 30 minutes
+BERLIN = ZoneInfo("Europe/Berlin")
 PLAN_MARKET = {"gehirn": "perp"}  # the KI-Gehirn trades BTCUSDT perp prices; every other journal prices on spot
 
 
@@ -1305,7 +1307,10 @@ def load_plan_journals(paths: Mapping[str, Any]) -> dict[str, list[dict[str, Any
 
 
 def market_picture(paths: Mapping[str, Any], now: datetime | None = None) -> dict[str, Any] | None:
-    """The Lagebild's current verdict for the chart while the paper pause hides its open trades; None if unknown or old."""
+    """The Lagebild's current verdict for the chart while the paper pause hides its open trades; None if unknown or old.
+
+    ``when`` is the picture's own time in Berlin, the zone the chart label names next to the price.
+    """
     from src.dashboard.paper_pause import paused
 
     path = paths.get("lagebild")
@@ -1314,10 +1319,12 @@ def market_picture(paths: Mapping[str, Any], now: datetime | None = None) -> dic
     try:
         state = json.loads(Path(path).read_text(encoding="utf-8"))
         latest = state["bilder"][-1]
-        age = (now or datetime.now(timezone.utc)).timestamp() - _epoch(latest["zeit"])
+        made = _epoch(latest["zeit"])
+        age = (now or datetime.now(timezone.utc)).timestamp() - made
         if state.get("lage_unbekannt") or latest["lage"] not in ("LONG", "SHORT", "NEUTRAL") or not 0 <= age <= MARKET_PICTURE_MAX_AGE_S:
             return None
-        return {"side": latest["lage"], "as_of": latest["zeit"]}
+        return {"market": "BTC", "side": latest["lage"], "as_of": latest["zeit"],
+                "when": datetime.fromtimestamp(made, BERLIN).strftime("%d.%m. %H:%M")}
     except Exception:  # noqa: BLE001 - a journal must never break the chart
         return None
 

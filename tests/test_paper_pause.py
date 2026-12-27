@@ -3,6 +3,7 @@ import asyncio
 import json
 import threading
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -149,7 +150,8 @@ def test_chart_hides_unfollowed_trades_and_shows_the_current_picture(tmp_path, p
 
     pause_file.touch()
     assert [e["id"] for e in chart_live.load_plan_journals(paths)["lagebild"]] == ["done"]
-    assert chart_live.market_picture(paths, now) == {"side": "NEUTRAL", "as_of": "2026-12-24T15:00:00Z"}
+    assert chart_live.market_picture(paths, now) == {"market": "BTC", "side": "NEUTRAL", "as_of": "2026-12-24T15:00:00Z",
+                                                     "when": "24.12. 16:00"}
     assert chart_live.market_picture(paths, now + timedelta(hours=3)) is None  # an old picture is not "now"
     assert chart_live.market_picture(paths, now - timedelta(minutes=5, seconds=30)) is None  # nor is one from the future
     assert path.read_bytes() == before
@@ -157,3 +159,22 @@ def test_chart_hides_unfollowed_trades_and_shows_the_current_picture(tmp_path, p
     assert chart_live.market_picture(paths, now) is None
     path.write_text("{broken", encoding="utf-8")
     assert chart_live.market_picture(paths, now) is None and chart_live.market_picture({}, now) is None
+
+
+def test_chart_label_of_market_picture_names_method_market_time_and_not_tims_stand(tmp_path, pause_file) -> None:
+    """B1 (27.12.2026): the mark on the chart says whose reading it is and when it was made."""
+    path = tmp_path / "tim_lagebild.json"
+    path.write_text(json.dumps({"trades": [], "bilder": [{"zeit": "2026-12-24T15:00:00Z", "lage": "LONG"}]}), encoding="utf-8")
+    pause_file.touch()
+    now = datetime(2026, 12, 24, 15, 5, tzinfo=timezone.utc)
+
+    picture = chart_live.market_picture({"lagebild": path}, now)
+    assert picture == {"market": "BTC", "side": "LONG", "as_of": "2026-12-24T15:00:00Z", "when": "24.12. 16:00"}
+
+    script = (Path(__file__).resolve().parents[1] / "src/dashboard/assets/tim_chart.js").read_text(encoding="utf-8")
+    for text in ("Market picture", "Lagebild", "own trend reading from day EMA20 + 4h EMA50",
+                 "eigene Trendlesart aus Tag EMA20 + 4h EMA50", "not TIM's stand", "nicht TIMs Stand",
+                 "picture.when", "Berlin", "mediaSize.height - 36"):
+        assert text in script, text
+    assert "`${PT.now}: ${PT.sides[picture.side]} (${PT.untested})`" not in script
+    assert "`${PT.now} (${PT.own}) · ${picture.market || 'BTC'}\\n`" in script

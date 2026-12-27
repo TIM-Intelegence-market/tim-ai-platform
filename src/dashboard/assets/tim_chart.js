@@ -1793,9 +1793,13 @@
   // stays the orange step line drawn above the box, unchanged.
   const PT = EN
     ? { target: 'Target', stop: 'Stop', open: 'Open P&L', rr: 'Reward/Risk', wait: 'Waiting for entry',
-        now: 'Market picture now', untested: 'untested', sides: { LONG: 'Long', SHORT: 'Short', NEUTRAL: 'Neutral' } }
+        now: 'Market picture', own: 'own trend reading from day EMA20 + 4h EMA50',
+        standAt: 'as of', sides: { LONG: 'Long', SHORT: 'Short', NEUTRAL: 'Neutral' },
+        untested: 'untested', notStand: "not TIM's stand" }
     : { target: 'Ziel', stop: 'Stop', open: 'Offener G&V', rr: 'Chance/Risiko', wait: 'Wartet auf Einstieg',
-        now: 'Lagebild jetzt', untested: 'ungetestet', sides: { LONG: 'Long', SHORT: 'Short', NEUTRAL: 'Neutral' } };
+        now: 'Lagebild', own: 'eigene Trendlesart aus Tag EMA20 + 4h EMA50',
+        standAt: 'Stand', sides: { LONG: 'Long', SHORT: 'Short', NEUTRAL: 'Neutral' },
+        untested: 'ungetestet', notStand: 'nicht TIMs Stand' };
   const num = (v, digits) => EN ? v.toFixed(digits) : v.toFixed(digits).replace('.', ',');
   const signed = (v, digits) => (v > 0 ? '+' : v < 0 ? '−' : '') + num(Math.abs(v), digits);
   function positionGeometry(plan) {
@@ -1922,7 +1926,10 @@
               const placed = [];
               // Paper pause: no open trade is drawn, the current verdict stands in its place (Uzi 24.12.2026).
               if (picture && positions.groups.has('plans_lagebild')) {
-                label(ctx, `${PT.now}: ${PT.sides[picture.side]} (${PT.untested})`, 0, mediaSize.height - 20, 'rgba(70,80,98,0.95)', mediaSize, placed);
+                const when = picture.when || (EN ? 'time unknown' : 'Zeit unbekannt');
+                const text = `${PT.now} (${PT.own}) · ${picture.market || 'BTC'}\n`
+                  + `${PT.sides[picture.side]} · ${PT.standAt} ${when} Berlin · ${PT.untested} · ${PT.notStand}`;
+                label(ctx, text, 0, mediaSize.height - 36, 'rgba(70,80,98,0.95)', mediaSize, placed);
               }
               // Newest trade first: its labels get the free spots.
               for (const plan of [...model.plans].reverse()) {
