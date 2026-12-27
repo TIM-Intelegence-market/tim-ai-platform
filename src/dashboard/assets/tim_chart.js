@@ -58,6 +58,13 @@
   const layers = document.getElementById('tc-live-layers' + PANE);
   const STORE = 'tim-chart-layers-v1' + PANE + SPACE;
   const NAME_SHIFT = 20;  // candles a level's name sits inside its line (not centred on the line start)
+  // Runde 4 (27.12.2026, 390 px phone): under 600 px the chart has no room for the long names. Measured on this
+  // window's own chart box (not the screen, so a second chart counts too) and read afresh on every draw, so
+  // turning the phone takes effect.
+  const NARROW_PX = 600;
+  // The font the library draws a marker's text in: layout.fontSize (12) and its standard family.
+  const NAME_FONT = '12px -apple-system, BlinkMacSystemFont, \'Trebuchet MS\', Roboto, Ubuntu, sans-serif';
+  const narrow = () => box.clientWidth < NARROW_PX;
   const STYLE = { solid: LWC.LineStyle.Solid, dotted: LWC.LineStyle.Dotted, dashed: LWC.LineStyle.Dashed };
   let symbol = (PANE ? root : host).dataset.symbol, timeframe = (PANE ? root : host).dataset.tf;
   let timer = null, model = null, first = true, request = 0, running = true;
@@ -649,7 +656,7 @@
                 ctx.strokeStyle = color; ctx.lineWidth = 1; ctx.setLineDash([]);
                 ctx.beginPath(); ctx.moveTo(left, Math.round(y) + 0.5); ctx.lineTo(right, Math.round(y) + 0.5); ctx.stroke();
                 ctx.fillStyle = color;
-                const text = `${level.ratio} (${fmt(level.price)})` + (level.ratio === 0 ? ` · ${leg.market ? `${leg.market} ` : ''}Fib ${leg.tf}` : '');
+                const text = `${level.ratio} (${fmt(level.price)})` + (level.ratio === 0 ? ` · ${narrow() ? '' : leg.market ? `${leg.market} ` : ''}Fib ${leg.tf}` : '');
                 ctx.fillText(text, inside ? left + 4 : left - 6, inside ? y - 7 : y);
               });
               // the swing itself: from its start (level 1) to its end (level 0)
@@ -1128,7 +1135,8 @@
                 // Plain words (Uzi 06.12.2026: "3× | 0%" was not understandable): who hit the price, how often, how much.
                 const who = share >= 0.6 ? TAPE_T.buys : share <= 0.4 ? TAPE_T.sells : TAPE_T.mixed;
                 const verdictText = v ? ` · ${v.side < 0 ? TAPE_T.sellersAbs : TAPE_T.buyersAbs}${v.broken ? `, ${TAPE_T.broken}` : ''}` : '';
-                const label = `Tape ${model.timeframe || '?'} · ${z.hits}× ${who} · ${shortQty(z.qty)} ${unit}${verdictText}`;
+                const label = narrow() ? `${z.hits}× ${who} · ${shortQty(z.qty)} ${unit}${verdictText}`
+                  : `Tape ${model.timeframe || '?'} · ${z.hits}× ${who} · ${shortQty(z.qty)} ${unit}${verdictText}`;
                 const w = ctx.measureText(label).width + 8;
                 // No room right of the bar (phone, order book at the edge): the label goes left of the bar.
                 const lx = x2 + 3 + w <= mediaSize.width - 60 ? x2 + 3 : Math.max(0, x1 - 3 - w);
@@ -1529,7 +1537,10 @@
               ctx.fillText(`${regimeText}${mio === null ? '' : ` (${mio.toFixed(1)} ${EN ? 'M$' : 'Mio $'} / 1 %)`}`, 10, 32);
               ctx.fillStyle = '#8a94a6'; ctx.font = '10px system-ui, sans-serif';
               const gexUnit = gex.currency || (model.symbol || 'BTC').replace(/USDT$/, '');
-              ctx.fillText(`Deribit, ${gexUnit} index ${gex.spot ? Math.round(gex.spot).toLocaleString(EN ? 'en-US' : 'de-DE') : '?'}${stamp ? ` · ${stamp.slice(0, 10)} ${stamp.slice(11, 16)} UTC` : ''} · ${EN ? 'blue calls, orange puts' : 'blau Calls, orange Puts'} · ${EN ? 'no signal' : 'kein Signal'}`, 10, 46);
+              const gexSpot = gex.spot ? Math.round(gex.spot).toLocaleString(EN ? 'en-US' : 'de-DE') : '?', gexTail = `${EN ? 'blue calls, orange puts' : 'blau Calls, orange Puts'} · ${EN ? 'no signal' : 'kein Signal'}`;
+              // Runde 4: a narrow chart gets the old foot back (7e047b21): no unit, only the clock time.
+              ctx.fillText(narrow() ? `Deribit, index ${gexSpot}${stamp ? ` · ${stamp.slice(11, 16)} UTC` : ''} · ${gexTail}`
+                : `Deribit, ${gexUnit} index ${gexSpot}${stamp ? ` · ${stamp.slice(0, 10)} ${stamp.slice(11, 16)} UTC` : ''} · ${gexTail}`, 10, 46);
             });
           },
         };
@@ -1803,6 +1814,8 @@
         untested: 'ungetestet', notStand: 'nicht TIMs Stand' };
   // Paper trade labels name paper, market and the journal's timeframe (B2); a timeframe already in the label is not doubled.
   function paperPlanName(plan) {
+    // Runde 4: a narrow chart keeps only the word paper and the plan's name.
+    if (narrow()) return `${EN ? 'Paper' : 'Papier'} ${plan.label}`;
     const tf = plan.timeframe && !String(plan.label || '').toLowerCase().includes(String(plan.timeframe).toLowerCase()) ? ` (${plan.timeframe})` : '';
     return `${EN ? 'Paper' : 'Papier'} · BTC · ${plan.label}${tf}`;
   }
@@ -1933,12 +1946,17 @@
               // Paper pause: no open trade is drawn, the current verdict stands in its place (Uzi 24.12.2026).
               if (picture && positions.groups.has('plans_lagebild')) {
                 const when = picture.when || (EN ? 'time unknown' : 'Zeit unbekannt');
-                const stamp = `${PT.standAt} ${when} Berlin`;
-                const trust = `${PT.untested} · ${PT.notStand}`;
-                const lines = [`${PT.now} · ${picture.market || 'BTC'} · ${PT.sides[picture.side]}`, PT.own];
-                const last = `${stamp} · ${trust}`;
-                if (last.length > 50) lines.push(stamp, trust);
-                else lines.push(last);
+                // Runde 4 (27.12.2026, 390 px phone): exactly two short lines, and no "Stand" in front, so it never
+                // reads like TIM's stand.
+                const lines = narrow() ? [`${PT.now} ${picture.market || 'BTC'}: ${PT.sides[picture.side]}, ${PT.untested}`, `${PT.notStand} · ${when}`]
+                  : [`${PT.now} · ${picture.market || 'BTC'} · ${PT.sides[picture.side]}`, PT.own];
+                if (!narrow()) {
+                  const stamp = `${PT.standAt} ${when} Berlin`;
+                  const trust = `${PT.untested} · ${PT.notStand}`;
+                  const last = `${stamp} · ${trust}`;
+                  if (last.length > 50) lines.push(stamp, trust);
+                  else lines.push(last);
+                }
                 label(ctx, lines.join('\n'), 0, mediaSize.height - (15 * lines.length + 3), 'rgba(70,80,98,0.95)', mediaSize, placed);
               }
               // Newest trade first: its labels get the free spots.
@@ -2718,7 +2736,9 @@
       const structure = d.group === 'structure';
       const position = structure ? (d.direction === 'UP' ? 'aboveBar' : 'belowBar') : (d.p2 >= model.last ? 'aboveBar' : 'belowBar');
       // Uzi 21.11.2026: the names stand on the chart only; the price axis keeps the number without a name.
-      const text = named.has(item) ? (d.mark || d.label) + (d.clipped ? ' ←' : '') : '';
+      // Runde 4: a narrow chart shows the short label (d.label) instead of the long name with market and timeframe.
+      const name = narrow() ? d.label : d.mark || d.label;
+      const text = named.has(item) ? name + (d.clipped ? ' ←' : '') : '';
       const marker = {
         time: local(mid ? d.tm : d.tl || d.t1), position,
         color: d.color, shape: structure ? (d.direction === 'UP' ? 'arrowUp' : 'arrowDown') : 'circle', size: structure ? 0.6 : 0.4,
@@ -2738,8 +2758,43 @@
       item.series.setMarkers([marker]);
       markers.push({ marker, series: item.series, price: d.p1, text: marker.text, names: marker.text ? [marker.text] : [] });
     }
+    if (narrow()) hideCoveredNames(markers);
     // Uzi 21.11.2026: no level boxes on the price axis at all (no name, no number); the names stand on the chart.
     for (const item of shown) item.series.applyOptions({ lastValueVisible: false, title: '' });
+  }
+
+  // Runde 4 (27.12.2026): short texts alone do not keep two names on one height apart. Rects in (the name nearest
+  // to the price first), the ones that stay out: a text that covers one set before it, or reaches past the left or
+  // right edge of the drawing area (without the price axis), gets no room. Pure, so a test runs it with node.
+  function visibleTexts(rects, left, right, gap = 4) {
+    const stay = [];
+    for (const r of rects) {
+      if (r.x < left || r.x + r.w > right) continue;
+      if (stay.some(b => r.x - gap < b.x + b.w && r.x + r.w + gap > b.x && r.y - gap < b.y + b.h && r.y + r.h + gap > b.y)) continue;
+      stay.push(r);
+    }
+    return stay;
+  }
+  // Where the library (lightweight-charts 4.2.3) puts a marker's text, read in its code, see BAU.md: centred on the
+  // bar's x; the row of the marker's own series at exactly this time gives the price (a level: one value, so
+  // high = low); aboveBar the middle of the text sits shape + 3 px + 0.6 line above it, belowBar shape + 6 px +
+  // 0.6 line below; the shape is 12 px times the marker's size (arrow 0.6, circle 0.4).
+  const NAME_SHAPE = { arrowUp: 7.2, arrowDown: 7.2, circle: 4.8 };
+  let nameCtx = null;
+  function hideCoveredNames(markers) {
+    const scale = chart.timeScale(), right = scale.width();
+    if (!nameCtx) nameCtx = document.createElement('canvas').getContext('2d');
+    nameCtx.font = NAME_FONT;
+    const rects = [];
+    for (const m of markers.filter(m => m.text).sort((a, b) => Math.abs(a.price - model.last) - Math.abs(b.price - model.last))) {
+      const x = scale.timeToCoordinate(m.marker.time), y = m.series.priceToCoordinate(m.price);
+      if (x === null || y === null) continue;       // not to tell: the text stays as before
+      const w = nameCtx.measureText(m.marker.text).width, shape = NAME_SHAPE[m.marker.shape] || 0;
+      const mitte = y + (m.marker.position === 'aboveBar' ? -(shape + 3 + 0.6 * 12) : shape + 6 + 0.6 * 12);
+      rects.push({ x: x - w / 2, y: mitte - 6, w, h: 12, m });
+    }
+    const stay = new Set(visibleTexts(rects, 0, right));
+    for (const r of rects) if (!stay.has(r)) { r.m.marker.text = ''; r.m.series.setMarkers([r.m.marker]); }
   }
 
 

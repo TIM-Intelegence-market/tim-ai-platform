@@ -6,6 +6,8 @@ import hashlib
 import json
 import math
 import re
+import shutil
+import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError
@@ -428,7 +430,7 @@ def test_tape_order_book_and_gex_labels_name_method_market_and_time():
     assert "${DEPTH_T.book}" not in script and "DEPTH_T.at" not in script
     assert "const text = w ? `${b.ask ? DEPTH_T.sell : DEPTH_T.buy} ${where} · ${shortQty(b.qty)} ${unit} · ${standText(w)}` : `${where} · ${shortQty(b.qty)}`;" in script
     assert "Deribit, ${gexUnit} index" in script and "stamp.slice(0, 10)} ${stamp.slice(11, 16)} UTC" in script
-    assert "const text = named.has(item) ? (d.mark || d.label) + (d.clipped ? ' ←' : '') : '';" in script
+    assert "const name = narrow() ? d.label : d.mark || d.label;" in script  # Runde 4: breit weiter d.mark, schmal d.label
 
 
 def test_lines_on_the_same_spot_share_one_name_and_one_axis_box():
@@ -629,3 +631,90 @@ def test_english_plan_labels_keep_the_market() -> None:
 
     model = {"plans": [{"label": "KI-Gehirn (Perp)"}, {"label": "Lagebild (Spot)"}, {"label": "Regel 15m"}, {"label": "Struktur 30m (Spot)"}]}
     assert [p["label"] for p in english_chart_model(model)["plans"]] == ["AI brain (perp)", "Market picture (spot)", "Rule 15m", "Structure 30m (spot)"]
+
+
+def _node(js: str) -> str:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node fehlt: der Skript-Ausschnitt wird nicht ausgefuehrt")
+    return subprocess.run([node, "-e", js], capture_output=True, text=True, check=True, timeout=60).stdout
+
+
+def _chart_script() -> str:
+    return (Path(__file__).resolve().parents[1] / "src/dashboard/assets/tim_chart.js").read_text(encoding="utf-8")
+
+
+def test_narrow_names_that_cover_each_other_or_reach_past_the_edge_get_no_room():
+    """Runde 4: die reine Zeichenregel (Rechtecke rein, sichtbare Texte raus) mit node: der Name nahe am Preis
+    zuerst; ein Text, der einen schon gesetzten ueberdeckt oder links oder rechts aus der Zeichenflaeche ragt,
+    bleibt weg, zwei getrennte bleiben beide."""
+    script = _chart_script()
+    start = script.index("function visibleTexts(rects, left, right, gap = 4) {")
+    rule = script[start:script.index("\n  }\n", start) + 4]
+    out = _node(rule + """
+const a = { id: 'a', x: 100, y: 100, w: 80, h: 12 }, b = { id: 'b', x: 150, y: 100, w: 60, h: 12 };
+const c = { id: 'c', x: 300, y: 100, w: 60, h: 12 }, d = { id: 'd', x: 100, y: 140, w: 80, h: 12 }, e = { id: 'e', x: -10, y: 100, w: 30, h: 12 };
+const names = rects => visibleTexts(rects, 0, 390).map(r => r.id);
+console.log(JSON.stringify([names([a, b]), names([b, a]), names([a, c]), names([a, d]), names([a, e]), names([{ id: 'f', x: 340, y: 100, w: 60, h: 12 }])]));
+""")
+    # a und b liegen uebereinander: der zuerst genannte (naeher am Preis) bleibt; c und d sind getrennt; e und f ragen ueber den Rand.
+    assert json.loads(out) == [["a"], ["b"], ["a", "c"], ["a", "d"], ["a"], []]
+
+
+def test_narrow_chart_shows_the_short_label_and_the_wide_chart_the_long_name():
+    """Runde 4: narrow() misst den eigenen Chart-Behaelter (nicht den Bildschirm) bei jedem Zeichnen neu und
+    steuert in labelLines d.label gegen d.mark; nach dem Zusammenfassen gleicher Hoehen fallen ueberdeckte Namen weg."""
+    script = _chart_script()
+    assert "const NARROW_PX = 600;" in script and "const narrow = () => box.clientWidth < NARROW_PX;" in script
+    block = script[script.index("function labelLines(groups) {"):script.index("function setLegend(bar)")]
+    assert "const name = narrow() ? d.label : d.mark || d.label;" in block
+    assert "const text = named.has(item) ? name + (d.clipped ? ' ←' : '') : '';" in block
+    assert "if (narrow()) hideCoveredNames(markers);" in block          # erst hinter twin, wie bestellt
+    assert block.index("twin.series.setMarkers([twin.marker]);") < block.index("if (narrow()) hideCoveredNames(markers);")
+    # Das Rechteck: x aus timeToCoordinate, Breite mit measureText in der Schrift des Charts, y aus dem Preis der Linie,
+    # eine Textzeile hoch; ist x oder y nicht bestimmbar, bleibt der Text.
+    assert "const x = scale.timeToCoordinate(m.marker.time), y = m.series.priceToCoordinate(m.price);" in block
+    assert "if (x === null || y === null) continue;" in block
+    assert "nameCtx.measureText(m.marker.text).width" in block and "rects.push({ x: x - w / 2, y: mitte - 6, w, h: 12, m });" in block
+    assert "nameCtx.font = NAME_FONT;" in block          # measureText in der Schrift des Charts (12 px, Familie der Bibliothek)
+    assert "const NAME_FONT = '12px -apple-system, BlinkMacSystemFont, \\'Trebuchet MS\\', Roboto, Ubuntu, sans-serif';" in script
+    assert "Math.abs(a.price - model.last) - Math.abs(b.price - model.last)" in block   # naeher am aktuellen Preis zuerst
+    assert "const stay = new Set(visibleTexts(rects, 0, right));" in block and "const scale = chart.timeScale(), right = scale.width();" in block
+    assert "r.m.marker.text = ''; r.m.series.setMarkers([r.m.marker]);" in block
+
+
+def test_narrow_market_picture_is_two_short_lines_and_never_reads_like_tims_stand():
+    """Runde 4: die Lagebild-Marke am Handy hat genau zwei Zeilen und kein "Stand" am Anfang."""
+    script = _chart_script()
+    start = script.index("const lines = narrow() ? [")
+    lines = script[start:script.index("PT.own];", start) + len("PT.own];")]
+    assert lines.count("`${PT.notStand} · ${when}`") == 1
+    assert "`${PT.now} ${picture.market || 'BTC'}: ${PT.sides[picture.side]}, ${PT.untested}`" in lines
+    # Der weite Text bleibt daneben, hinter if (!narrow()).
+    tail = script[start:script.index("label(ctx, lines.join('\\n')", start)]
+    assert "if (!narrow()) {" in tail and "const stamp = `${PT.standAt} ${when} Berlin`;" in tail
+    assert "const when = picture.when || (EN ? 'time unknown' : 'Zeit unbekannt');" in script   # Zeit unbekannt: der vorhandene Text
+    for word in ("now: 'Market picture'", "untested: 'untested'", "notStand: \"not TIM's stand\"", "now: 'Lagebild'", "untested: 'ungetestet'", "notStand: 'nicht TIMs Stand'"):
+        assert word in script
+    pt = script[script.index("const PT = EN"):script.index("  // Paper trade labels")]
+    out = _node("let EN;\nconst lage = (en, when) => {\n  EN = en;\n" + pt + "\nconst narrow = () => true, picture = { market: 'BTC', side: 'LONG' };\n" + lines
+                + "\nreturn lines; };\nconsole.log(JSON.stringify([lage(false, '27.12. 15:07'), lage(true, '27.12. 15:07'), lage(false, 'Zeit unbekannt')]));\n")
+    assert json.loads(out) == [["Lagebild BTC: Long, ungetestet", "nicht TIMs Stand · 27.12. 15:07"],
+                               ["Market picture BTC: Long, untested", "not TIM's stand · 27.12. 15:07"],
+                               ["Lagebild BTC: Long, ungetestet", "nicht TIMs Stand · Zeit unbekannt"]]
+
+
+def test_wide_charts_keep_every_long_text():
+    """Runde 4: breit bleibt alles wie bisher; nur narrow() kuerzt Fib, Tape, GEX-Fusszeile, Papier-Trades und die Namen."""
+    script = _chart_script()
+    for text in (
+        "` · ${narrow() ? '' : leg.market ? `${leg.market} ` : ''}Fib ${leg.tf}`",                         # Fib: schmal ohne Markt
+        ": `Tape ${model.timeframe || '?'} · ${z.hits}× ${who} · ${shortQty(z.qty)} ${unit}${verdictText}`;",  # Tape: breit mit Vorsatz
+        "? `${z.hits}× ${who} · ${shortQty(z.qty)} ${unit}${verdictText}`",                                 # Tape: schmal wie 7e047b21
+        ": `Deribit, ${gexUnit} index ${gexSpot}${stamp ? ` · ${stamp.slice(0, 10)} ${stamp.slice(11, 16)} UTC` : ''} · ${gexTail}`, 10, 46);",
+        "? `Deribit, index ${gexSpot}${stamp ? ` · ${stamp.slice(11, 16)} UTC` : ''} · ${gexTail}`",        # GEX-Fusszeile: schmal wie 7e047b21
+        "if (narrow()) return `${EN ? 'Paper' : 'Papier'} ${plan.label}`;",                                # Papier-Trades: das Wort bleibt
+        "`${EN ? 'Paper' : 'Papier'} · BTC · ${plan.label}${tf}`",
+        ": [`${PT.now} · ${picture.market || 'BTC'} · ${PT.sides[picture.side]}`, PT.own];",
+    ):
+        assert text in script
