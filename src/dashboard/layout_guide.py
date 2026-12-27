@@ -10,6 +10,9 @@ from __future__ import annotations
 from src.dashboard.helpers import _safe
 
 # Layout id in tim_chart.js -> (English name on the page, German name, English: what you see, German, English: good for, German)
+# Out of the chart's menu since 28.12.2026 (Uzi: "aufräumen") and so out of the guide; SHOW_MIXED in tim_chart.js brings them back.
+HIDDEN = frozenset(f"tim:{name}" for name in ("read", "trades", "pro", "exo", "exovp", "exotpo", "usdtd", "gammazones", "desk", "ai",
+                                                "tape", "mine", "nasdaq", "order", "standard"))
 LAYOUTS: tuple[tuple[str, str, str, str, str, str, str], ...] = (
     ("tim:overview", "TIM overview", "TIM Gesamtbild",
      "The next zones above and below the price, where important prices of several layers lie close together (bright: several "
@@ -210,8 +213,8 @@ TEXT = {
                 "(numbers, bars or profile).",
                 "<b>2 charts:</b> opens a second chart next to the first, with its own coin, timeframe and layout.",
                 "<b>Untick all</b> empties the chart, <b>Reset lines</b> brings back the default."],
-        "base_h": "What the mixed layouts show",
-        "base_intro": "The layouts under \"By timeframe\" and \"By topic\" show only their own subject. Most layouts under \"More\" also carry these lines:",
+        "base_h": "What Reset lines brings back",
+        "base_intro": "The layouts under \"By timeframe\" and \"By topic\" show only their own subject. \"Reset lines\" also brings these:",
         "base": ["<b>Important prices of the day, week and month</b>, for example high, low and the price with the most trading.",
                  "<b>Open trading prices</b> (naked POC): prices where a lot was traded before and that the price has not "
                  "reached again since. The price often comes back to them.",
@@ -225,8 +228,8 @@ TEXT = {
                  "The <b>legend</b> below the chart (tap to open) explains every colour and symbol.",
                  "<b>Controls:</b> mouse wheel = zoom, drag = move. Phone: two fingers = zoom, one finger = move. "
                  "\"Go to now\" jumps to the last candle, \"Show all\" shows the whole history.",
-                 "<b>Tip to start:</b> TIM overview for the whole picture, TIM's trades to see TIM's plans, Gamma zones or TIM AI "
-                 "overlay for an explanation on Bitcoin."],
+                 "<b>Tip to start:</b> TIM overview for the whole picture, then the view of your timeframe."
+                 " The topic views go into detail."],
     },
     "de": {
         "title": "Layout-Anleitung",
@@ -255,8 +258,8 @@ TEXT = {
                 "Kerze (Zahlen, Balken oder Profil).",
                 "<b>2 Charts</b> (2 charts): öffnet einen zweiten Chart daneben, mit eigener Münze, eigenem Zeitrahmen und eigenem Layout.",
                 "<b>Alles abwählen</b> (Untick all) macht den Chart leer, <b>Linien zurücksetzen</b> (Reset lines) holt die Grundeinstellung zurück."],
-        "base_h": "Was die gemischten Layouts zeigen",
-        "base_intro": "Die Layouts unter \"Nach Zeit\" und \"Nach Thema\" zeigen nur ihr eigenes Thema. Die meisten Layouts unter \"Mehr\" haben zusätzlich diese Linien:",
+        "base_h": "Was Linien zurücksetzen zurückholt",
+        "base_intro": "Die Layouts unter \"Nach Zeit\" und \"Nach Thema\" zeigen nur ihr eigenes Thema. \"Linien zurücksetzen\" holt zusätzlich diese:",
         "base": ["<b>Wichtige Preise von Tag, Woche und Monat</b>, zum Beispiel Hoch, Tief und der Preis mit dem meisten Handel.",
                  "<b>Offene Handelspreise</b> (naked POC): Preise, an denen früher sehr viel gehandelt wurde und die der "
                  "Kurs seitdem nicht mehr erreicht hat. Der Kurs läuft oft dorthin zurück.",
@@ -270,8 +273,8 @@ TEXT = {
                  "Die <b>Legende</b> unter dem Chart (aufklappen) erklärt jede Farbe und jedes Symbol.",
                  "<b>Bedienung:</b> Mausrad = zoomen, ziehen = verschieben. Am Handy: zwei Finger = zoomen, ein Finger = "
                  "verschieben. \"Zu jetzt\" (Go to now) springt zur letzten Kerze, \"Alles zeigen\" (Show all) zeigt den ganzen Verlauf.",
-                 "<b>Tipp zum Start:</b> TIM Gesamtbild für den Überblick, TIMs Trades um TIMs Pläne zu sehen, Gamma-Zonen oder "
-                 "TIM-KI-Deutung für eine Erklärung an Bitcoin."],
+                 "<b>Tipp zum Start:</b> TIM Gesamtbild für den Überblick, danach die Ansicht deines Zeitrahmens. "
+                 "Die Ansichten nach Thema gehen ins Detail."],
     },
 }
 
@@ -374,7 +377,9 @@ def guide_body(lang: str) -> str:
     # One card per layout instead of a table: a table needs sideways scrolling on a phone.
     cards = ""
     see_label, good_label = t["cols"][1], t["cols"][2]
-    for _, name_en, name_de, see_en, see_de, good_en, good_de in LAYOUTS:
+    for layout, name_en, name_de, see_en, see_de, good_en, good_de in LAYOUTS:
+        if layout in HIDDEN:
+            continue
         name = _safe(name_en)
         if de:
             name = _safe(name_de) + (f" ({_safe(name_en)})" if name_en.lower() != name_de.lower() else "")

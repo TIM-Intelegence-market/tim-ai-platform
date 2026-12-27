@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 from src.dashboard.footprint_data import _value_area
-from src.dashboard.layout_guide import LAYOUTS, VP_ROWS, guide_body, value_area
+from src.dashboard.layout_guide import HIDDEN, LAYOUTS, VP_ROWS, guide_body, value_area
 from src.dashboard.public_en import NAV
 from tests.test_public_dashboard import server  # noqa: F401 - fixture
 
@@ -25,6 +25,9 @@ def test_every_tim_layout_has_an_entry():
     block = CHART_JS.read_text().split("const TIM_LAYOUTS = [", 1)[1].split("];", 1)[0]
     in_chart = re.findall(r"id: '(tim:[a-z]+)'", block)
     assert in_chart and [item[0] for item in LAYOUTS] == in_chart
+    # The guide leaves out exactly what the menu leaves out: the mixed layouts, those without a part.
+    mixed = {re.search(r"'(tim:[a-z]+)'", row).group(1) for row in block.splitlines() if "{ id: '" in row and " part: '" not in row}
+    assert "SHOW_MIXED = false;" in CHART_JS.read_text() and mixed == HIDDEN and len(HIDDEN) == 15
 
 
 def test_guide_is_in_the_menu_next_to_the_chart():
@@ -45,9 +48,9 @@ def test_guide_is_open_in_both_languages_with_a_matching_csp(server):  # noqa: F
 
 def test_german_body_names_both_and_english_stays_english():
     de, en = guide_body("de"), guide_body("en")
-    assert "Gamma-Zonen (Gamma zones)" in de and "Lesen (Read)" in de and "Kein Layout ist ein Kauf- oder Verkaufssignal" in de
-    assert "Gamma zones" in en and "Gamma-Zonen" not in en and "No layout is a buy or sell signal" in en
-    assert en.count("<h3>") == de.count("<h3>") == len(LAYOUTS)
+    assert "Struktur (Structure)" in de and "Lesen (Read)" not in de and "Kein Layout ist ein Kauf- oder Verkaufssignal" in de
+    assert "Structure" in en and "Struktur" not in en and "No layout is a buy or sell signal" in en
+    assert en.count("<h3>") == de.count("<h3>") == len(LAYOUTS) - len(HIDDEN)
     assert "Volume Profile (Volume profile)" not in de
 
 

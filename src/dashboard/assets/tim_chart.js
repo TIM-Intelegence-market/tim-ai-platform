@@ -2376,6 +2376,7 @@
   // TIM's mid-term plans, about nine layers. The start until 27.12.2026, now the overview is; "TIM Standard" keeps every default layer.
   const READ = ['vwap', 'plans_lagebild', 'plans_gehirn'];  // Uzi 15.12.2026: Lagebild and KI-Gehirn instead of the old 1h rule
   const INTRADAY = ['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h'];  // where day profiles and trades exist
+  const SHOW_MIXED = false;  // the menu lists the mixed layouts (those without a part) only while one of them is on
   const TIM_LAYOUTS = [
     // TIM overview (Uzi 27.12.2026: so many indicators and layouts, "keine einheitliche Ansicht von TIM"): the start.
     // Only the zones where several layers agree and one line per layer above the chart.
@@ -2404,7 +2405,8 @@
     { id: 'tim:gex', name: L.gex, part: 'byTopic', symbol: 'BTCUSDT', tf: '1h', market: 'perp', clean: true, groups: ['gex', 'gamma', 'gamma_ob'] },
     { id: 'tim:positioning', name: L.positioning, part: 'byTopic', clean: true, groups: ['oi', 'funding', 'premium', 'liq', 'liqev'] },
     { id: 'tim:macro', name: L.macro, part: 'byTopic', clean: true, groups: ['dominance', 'macro', 'quarter', 'year'] },
-    // Everything below mixes several topics.
+    // Everything below mixes several topics. Not in the menu since 28.12.2026 (Uzi: "aufräumen"), nothing is deleted: a saved
+    // choice, the pages /desk and /reading and "Reset lines" still use them. SHOW_MIXED = true lists them again.
     { id: 'tim:read', name: L.read, groups: READ },
     { id: 'tim:trades', name: L.trades, groups: ['plans_lagebild', 'plans_gehirn'] },
     { id: 'tim:pro', name: L.pro, symbol: 'BTCUSDT', tf: '15m', market: 'perp', fp: 'profile', groups: ['fp', 'bubbles', 'absorb', 'vp', 'cvd', 'oi'] },
@@ -2491,8 +2493,10 @@
     };
     if (!findLayout(active)) add(select, '', '– ' + L.changed + ' –');
     for (const part of ['start', 'byTime', 'byTopic', 'more']) {
+      const items = TIM_LAYOUTS.filter(item => (item.part || 'more') === part && (item.part || SHOW_MIXED || item.id === active));
+      if (!items.length) continue;
       const group = document.createElement('optgroup'); group.label = L[part];
-      for (const item of TIM_LAYOUTS) if ((item.part || 'more') === part) add(group, item.id, item.name);
+      for (const item of items) add(group, item.id, item.name);
       select.append(group);
     }
     const own = ownLayouts();
