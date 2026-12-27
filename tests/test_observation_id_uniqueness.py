@@ -5,11 +5,14 @@ from uuid import uuid4
 import asyncpg
 import pytest
 
+from src.database.connection import Database
+
 @pytest.mark.asyncio
 async def test_observation_id_is_globally_unique_across_timestamps():
     database_url = os.getenv("TIM_DURABLE_TEST_DATABASE_URL")
     if not database_url:
         pytest.skip("isolated durable-ingestion PostgreSQL URL not provided")
+    database=Database(database_url);await database.connect();await database.initialize_schema();await database.close()
     connection=await asyncpg.connect(database_url)
     transaction=connection.transaction();await transaction.start()
     observation_id=uuid4();at=datetime.now(timezone.utc)-timedelta(minutes=2)
