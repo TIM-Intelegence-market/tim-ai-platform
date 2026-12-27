@@ -53,6 +53,26 @@ def test_a_dead_source_drops_only_its_row_and_old_data_gives_no_change() -> None
     assert uc._row("usdt_d", "USDT.D", [(s["t"], s["usdt"]) for s in old], T, -1) is None
 
 
+def test_the_last_good_dollar_side_is_not_handed_out_forever(monkeypatch) -> None:
+    clock, answers = [1_000.0], [{"status": "OK", "vote": 1}]
+
+    def build():
+        if answers:
+            return answers.pop()
+        raise OSError("down")
+
+    monkeypatch.setattr(uc.time, "time", lambda: clock[0])
+    cache = uc.Cache(build)
+    assert cache.get()["vote"] == 1
+    clock[0] += uc.MAX_AGE - 10
+    assert cache.get()["vote"] == 1
+    clock[0] += uc.TTL + 10
+    assert cache.get() is None
+    answers.append({"status": "OK", "vote": -1})
+    clock[0] += uc.TTL
+    assert cache.get()["vote"] == -1
+
+
 def test_desk_verdict_counts_the_dollar_side_as_fourth_vote() -> None:
     from src.dashboard import market_desk as md
 

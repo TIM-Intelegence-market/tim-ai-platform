@@ -55,7 +55,8 @@ def _live_state(tmp_path: Path, now: datetime) -> DashboardState:
     (op / "backup_last_run.json").write_text(json.dumps({"completed_at": (now - timedelta(hours=7)).isoformat(), "status": "PASS", "bytes": 3.2e9}))
     (op / "deployment.json").write_text(json.dumps({"commit": "ddb8b90abcdef", "deployed_at_utc": (now - timedelta(hours=1)).isoformat(),
                                                      "ci_test": {"completed_at_utc": (now - timedelta(hours=2)).isoformat(), "conclusion": "success", "passed": 4100, "failed": 0}}))
-    state.system_health.update({"database": "connected", "stream": "running", "last_raw_persisted_at": (now - timedelta(seconds=5)).isoformat()})
+    state.system_health.update({"database": "connected", "stream": "running", "last_raw_persisted_at": (now - timedelta(seconds=5)).isoformat(),
+                                "last_trade_at": (now - timedelta(seconds=5)).isoformat()})
     price, start = 67000.0, now.replace(minute=0, second=0, microsecond=0) - timedelta(minutes=1500)
     minutes = []
     for i in range(1500):
@@ -184,16 +185,17 @@ def test_stale_market_data_is_yellow_not_green(tmp_path: Path) -> None:
     assert any(t["id"] == "market_data" for t in model["attention"])
 
 
-@pytest.mark.parametrize("stored,traded,shown", [(1, 1, "ok"), (45, 45, "warn"), (1, 61, "warn")])
-def test_delayed_market_data_are_never_shown_as_live(tmp_path: Path, stored: int, traded: int, shown: str) -> None:
-    """Review of 26.12.2026: 45 s old cursor, and trades stored just now that happened 61 s ago."""
+@pytest.mark.parametrize("stored,traded,shown", [(1, 1, "ok"), (45, 45, "warn"), (1, 61, "warn"), (1, None, "warn")])
+def test_delayed_market_data_are_never_shown_as_live(tmp_path: Path, stored: int, traded: int | None, shown: str) -> None:
+    """Review of 26.12.2026: 45 s old cursor, trades stored just now that happened 61 s ago or at an unknown time."""
     now = datetime.now(timezone.utc)
     state = _live_state(tmp_path, now)
     state.system_health.update(last_raw_persisted_at=(now - timedelta(seconds=stored)).isoformat(),
-                               last_trade_at=(now - timedelta(seconds=traded)).isoformat())
+                               last_trade_at=(now - timedelta(seconds=traded)).isoformat() if traded else None)
     model = build_lage(state, now=now, sources=BudgetedSources(cache_seconds=0))
     market = next(t for t in model["system"] if t["id"] == "market_data")
     assert market["state"] == shown and (shown == "ok" or "nicht live" in market["reason"])
+    assert ("Zeit des letzten Handels unbekannt" in market["reason"]) is (traded is None)
     data = state.snapshot()
     assert (data["operational_health"]["status"] == "GREEN") is (shown == "ok")
     strip = [entry for entry in _strip_states(data) if "LIVE" in entry or "DELAYED" in entry]

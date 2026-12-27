@@ -356,3 +356,11 @@ def test_in_progress_gate_with_fresh_checkpoint_is_never_stale(tmp_path: Path) -
     phase_row = page.split("PHASE_C_HISTORICAL_EXTENSION", 1)[1].split("</dl>", 1)[0]
     assert "live checkpoint: 1000 trades" in phase_row
     assert "STALE —" not in phase_row
+
+
+def test_the_page_script_keeps_delayed_data_delayed() -> None:
+    """The script refreshed the header to LIVE a few seconds after the server had written DELAYED."""
+    from pathlib import Path
+
+    line = next(x for x in Path("src/dashboard/assets/auto_refresh.html").read_text(encoding="utf-8").splitlines() if "hdr('st-live-data'" in x)
+    assert "op.delayed ? 'DELAYED' : 'LIVE'" in line and "isFresh && !op.delayed ? 'ok'" in line

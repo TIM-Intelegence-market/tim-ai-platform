@@ -107,6 +107,7 @@ def test_live_health_uses_fresh_durable_cursor_when_candles_lag(tmp_path: Path) 
         "database":"connected",
         "stream":"running",
         "last_raw_persisted_at":datetime.now(timezone.utc).isoformat(),
+        "last_trade_at":datetime.now(timezone.utc).isoformat(),
     }
     health=state.snapshot()["operational_health"]
     assert health["stream"]=="GREEN"

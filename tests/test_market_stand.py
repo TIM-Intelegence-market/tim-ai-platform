@@ -74,6 +74,15 @@ def test_an_old_read_says_since_when_and_no_read_gives_no_line():
     assert market_stand.line(None) == "" and market_stand.line({"status": "EMPTY"}) == ""
 
 
+def test_a_hole_in_the_candles_is_named_even_when_the_last_candle_is_fresh():
+    desk = _desk()
+    assert market_stand.missing_hours(desk) == 0 and "INCOMPLETE" not in market_stand.line(desk, "en", NOW.timestamp())
+    holed = dict(desk, candles=[*desk["candles"][:-6], *desk["candles"][-4:]])
+    assert market_stand.build(holed, NOW.timestamp())["old_since"] is None
+    assert "INCOMPLETE, 2 hours are missing in the candles" in market_stand.line(holed, "en", NOW.timestamp())
+    assert "UNVOLLSTÄNDIG, 2 Stunden fehlen" in market_stand.line(holed, "de", NOW.timestamp())
+
+
 def test_the_same_line_stands_on_market_read_and_bitcoin():
     desk = _desk()
     for lang in ("en", "de"):

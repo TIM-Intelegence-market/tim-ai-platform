@@ -50,6 +50,12 @@ def condition(trade: Mapping[str, Any], lang: str = "en") -> str:
     return t(f"ein Ausbruch über {k} scheitert", f"a break above {k} fails") if short else t(f"ein Ausbruch unter {k} scheitert", f"a break below {k} fails")
 
 
+def missing_hours(desk: Mapping[str, Any]) -> int:
+    """Hours without a candle between the kept 1h candles: structure and levels were read across the hole."""
+    times = [float(c[0]) for c in desk.get("candles") or []]
+    return sum(max(0, round((b - a) / 3600) - 1) for a, b in zip(times, times[1:]))
+
+
 def build(desk: Mapping[str, Any] | None, now: float | None = None) -> dict[str, Any] | None:
     """The stand of the market the desk was computed for; None while there is no read."""
     verdict = md.verdict(desk)
@@ -68,7 +74,8 @@ def build(desk: Mapping[str, Any] | None, now: float | None = None) -> dict[str,
             "lean": verdict["lean"], "strength": verdict["strength"], "votes": votes,
             # the pattern as the price card names it; a break of its level is told beside it, not folded into it
             "structure": {"tf": read["tf"], "side": {"down": -1, "up": 1}.get(read.get("structure"), 0), "broke": bool(read.get("break"))},
-            "idea": dict(trade) if trade else None, "made": made, "old_since": md.stale_since(desk, now)}
+            "idea": dict(trade) if trade else None, "made": made, "old_since": md.stale_since(desk, now),
+            "missing_hours": missing_hours(desk)}
 
 
 def text(stand: Mapping[str, Any], lang: str = "en", desk: Mapping[str, Any] | None = None) -> str:
@@ -88,6 +95,8 @@ def text(stand: Mapping[str, Any], lang: str = "en", desk: Mapping[str, Any] | N
     stamp = lambda ts: datetime.fromtimestamp(ts, BERLIN).strftime("%d.%m. %H:%M")  # noqa: E731
     when = stamp(stand["made"]) if stand["made"] else "?"
     old = (f" · ALT, Daten fehlen seit {stamp(stand['old_since'])}" if de else f" · OLD, no data since {stamp(stand['old_since'])}") if stand["old_since"] is not None else ""
+    if stand["missing_hours"]:
+        old += f" · UNVOLLSTÄNDIG, {stand['missing_hours']} Stunden fehlen in den Kerzen" if de else f" · INCOMPLETE, {stand['missing_hours']} hours are missing in the candles"
     return (f"{stand['market']} · {LEAN[stand['lean']][n]}{STRENGTH[stand['strength']][n]} · {plan} · "
             f"{'jetzt' if de else 'now'}: {STATUS[stand['status']][n]} · "
             f"{'die vier Stimmen dahinter' if de else 'the four voices behind it'}: {', '.join(voices)} · "
