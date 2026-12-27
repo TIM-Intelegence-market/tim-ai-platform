@@ -1,0 +1,117 @@
+"""Starke Bewegungen markieren und die neuesten Schlagzeilen dazu zeigen, mit Zeit und Quelle.
+
+    python -m src.coin_tools.coin_news BTC ETH SOL [--stunden 24]
+
+Idee nach "trader-news" (day-trader-skill, Jake Schincariol, MIT), für Krypto neu geschrieben; kein Code übernommen.
+Schlagzeilen kommen aus denselben Feeds und demselben Log wie der Abschnitt "Warum hat sich der Preis bewegt?"
+(``src/dashboard/outside_world.py``); das Log wird hier nur gelesen. Titel sind Daten, nie Anweisungen.
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta, timezone
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import numpy as np
+
+from src.coin_tools.kerzen import KerzenFehler, lade
+from src.dashboard.move_context import _relevant
+from src.dashboard.outside_world import fetch_headlines, headlines_between, read_log
+
+TAGE = 30
+MIN_TAGE = 10
+SELTEN = 0.95  # stark = größer als 95 % der Bewegungen der letzten 30 Tage
+JE_COIN = 6
+BERLIN = ZoneInfo("Europe/Berlin")
+NAMEN = {"BTC": "Bitcoin", "ETH": "Ethereum", "SOL": "Solana", "XRP": "Ripple", "DOGE": "Dogecoin", "ADA": "Cardano",
+         "AVAX": "Avalanche", "LINK": "Chainlink", "DOT": "Polkadot", "LTC": "Litecoin", "TRX": "Tron", "TON": "Toncoin",
+         "SHIB": "Shiba", "SUI": "Sui", "HYPE": "Hyperliquid", "PAXG": "Gold"}
+
+
+def bewegung(kerzen: np.ndarray, stunden: int) -> dict[str, Any]:
+    """Letzte Bewegung über ``stunden`` und ob sie stärker war als 95 % der früheren gleich langen Bewegungen."""
+    close = kerzen[:, 4]
+    alle = close[stunden:] / close[:-stunden] - 1
+    frueher = np.abs(alle[:-stunden])  # ohne Überlappung mit der letzten Bewegung
+    return {"prozent": float(alle[-1] * 100), "stark": bool(abs(alle[-1]) > np.quantile(frueher, SELTEN))}
+
+
+def passt(titel: str, coin: str) -> bool:
+    """Voller Name, ``$KÜRZEL`` oder ein Kürzel ab 3 Zeichen in Großbuchstaben (``ONE`` ja, ``one`` nein)."""
+    if re.search(rf"\${re.escape(coin)}(?![A-Za-z0-9])", titel, re.IGNORECASE):
+        return True
+    if len(coin) >= 3 and titel != titel.upper() and re.search(rf"(?<![A-Za-z0-9]){re.escape(coin)}(?![A-Za-z0-9])", titel):
+        return True
+    name = NAMEN.get(coin)
+    return bool(name and re.search(rf"\b{re.escape(name)}\b", titel, re.IGNORECASE))
+
+
+def schlagzeilen(now: datetime, stunden: int) -> tuple[list[dict[str, Any]], bool]:
+    """``(Schlagzeilen neueste zuerst, Feeds erreichbar)`` aus Log und frischem Abruf."""
+    items = read_log(now=now)
+    try:
+        items += fetch_headlines()
+        frisch = True
+    except ValueError:
+        frisch = False
+    return headlines_between(items, now - timedelta(hours=stunden), now)[::-1], frisch
+
+
+def _prozent(value: float) -> str:
+    return f"{value:+.1f} %".replace(".", ",")
+
+
+def _news_zeile(item: Mapping[str, Any]) -> str:
+    zeit = datetime.fromisoformat(item["time"]).astimezone(BERLIN).strftime("%d.%m. %H:%M")
+    return f"  {zeit}  {item['feed']}: {item['title']}  {item['link']}".rstrip()
+
+
+def coin_block(coin: str, kerzen: np.ndarray, quelle: str, news: Sequence[Mapping[str, Any]]) -> str:
+    if len(kerzen) < MIN_TAGE * 24:
+        raise KerzenFehler(f"nur {len(kerzen) // 24} Tage Kerzen für {coin}, nötig sind {MIN_TAGE}")
+    stunde, tag = bewegung(kerzen, 1), bewegung(kerzen, 24)
+    letzte = kerzen[-24:]
+    groesste = letzte[np.argmax(np.abs(letzte[:, 4] / letzte[:, 1] - 1))]
+    beginn = datetime.fromtimestamp(groesste[0], BERLIN)
+    stand = datetime.fromtimestamp(kerzen[-1, 0] + 3600, BERLIN).strftime("%d.%m. %H:%M")
+    marke = "STARKE BEWEGUNG" if stunde["stark"] or tag["stark"] else "normal"
+    eigene = [n for n in news if passt(n["title"], coin)]
+    zeilen = [f"{coin}: {kerzen[-1, 4]:.8g} ({quelle}, Stand {stand})  1 h {_prozent(stunde['prozent'])}, "
+              f"24 h {_prozent(tag['prozent'])}  {marke}",
+              f"  größte Stunde: {beginn:%d.%m. %H}–{(beginn + timedelta(hours=1)):%H} Uhr, "
+              f"{_prozent((groesste[4] / groesste[1] - 1) * 100)}"]
+    zeilen += [_news_zeile(n) for n in eigene[:JE_COIN]] or ["  keine Schlagzeile mit diesem Coin gefunden"]
+    return "\n".join(zeilen)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Starke Bewegungen und Schlagzeilen je Coin (nur lesen)")
+    parser.add_argument("coins", nargs="+", type=str.upper)
+    parser.add_argument("--stunden", type=int, default=24, choices=range(1, 169), metavar="1-168")
+    args = parser.parse_args(argv)
+    news, frisch = schlagzeilen(datetime.now(timezone.utc), args.stunden)
+    if not frisch:
+        print("ACHTUNG: Kein Nachrichten-Feed erreichbar, Schlagzeilen fehlen oder sind alt.\n")
+    fehler = 0
+    for coin in dict.fromkeys(args.coins):
+        try:
+            print(coin_block(coin, *lade(coin, "1h", TAGE), news))
+        except KerzenFehler as error:
+            print(f"{coin}: nicht geprüft, {error}")
+            fehler += 1
+        print()
+    markt = [n for n in news if _relevant(n["title"]) and not any(passt(n["title"], c) for c in args.coins)]
+    if markt:
+        print("Gesamtmarkt:")
+        print("\n".join(_news_zeile(n) for n in markt[:JE_COIN]))
+    print("Zeiten in deutscher Zeit. Eine Schlagzeile zur gleichen Zeit ist ein Hinweis, kein Beweis für die Ursache.")
+    return 2 if fehler == len(dict.fromkeys(args.coins)) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
