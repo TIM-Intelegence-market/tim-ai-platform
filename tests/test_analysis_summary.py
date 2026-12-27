@@ -27,6 +27,20 @@ def _trending_series(step: float = 20.0) -> dict:
     return series
 
 
+def _straight_series(count: int) -> dict:
+    """Closed, strictly rising 30m and 1h candles without any swing high or low."""
+    end = NOW - timedelta(minutes=30)
+    result = {}
+    for tf, seconds in (("30m", 1800), ("1h", 3600)):
+        start = end - timedelta(seconds=seconds * count)
+        rows = []
+        for i in range(count):
+            price = 80000.0 + i * 10.0
+            rows.append(_c(tf, start + timedelta(seconds=seconds * i), seconds, price - 2, price + 2, price - 5, price))
+        result[tf] = rows
+    return result
+
+
 def _plans() -> dict:
     return {
         "short": [{"status": "FILLED", "direction": "LONG", "entry": 79900.0, "fill_price": 79910.0, "stop": 79500.0},
@@ -118,11 +132,11 @@ def test_bias_sentence_names_method_and_states(monkeypatch):
          "Übergeordnet (Trend-Bias aus den letzten Hochs und Tiefs, 1D und 4h): kein klarer Bias, 1D und 4h ohne klaren Trend.",
          "Higher timeframes (trend bias from the last highs and lows, 1D and 4h): no clear bias, 1D and 4h without a clear trend."),
         ({"1D": "UNKNOWN", "4h": "UP", "1W": "UP"}, "UNKNOWN", False,
-         "Übergeordnet (Trend-Bias aus den letzten Hochs und Tiefs, 1D und 4h): Bias unbekannt (1D zu wenig Kerzen, 4h aufwärts).",
-         "Higher timeframes (trend bias from the last highs and lows, 1D and 4h): bias unknown (1D too few candles, 4h up)."),
+         "Übergeordnet (Trend-Bias aus den letzten Hochs und Tiefs, 1D und 4h): Bias unbekannt (1D noch nicht bestimmbar, 4h aufwärts).",
+         "Higher timeframes (trend bias from the last highs and lows, 1D and 4h): bias unknown (1D not yet determinable, 4h up)."),
         ({"1D": "UNKNOWN", "4h": "UNKNOWN", "1W": "UNKNOWN"}, "UNKNOWN", False,
-         "Übergeordnet (Trend-Bias aus den letzten Hochs und Tiefs, 1D und 4h): Bias unbekannt (1D zu wenig Kerzen, 4h zu wenig Kerzen).",
-         "Higher timeframes (trend bias from the last highs and lows, 1D and 4h): bias unknown (1D too few candles, 4h too few candles)."),
+         "Übergeordnet (Trend-Bias aus den letzten Hochs und Tiefs, 1D und 4h): Bias unbekannt (1D noch nicht bestimmbar, 4h noch nicht bestimmbar).",
+         "Higher timeframes (trend bias from the last highs and lows, 1D and 4h): bias unknown (1D not yet determinable, 4h not yet determinable)."),
     ]
     for states, bias, weekly, de_sentence, en_sentence in cases:
         def fake_map(series, now, profiles=None, _states=states):
@@ -139,6 +153,23 @@ def test_bias_sentence_names_method_and_states(monkeypatch):
         assert en_sentence in en, (states, en_sentence)
     assert "Struktur je Zeitrahmen (BOS/MSS wie im Chart, nur per Schlusskurs). Das ist eine andere Messung als der Trend-Bias oben und darf davon abweichen:" in de
     assert "Structure per timeframe (BOS/MSS as drawn in the chart, closes only). This is a different measurement from the trend bias above and may differ from it:" in en
+
+
+def test_unknown_bias_says_not_yet_determinable_not_too_few_candles():
+    from src.dashboard import session_map
+
+    for count in (60, 2):
+        series = _straight_series(count)
+        info = session_map.structure(series["1h"])
+        bias = session_map.htf_bias({"1D": info["state"], "4h": info["state"], "1W": info["state"]})
+        assert info["state"] == "UNKNOWN" and bias["bias"] == "UNKNOWN"
+        summary = build_summary(series, {}, NOW)
+        assert summary["htf"]["1D"] == "UNKNOWN" and summary["htf"]["4h"] == "UNKNOWN"
+        assert summary["bias"] == "UNKNOWN"
+        for render, phrase, old in ((render_de, "noch nicht bestimmbar", "zu wenig"),
+                                    (render_en, "not yet determinable", "too few")):
+            lead = re.search(r"<p class='tc-summary__lead'>(.*?)</p>", render(summary)).group(1)
+            assert phrase in lead and old not in lead
 
 
 def test_stale_data_is_flagged():

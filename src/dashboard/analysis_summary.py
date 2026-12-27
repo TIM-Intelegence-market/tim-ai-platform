@@ -42,17 +42,17 @@ JOURNALS = (("short", "15m"), ("mid", "1h"), ("long", "1D"), ("tim", "30m TIM"),
 JOURNALS_EN = {"30m Struktur": "30m structure"}
 
 BIAS_DE = {"LONG": "Long-Bias (1D und 4h aufwärts)", "SHORT": "Short-Bias (1D und 4h abwärts)",
-           "NEUTRAL": "kein klarer Bias (1D und 4h uneins)", "UNKNOWN": "Bias unbekannt (zu wenig 1D/4h-Kerzen)"}
+           "NEUTRAL": "kein klarer Bias (1D und 4h uneins)", "UNKNOWN": "Bias unbekannt (1D/4h noch nicht bestimmbar)"}
 BIAS_EN = {"LONG": "long bias (1D and 4h up)", "SHORT": "short bias (1D and 4h down)",
-           "NEUTRAL": "no clear bias (1D and 4h disagree)", "UNKNOWN": "bias unknown (too few 1D/4h candles)"}
+           "NEUTRAL": "no clear bias (1D and 4h disagree)", "UNKNOWN": "bias unknown (1D/4h not yet determinable)"}
 NEUTRAL_DE = {"disagree": "kein klarer Bias, 1D und 4h uneins",
               "one_no_trend": "kein klarer Bias, einer von beiden ohne klaren Trend",
               "both_no_trend": "kein klarer Bias, 1D und 4h ohne klaren Trend"}
 NEUTRAL_EN = {"disagree": "no clear bias, 1D and 4h disagree",
               "one_no_trend": "no clear bias, one of them without a clear trend",
               "both_no_trend": "no clear bias, 1D and 4h without a clear trend"}
-HTF_STATE_DE = {"UP": "aufwärts", "DOWN": "abwärts", "RANGE": "ohne klaren Trend", "UNKNOWN": "zu wenig Kerzen"}
-HTF_STATE_EN = {"UP": "up", "DOWN": "down", "RANGE": "without a clear trend", "UNKNOWN": "too few candles"}
+HTF_STATE_DE = {"UP": "aufwärts", "DOWN": "abwärts", "RANGE": "ohne klaren Trend", "UNKNOWN": "noch nicht bestimmbar"}
+HTF_STATE_EN = {"UP": "up", "DOWN": "down", "RANGE": "without a clear trend", "UNKNOWN": "not yet determinable"}
 LOCATION_DE = {"ABOVE_ACCEPTED": "über dem Vortages-Value und dort angenommen",
                "ABOVE_NOT_ACCEPTED": "über dem Vortages-VAH, aber noch nicht angenommen",
                "IN_VALUE": "im Vortages-Value", "BELOW_NOT_ACCEPTED": "unter dem Vortages-VAL, aber noch nicht angenommen",
