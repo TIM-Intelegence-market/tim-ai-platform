@@ -27,8 +27,6 @@ class PersistedTradeReplayService:
         self.store = store
         self.repository = repository
         self.last_metrics: dict[str, float | int] = {}
-        # Candle state after the last replay: every completed trade and the target, in time order.
-        self.aggregator: CandleAggregator | None = None
 
     async def replay(self, item: OutboxItem, trade: Trade) -> list[dict]:
         replay_started = time.perf_counter()
@@ -40,11 +38,12 @@ class PersistedTradeReplayService:
         completed: list[dict] = []
         target_seen = False
         write_seconds = 0.0
+        close_candle = getattr(self.repository, "close_candle", self.repository.upsert_candle)
         for persisted in trades:
             target_seen = target_seen or persisted.trade_id == trade.trade_id
             for candle in aggregator.add_trade(persisted):
                 write_started = time.perf_counter()
-                await self.repository.upsert_candle(candle)
+                await close_candle(candle)
                 write_seconds += time.perf_counter() - write_started
                 completed.append(
                     {
@@ -56,7 +55,6 @@ class PersistedTradeReplayService:
                 )
         if not target_seen:
             raise RuntimeError("replay target missing from durable raw input")
-        self.aggregator = aggregator
         replay_total_seconds = time.perf_counter() - replay_started
         self.last_metrics = {
             "replay_trade_count": len(trades),

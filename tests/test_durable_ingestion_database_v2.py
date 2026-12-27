@@ -331,6 +331,68 @@ async def test_a_restart_with_waiting_trades_of_an_earlier_candle_keeps_its_firs
 
 
 @pytest.mark.asyncio
+async def test_a_restart_after_the_end_of_a_candle_still_closes_it(runtime) -> None:
+    # The first trade of the next candle waits, so the finished one is known to nobody after the restart.
+    await _feed(runtime, (1, 0, 100.0, 1.0), (2, 10, 101.0, 2.0))
+    await runtime.ingest_trade(Trade("BTCUSDT", 103.0, 1.0, HOUR + timedelta(seconds=300), 3, False))
+    await runtime.restore_persisted_state(reset=True)
+    await runtime.enrichment_worker.run_once()
+    assert await _candle(runtime, "1m") == await _candle(runtime, "5m") == (100.0, 101.0, 100.0, 101.0, 3.0, 2)
+
+
+@pytest.mark.asyncio
+async def test_a_restart_does_not_close_a_candle_without_its_waiting_trades(runtime) -> None:
+    # Trade 2 stays behind while trade 3, in a later candle, was already finished by the gap filler.
+    await _feed(runtime, (1, 0, 100.0, 1.0))
+    await runtime.ingest_trade(Trade("BTCUSDT", 90.0, 2.0, HOUR + timedelta(seconds=10), 2, False))
+    await runtime.ingest_trade(Trade("BTCUSDT", 103.0, 1.0, HOUR + timedelta(seconds=300), 3, False))
+    async with runtime.database.acquire() as connection:
+        await connection.execute(
+            """UPDATE ingestion_outbox SET status='COMPLETED',completed_at=now(),output_hash=repeat('0',64)
+               WHERE aggregate_trade_id=3"""
+        )
+    await runtime.restore_persisted_state(reset=True)
+    assert await _candle(runtime, "1m") == await _candle(runtime, "5m") == (100.0, 100.0, 90.0, 90.0, 3.0, 2)
+
+
+@pytest.mark.asyncio
+async def test_a_late_trade_with_the_same_timestamp_keeps_the_order_of_the_exchange(runtime) -> None:
+    await _feed(runtime, (2, 0, 110.0, 1.0))
+    await _feed(runtime, (1, 0, 100.0, 1.0), (3, 300, 103.0, 1.0))
+    assert await _candle(runtime, "1m") == await _candle(runtime, "5m") == (100.0, 110.0, 100.0, 110.0, 2.0, 2)
+
+
+@pytest.mark.asyncio
+async def test_the_worker_does_not_undo_a_candle_that_was_completed_meanwhile(runtime) -> None:
+    await _feed(runtime, (1, 0, 100.0, 1.0))
+    # Stored by the gap filler, never seen by the worker.
+    await runtime.ingest_trade(Trade("BTCUSDT", 90.0, 2.0, HOUR + timedelta(seconds=10), 2, False))
+    async with runtime.database.acquire() as connection:
+        await connection.execute(
+            """UPDATE ingestion_outbox SET status='COMPLETED',completed_at=now(),output_hash=repeat('0',64)
+               WHERE aggregate_trade_id=2"""
+        )
+    await _feed(runtime, (3, 300, 103.0, 1.0))
+    assert await _candle(runtime, "1m") == await _candle(runtime, "5m") == (100.0, 100.0, 90.0, 90.0, 3.0, 2)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_restore_is_repeated_before_the_next_trade(runtime, monkeypatch) -> None:
+    await _feed(runtime, (1, 0, 100.0, 1.0), (2, 10, 101.0, 2.0))
+    read = runtime.durable_store.processed_trades_since
+
+    async def no_answer(*_args):
+        raise TimeoutError("TEST_ONLY database did not answer")
+
+    monkeypatch.setattr(runtime.durable_store, "processed_trades_since", no_answer)
+    with pytest.raises(TimeoutError):
+        await runtime.restore_persisted_state(reset=True)
+    monkeypatch.setattr(runtime.durable_store, "processed_trades_since", read)
+    await _feed(runtime, (3, 300, 103.0, 1.0))
+    assert await _candle(runtime, "1m") == await _candle(runtime, "5m") == (100.0, 101.0, 100.0, 101.0, 3.0, 2)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('statuses', [[], ['COMPLETED'], ['PENDING', 'PROCESSING', 'RETRY', 'QUARANTINED', 'COMPLETED']])
 async def test_metrics_queue_population_and_oldest_ignore_completed(database, statuses):
     store = DurableIngestionStore(database)

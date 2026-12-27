@@ -865,21 +865,27 @@ class DurableIngestionStore:
                     row = await self._cursor_row(connection, symbol, lock=True)
         return CursorState.from_row(row) if row else None
 
-    async def oldest_active_trade_time(self, worker_name: str) -> datetime | None:
-        """Trade time of the head of the strict order, None if no work waits."""
+    async def resume_time(self, symbol: str, worker_name: str) -> datetime | None:
+        """Trade time from which candles may still be open: that of the last trade before the waiting work, None if empty.
+
+        Uses the strict-order head query of the worker, then two reads by primary key.
+        """
         async with self.database.acquire() as connection:
-            head = await connection.fetchrow(
-                f"""SELECT symbol,aggregate_trade_id FROM ingestion_outbox
-                   WHERE worker_name=$1 AND {ACTIVE_OUTBOX_SQL}
+            head = await connection.fetchval(
+                f"""SELECT aggregate_trade_id FROM ingestion_outbox
+                   WHERE worker_name=$1 AND symbol=$2 AND {ACTIVE_OUTBOX_SQL}
                    ORDER BY aggregate_trade_id,created_at,outbox_id LIMIT 1""",
                 worker_name,
+                symbol,
             )
-            if head is None:
-                return None
             return await connection.fetchval(
-                "SELECT trade_time FROM agg_trades WHERE symbol=$1 AND aggregate_trade_id=$2",
-                head["symbol"],
-                head["aggregate_trade_id"],
+                """SELECT min(trade_time) FROM (
+                       (SELECT trade_time FROM agg_trades WHERE symbol=$1 AND ($2::bigint IS NULL OR aggregate_trade_id<$2)
+                        ORDER BY aggregate_trade_id DESC LIMIT 1)
+                       UNION ALL
+                       SELECT trade_time FROM agg_trades WHERE symbol=$1 AND aggregate_trade_id=$2) edge""",
+                symbol,
+                head,
             )
 
     async def processed_trades_since(self, symbol: str, since: datetime) -> list[Trade]:

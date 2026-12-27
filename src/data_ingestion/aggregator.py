@@ -58,18 +58,12 @@ class CandleAggregator:
             timeframe_seconds(timeframe)
         self._active: dict[tuple[str, str], _BuildingCandle] = {}
         self._last_trade_time: dict[str, datetime] = {}
-        self._last_trade_id: dict[str, int | None] = {}
-
-    def ends_with(self, trade: Trade) -> bool:
-        """True if this very trade was the last one added."""
-        return trade.trade_id is not None and self._last_trade_id.get(trade.symbol) == trade.trade_id
 
     def add_trade(self, trade: Trade) -> list[Candle]:
         previous = self._last_trade_time.get(trade.symbol)
         if previous is not None and trade.event_time < previous:
             raise ValueError("Out-of-order trade rejected")
         self._last_trade_time[trade.symbol] = trade.event_time
-        self._last_trade_id[trade.symbol] = trade.trade_id
         completed: list[Candle] = []
         for timeframe in self.timeframes:
             key = (trade.symbol, timeframe)

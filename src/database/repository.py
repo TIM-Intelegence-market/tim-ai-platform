@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import hashlib
 import re
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 from src.database.connection import Database
@@ -266,12 +267,48 @@ class MarketRepository:
             async with self.database.acquire() as con:
                 async with con.transaction():
                     return await persist(con, candle, datetime.now(timezone.utc))
+        async with self.database.acquire() as con:
+            await self._write_candle(con, candle)
+
+    @staticmethod
+    async def _write_candle(con, candle: Candle) -> None:
         query = """INSERT INTO candles(symbol,timeframe,open_time,close_time,open,high,low,close,volume,trade_count,closed)
         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
         ON CONFLICT(symbol,timeframe,open_time) DO UPDATE SET close_time=EXCLUDED.close_time,open=EXCLUDED.open,high=EXCLUDED.high,
         low=EXCLUDED.low,close=EXCLUDED.close,volume=EXCLUDED.volume,trade_count=EXCLUDED.trade_count,closed=EXCLUDED.closed"""
+        await con.execute(query, candle.symbol, candle.timeframe, candle.open_time, candle.close_time, candle.open, candle.high, candle.low, candle.close, candle.volume, candle.trade_count, candle.closed)
+
+    async def close_candle(self, candle: Candle) -> Candle:
+        """Store a finished candle with the values of all stored trades of its period and return it.
+
+        The state in memory only tells that the period is over. Its values can be wrong: a trade counted twice after a failed
+        acknowledgement, a late trade missing, equal timestamps in another order, a start in the middle of the period.
+        """
+        if self.reconcile_parents:
+            async with self.database.acquire() as con:
+                candle = await self._from_trades(con, candle)
+            return await self.upsert_candle(candle)
+        _validate_candle_for_persistence(candle)
         async with self.database.acquire() as con:
-            await con.execute(query, candle.symbol, candle.timeframe, candle.open_time, candle.close_time, candle.open, candle.high, candle.low, candle.close, candle.volume, candle.trade_count, candle.closed)
+            async with con.transaction():
+                # The first write locks the row: a rebuild by the gap filler is either finished, and its trades are read
+                # below, or it writes after this transaction.
+                await self._write_candle(con, candle)
+                stored = await self._from_trades(con, candle)
+                if stored != candle:
+                    await self._write_candle(con, stored)
+        return stored
+
+    @staticmethod
+    async def _from_trades(con, candle: Candle) -> Candle:
+        row = await con.fetchrow(
+            """SELECT (array_agg(price ORDER BY trade_time,aggregate_trade_id))[1] AS open,max(price) AS high,min(price) AS low,
+                      (array_agg(price ORDER BY trade_time DESC,aggregate_trade_id DESC))[1] AS close,
+                      sum(quantity ORDER BY trade_time,aggregate_trade_id) AS volume,count(*)::int AS trade_count
+               FROM agg_trades WHERE symbol=$1 AND trade_time>=$2 AND trade_time<$3""",
+            candle.symbol, candle.open_time, candle.close_time,
+        )
+        return replace(candle, **dict(row)) if row["trade_count"] else candle
 
     async def save_observation(self, observation: Observation) -> None:
         _validate_observation_for_persistence(observation)

@@ -124,7 +124,7 @@ async def test_replay_is_deterministic_and_candle_upserts_are_idempotent(monkeyp
 
 
 def test_candle_upsert_repairs_every_deterministic_price_field() -> None:
-    source = __import__("inspect").getsource(__import__("src.database.repository", fromlist=["MarketRepository"]).MarketRepository.upsert_candle)
+    source = __import__("inspect").getsource(__import__("src.database.repository", fromlist=["MarketRepository"]).MarketRepository._write_candle)
     for assignment in (
         "open=EXCLUDED.open",
         "high=EXCLUDED.high",
