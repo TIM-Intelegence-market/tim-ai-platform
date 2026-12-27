@@ -14,6 +14,7 @@ file; a day with missing numbers is read again later. The running day is read fr
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -156,10 +157,16 @@ async def refresh(repository: Any, store: Mapping[str, Any] | None, symbol: str,
     return {"schema": SCHEMA, "symbol": symbol, "days": days, "running": running, "failed": failed}
 
 
+def _digest(days: Mapping[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(days, separators=(",", ":")).encode()).hexdigest()
+
+
 def _load(path: Path | None, symbol: str) -> dict[str, Any]:
     try:
         stored = json.loads(path.read_text(encoding="utf-8")) if path is not None and path.is_file() else {}
         if stored.get("schema") == SCHEMA and stored.get("symbol") == symbol and isinstance(stored.get("days"), dict):
+            if stored.get("sha256") != _digest(stored["days"]):  # the trade numbers prove the count, not the sums
+                raise ValueError("checksum")
             _broken(stored["days"])  # unreadable rows fail here, not later in every pass
             return {"days": stored["days"]}
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
@@ -172,7 +179,7 @@ def _save(path: Path | None, symbol: str, days: Mapping[str, Any]) -> None:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps({"schema": SCHEMA, "symbol": symbol, "days": days}, separators=(",", ":")), encoding="utf-8")
+    temporary.write_text(json.dumps({"schema": SCHEMA, "symbol": symbol, "sha256": _digest(days), "days": days}, separators=(",", ":")), encoding="utf-8")
     os.replace(temporary, path)
 
 
