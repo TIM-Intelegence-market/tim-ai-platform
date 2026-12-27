@@ -7,9 +7,9 @@ für Krypto neu geschrieben; kein Code übernommen.
 
 - Nachspielen: 4-Stunden-Stücke aus den letzten 50 Tagen (15-Minuten-Kerzen, gleiche Tageszeit) werden zufällig aneinander
   gesetzt, jedes zweite im Schnitt gespiegelt (aus Anstieg wird Fall). Sonst sähe nach einem Anstieg jeder Long gut aus.
-  Deshalb zeigt das Ergebnis nur, was Abstände, Schwankung und Kosten ergeben. Einen Handelsvorteil kann es weder zeigen noch belegen.
+  Der erwartete Kurs bleibt dadurch beim Einstieg. Deshalb zeigt das Ergebnis nur, was Abstände, Schwankung und Kosten ergeben. Einen Handelsvorteil kann es weder zeigen noch belegen.
 - Rückblick: derselbe Trade (gleiche Abstände in Prozent) ab jeder vollen Stunde der letzten 50 Tage, mit Trend.
-- Berührt eine Kerze Stop und Ziel, zählt der Stop. Kosten wie ``docs/research_lab/PROTOKOLL.md`` 4.4, ohne Funding.
+- Berührt eine Kerze Stop und Ziel, zählt der Stop; öffnet sie jenseits des Stops, zählt die Eröffnung. Kosten wie ``docs/research_lab/PROTOKOLL.md`` 4.4, ohne Funding.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ import math
 import sys
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -40,6 +41,8 @@ KOSTEN_STOP = 2 * GEBUEHR + SLIPPAGE + SLIPPAGE_STOP
 MAX_HEBEL = 10
 HOHE_KOSTEN_R = 0.25
 MAX_UNKLAR = 0.05
+MAX_KONTO_RISIKO = 0.02
+UEBERLAPPUNG = 1.2  # benachbarte Zeiträume hängen zusammen, die Streuung wird deshalb erhöht
 BERLIN = ZoneInfo("Europe/Berlin")
 
 OFFEN, ZIEL, STOP = 0, 1, 2
@@ -82,6 +85,8 @@ def positionsgroesse(plan: Plan, verlust: float, konto: float | None = None) -> 
     """Größe, bei der ein Stop samt Kosten höchstens ``verlust`` kostet; mit ``konto`` auf Hebel 10 begrenzt."""
     if not (math.isfinite(verlust) and verlust > 0) or (konto is not None and not (math.isfinite(konto) and konto > 0)):
         raise ValueError("Risiko und Konto müssen über 0 liegen")
+    if konto is not None and verlust >= konto:
+        raise ValueError("Das Risiko ist so groß wie das ganze Konto")
     wert = verlust / (plan.risiko + KOSTEN_STOP)
     begrenzt = konto is not None and wert > MAX_HEBEL * konto
     if begrenzt:
@@ -89,7 +94,7 @@ def positionsgroesse(plan: Plan, verlust: float, konto: float | None = None) -> 
     return {"menge": wert / plan.einstieg, "wert": wert, "verlust": wert * (plan.risiko + KOSTEN_STOP), "begrenzt": begrenzt}
 
 
-def _ausgang(plan: Plan, high: np.ndarray, low: np.ndarray, close: np.ndarray) -> dict[str, float]:
+def _ausgang(plan: Plan, offen: np.ndarray, high: np.ndarray, low: np.ndarray, close: np.ndarray) -> dict[str, Any]:
     """Kennzahlen aus Verläufen (Zeile je Verlauf, Spalte je Kerze), Kurse relativ zum Einstieg = 1."""
     stop, ziel = plan.stop / plan.einstieg, plan.ziel / plan.einstieg
     am_stop, am_ziel = (low <= stop, high >= ziel) if plan.long else (high >= stop, low <= ziel)
@@ -97,17 +102,21 @@ def _ausgang(plan: Plan, high: np.ndarray, low: np.ndarray, close: np.ndarray) -
     t_stop = np.where(am_stop.any(1), am_stop.argmax(1), ende)
     t_ziel = np.where(am_ziel.any(1), am_ziel.argmax(1), ende)
     ergebnis = np.where((t_stop == ende) & (t_ziel == ende), OFFEN, np.where(t_ziel < t_stop, ZIEL, STOP))
-    schluss_r = (close[:, -1] - 1) * (1 if plan.long else -1) / plan.risiko
-    brutto = np.select([ergebnis == ZIEL, ergebnis == STOP], [plan.crv, -1.0], schluss_r)
+    seite = 1 if plan.long else -1
+    schluss_r = (close[:, -1] - 1) * seite / plan.risiko
+    am_stop_offen = offen[np.arange(len(offen)), np.minimum(t_stop, ende - 1)]
+    stop_r = np.minimum(-1.0, (am_stop_offen - 1) * seite / plan.risiko)  # Lücke über den Stop: Ausstieg zur Eröffnung
+    brutto = np.select([ergebnis == ZIEL, ergebnis == STOP], [plan.crv, stop_r], schluss_r)
     netto = brutto - np.where(ergebnis == STOP, KOSTEN_STOP, KOSTEN_NORMAL) / plan.risiko
     fertig = ergebnis != OFFEN
     return {"anzahl": len(ergebnis), "ziel": float(np.mean(ergebnis == ZIEL)), "stop": float(np.mean(ergebnis == STOP)),
-            "offen": float(np.mean(~fertig)), "brutto_r": float(brutto.mean()), "netto_r": float(netto.mean()),
+            "offen": float(np.mean(~fertig)), "quote": float(np.mean(ergebnis[fertig] == ZIEL)) if fertig.any() else math.nan,
+            "netto": netto, "brutto_r": float(brutto.mean()), "netto_r": float(netto.mean()),
             "unklar": float(np.mean((t_stop == t_ziel) & fertig)),
             "stunden": float((np.median(np.minimum(t_stop, t_ziel)[fertig]) + 1) / KERZEN_JE_STUNDE) if fertig.any() else math.nan}
 
 
-def nachspielen(plan: Plan, kerzen: np.ndarray, stunden: int, anzahl: int = 10_000, seed: int = SEED) -> dict[str, float]:
+def nachspielen(plan: Plan, kerzen: np.ndarray, stunden: int, anzahl: int = 10_000, seed: int = SEED) -> dict[str, Any]:
     rng = np.random.default_rng(seed)
     log = np.log(kerzen[:, 1:])
     schritte = log[1:] - log[:-1, 3:4]  # O, H, L, C gegen den vorigen Schlusskurs
@@ -125,19 +134,28 @@ def nachspielen(plan: Plan, kerzen: np.ndarray, stunden: int, anzahl: int = 10_0
     index = np.concatenate(teile, axis=1)[:, :laenge]
     richtung = np.concatenate(richtungen, axis=1)[:, :laenge]
     oben, unten, schluss = (schritte[index, spalte] * richtung for spalte in (1, 2, 3))
+    eroeffnung = schritte[index, 0] * richtung
     close = np.cumsum(schluss, axis=1)
-    vorher = close - schluss
+    # Spiegeln gleicht nur Log-Kurse aus; ohne diesen Abzug stiege der Kurs in Prozent im Mittel und Long sähe besser aus
+    drift = np.log(np.exp(close).mean(axis=0))
+    vorher = close - schluss - drift
     # gespiegelt wird aus dem Tief das Hoch
-    return _ausgang(plan, np.exp(vorher + np.maximum(oben, unten)), np.exp(vorher + np.minimum(oben, unten)), np.exp(close))
+    return _ausgang(plan, np.exp(vorher + eroeffnung), np.exp(vorher + np.maximum(oben, unten)),
+                    np.exp(vorher + np.minimum(oben, unten)), np.exp(close - drift))
 
 
-def rueckblick(plan: Plan, kerzen: np.ndarray, stunden: int) -> dict[str, float]:
+def rueckblick(plan: Plan, kerzen: np.ndarray, stunden: int) -> dict[str, Any]:
     laenge = stunden * KERZEN_JE_STUNDE
     ende = kerzen[:, 0] + 900
     starts = np.flatnonzero(ende[: len(kerzen) - laenge] % 3600 == 0)
     index = starts[:, None] + 1 + np.arange(laenge)
     basis = kerzen[starts, 4][:, None]
-    return _ausgang(plan, kerzen[index, 2] / basis, kerzen[index, 3] / basis, kerzen[index, 4] / basis)
+    r = _ausgang(plan, *(kerzen[index, spalte] / basis for spalte in (1, 2, 3, 4)))
+    zeitraum = kerzen[starts, 0] // (max(stunden, 24) * 3600)
+    mittel = np.array([r["netto"][zeitraum == z].mean() for z in np.unique(zeitraum)])
+    r["zeitraeume"] = len(mittel)
+    r["unschaerfe"] = float(2 * UEBERLAPPUNG * mittel.std(ddof=1) / math.sqrt(len(mittel))) if len(mittel) > 1 else math.nan
+    return r
 
 
 def _zahl(value: float, stellen: int = 1) -> str:
@@ -145,10 +163,16 @@ def _zahl(value: float, stellen: int = 1) -> str:
 
 
 def _preis(value: float) -> str:
-    return f"{value:.8g}".replace(".", ",")
+    return np.format_float_positional(float(f"{value:.8g}"), trim="-").replace(".", ",")
 
 
-def _zeile(name: str, r: dict[str, float]) -> str:
+def _abgerundet(value: float) -> float:
+    """Auf 4 gültige Stellen nach unten."""
+    stufe = 10.0 ** (math.floor(math.log10(value)) - 3)
+    return math.floor(value / stufe) * stufe
+
+
+def _zeile(name: str, r: dict[str, Any]) -> str:
     return (f"{name}: Ziel zuerst {_zahl(r['ziel'] * 100, 0)} %, Stop zuerst {_zahl(r['stop'] * 100, 0)} %, "
             f"nichts davon {_zahl(r['offen'] * 100, 0)} %. Im Schnitt {_zahl(r['brutto_r'])} R vor Kosten, "
             f"{_zahl(r['netto_r'])} R nach Kosten.")
@@ -157,8 +181,6 @@ def _zeile(name: str, r: dict[str, float]) -> str:
 def bericht(coin: str, plan: Plan, kerzen: np.ndarray, quelle: str, stunden: int, verlust: float | None = None,
             konto: float | None = None) -> str:
     tage = len(kerzen) / TAG
-    if tage < MIN_TAGE:
-        raise KerzenFehler(f"nur {tage:.0f} Tage Kerzen für {coin}, nötig sind {MIN_TAGE}")
     kurs = kerzen[-1, 4]
     stand = datetime.fromtimestamp(kerzen[-1, 0] + 900, BERLIN).strftime("%d.%m.%Y %H:%M")
     kosten_r = KOSTEN_STOP / plan.risiko
@@ -173,12 +195,18 @@ def bericht(coin: str, plan: Plan, kerzen: np.ndarray, quelle: str, stunden: int
         f"Nötige Trefferquote nach Kosten: {_zahl(noetig * 100)} % der Trades, die Ziel oder Stop erreichen."
         if math.isfinite(noetig) else "Das Ziel liegt so nah, dass die Kosten den ganzen Gewinn auffressen.",
         "",
-        _zeile("10.000 nachgespielte Verläufe ohne Richtung", sim),
+        _zeile(f"10.000 Verläufe ohne Richtung, gemischt aus {_zahl(tage, 0)} echten Tagen", sim),
+        "Vor Kosten kommt hier immer etwa 0 heraus, Abweichungen sind Zufall. Übrig bleiben die Kosten.",
         _zeile(f"Rückblick, {hist['anzahl']} echte Startzeiten mit Trend", hist),
-        f"Die Startzeiten überlappen sich: nur etwa {max(1, int(tage * 24 // stunden))} unabhängige Zeiträume. "
-        "Beide Zeilen sind auf etwa 0,1 R ungenau.",
+        f"Die Startzeiten überlappen sich: nur etwa {hist['zeitraeume']} unabhängige Zeiträume"
+        + (f", das Ergebnis ist auf etwa {_zahl(hist['unschaerfe'])} R ungenau." if math.isfinite(hist["unschaerfe"]) else "."),
     ]
-    if math.isfinite(sim["stunden"]):
+    if math.isfinite(noetig) and math.isfinite(hist["quote"]):
+        zeilen.append(f"Von den Trades mit Ziel oder Stop kam das Ziel zuerst: nachgespielt {_zahl(sim['quote'] * 100, 0)} %, "
+                      f"im Rückblick {_zahl(hist['quote'] * 100, 0)} %, nötig {_zahl(noetig * 100, 0)} %.")
+    if sim["offen"] > 0.5:
+        zeilen.append(f"Meist werden weder Ziel noch Stop in {stunden} Stunden erreicht.")
+    else:
         zeilen.append(f"Typische Dauer bis Ziel oder Stop: {_zahl(sim['stunden'])} Stunden.")
     warnungen = []
     if kosten_r >= HOHE_KOSTEN_R:
@@ -194,12 +222,14 @@ def bericht(coin: str, plan: Plan, kerzen: np.ndarray, quelle: str, stunden: int
                          f"({_zahl(unruhe, 2)}-fache Schwankung). Die Quoten passen dann schlechter.")
     if verlust is not None:
         g = positionsgroesse(plan, verlust, konto)
-        menge = f"{g['menge']:.4g}".replace(".", ",")
+        menge = _preis(_abgerundet(g["menge"]))
         zeilen.append("")
-        zeilen.append(f"Größe für höchstens {_zahl(verlust, 2)} USDT Verlust samt Kosten: {menge} {coin} "
-                      f"= {_zahl(g['wert'], 2)} USDT Positionswert, Verlust am Stop {_zahl(g['verlust'], 2)} USDT.")
+        zeilen.append(f"Größe für {_zahl(verlust, 2)} USDT Verlust am Stop samt Kosten: {menge} {coin} "
+                      f"= {_zahl(g['wert'], 2)} USDT Positionswert, Verlust am Stop {_zahl(g['verlust'], 2)} USDT, bei einem Kurssprung mehr.")
         if konto is not None:
             zeilen.append(f"Hebel bei {_zahl(konto, 2)} USDT Konto: {_zahl(g['wert'] / konto)}x.")
+            if g["verlust"] > MAX_KONTO_RISIKO * konto * 1.0001:
+                warnungen.append(f"Ein Stop kostet {_zahl(g['verlust'] / konto * 100)} % des Kontos, mehr als 2 %.")
         if g["begrenzt"]:
             warnungen.append(f"Größe auf Hebel {MAX_HEBEL} begrenzt.")
     if warnungen:
@@ -222,7 +252,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--konto braucht --risiko")
     try:
         plan = Plan(args.einstieg, args.stop, args.ziel)
-        kerzen, quelle = lade(args.coin, "15m", TAGE)
+        kerzen, quelle = lade(args.coin, "15m", TAGE, MIN_TAGE)
         print(bericht(args.coin, plan, kerzen, quelle, args.stunden, args.risiko, args.konto))
     except (ValueError, KerzenFehler) as error:
         print(f"Nicht gerechnet: {error}", file=sys.stderr)

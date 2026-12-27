@@ -33,6 +33,10 @@ NAMEN = {"BTC": "Bitcoin", "ETH": "Ethereum", "SOL": "Solana", "XRP": "Ripple", 
          "SHIB": "Shiba", "SUI": "Sui", "HYPE": "Hyperliquid", "PAXG": "Gold"}
 
 
+ANDERE = {"BTC": r"Bitcoin (?:Cash|SV|Gold)", "ETH": r"Ethereum (?:Classic|Name Service)"}
+MEHRDEUTIG = {"DOT", "ONE", "GAS", "SUN", "MASK", "BOND", "BEST", "HIGH", "ACE", "NEAR", "LINK", "TON"}  # nur Name oder $KÜRZEL
+
+
 def bewegung(kerzen: np.ndarray, stunden: int) -> dict[str, Any]:
     """Letzte Bewegung über ``stunden`` und ob sie stärker war als 95 % der früheren gleich langen Bewegungen."""
     close = kerzen[:, 4]
@@ -42,10 +46,13 @@ def bewegung(kerzen: np.ndarray, stunden: int) -> dict[str, Any]:
 
 
 def passt(titel: str, coin: str) -> bool:
-    """Voller Name, ``$KÜRZEL`` oder ein Kürzel ab 3 Zeichen in Großbuchstaben (``ONE`` ja, ``one`` nein)."""
+    """Voller Name, ``$KÜRZEL`` oder ein eindeutiges Kürzel ab 3 Zeichen in Großbuchstaben."""
+    coin = coin.removeprefix("1000")
+    if coin in ANDERE:
+        titel = re.sub(ANDERE[coin], "", titel, flags=re.IGNORECASE)
     if re.search(rf"\${re.escape(coin)}(?![A-Za-z0-9])", titel, re.IGNORECASE):
         return True
-    if len(coin) >= 3 and titel != titel.upper() and re.search(rf"(?<![A-Za-z0-9]){re.escape(coin)}(?![A-Za-z0-9])", titel):
+    if len(coin) >= 3 and coin not in MEHRDEUTIG and titel != titel.upper() and re.search(rf"(?<![A-Za-z0-9]){re.escape(coin)}(?![A-Za-z0-9])", titel):
         return True
     name = NAMEN.get(coin)
     return bool(name and re.search(rf"\b{re.escape(name)}\b", titel, re.IGNORECASE))
@@ -68,18 +75,20 @@ def _prozent(value: float) -> str:
 
 def _news_zeile(item: Mapping[str, Any]) -> str:
     zeit = datetime.fromisoformat(item["time"]).astimezone(BERLIN).strftime("%d.%m. %H:%M")
-    return f"  {zeit}  {item['feed']}: {item['title']}  {item['link']}".rstrip()
+    zeile = f"  {zeit}  {item['feed']}: {item['title']}  {item['link']}"
+    return "".join(c for c in zeile if c.isprintable()).rstrip()  # keine Steuer- oder Schreibrichtungszeichen
 
 
 def coin_block(coin: str, kerzen: np.ndarray, quelle: str, news: Sequence[Mapping[str, Any]]) -> str:
-    if len(kerzen) < MIN_TAGE * 24:
-        raise KerzenFehler(f"nur {len(kerzen) // 24} Tage Kerzen für {coin}, nötig sind {MIN_TAGE}")
     stunde, tag = bewegung(kerzen, 1), bewegung(kerzen, 24)
-    letzte = kerzen[-24:]
-    groesste = letzte[np.argmax(np.abs(letzte[:, 4] / letzte[:, 1] - 1))]
+    je_stunde = np.abs(kerzen[:, 4] / kerzen[:, 1] - 1)
+    groesste = kerzen[-24:][np.argmax(je_stunde[-24:])]
+    tage = len(kerzen) // 24
+    je_tag = je_stunde[-tage * 24:].reshape(tage, 24).max(axis=1)  # größte Stunde je Tag
+    ausschlag = je_tag[-1] > np.quantile(je_tag[:-1], SELTEN)
     beginn = datetime.fromtimestamp(groesste[0], BERLIN)
     stand = datetime.fromtimestamp(kerzen[-1, 0] + 3600, BERLIN).strftime("%d.%m. %H:%M")
-    marke = "STARKE BEWEGUNG" if stunde["stark"] or tag["stark"] else "normal"
+    marke = "STARKE BEWEGUNG" if stunde["stark"] or tag["stark"] or ausschlag else "normal"
     eigene = [n for n in news if passt(n["title"], coin)]
     zeilen = [f"{coin}: {kerzen[-1, 4]:.8g} ({quelle}, Stand {stand})  1 h {_prozent(stunde['prozent'])}, "
               f"24 h {_prozent(tag['prozent'])}  {marke}",
@@ -100,7 +109,7 @@ def main(argv: list[str] | None = None) -> int:
     fehler = 0
     for coin in dict.fromkeys(args.coins):
         try:
-            print(coin_block(coin, *lade(coin, "1h", TAGE), news))
+            print(coin_block(coin, *lade(coin, "1h", TAGE, MIN_TAGE), news))
         except KerzenFehler as error:
             print(f"{coin}: nicht geprüft, {error}")
             fehler += 1

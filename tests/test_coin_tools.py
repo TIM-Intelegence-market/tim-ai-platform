@@ -1,6 +1,7 @@
 """src/coin_tools: Trade durchrechnen und Coin-News (ohne Netz)."""
 
 from datetime import datetime, timedelta, timezone
+from http.client import IncompleteRead
 from urllib.error import HTTPError
 
 import numpy as np
@@ -54,7 +55,7 @@ def test_ausgang_zaehlt_stop_bei_gleicher_kerze():
     high = np.array([[1.0, 1.03], [1.03, 1.0], [1.03, 1.0], [1.0, 1.005]])
     low = np.array([[0.98, 1.0], [0.995, 0.98], [0.98, 1.0], [0.995, 0.995]])
     close = np.array([[1.0, 1.0], [1.0, 1.0], [1.0, 1.0], [1.0, 1.005]])
-    r = trade_check._ausgang(plan, high, low, close)
+    r = trade_check._ausgang(plan, np.ones((4, 2)), high, low, close)
     assert (r["ziel"], r["stop"], r["offen"], r["unklar"]) == (0.25, 0.5, 0.25, 0.25)
     assert r["brutto_r"] == pytest.approx((-1 + 2 - 1 + 0.5) / 4)
 
@@ -67,7 +68,7 @@ def test_nachspielen_bevorzugt_keine_richtung(drift):
     assert abs(long["brutto_r"]) < 0.08 and abs(short["brutto_r"]) < 0.08
     assert abs(long["ziel"] - short["ziel"]) < 0.03
     assert long["netto_r"] < long["brutto_r"]
-    assert long == trade_check.nachspielen(Plan(100, 99, 102), kerzen_, 24)
+    assert long["netto_r"] == trade_check.nachspielen(Plan(100, 99, 102), kerzen_, 24)["netto_r"]
 
 
 def test_rueckblick_nutzt_nur_kerzen_nach_dem_start():
@@ -81,8 +82,28 @@ def test_rueckblick_nutzt_nur_kerzen_nach_dem_start():
 def test_bericht_warnt_und_behauptet_keinen_vorteil():
     text = trade_check.bericht("BTC", Plan(100, 99.8, 100.4), lauf(), "Test", 24, 2, 10)
     assert "Stop sehr eng" in text and "auf Hebel 10 begrenzt" in text and "belegt keinen Handelsvorteil" in text
-    with pytest.raises(KerzenFehler, match="nötig sind 20"):
-        trade_check.bericht("NEU", Plan(100, 99, 102), lauf(tage=5), "Test", 24)
+    assert "4 % des Kontos" not in text and "Ein Stop kostet" in text
+
+
+def test_nachspielen_ist_auch_bei_grosser_schwankung_neutral():
+    wild = lauf()
+    wild[:, 1:] = 100 * (wild[:, 1:] / 100) ** 4
+    werte = [(trade_check.nachspielen(Plan(100, 91, 136), wild, 168, seed=s)["brutto_r"],
+              trade_check.nachspielen(Plan(100, 109, 64), wild, 168, seed=s)["brutto_r"]) for s in range(4)]
+    long, short = np.mean(werte, axis=0)
+    assert abs(long) < 0.05 and abs(short) < 0.05
+
+
+def test_luecke_ueber_den_stop_kostet_mehr_als_ein_r():
+    eins = np.ones((1, 1))
+    assert trade_check._ausgang(Plan(100, 99, 102), eins * 0.97, eins * 0.98, eins * 0.96, eins * 0.97)["brutto_r"] == pytest.approx(-3)
+    assert trade_check._ausgang(Plan(100, 101, 98), eins * 1.03, eins * 1.04, eins * 1.02, eins * 1.03)["brutto_r"] == pytest.approx(-3)
+
+
+def test_menge_und_preis_ausgeschrieben_und_abgerundet():
+    assert trade_check._preis(0.00001234) == "0,00001234" and trade_check._preis(trade_check._abgerundet(42379.9)) == "42370"
+    with pytest.raises(ValueError, match="ganze Konto"):
+        trade_check.positionsgroesse(Plan(100, 85, 130), 150, 100)
 
 
 def test_kerzen_ohne_offene_kerze_mit_gefuellter_luecke():
@@ -90,6 +111,8 @@ def test_kerzen_ohne_offene_kerze_mit_gefuellter_luecke():
     k = kerzen.lueckenlos(rows, 900, 99 * 900)
     assert len(k) == 99 and k[50, 1:].tolist() == [10.5] * 4
     with pytest.raises(KerzenFehler, match="fehlende"):
+        kerzen.lueckenlos(rows[:20] + rows[60:], 900, 99 * 900)
+    with pytest.raises(KerzenFehler, match="Stunden alt"):
         kerzen.lueckenlos(rows[:80], 900, 99 * 900)
     with pytest.raises(KerzenFehler, match="unmögliche"):
         kerzen.lueckenlos([(0, 10.0, 9.0, 8.0, 10.0)], 900, 900)
@@ -103,7 +126,7 @@ def test_lade_blaettert_und_weicht_aus():
         return [[t * 1000, "1", "2", "0.5", "1"] for t in range(start, ende, 900)][:1500]
 
     now = START + 20 * 86400 + 5
-    k, quelle = kerzen.lade("BTC", "15m", 20, now=now, request=binance)
+    k, quelle = kerzen.lade("BTC", "15m", 20, 20, now=now, request=binance)
     assert quelle == "Binance" and len(k) == 20 * 96 and k[-1, 0] + 900 <= now
 
     def gesperrt(url, body):
@@ -111,18 +134,33 @@ def test_lade_blaettert_und_weicht_aus():
             raise HTTPError(url, 451, "", None, None)
         return [{"t": (START + i * 900) * 1000, "o": "1", "h": "2", "l": "0.5", "c": "1"} for i in range(96)]
 
-    assert kerzen.lade("BTC", "15m", 1, now=START + 86400, request=gesperrt)[1] == "Hyperliquid"
+    assert kerzen.lade("BTC", "15m", 1, 1, now=START + 86400, request=gesperrt)[1] == "Hyperliquid"
     with pytest.raises(KerzenFehler, match="HTTP 451.*keine geschlossenen"):
-        kerzen.lade("BTC", "15m", 1, now=START + 86400, request=lambda u, b: gesperrt(u, b) if b is None else [])
+        kerzen.lade("BTC", "15m", 1, 1, now=START + 86400, request=lambda u, b: gesperrt(u, b) if b is None else [])
+
+    def neu_bei_binance(url, body):
+        tage = 5 if body is None else 30
+        t0 = START + 30 * 86400
+        zeiten = [(t0 - (i + 1) * 900) * 1000 for i in range(tage * 96)]
+        return [[t, 1, 2, 0.5, 1] for t in zeiten][::-1] if body is None else [{"t": t, "o": 1, "h": 2, "l": 0.5, "c": 1} for t in zeiten]
+
+    assert kerzen.lade("NEU", "15m", 30, 20, now=START + 30 * 86400, request=neu_bei_binance)[1] == "Hyperliquid"
+
+    def abgebrochen(url, body):
+        raise IncompleteRead(b"")
+
+    with pytest.raises(KerzenFehler, match="IncompleteRead"):
+        kerzen.lade("BTC", "15m", 1, 1, request=abgebrochen)
     with pytest.raises(KerzenFehler, match="Kürzel"):
-        kerzen.lade("BTC&x=1", "15m", 1, request=gesperrt)
+        kerzen.lade("BTC&x=1", "15m", 1, 1, request=gesperrt)
 
 
 def test_schlagzeile_passt_zum_coin():
     assert coin_news.passt("Bitcoin slides below $50K", "BTC") and coin_news.passt("Why BTC fell", "BTC")
     assert coin_news.passt("$op jumps", "OP") and not coin_news.passt("OP ED: stay calm", "OP")
     assert not coin_news.passt("No one saw it", "ONE") and not coin_news.passt("WBTC grows", "BTC")
-    assert not coin_news.passt("Ethereum rallies", "BTC")
+    assert not coin_news.passt("Ethereum rallies", "BTC") and not coin_news.passt("Bitcoin Cash jumps", "BTC")
+    assert not coin_news.passt("US DOT approves plan", "DOT") and coin_news.passt("SHIB jumps", "1000SHIB")
 
 
 def test_coin_block_markiert_starke_bewegung_und_nennt_quelle():
