@@ -187,6 +187,11 @@ const { chromium } = require('playwright'), base = process.argv[1];
   await page.selectOption(menu, 'tim:four');
   await page.waitForSelector("a[data-tf='4h'].tc-tab--active");
   seen.coin = await page.getAttribute("a[data-symbol='ETHUSDT']", 'href');
+  await page.click("a[data-tf='3m']");
+  await page.waitForSelector("a[data-tf='3m'].tc-tab--active");
+  seen.nasdaq = await page.getAttribute("a[data-symbol='NDX']", 'href');  // no 3m candles there: keeps the last one it has
+  await page.selectOption(menu, 'tim:four');
+  await page.waitForSelector("a[data-tf='4h'].tc-tab--active");
   seen.saved = await open('/chart?symbol=BTCUSDT');
   seen.address = await open('/chart?symbol=BTCUSDT&tf=1d');
   seen.none = await open('/chart?symbol=BTCUSDT&tf=30m');
@@ -208,7 +213,8 @@ def test_browser_the_name_of_a_view_by_time_fits_the_candles(monkeypatch):
     finally:
         server.stop()
     assert result.returncode == 0, result.stdout + result.stderr
-    assert json.loads(result.stdout) == {"mixed": 0, "coin": "/chart?symbol=ETHUSDT&tf=4h", "saved": ["tim:four", "4h"],
+    assert json.loads(result.stdout) == {"mixed": 0, "coin": "/chart?symbol=ETHUSDT&tf=4h", "nasdaq": "/chart?symbol=NDX&tf=4h",
+                                         "saved": ["tim:four", "4h"],
                                          "address": ["tim:daily", "1d"], "none": ["tim:overview", "30m"]}
 
 
