@@ -129,6 +129,14 @@ LAYERS: dict[str, list[Mark]] = {
         (("text", "#e8edf5", "4h"), "Ab 15 Min. das tiefe Spot-Buch (5000 Stufen je Seite, bei BTC etwa ±4 %): herauszoomen zeigt mehr; 1 bis 5 Min. das schnelle Buch nahe am Preis. Aufträge können jederzeit zurückgezogen werden; kein Signal",
          "From 15 min the deep spot book (5000 levels per side, on BTC about ±4 %): zoom out to see more; 1 to 5 min the fast book near the price. Orders can be pulled at any time; no signal"),
     ],
+    "monkey": [
+        (("box", "rgba(80,230,200,0.75)", "none"), "Monkey Bands: grüne Zone unter dem Preis = dort warten mehr Kaufaufträge als im gleichen Abstand darüber Verkaufsaufträge. Drei Stärken: blass, mittel, hell",
+         "Monkey Bands: green zone below the price = more buy orders wait there than sell orders at the same distance above. Three strengths: pale, medium, bright"),
+        (("box", "rgba(255,82,96,0.75)", "none"), "rote Zone über dem Preis = mehr Verkaufsaufträge. Ohne Farbe: ausgeglichen, gerade gekippt oder noch keine Aufnahme",
+         "Red zone above the price = more sell orders. No colour: balanced, just flipped or not recorded yet"),
+        (("text", "#e8edf5", "1–10 %"), "Vier Abstände: 1–2,5 %, 2,5–4,5 %, 4,5–7 % und 7–10 %. Sechs Spot-Börsen; ganz außen zeigen nur Coinbase, Kraken und Bitfinex ihr Buch. Aufträge können jederzeit zurückgezogen werden; kein Signal",
+         "Four distances: 1–2.5 %, 2.5–4.5 %, 4.5–7 % and 7–10 %. Six spot exchanges; far out only Coinbase, Kraken and Bitfinex show their book. Orders can be pulled at any time; no signal"),
+    ],
     "vp_range": [
         (("box", "rgba(76,141,255,0.42)", "none"), "Volume Profile der letzten 240 Kerzen rechts neben der letzten Kerze (130 Zeilen, Breite 40, Abstand 13), Value Area 70 % kräftiger", "Volume profile of the last 240 candles right of the last candle (130 rows, width 40, offset 13), value area 70 % stronger"),
         (("box", "rgba(245,197,66,0.75)", "none"), "POC gelb; HVN-Spitzen hell, LVN-Täler als gepunktete Linie", "POC yellow; HVN peaks bright, LVN troughs as a dotted line"),
@@ -258,6 +266,7 @@ TILES: list[tuple[str, str, str, str]] = [
     ("own_perp{sym}", "Perp-Orderflow", "Betrieb", "Sammler der Binance-Perp-Trades je Coin: Tage gespeichert, Neuverbindungen."),
     ("own_oi{sym}", "Open Interest 1h", "Betrieb", "Gespeicherte Stunden Open Interest je Coin."),
     ("own_bybit", "Bybit-Orderflow (Bubbles)", "Betrieb", "Sammler der Bybit-Perp-Trades für die hohlen Bubbles: Tage gespeichert, Neuverbindungen in 24 h."),
+    ("own_monkey", "Monkey Bands (Orderbuch)", "Betrieb", "Sammler für das Übergewicht im Orderbuch von sechs Spot-Börsen (alle 2 min)."),
     ("own_liq_{venue}", "Liquidationen Binance / Bybit", "Betrieb", "Rohdaten der echten Liquidationen je Börse (Quelle der Dreiecke im Chart)."),
     ("own_gamma", "Gamma-Walls", "Betrieb", "Gespeicherte Schnappschüsse von Call/Put Wall und Gamma Flip (alle 5 min)."),
     ("own_backup", "Kopie eigene Daten", "Betrieb", "Tägliche Kopie der eigenen Daten: wann zuletzt, wie groß, ob vollständig."),

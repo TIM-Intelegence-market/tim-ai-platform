@@ -30,6 +30,7 @@ SCHEMA = "tim_own_data/1"
 PERP_MAX_AGE = 10 * 60  # saves every 60 s while it runs
 OI_MAX_AGE = 3 * 3600  # one point per hour, Binance publishes it a few minutes late
 GAMMA_MAX_AGE = 20 * 60  # snapshot every 5 min
+MONKEY_MAX_AGE = 15 * 60  # one reading every 2 min
 LIQ_MAX_AGE = 5 * 60  # an "alive" line every 60 s even when nothing is liquidated
 FILES_BACKUP_MAX_AGE = 26 * 3600  # daily at 03:15 plus slack
 GAP_FILLER_MAX_AGE = 15 * 60  # a round at least every few minutes while the runtime runs
@@ -163,6 +164,19 @@ def bybit_tile(data_root: Path, now: datetime) -> Tile:
                      extra={"days": len(days), "sessions": state.get("sessions"), "trades": state.get("trades")})
 
 
+def monkey_tile(data_root: Path, now: datetime) -> Tile:
+    """Readings of the order book weight (src/dashboard/monkey_bands.py)."""
+    tile_id, name, source = "own_monkey", "Monkey Bands (Orderbuch)", "data/monkey_bands/"
+    files = sorted((data_root / "monkey_bands").glob("BTCUSDT-*.jsonl"))
+    last = _last_json_line(files[-1]) if files else None
+    if last is None:
+        return unavailable(tile_id, name, "Noch keine Messung gespeichert", source)
+    failed = last.get("failed") or []
+    return make_tile(tile_id, name, f"{_count_lines(files[-1])} Messungen in {files[-1].stem[-7:]}", "WARN" if len(failed) > 1 else "PASS",
+                     reason=f"Ohne Antwort: {', '.join(failed)}" if failed else "", source=source,
+                     as_of=_iso(float(last.get("t") or 0)), max_age_seconds=MONKEY_MAX_AGE, now=now)
+
+
 def gamma_tile(data_root: Path, now: datetime) -> Tile:
     path = data_root / "options" / "gamma_levels.jsonl"
     source = "data/options/gamma_levels.jsonl"
@@ -266,7 +280,8 @@ def status(data_root: Path, liq_root: Path, now: datetime | None = None) -> list
     """One tile per own data source, newest record against its freshness limit."""
     now = now or datetime.now(timezone.utc)
     tiles = [perp_tile(data_root, now), oi_tile(data_root, now),
-             perp_tile(data_root, now, "XMRUSDT"), oi_tile(data_root, now, "XMRUSDT"), bybit_tile(data_root, now), gamma_tile(data_root, now)]
+             perp_tile(data_root, now, "XMRUSDT"), oi_tile(data_root, now, "XMRUSDT"), bybit_tile(data_root, now),
+             monkey_tile(data_root, now), gamma_tile(data_root, now)]
     tiles += [liquidation_tile(liq_root, venue, now) for venue in LIQ_VENUES]
     tiles.append(files_backup_tile(data_root / "operational", now))
     tiles.append(recorder_copy_tile(data_root / "operational", now))

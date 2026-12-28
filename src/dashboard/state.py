@@ -49,6 +49,8 @@ class DashboardState:
     open_interests: dict[str, dict[str, Any]] = field(default_factory=dict)
     # Bybit linear perp trades as a second venue for the bubbles (src/dashboard/bybit_flow.py, Issue #162).
     bybit_flow: dict[str, Any] = field(default_factory=dict)
+    # Order book weight in four bands around the BTC price (src/dashboard/monkey_bands.py).
+    monkey_bands: dict[str, Any] = field(default_factory=dict)
     system_health: dict[str, Any] = field(default_factory=lambda: {
         "database": "unknown",
         "stream": "unknown",

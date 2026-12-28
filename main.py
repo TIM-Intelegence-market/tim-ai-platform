@@ -1022,6 +1022,13 @@ class TIMApplication:
 
         await run_bybit_flow(self.dashboard_state, self.worker_stop, log=log)
 
+    async def _monkey_bands_loop(self) -> None:
+        # Order book weight of six spot exchanges in four bands around the BTC price, every two minutes (Uzi 28.12.2026);
+        # display only, never on the ingestion path.
+        from src.dashboard.monkey_bands import run as run_monkey_bands
+
+        await run_monkey_bands(self.dashboard_state, self.worker_stop, log=log)
+
     async def _derived_candles_loop(self) -> None:
         # 4h and 1d candles from persisted 1h candles; research data only, never on the ingestion path.
         while not self.worker_stop.is_set():
@@ -1296,6 +1303,7 @@ class TIMApplication:
         liquidation_task = asyncio.create_task(self._liquidation_loop(), name="tim-liquidation-heatmap")
         perp_task = asyncio.create_task(self._perp_flow_loop(), name="tim-perp-flow")
         bybit_task = asyncio.create_task(self._bybit_flow_loop(), name="tim-bybit-flow")
+        monkey_task = asyncio.create_task(self._monkey_bands_loop(), name="tim-monkey-bands")
         orderflow_live_task = asyncio.create_task(self._orderflow_live_loop(), name="tim-orderflow-live")
         gap_task = (asyncio.create_task(self.gap_filler.run(self.worker_stop), name="tim-gap-filler")
                     if self.gap_filler is not None else None)
@@ -1318,6 +1326,7 @@ class TIMApplication:
             liquidation_task.cancel()
             perp_task.cancel()
             bybit_task.cancel()
+            monkey_task.cancel()
             orderflow_live_task.cancel()
             if gap_task is not None:
                 gap_task.cancel()

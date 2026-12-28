@@ -128,6 +128,7 @@ GROUP_NAMES = {
     "bubbles_exo": "Market Order Bubbles Exo-Stil (Medium ×3, Large ×4,5)",
     "tape": "Großorder-Zonen (mehrere große Market Orders am selben Preis: Anzahl | Käuferanteil)",
     "depth": "Orderbuch live am rechten Rand (Limit-Orders: rot Verkauf, grün Kauf)",
+    "monkey": "Monkey Bands (Übergewicht im Orderbuch, bis zu 6 Börsen, nur BTC)",
     "vp_range": "Volume Profile Range (240 Kerzen, 130 Zeilen, VA 70 %, Nodes)",
     "vpoc": "VPOC je Kerze (Delta-Seite, Schwelle 50 %, Trapped)",
     "plans_lagebild": "Lagebild-Trades (ein Gesamturteil, Papier)", "plans_gehirn": "KI-Gehirn-Trades (Papier)",
@@ -1499,7 +1500,8 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
                      gamma_zones: Mapping[str, Any] | None = None,
                      gamma_zone_watch: Mapping[str, Any] | None = None,
                      gamma_log: Any = None, gamma_zone_history: Any = None,
-                     market_picture: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                     market_picture: Mapping[str, Any] | None = None,
+                     monkey: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Everything the interactive chart draws, as JSON-ready data.
 
     ``gamma_log`` (gamma_data's level log) and ``gamma_zone_history`` (gamma_zones' history) add the earlier
@@ -1534,6 +1536,8 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
     ``bybit`` is ``DashboardState.bybit_flow`` (bybit_flow.py): when the perp is shown, its large taker
     orders join the Binance bubbles as a second venue (``venue`` on every item); footprint, CVD and
     profiles stay Binance.
+    ``monkey`` is ``DashboardState.monkey_bands`` (monkey_bands.py): coloured zones where one side of the order
+    book is heavier (group "monkey", BTC only).
     """
     symbol = symbol if symbol in SYMBOLS else DEFAULT_SYMBOL
     timeframe = timeframe if timeframe in VIEW_TIMEFRAMES else DEFAULT_VIEW
@@ -1549,6 +1553,7 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
                              "funding": None, "premium": None, "dominance": None, "macro": [], "macro_ahead": [], "liquidations": None,
                              "day_light": None,  # calm or restless BTC day (day_light.py), None = unknown or not BTC
                              "overview": None,  # the one start view (overview.py), None = no levels
+                             "monkey": None,  # order book weight in four bands around the price (monkey_bands.py)
                              "elliott": None,  # one possible wave count (elliott.py)
                              "interval_seconds": INTERVAL_SECONDS.get(timeframe)}
     if symbol == "USDTD":
@@ -1811,6 +1816,12 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
         model["elliott"] = elliott.count(model["candles"]) if timeframe in elliott.TIMEFRAMES else None
     except Exception:  # noqa: BLE001 - a display layer must never break the chart
         model["elliott"] = None
+    from src.dashboard.monkey_bands import chart_bands
+
+    try:
+        model["monkey"] = chart_bands(monkey, model["candles"], INTERVAL_SECONDS[timeframe], symbol, now)
+    except Exception:  # noqa: BLE001 - a display layer must never break the chart
+        model["monkey"] = None
     from src.dashboard.overview import overview
 
     try:

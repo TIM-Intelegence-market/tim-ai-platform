@@ -1643,6 +1643,95 @@
   };
   candles.attachPrimitive(elliott);
 
+  // Monkey Bands (Uzi 28.12.2026, after the MMT indicator; monkey_bands.py): per candle up to four zones at a fixed
+  // distance from its close, green below = more buy orders waiting there, red above = more sell orders, three strengths.
+  // One line at the bottom left says what counts right now or why nothing is drawn yet. Display only, no signal.
+  const MONKEY = { bull: ['rgba(38,120,105,0.45)', 'rgba(58,176,152,0.62)', 'rgba(128,250,224,0.88)'],
+    bear: ['rgba(120,30,42,0.50)', 'rgba(186,48,62,0.65)', 'rgba(255,92,106,0.90)'] };
+  const monkey = {
+    chart: null, series: null, requestUpdate: null, visible: false,
+    attached(param) { this.chart = param.chart; this.series = param.series; this.requestUpdate = param.requestUpdate; },
+    detached() { this.chart = null; this.series = null; },
+    updateAllViews() {},
+    zones(point) {  // [low, high, strength] of the lit bands of one candle
+      return model.monkey.bands.map(([inner, outer], i) => {
+        const s = point[2 + i], side = s > 0 ? -1 : 1;
+        const a = point[1] * (1 + side * inner / 100), b = point[1] * (1 + side * outer / 100);
+        return [Math.min(a, b), Math.max(a, b), s];
+      }).filter(zone => zone[2]);
+    },
+    autoscaleInfo() {  // the lit zones in view fit on the scale
+      if (!this.visible || !model || !model.monkey || !this.chart) return null;
+      const seen = this.chart.timeScale().getVisibleRange();
+      const zones = model.monkey.points.filter(p => !seen || (local(p[0]) >= seen.from && local(p[0]) <= seen.to)).flatMap(p => this.zones(p));
+      return zones.length ? { priceRange: { minValue: Math.min(...zones.map(z => z[0])), maxValue: Math.max(...zones.map(z => z[1])) } } : null;
+    },
+    paneViews() { return [this.view, this.note]; },
+    text() {
+      if (symbol !== 'BTCUSDT') return EN ? 'Monkey Bands: BTC only' : 'Monkey Bands: nur für BTC';
+      const m = model.monkey;
+      if (!m) return EN ? 'Monkey Bands: no reading yet' : 'Monkey Bands: noch keine Messung';
+      const since = `${EN ? 'recorded since' : 'Aufnahme seit'} ${FULL_FMT.format(new Date(Date.parse(m.since)))}`;
+      if (!m.now || m.now.every(b => b.ratio === null)) return `Monkey Bands: ${EN ? 'no fresh reading' : 'keine frische Messung'} · ${since}`;
+      const words = EN ? ['weak', 'medium', 'strong'] : ['schwach', 'mittel', 'stark'];
+      const lit = m.now.map((b, i) => [b, m.bands[i], m.venues[i]]).filter(([b]) => b.strength || b.flipped || b.ratio === null).map(([b, edges, venues]) => {
+        const s = b.strength, side = s > 0 ? (EN ? 'buyers' : 'Käufer') : (EN ? 'sellers' : 'Verkäufer');
+        const say = s ? `${side} ${words[Math.abs(s) - 1]}` : b.ratio === null ? (EN ? 'no data' : 'keine Daten') : (EN ? 'just flipped' : 'gerade gekippt');
+        return `${say} (${edges.map(v => v.toLocaleString(EN ? 'en-US' : 'de-DE')).join('–')} %${s && venues < 3 ? `, ${EN ? `only ${venues} exchanges` : `nur ${venues} Börsen`}` : ''})`;
+      });
+      return `Monkey Bands: ${lit.join(', ') || (EN ? 'balanced' : 'ausgeglichen')} · ${since}`;
+    },
+    view: {
+      zOrder() { return 'bottom'; },
+      renderer() {
+        return {
+          draw(target) {
+            if (!monkey.visible || !monkey.chart || !model) return;
+            target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
+              const scale = monkey.chart.timeScale(), width = scale.options().barSpacing;
+              for (const point of model.monkey ? model.monkey.points : []) {
+                const x = scale.timeToCoordinate(local(point[0]));
+                if (x === null || x < -width || x > mediaSize.width + width) continue;
+                const left = Math.round(x - width / 2), right = Math.max(left + 1, Math.round(x + width / 2));
+                for (const [low, high, s] of monkey.zones(point)) {
+                  const top = monkey.series.priceToCoordinate(high), bottom = monkey.series.priceToCoordinate(low);
+                  if (top === null || bottom === null) continue;
+                  ctx.fillStyle = (s > 0 ? MONKEY.bull : MONKEY.bear)[Math.abs(s) - 1];
+                  ctx.fillRect(left, top, right - left, Math.max(1, bottom - top));
+                }
+              }
+            });
+          },
+        };
+      },
+    },
+    note: {  // over the volume bars; wraps on a phone
+      zOrder() { return 'top'; },
+      renderer() {
+        return {
+          draw(target) {
+            if (!monkey.visible || !monkey.chart || !model) return;
+            target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
+              ctx.font = '600 11px system-ui, sans-serif'; ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
+              const lines = [];
+              for (const word of monkey.text().split(' ')) {
+                const longer = lines.length ? `${lines[lines.length - 1]} ${word}` : word;
+                if (lines.length && ctx.measureText(longer).width <= mediaSize.width - 24) lines[lines.length - 1] = longer;
+                else lines.push(word);
+              }
+              const top = mediaSize.height - 8 - 15 * lines.length;
+              ctx.fillStyle = 'rgba(11,15,22,0.82)';
+              ctx.fillRect(6, top - 2, Math.max(...lines.map(line => ctx.measureText(line).width)) + 12, 15 * lines.length + 4);
+              ctx.fillStyle = '#80fae0';
+              lines.forEach((line, i) => ctx.fillText(line, 12, top + 7.5 + 15 * i));
+            });
+          },
+        };
+      },
+    },
+  };
+  candles.attachPrimitive(monkey);
+
   // Options per strike (layer "gex", Gamma V2): three separate columns at the right edge, never on one scale:
   // open interest (observed, BTC), GEX (model, USD per 1 %) and 24 h option volume (observed, BTC).
   // Colour says the option type (calls blue, puts orange), not long or short. Display only, no signal.
@@ -2385,7 +2474,7 @@
         ask: 'Name of the layout:', taken: 'This name belongs to a TIM layout.', confirm: name => `Delete layout "${name}"?`,
         fpDelta: 'Footprint: delta bars', fpCells: 'Footprint: bid × ask', fpProfile: 'Footprint: profile', other: 'Other', footprint: 'Footprint', tpo: 'TPO', vp: 'Volume profile',
         overview: 'TIM overview (start)', start: 'Start', byTime: 'By timeframe', byTopic: 'By topic', more: 'More (combined views)',
-        quarter: '15 minutes: who is pushing', hour: '1 hour: today', four: '4 hours: this week', daily: 'Day: month and quarter', auction: 'Auction', elliott: 'Elliott wave',
+        quarter: '15 minutes: who is pushing', hour: '1 hour: today', four: '4 hours: this week', daily: 'Day: month and quarter', auction: 'Auction', elliott: 'Elliott wave', monkey: 'Monkey Bands (BTC)',
         standard: 'TIM standard (all default layers)', read: 'Read (few layers, start)', pro: 'Orderflow Pro (BTC 15m perp)', orderflow: 'Orderflow', profile: 'Profiles (VP, TPO)', levels: 'Levels',
         vwap: 'VWAP', structure: 'Structure', positioning: 'Positioning', macro: 'Macro', trades: "TIM's trades",
         exo: 'Exo workspace: VWAP, bubbles, OI, CVD', exoVp: 'Exo profile: VP range, VPOC', exoTpo: 'Exo TPO: sessions and profiles', usdtd: 'USDT.D (dominance)', gammaZones: 'Gamma zones (BTC 30m): zones, reaction, no signal', desk: 'Market read (BTC 1h): day profiles, naked POCs, CVD, OI', ai: 'TIM AI overlay (BTC 30m): reading in boxes, no signal', tape: 'Tape & order book (BTC 1m perp): big orders, live book', mine: 'My trading (BTC 15m): zones, big orders, order book', nasdaq: 'Nasdaq (5m): levels, volume, buying vs. selling estimated, no gamma yet', order: 'My order (BTC 30m): auction, TPO, volume profile, VWAP, order flow', gex: 'Options (BTC 1h): open interest, model GEX, volume per strike, no signal' }
@@ -2393,14 +2482,14 @@
         ask: 'Name des Layouts:', taken: 'Dieser Name gehört zu einem TIM-Layout.', confirm: name => `Layout "${name}" löschen?`,
         fpDelta: 'Footprint: Delta-Balken', fpCells: 'Footprint: Bid × Ask', fpProfile: 'Footprint: Profil', other: 'Sonstiges', footprint: 'Footprint', tpo: 'TPO', vp: 'Volume Profile',
         overview: 'TIM Gesamtbild (Start)', start: 'Start', byTime: 'Nach Zeit', byTopic: 'Nach Thema', more: 'Mehr (gemischte Ansichten)',
-        quarter: '15 Minuten: wer drückt', hour: '1 Stunde: heute', four: '4 Stunden: diese Woche', daily: 'Tag: Monat und Quartal', auction: 'Auktion', elliott: 'Elliott Wave',
+        quarter: '15 Minuten: wer drückt', hour: '1 Stunde: heute', four: '4 Stunden: diese Woche', daily: 'Tag: Monat und Quartal', auction: 'Auktion', elliott: 'Elliott Wave', monkey: 'Monkey Bands (BTC)',
         standard: 'TIM Standard (alle Standard-Ebenen)', read: 'Lesen (wenige Ebenen, Start)', pro: 'Orderflow Pro (BTC 15m Perp)', orderflow: 'Orderflow', profile: 'Profile (VP, TPO)', levels: 'Level',
         vwap: 'VWAP', structure: 'Struktur', positioning: 'Positionierung', macro: 'Makro', trades: 'TIMs Trades',
         exo: 'Exo-Workspace: VWAP, Bubbles, OI, CVD', exoVp: 'Exo-Profil: VP-Range, VPOC', exoTpo: 'Exo-TPO: Sessions und Profile', usdtd: 'USDT.D (Dominanz)', gammaZones: 'Gamma-Zonen (BTC 30m): Zonen, Reaktion, kein Signal', desk: 'Markt-Read (BTC 1h): Tagesprofile, nackte POCs, CVD, OI', ai: 'TIM-KI-Deutung (BTC 30m): Erklärung in Kästen, kein Signal', tape: 'Tape & Orderbuch (BTC 1m Perp): Großorders, Orderbuch live', mine: 'Mein Trading (BTC 15m): Zonen, Großorders, Orderbuch', nasdaq: 'Nasdaq (5m): Level, Volumen, Kauf/Verkauf geschätzt, Gamma fehlt noch', order: 'Meine Reihenfolge (BTC 30m): Auktion, TPO, Volume Profile, VWAP, Orderflow', gex: 'Optionen (BTC 1h): Bestand, Modell-GEX, Volumen je Preisstufe, kein Signal' };
   // Every layer belongs to exactly one category (Uzi 09.11.2026: each layout a category); a category is a
   // layout of its own, and the ticks under "edit layout" are sorted the same way.
   const CATEGORIES = [
-    { name: L.orderflow, groups: ['fp', 'bubbles', 'bubbles_exo', 'absorb', 'tape', 'depth', 'vpoc', 'delta', 'cvd'] },
+    { name: L.orderflow, groups: ['fp', 'bubbles', 'bubbles_exo', 'absorb', 'tape', 'depth', 'monkey', 'vpoc', 'delta', 'cvd'] },
     { name: L.profile, groups: ['vp', 'vp_range', 'tpo', 'tpo_month', 'naked', 'running'] },
     { name: L.levels, groups: ['day', 'week', 'month', 'quarter', 'year', 'session', 'ib', 'monday'] },
     { name: L.vwap, groups: ['vwap', 'vwap_bands'] },
@@ -2441,6 +2530,8 @@
     { id: 'tim:vwap', name: L.vwap, part: 'byTopic', clean: true, groups: ['vwap', 'vwap_bands'] },
     { id: 'tim:orderflow', name: L.orderflow, part: 'byTopic', tf: '15m', only: INTRADAY, market: 'perp', clean: true, groups: ['bubbles', 'absorb', 'delta', 'cvd', 'oi', 'liqev'] },
     { id: 'tim:footprint', name: L.footprint, part: 'byTopic', tf: '30m', only: INTRADAY, market: 'perp', fp: 'delta', clean: true, view: 40, groups: ['fp', 'bubbles', 'delta', 'oi'] },
+    // Monkey Bands (Uzi 28.12.2026: "den möchte ich auf jeden Fall bei TIM nutzen"): BTC 1h like his MMT chart.
+    { id: 'tim:monkey', name: L.monkey, part: 'byTopic', symbol: 'BTCUSDT', tf: '1h', clean: true, groups: ['monkey'] },
     { id: 'tim:elliott', name: L.elliott, part: 'byTopic', tf: '4h', only: ['1h', '4h', '1d'], clean: true, groups: ['elliott'] },
     { id: 'tim:structure', name: L.structure, part: 'byTopic', clean: true, groups: ['structure', 'trend'] },
     // GEX (Uzi 22.12.2026: "gex als eigenes layout"): only options. The GEX bars per strike at the right edge, the gamma
@@ -2824,6 +2915,7 @@
     zoneFill.visible = groups.has('gamma_ob');
     overview.visible = groups.has('overview');
     elliott.visible = groups.has('elliott');
+    monkey.visible = groups.has('monkey');
     gexBars.visible = groups.has('gex');
     const rangeOn = groups.has('vp_range');
     const openRange = rangeOn && !vpr.visible && model && model.candles.length;  // newly switched on: make room right of the candles
@@ -2836,7 +2928,7 @@
     depth.visible = depthOn;
     if (openDepth) chart.timeScale().setVisibleLogicalRange(viewRange(168));
     if (depthOn) depth.poll(); else depth.stop();
-    for (const layer of [bubbles, vwapFill, zoneFill, overview, elliott, gexBars, vpr, vpoc, tape, depth]) if (layer.requestUpdate) layer.requestUpdate();
+    for (const layer of [bubbles, vwapFill, zoneFill, overview, elliott, monkey, gexBars, vpr, vpoc, tape, depth]) if (layer.requestUpdate) layer.requestUpdate();
   }
   function applyVisibility(groups) {
     planMarkers(groups);

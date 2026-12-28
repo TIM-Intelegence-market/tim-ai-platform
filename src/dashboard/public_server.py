@@ -495,6 +495,7 @@ class PublicDashboardServer:
             liquidation = dict(self.state.liquidation)
             perp, open_interest = perp_chart_inputs(self.state, query.get("symbol"))
             bybit = dict(getattr(self.state, "bybit_flow", None) or {})
+            monkey = dict(getattr(self.state, "monkey_bands", None) or {})
         from src.dashboard.chart_live import load_plan_journals, market_picture, prefetch_candles
         from src.dashboard.chart_reading import BASE_TF, BIG_TF
         from src.dashboard.gamma_zones import load as load_zone_watch
@@ -509,7 +510,7 @@ class PublicDashboardServer:
                                  gamma_zones=gamma_zones, gamma_zone_watch=load_zone_watch(zone_watch_path) if zone_watch_path else None,
                                  gamma_log=getattr(self.state, "gamma_log_path", None),
                                  gamma_zone_history=getattr(self.state, "gamma_zone_history_path", None),
-                                 liquidation=liquidation, perp=perp, open_interest=open_interest, bybit=bybit,
+                                 liquidation=liquidation, perp=perp, open_interest=open_interest, bybit=bybit, monkey=monkey,
                                  market=query.get("market"),
                                  context=chart_context(query.get("symbol")))
         return model
