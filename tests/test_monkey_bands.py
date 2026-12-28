@@ -104,6 +104,8 @@ def test_a_clock_set_back_keeps_the_readings_in_order(tmp_path: Path) -> None:
     now[0], answers["api.binance.com"] = T0 + 50.0, TimeoutError("slow")
     assert bands.read() and [row[0] for row in bands.rows] == [T0 + 50, T0 + 100]
     assert bands.rows[0][2] == (5,) * 4  # the failed exchange's reading is from "later" and does not count
+    now[0] = T0 + 110.0
+    assert bands.read() and bands.rows[-1][2] == (5,) * 4  # nor does it come back once the clock gets there
 
 
 def test_the_same_distance_counts_on_both_sides() -> None:
