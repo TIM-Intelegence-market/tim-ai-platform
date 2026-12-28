@@ -203,7 +203,7 @@ class PublicDashboardServer:
                     return self.respond(302, b"", "text/plain", location="/chart", head=head)
                 if path == "/robots.txt":
                     return self.respond(200, b"User-agent: *\nDisallow: /\n", "text/plain; charset=utf-8", head=head)
-                from src.dashboard.pages.chart import CHART_CSP, CHART_SCRIPTS
+                from src.dashboard.pages.chart import CHART_SCRIPTS
                 from src.dashboard.pwa import assets as pwa_assets
 
                 if path in pwa_assets():
@@ -255,7 +255,7 @@ class PublicDashboardServer:
                         from src.dashboard.btc_views import csp as btc_csp
                         from src.dashboard.public_en import archive_csp, desk_csp, journal_csp, reading_csp
 
-                        csp = CHART_CSP if path == "/chart" else reading_csp() if path == "/reading" else desk_csp() if path == "/desk" else btc_csp() if path == "/bitcoin" else \
+                        csp = reading_csp() if path == "/reading" else desk_csp() if path in ("/chart", "/desk") else btc_csp() if path == "/bitcoin" else \
                             archive_csp() if path in ("/analyses", "/group", "/logins") else journal_csp()
                         return self.respond(200, page.encode(), "text/html; charset=utf-8", csp=csp, head=head, private=member)
                     payload = outer.cache.get(key, FAST_API_TTL.get(path, API_TTL), lambda: outer.render_api(path, query, member))
@@ -423,6 +423,15 @@ class PublicDashboardServer:
             pass
         return text
 
+    def desk_html(self) -> str:
+        """The market read under the chart; a failure only hides it."""
+        from src.dashboard import public_en
+
+        try:
+            return public_en.desk_under_chart(self.desk)
+        except Exception:  # noqa: BLE001 - the chart must still render
+            return ""
+
     def live_status(self) -> dict[str, Any] | None:
         """The live trader's status file; missing, too big or broken means "no live data"."""
         try:
@@ -438,7 +447,7 @@ class PublicDashboardServer:
         from src.dashboard import public_en
 
         if path == "/chart":
-            return public_en.chart_page(query.get("symbol"), query.get("tf"), self.summary_html(member))
+            return public_en.chart_page(query.get("symbol"), query.get("tf"), self.summary_html(member), self.desk_html() if member else "")
         if path == "/guide":
             return public_en.guide_page(query.get("lang"))
         if path == "/live":

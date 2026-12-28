@@ -7,7 +7,7 @@ import hashlib
 import re
 from datetime import datetime, timezone
 
-from src.dashboard import market_desk, public_auth
+from src.dashboard import market_desk, public_auth, public_en
 from src.dashboard.public_en import desk_page
 from tests.test_public_dashboard import _get, _login, server  # noqa: F401
 
@@ -93,11 +93,45 @@ def test_empty_model_gives_an_empty_read_and_a_waiting_page():
 def test_page_has_reading_chart_and_three_columns_and_no_script_in_the_numbers():
     desk = market_desk.build(_model([50_000, 49_000, 48_000, 47_000, 46_000, 45_000]), "DOWN", None, "down", now=NOW)
     html = desk_page(desk, "en")
-    for word in ("1 Auction", "2 Flow", "3 Price", "If-then 1", "data-layout='tim:desk'", "Value per day", "TPO per day",
-                 "Last big move measured", "Open interest, 3 days", "Price and positioning", "Paper map, not a signal"):
+    for word in ("1 Auction", "2 Price", "3 Flow", "If-then 1", "data-layout='tim:desk'", "Value per day", "TPO per day",
+                 "Last big move measured", "Open interest, 3 days", "Nearest marks above and below the price", "Paper map, not a signal"):
         assert word in html, word
     assert html.count("<script") == 2  # only the chart library and the chart app
     assert "data-space='desk2'" in html and "data-lines='[{&quot;price&quot;" in html and "class='dk-key'" in html
+
+
+def test_lower_part_has_three_topics_with_the_tables_folded_and_says_nothing_twice():
+    desk = market_desk.build(_model([50_000, 49_000, 48_000, 47_000, 46_000, 45_000]), "DOWN", None, "down", now=NOW)
+    for lang, folded in (("en", "All numbers"), ("de", "Alle Zahlen")):
+        html, topics = desk_page(desk, lang), public_en.desk_topics(desk, lang)
+        assert topics in html and topics.count("<article class='dk-topic") == topics.count(folded) == 3
+        for text in (market_desk.reading(desk, lang)[key] for key in ("auction", "price", "flow")):
+            assert html.count(f"<p>{public_en._safe(text)}</p>") == 1
+        shown = re.sub(r"<details.*?</details>", "", topics, flags=re.S)
+        assert "TPO" not in shown and "OTE" not in re.sub(r"<table class='dk-table dk-marks'>.*?</table>", "", shown, flags=re.S)
+    assert "▼ down" in public_en.desk_topics(desk, "en")
+
+
+def test_nearest_marks_stand_in_order_around_the_price():
+    desk = market_desk.build(_model([50_000, 49_000, 48_000, 47_000, 46_000, 45_000]), "DOWN", None, None, now=NOW)
+    table = public_en.desk_marks(desk, "en", lambda _, english: english)
+    prices = [float(x.replace(",", "")) for x in re.findall(r"</td><td class='dk-num'>([\d,]+)</td>", table)]
+    assert prices == sorted(prices, reverse=True) and 3 <= len(prices) <= 9 and "Price now" in table
+
+
+def test_the_read_stands_under_the_chart_for_members_only(server):  # noqa: F811
+    public, base = server
+    public.desk_stop.set()
+    public.desk_thread.join(timeout=30)
+    public.desk = None
+    assert "it appears here in a minute" in public.desk_html()
+    public.desk = market_desk.build(_model([50_000, 49_000, 48_000, 47_000, 46_000, 45_000]), "DOWN", None, None, now=NOW)
+    status, headers, body = _get(base + "/chart")
+    assert status == 200 and body.index("id='tc-live-chart'") < body.index("id='tc-desk' data-fresh") and "1 Auction" in body
+    style = re.search(r"<style>(.*?)</style>", body, re.S).group(1)
+    assert base64.b64encode(hashlib.sha256(style.encode()).digest()).decode() in headers["Content-Security-Policy"]
+    assert "tc-desk" not in public.render_page("/chart", {}, member=False)
+    assert "tc-desk" in public.render_page("/chart", {}, member=True)
 
 
 def test_desk_needs_login_members_see_it_and_csp_fits(server, tmp_path):  # noqa: F811

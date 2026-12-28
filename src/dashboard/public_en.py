@@ -366,7 +366,31 @@ def _hero(title: str, text: str) -> str:
     return f"<div class='hero'><div><h1>{_safe(title)}</h1><p>{_safe(text)}</p></div><div class='observe'>OBSERVE • READ-ONLY</div></div>"
 
 
-def chart_page(symbol: str | None, timeframe: str | None, summary: str = "") -> str:
+def desk_stamp(desk: Mapping[str, Any]) -> str:
+    try:
+        return datetime.fromisoformat(str(desk["generated_at"])).astimezone(ZoneInfo("Europe/Berlin")).strftime("%d.%m. %H:%M")
+    except (KeyError, TypeError, ValueError):
+        return "?"
+
+
+def desk_under_chart(desk: Mapping[str, Any] | None) -> str:
+    """The market read at the bottom of the chart page (Uzi 28.12.2026), only for members, like /desk itself."""
+    from src.dashboard import market_desk as md
+
+    head = "<div class='dk-head'><h2>BTC market read</h2>{stamp}<a href='/desk'>Open with its own chart</a></div>"
+    if not desk or desk.get("status") != "OK":
+        inner = head.format(stamp="") + "<p class='dk-none'>The read is being computed, it appears here in a minute.</p>"
+    else:
+        def t(_: str, english: str) -> str:
+            return english
+        inner = _old_note(md.stale_since(desk), 0, False) + head.format(stamp=f"<span class='dk-stamp'>TIM read of {_safe(desk_stamp(desk))} Berlin</span>")
+        inner += ("<p class='dk-note'>This read looks at the last days (value per day, 1h structure, last big move). The arrows above the chart look at the "
+                  "span of the chosen view, for example only today, so the two can differ.</p>")
+        inner += desk_now(desk, t) + desk_plans(desk, "en", t) + desk_topics(desk, "en")
+    return f"<section class='cc-section dk-under'><div id='tc-desk' data-fresh>{inner}</div></section>"
+
+
+def chart_page(symbol: str | None, timeframe: str | None, summary: str = "", below: str = "") -> str:
     from src.dashboard.chart_live import DEFAULT_SYMBOL, DEFAULT_VIEW
 
     symbol = symbol if symbol in SYMBOLS else DEFAULT_SYMBOL
@@ -438,7 +462,7 @@ def chart_page(symbol: str | None, timeframe: str | None, summary: str = "") -> 
             body += ("<details class='pub-fold pub-moves'><summary>Why did the price move? Recent large moves explained</summary>"
                      + cut + moves + "</details>")
         body += "</div><p id='tc-text-age' class='cc-note' hidden></p>"
-    return shell("Chart", "/chart", body)
+    return shell("Chart", "/chart", body + below, extra_css=DESK_CSS)
 
 
 # --- paper journal ------------------------------------------------------------
@@ -1077,7 +1101,12 @@ DESK_CSS = READING_CSS + (
     ".dk-short{border-top-color:#e5484d}.dk-short h2{color:#e5484d}"
     ".dk-note{color:var(--text-soft);font-size:.86rem;margin:4px 0 14px}"
     ".dk-cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;margin:14px 0}"
-    ".dk-col{display:flex;flex-direction:column;gap:10px;min-width:0}.dk-col>h2{margin:0;font-size:1rem}"
+    ".dk-topic{display:flex;flex-direction:column;gap:10px;min-width:0;padding:14px;border:1px solid var(--line);border-top-width:3px;border-radius:12px;background:var(--surface)}"
+    ".dk-cols{align-items:start}.dk-topic h2{display:flex;justify-content:space-between;align-items:center;margin:0;font-size:1.1rem}.dk-topic p{margin:0;line-height:1.5}"
+    ".dk-topic.dk-a{border-top-color:#f5a524}.dk-topic.dk-f{border-top-color:#22d3ee}.dk-topic.dk-p{border-top-color:#c084fc}"
+    ".dk-more>summary{cursor:pointer;padding:9px 2px;color:var(--text-soft);font-weight:600}.dk-more>.dk-box{margin-top:10px}"
+    ".dk-here td{color:#ffc53d;font-weight:700;border-top:1px solid #ffc53d;border-bottom-color:#ffc53d}.dk-marks td:last-child{white-space:nowrap}"
+    ".dk-under{margin-top:18px}.dk-under .dk-head{align-items:center}"
     ".dk-box{padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:#0b0f17;min-width:0;overflow:hidden}"
     ".dk-box h3{margin:0 0 6px;font-size:.86rem;color:var(--text-soft);font-weight:600}"
     ".dk-ladder,.dk-spark{display:block;width:100%;height:auto}.dk-spark{height:70px}"
@@ -1257,61 +1286,49 @@ def chart_key(t: Any) -> str:
                    for cls, name, text in items)
     more = t("Linien weiter als 8 % vom Kurs weg stehen nur in den Spalten unten. Alles andere (Gamma, Liquidationen, VWAP, Struktur) unter „Ebenen einzeln“.",
              "Lines more than 8 % from the price are only listed in the columns below. Everything else (gamma, liquidations, VWAP, structure) under “Single layers”.")
-    return f"<ul class='dk-key' aria-label='{_safe(t('Legende', 'Legend'))}'>{rows}</ul><p class='dk-note'>{_safe(more)}</p>"
+    return (f"<details class='dk-more'><summary>{t('Was bedeuten die Linien im Chart?', 'What do the lines on the chart mean?')}</summary>"
+            f"<ul class='dk-key' aria-label='{_safe(t('Legende', 'Legend'))}'>{rows}</ul><p class='dk-note'>{_safe(more)}</p></details>")
 
 
-def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
-    """BTC market read (Uzi 16.12.2026): live reading on top, the real chart, then auction, flow and positioning."""
-    import json
+def desk_marks(desk: Mapping[str, Any], lang: str, t: Any, each: int = 4) -> str:
+    """The named marks nearest to the price, highest first, with the price between them (the lines of the /desk chart)."""
+    from src.dashboard import market_desk as md
 
+    price, lines = desk["price"], sorted(md.chart_lines(desk, lang), key=lambda x: -x["price"])
+    above, below = [x for x in lines if x["price"] > price][-each:], [x for x in lines if x["price"] <= price][:each]
+
+    def row(x: Mapping[str, Any]) -> str:
+        names = x["title"].split(" · ")
+        more = f" <span class='dk-dim'>+{len(names) - 2}</span>" if len(names) > 2 else ""
+        return (f"<tr><td>{_safe(' · '.join(names[:2]))}{more}</td><td class='dk-num'>{md._k(x['price'])}</td>"
+                f"<td class='dk-num dk-dim'>{(x['price'] / price - 1) * 100:+.1f} %</td></tr>")
+    now = f"<tr class='dk-here'><td>{t('Kurs jetzt', 'Price now')}</td><td class='dk-num'>{md._k(price)}</td><td></td></tr>"
+    return f"<table class='dk-table dk-marks'>{''.join(map(row, above))}{now}{''.join(map(row, below))}</table>"
+
+
+def desk_plans(desk: Mapping[str, Any], lang: str, t: Any) -> str:
+    """The if-then cards."""
+    from src.dashboard import market_desk as md
+
+    cards = "".join(f"<article class='dk-card {'dk-long' if plan['side'] == 'long' else 'dk-short'}'><h2>{_safe(t('Wenn-Dann', 'If-then'))} {n}</h2>"
+                    f"<p>{_safe(plan['text'])}</p></article>" for n, plan in enumerate(md.reading(desk, lang)["plans"], 1))
+    return f"<div class='dk-read'>{cards}</div>" if cards else ""
+
+
+def desk_topics(desk: Mapping[str, Any], lang: str) -> str:
+    """Auction, price and flow (Uzi 28.12.2026: "das würde ich auch nochmal überarbeiten"; before: 15 boxes of the same
+    weight): per topic the direction, one sentence and one picture; every table is folded below. Same block on /desk and /chart."""
     from src.dashboard import market_desk as md
 
     de = lang == "de"
     t = (lambda d, e: d) if de else (lambda d, e: e)
-    title = t("Markt-Read BTC", "BTC market read")
-    bar = ("<div class='rd-bar'>" + "".join(f"<a href='/desk?lang={lg}'" + (" aria-current='page'" if (lg == "de") == de else "") +
-                                            f">{label}</a>" for lg, label in (("en", "English"), ("de", "Deutsch"))) + "</div>")
-    if not desk or desk.get("status") != "OK":
-        body = (f"<section class='cc-section'>{bar}<h1>{_safe(title)}</h1><p class='dk-none'>" +
-                t("Die Rechnung läuft noch, bitte in einer Minute neu laden.", "The read is being computed, please reload in a minute.") +
-                "</p></section>")
-        return shell(title, "/desk", body, extra_css=DESK_CSS, disclaimer=READING_DISCLAIMER)
-    r = md.reading(desk, "de" if de else "en")
-    try:
-        stamp = datetime.fromisoformat(str(desk["generated_at"])).astimezone(ZoneInfo("Europe/Berlin")).strftime("%d.%m. %H:%M")
-    except (TypeError, ValueError):
-        stamp = "?"
-    head = _old_note(md.stale_since(desk), 0, de) + (f"<div class='dk-head'><h1>{_safe(title)}</h1><span class='dk-px'>{desk['price']:,.0f}</span>"
-            f"<span class='dk-stamp'>{t('TIM-Lesart von', 'TIM read of')} {_safe(stamp)} Berlin · "
-            f"{t('neu gerechnet alle 5 Minuten und sofort, wenn der Kurs eine Linie kreuzt', 'recomputed every 5 minutes and at once when the price crosses a line')}</span></div>")
-    from src.dashboard import basis_view, market_stand
+    r, votes = md.reading(desk, lang), (md.verdict(desk, lang) or {"votes": {}})["votes"]
 
-    stand = market_stand.line(desk, "de" if de else "en", note=t(
-        "Diese eine Zeile steht gleich auf Markt-Read, Bitcoin und unter dem Chart. Alles darunter ist die Begründung.",
-        "This one line is the same on Market read, Bitcoin and under the chart. Everything below is the reasoning."))
-    cards = [("dk-a", t("1 Auktion", "1 Auction"), r["auction"]), ("dk-f", t("2 Flow", "2 Flow"), r["flow"]),
-             ("dk-p", t("3 Preis", "3 Price"), r["price"])]
-    for n, plan in enumerate(r["plans"], 1):
-        cards.append(("dk-long" if plan["side"] == "long" else "dk-short", t(f"Wenn-Dann {n}", f"If-then {n}"), plan["text"]))
-    mood = desk.get("group_mood")
-    read = ("<div class='dk-read'>" + "".join(f"<article class='dk-card {cls}'><h2>{_safe(h)}</h2><p>{_safe(txt)}</p></article>"
-                                             for cls, h, txt in cards) + "</div>"
-            f"<p class='dk-note'>{t('Papier-Karte, kein Signal, keine Order. Regeln sind erste Schätzwerte, ungetestet.', 'Paper map, not a signal, no orders. The rules are first estimates, untested.')}"
-            + (f" {t('Stimmung der Gruppe', 'Group mood')}: <span class='dk-tag dk-tag--{_safe(mood)}'>{_safe({'up': t('hoch', 'up'), 'down': t('runter', 'down'), 'mixed': t('gemischt', 'mixed')}[mood])}</span>"
-               if mood else "") + "</p>")
-    chart = (
-        f"<section class='cc-section tc-live' id='tc-live' data-lang='{'de' if de else 'en'}' data-symbol='BTCUSDT' data-tf='1h'"
-        f" data-layout='tim:desk' data-space='desk2' data-lines='{_safe(json.dumps(md.chart_lines(desk, lang)))}'>"
-        "<div class='tc-pane' id='tc-pane'>"
-        f"<nav class='tc-tabs' aria-label='Timeframe'><span class='tc-tabs__sep'>{t('BTC Perp · Layout Markt-Read', 'BTC perp · market read layout')}</span></nav>"
-        "<div class='tc-live__bar'><div class='tc-live__layoutbox'><div id='tc-live-layouts' class='tc-live__layouts'></div>"
-        f"<details class='tc-live__edit'><summary>{t('Ebenen einzeln', 'Single layers')}</summary><div id='tc-live-layers' class='tc-live__layers'></div></details></div>"
-        f"<div class='tc-live__actions'><button type='button' class='tc-tab' data-action='now'>{t('Zu jetzt', 'Go to now')}</button>"
-        f"<button type='button' class='tc-tab' data-action='fit'>{t('Alles zeigen', 'Show all')}</button></div></div>"
-        "<div class='tc-live__frame'><p id='tc-live-legend' class='tc-live__legend'></p>"
-        "<div id='tc-live-chart' class='tc-live__chart' role='img' aria-label='BTC chart'></div></div>"
-        f"<p id='tc-live-status' class='cc-note tc-live__status'>{t('Chart lädt …', 'Chart loading…')}</p></div>"
-        f"<script src='{LIB_PATH}'></script><script src='{APP_SRC}'></script></section>" + chart_key(t))
+    def topic(cls: str, title: str, vote: str, text: str, picture: str, details: str) -> str:
+        side = {1: "up", -1: "down"}.get(votes.get(vote, 0), "flat")
+        word = {"up": t("▲ hoch", "▲ up"), "down": t("▼ runter", "▼ down"), "flat": t("– neutral", "– neutral")}[side]
+        return (f"<article class='dk-topic {cls}'><h2>{_safe(title)} <span class='dk-tag dk-tag--{side}'>{word}</span></h2><p>{_safe(text)}</p>{picture}"
+                f"<details class='dk-more'><summary>{t('Alle Zahlen', 'All numbers')}</summary>{details}</details></article>")
     a, f, pos, s = desk["auction"], desk.get("flow"), desk["positioning"], desk["series"]
     yes, no = t("ja", "yes"), "–"
     warn = f"<span class='dk-tag dk-tag--warn'>{yes}</span>"
@@ -1331,12 +1348,12 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
     absb = "".join(f"<tr><td>{datetime.fromtimestamp(x['time'], berlin).strftime('%d.%m. %H:%M')}</td>"
                    f"<td>{t('Käufe geschluckt', 'buying absorbed') if x['kind'] == 'buying' else t('Verkäufe geschluckt', 'selling absorbed')}</td>"
                    f"<td class='dk-num'>{x['price']:,.0f}</td></tr>" for x in desk.get("absorptions") or [])
-    auction = (
-        f"<div class='dk-col'><h2>{t('Auktion', 'Auction')}</h2>"
+    ladder = (
         f"<div class='dk-box'><h3>{t('Wert je Tag (Kasten = 70 % Wertbereich, weiße Linie = fairer Preis)', 'Value per day (box = 70 % value area, white line = fair price)')}</h3>"
         f"{md.value_ladder(desk, de)}<p class='dk-legend'><span>{t('Treppe = Wert wandert', 'staircase = value migrates')}</span>"
         f"<span>{t('übereinander = überlappt (orange = eine Spanne)', 'on top of each other = overlap (orange = one range)')}</span>"
-        f"<span>{t('blau = dünne Stelle', 'blue = thin area')}: {_safe(thin)}</span></p></div>"
+        f"<span>{t('blau = dünne Stelle', 'blue = thin area')}: {_safe(thin)}</span></p></div>")
+    auction = topic("dk-a", t("1 Auktion", "1 Auction"), "value", r["auction"], ladder,
         f"<div class='dk-box'><h3>{t('TPO je Tag', 'TPO per day')}</h3><table class='dk-table'><tr><th>{t('Tag', 'Day')}</th><th>{t('Wert', 'Value')}</th>"
         f"<th>TPOC</th><th>Poor high</th><th>Poor low</th></tr>{tpo}</table>"
         f"<p class='dk-legend'><span>{t('Poor high/low = Auktion dort nicht fertig, wird oft nochmal angelaufen', 'poor high/low = auction unfinished there, often revisited')}</span></p></div>"
@@ -1347,7 +1364,8 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
         + (f"<table class='dk-table'><tr><th>{t('Sitzung', 'Session')}</th><th>{t('Wert', 'Value')}</th><th>POC</th></tr>{sess}</table>" if sess else f"<p class='dk-none'>–</p>")
         + f"<p class='dk-legend'><span>{t('Zeiten: Asien 01–09, London 09–14, New York 14–01 Uhr deutscher Zeit', 'times (Berlin): Asia 01–09, London 09–14, New York 14–01')}</span></p></div>"
         f"<div class='dk-box'><h3>{t('Nackte POCs (noch nicht wieder erreicht)', 'Naked POCs (not traded again yet)')}</h3>"
-        + (f"<table class='dk-table'>{naked}</table>" if naked else f"<p class='dk-none'>{t('keine in der Nähe', 'none nearby')}</p>") + "</div></div>")
+        + (f"<table class='dk-table'>{naked}</table>" if naked else f"<p class='dk-none'>{t('keine in der Nähe', 'none nearby')}</p>") + "</div>")
+    fund = pos.get("funding")
     if f:
         def mn(v: float) -> str:
             return f"{v / 1e6:,.1f}M $"
@@ -1357,8 +1375,12 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
                 f"<tr><td>{t('Große Liquidationen Longs / Shorts', 'Big liquidations longs / shorts')}</td><td class='dk-num'>{(mn(f['liq_long_usd']) + ' / ' + mn(f['liq_short_usd'])) if f['liq_long_usd'] + f['liq_short_usd'] else t('keine erfasst', 'none recorded')}</td></tr></table>")
     else:
         frow = f"<p class='dk-none'>{t('keine große Bewegung', 'no big move')}</p>"
-    flow = (
-        f"<div class='dk-col'><h2>Flow</h2>"
+    lines = (
+        f"<div class='dk-box'><h3>{t('CVD Perp, 3 Tage (Käufer minus Verkäufer)', 'CVD perp, 3 days (buyers minus sellers)')}</h3>"
+        f"{md.spark(s['cvd_perp'], '#22d3ee', zero=True)}</div>"
+        f"<div class='dk-box'><h3>{t('Open Interest, 3 Tage (steigt = neue Positionen)', 'Open interest, 3 days (rising = new positions)')}</h3>"
+        f"{md.spark(s['oi'], '#f5a524')}</div>")
+    flow = topic("dk-f", "3 Flow", "flow", r["flow"], lines,
         f"<div class='dk-box'><h3>{t('Letzte große Bewegung gemessen', 'Last big move measured')}</h3>{frow}</div>"
         f"<div class='dk-box'><h3>{t('Imbalances (gestapelt, noch nicht wieder angelaufen)', 'Imbalances (stacked, not revisited yet)')}</h3>"
         + (f"<table class='dk-table'>{imb}</table>" if imb else f"<p class='dk-none'>{t('keine offenen in der Nähe', 'none open nearby')}</p>")
@@ -1366,18 +1388,15 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
         f"<div class='dk-box'><h3>{t('Absorption, 4 Tage', 'Absorption, 4 days')}</h3>"
         + (f"<table class='dk-table'>{absb}</table>" if absb else f"<p class='dk-none'>{t('keine klare in 4 Tagen', 'none clear in 4 days')}</p>")
         + f"<p class='dk-legend'><span>{t('eine Seite drückt klar (Delta ≥ 6 %), der Preis schließt trotzdem dagegen: die wartenden Orders haben gewonnen', 'one side clearly aggressive (delta ≥ 6 %), price still closes against it: resting orders won')}</span></p></div>"
-        f"<div class='dk-box'><h3>{t('CVD Perp, 3 Tage (netto aggressive Käufe minus Verkäufe)', 'CVD perp, 3 days (net aggressive buys minus sells)')}</h3>"
-        f"{md.spark(s['cvd_perp'], '#22d3ee', zero=True)}</div>"
         f"<div class='dk-box'><h3>{t('CVD Spot, 3 Tage', 'CVD spot, 3 days')}</h3>{md.spark(s['cvd_spot'], '#4c8dff', zero=True)}</div>"
-        f"<div class='dk-box'><h3>{t('Open Interest, 3 Tage (steigt = neue Positionen)', 'Open interest, 3 days (rising = new positions)')}</h3>"
-        f"{md.spark(s['oi'], '#f5a524')}</div></div>")
+        f"<div class='dk-box'><h3>Funding</h3><p class='dk-none'>{'–' if fund is None else format(fund, '+.4f') + ' % / 8h'}</p>"
+        f"{md.spark(s['funding'], '#c084fc', height=50, zero=True, label=lambda v: format(v, '+.4f') + ' %')}</div>")
     gamma = pos.get("gamma")
     grow = "".join(f"<tr><td>{_safe(GAMMA_NAMES.get(x['key'], x['label']))}</td><td class='dk-num'>{x['price']:,.0f}</td></tr>"
                    for x in (gamma or {}).get("levels") or [])
     liq = "".join(f"<tr><td>{_safe(x['label'])}</td><td class='dk-num'>{x['price']:,.0f}</td></tr>" for x in pos["liq"])
     pr = desk["price_read"]
     struct = {"down": t("runter", "down"), "up": t("hoch", "up"), "mixed": t("gemischt", "mixed")}[pr["structure"]]
-    fund = pos.get("funding")
     mk = desk.get("marks") or {}
     ote = mk.get("ote")
     ote_where = {"inside": t("Kurs ist drin", "price is inside"), "above": t("Kurs darüber", "price above"),
@@ -1400,8 +1419,8 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
         f"<tr><td><span class='dk-tag'>{kind.upper()}</span> {md._k(z['low'])}–{md._k(z['high'])}</td>"
         f"<td class='dk-num'>{md._k(z['mid'])}{_rel(z['mid'])}</td></tr>"
         for kind in ("hvn", "lvn") for z in nd.get(kind) or [])
-    position = (
-        f"<div class='dk-col'><h2>{t('Preis und Positionierung', 'Price and positioning')}</h2>"
+    marks = f"<div class='dk-box'><h3>{t('Nächste Marken über und unter dem Kurs', 'Nearest marks above and below the price')}</h3>{desk_marks(desk, lang, t)}</div>"
+    position = topic("dk-p", t("2 Preis", "2 Price"), "structure", r["price"], marks,
         f"<div class='dk-box'><h3>{t('Struktur', 'Structure')}</h3><table class='dk-table'>"
         f"<tr><td>{_safe(pr['tf'])}</td><td><span class='dk-tag dk-tag--{_safe(pr['structure'])}'>{_safe(struct)}</span></td></tr>"
         f"<tr><td>{t('Letztes Hoch', 'Last swing high')}</td><td class='dk-num'>{md._k(pr['last_high'])}</td></tr>"
@@ -1415,11 +1434,55 @@ def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
         + (f" · {_safe(str(gamma.get('regime') or '').replace('_', ' ').lower())}" if gamma else "") + "</h3>"
         + (f"<table class='dk-table'>{grow}</table>" if grow else f"<p class='dk-none'>{t('kein frischer Stand', 'no fresh snapshot')}</p>") + "</div>"
         f"<div class='dk-box'><h3>{t('Liquidations-Cluster (Modell)', 'Liquidation clusters (model)')}</h3>"
-        + (f"<table class='dk-table'>{liq}</table>" if liq else "<p class='dk-none'>–</p>") + "</div>"
-        f"<div class='dk-box'><h3>Funding</h3><p class='dk-none'>{'–' if fund is None else format(fund, '+.4f') + ' % / 8h'}</p>"
-        f"{md.spark(s['funding'], '#c084fc', height=50, zero=True, label=lambda v: format(v, '+.4f') + ' %')}</div></div>")
+        + (f"<table class='dk-table'>{liq}</table>" if liq else "<p class='dk-none'>–</p>") + "</div>")
+    return "<div class='dk-cols'>" + auction + position + flow + "</div>"
+
+
+def desk_page(desk: Mapping[str, Any] | None, lang: str) -> str:
+    """BTC market read (Uzi 16.12.2026): live reading on top, the real chart, then auction, flow and positioning."""
+    import json
+
+    from src.dashboard import market_desk as md
+
+    de = lang == "de"
+    t = (lambda d, e: d) if de else (lambda d, e: e)
+    title = t("Markt-Read BTC", "BTC market read")
+    bar = ("<div class='rd-bar'>" + "".join(f"<a href='/desk?lang={lg}'" + (" aria-current='page'" if (lg == "de") == de else "") +
+                                            f">{label}</a>" for lg, label in (("en", "English"), ("de", "Deutsch"))) + "</div>")
+    if not desk or desk.get("status") != "OK":
+        body = (f"<section class='cc-section'>{bar}<h1>{_safe(title)}</h1><p class='dk-none'>" +
+                t("Die Rechnung läuft noch, bitte in einer Minute neu laden.", "The read is being computed, please reload in a minute.") +
+                "</p></section>")
+        return shell(title, "/desk", body, extra_css=DESK_CSS, disclaimer=READING_DISCLAIMER)
+    stamp = desk_stamp(desk)
+    head = _old_note(md.stale_since(desk), 0, de) + (f"<div class='dk-head'><h1>{_safe(title)}</h1><span class='dk-px'>{desk['price']:,.0f}</span>"
+            f"<span class='dk-stamp'>{t('TIM-Lesart von', 'TIM read of')} {_safe(stamp)} Berlin · "
+            f"{t('neu gerechnet alle 5 Minuten und sofort, wenn der Kurs eine Linie kreuzt', 'recomputed every 5 minutes and at once when the price crosses a line')}</span></div>")
+    from src.dashboard import basis_view, market_stand
+
+    stand = market_stand.line(desk, "de" if de else "en", note=t(
+        "Diese eine Zeile steht gleich auf Markt-Read, Bitcoin und unter dem Chart. Alles darunter ist die Begründung.",
+        "This one line is the same on Market read, Bitcoin and under the chart. Everything below is the reasoning."))
+    mood = desk.get("group_mood")
+    read = (desk_plans(desk, "de" if de else "en", t) +
+            f"<p class='dk-note'>{t('Papier-Karte, kein Signal, keine Order. Regeln sind erste Schätzwerte, ungetestet.', 'Paper map, not a signal, no orders. The rules are first estimates, untested.')}"
+            + (f" {t('Stimmung der Gruppe', 'Group mood')}: <span class='dk-tag dk-tag--{_safe(mood)}'>{_safe({'up': t('hoch', 'up'), 'down': t('runter', 'down'), 'mixed': t('gemischt', 'mixed')}[mood])}</span>"
+               if mood else "") + "</p>")
+    chart = (
+        f"<section class='cc-section tc-live' id='tc-live' data-lang='{'de' if de else 'en'}' data-symbol='BTCUSDT' data-tf='1h'"
+        f" data-layout='tim:desk' data-space='desk2' data-lines='{_safe(json.dumps(md.chart_lines(desk, lang)))}'>"
+        "<div class='tc-pane' id='tc-pane'>"
+        f"<nav class='tc-tabs' aria-label='Timeframe'><span class='tc-tabs__sep'>{t('BTC Perp · Layout Markt-Read', 'BTC perp · market read layout')}</span></nav>"
+        "<div class='tc-live__bar'><div class='tc-live__layoutbox'><div id='tc-live-layouts' class='tc-live__layouts'></div>"
+        f"<details class='tc-live__edit'><summary>{t('Ebenen einzeln', 'Single layers')}</summary><div id='tc-live-layers' class='tc-live__layers'></div></details></div>"
+        f"<div class='tc-live__actions'><button type='button' class='tc-tab' data-action='now'>{t('Zu jetzt', 'Go to now')}</button>"
+        f"<button type='button' class='tc-tab' data-action='fit'>{t('Alles zeigen', 'Show all')}</button></div></div>"
+        "<div class='tc-live__frame'><p id='tc-live-legend' class='tc-live__legend'></p>"
+        "<div id='tc-live-chart' class='tc-live__chart' role='img' aria-label='BTC chart'></div></div>"
+        f"<p id='tc-live-status' class='cc-note tc-live__status'>{t('Chart lädt …', 'Chart loading…')}</p></div>"
+        f"<script src='{LIB_PATH}'></script><script src='{APP_SRC}'></script></section>" + chart_key(t))
     body = (f"<section class='cc-section'>{bar}<div id='tc-text' data-fresh>{head}{stand}{desk_now(desk, t)}{read}</div><p id='tc-text-age' class='cc-note' hidden></p></section>" + "<div id='tc-basis' data-fresh>" + basis_view.block("de" if de else "en") + "</div>" + chart +
-            f"<section class='cc-section'><div class='dk-cols' id='tc-more' data-fresh>{auction}{flow}{position}</div></section>")
+            f"<section class='cc-section'><div id='tc-more' data-fresh>{desk_topics(desk, 'de' if de else 'en')}</div></section>")
     return shell(title, "/desk", body, extra_css=DESK_CSS, disclaimer=READING_DISCLAIMER)
 
 
