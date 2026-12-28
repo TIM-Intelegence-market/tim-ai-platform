@@ -103,10 +103,20 @@ class BinanceTradeStream:
         self._needs_recovery = recovery_on_connect
         self._healthy_since: float | None = None
         self._last_message_at = 0.0
+        self._last_session: set[asyncio.Task] = set()
 
     def stop(self) -> None:
         """Request shutdown; run() returns promptly even mid-catch-up."""
         self._stop.set()
+
+    def reopen(self) -> None:
+        """After stop() and the end of run(): run() may be called again. Others stored trades since, so it catches up first."""
+        self._stop.clear()
+        self._needs_recovery = True
+
+    def finishing(self) -> bool:
+        """After run() has ended: whether a write of its last connection still goes on (see the bound in _session)."""
+        return any(not task.done() for task in self._last_session)
 
     @staticmethod
     def parse_message(raw: str) -> Trade:
@@ -290,6 +300,8 @@ class BinanceTradeStream:
         watchdog = asyncio.create_task(self._watchdog(), name="binance-ws-watchdog")
         stopper = asyncio.create_task(self._stop.wait(), name="binance-ws-stop")
         tasks = {reader, processor, watchdog, stopper}
+        # One that outlived its connection still counts until it is done.
+        self._last_session = {task for task in self._last_session if not task.done()} | tasks
         pending = set(tasks)
         failure: BaseException | None = None
         try:

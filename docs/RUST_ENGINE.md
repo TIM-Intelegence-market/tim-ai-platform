@@ -489,9 +489,17 @@ nur auf Uzis eigenes Wort.
     20 und 197 s, gemessen 25.12.2026 über 30 Stunden).
   - Nie zwei Schreiber aus einem laufenden TIM:
  Python beginnt erst, wenn das Programm beendet und abgeholt ist (SIGTERM, nach 5 s SIGKILL).
-    Die Übergabe an Python gilt bis zum nächsten Neustart von TIM. Wird TIM hart beendet (`kill -9`), bemerkt das Programm
+    Zurück ebenso: Rust beginnt erst, wenn Pythons Empfang samt seinem letzten Schreiben beendet ist. Wird TIM hart beendet (`kill -9`), bemerkt das Programm
     das erst in seiner Hauptschleife; ein neu gestartetes TIM kann dann kurz neben ihm schreiben. Die Sperre und der Cursor
     in jeder Transaktion halten die Daten dabei heil.
+  - **Von Python zurück zu Rust** (seit 28.12.2026, vorher nur mit einem Neustart von TIM): Während Python empfängt, liest TIM
+    den Cursor weiter jede Sekunde. War er 10 Minuten ohne Unterbrechung in Ordnung, endet Pythons Empfang und Rust wird
+    neu gestartet, mit denselben Prüfungen wie sonst. In Ordnung heißt: Er lässt sich lesen, sein neuester Trade ist an der
+    Börse höchstens 15 s alt, es ist keine Lücke offen (`recovery_state` = `NORMAL`) und das Programm ist ausführbar.
+    Ein einziger anderer Stand beginnt die 10 Minuten neu. Gibt Rust wieder auf, bevor es eine Stunde lief,
+    verdoppelt sich die Wartezeit bis höchstens 6 Stunden; nach einer Stunde Lauf gelten wieder 10 Minuten.
+    Das gilt auch, wenn Rust beim Start von TIM wegen eines zu alten Cursors gar nicht begann. Handelt die Börse über
+    längere Zeit seltener als alle 15 s, bleibt Python: Dann ist die Lage nicht zu beurteilen.
 - **Rückweg von Hand:** Variable entfernen, TIM neu starten.
 - **Schutz:** `database=` nimmt nur eine Datenbank auf demselben Rechner mit genau diesem Namen, und nur mit der Adresse aus
   `TIM_ENGINE_DATABASE_URL`; die Adresse der Testdatenbank gilt dafür nie. Die Verbindungen heißen `tim-receiver`
@@ -510,8 +518,7 @@ nur auf Uzis eigenes Wort.
   - Nach einer Lücke im Strom über 1.000 Trades geht Rust sofort live weiter und überlässt sie dem Lückenfüller. Python holt
     zuerst bis zu 60 s in Reihenfolge nach.
   - Beim Start holt Rust alles seit dem Cursor in Reihenfolge von der Börse, ohne Vorfall; darum die Grenze von 300 s.
-  - Die Lagen des Rust-Kerns werden gerechnet und an niemanden ausgegeben. Von Python zurück zu Rust geht es nur mit einem
-    Neustart von TIM.
+  - Die Lagen des Rust-Kerns werden gerechnet und an niemanden ausgegeben.
 - **Messung an TIMs Datenbank** (25.12.2026, nur lesend, PostgreSQL 18.4, 154 Mio. Roh-Trades, 77 Mio. Arbeitszeilen): Die
   Abfragen beim Start dauern zusammen unter einer Sekunde. Die Suche nach schon vorhandenen Arbeitszeilen lief über die Nummer
   des Trades, wofür TIMs Tabelle keinen Index hat; sie läuft jetzt wie in Python über den Schlüssel.
@@ -520,7 +527,8 @@ nur auf Uzis eigenes Wort.
     Adresse nur in der Umgebung, Cursor und Minutenzeile kommen an, fünf Starts mit Pausen und dann Übergabe, Neustart nach
     einem Ende, Stillstand führt zum Beenden (auch eines Programms, das nicht hört) und zur Übergabe, ein nicht lesbarer Cursor
     führt zu keinem Urteil, kein Start ohne Datei, frischen Cursor oder Antwort, Python empfängt erst nach dem Ende von Rust
-    und bei einem Stopp gar nicht, ohne Schalter und ohne Lückenfüller kein Rust.
+    und bei einem Stopp gar nicht, zurück zu Rust erst nach ruhiger Zeit ohne Unterbrechung und nach dem Ende von Python,
+    längeres Warten nach wiederholtem Aufgeben, ohne Schalter und ohne Lückenfüller kein Rust.
   - `tests/test_store_rust.py` (nur mit gebautem Programm): 8 Zufallsfolgen ergeben im Einsatz dieselben Zeilen wie
     `ingest_trade`, ohne geschlossenen Vorfall, ohne Hilfstabelle, ohne zurückgelesenen Trade. Der Dienst setzt hinter einem von
     Python geschriebenen Cursor fort, hinterlässt dieselben Zeilen wie Python und meldet die erste Minute, sobald sie vorbei

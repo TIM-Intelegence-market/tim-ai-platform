@@ -143,3 +143,46 @@ async def test_runtime_clean_close_on_loopback_server_triggers_backoff_and_recov
     assert [name for name, _ in events] == ["CONNECTED", "DISCONNECTED", "CONNECTED", "RECOVERY_COMPLETE"]
     assert events[1][1]["error_type"] == "StreamClosed"
     assert connections[1] - connections[0] >= 2.0
+
+
+@pytest.mark.asyncio
+async def test_a_stopped_stream_can_be_run_again_and_catches_up_first(monkeypatch) -> None:
+    """The way back to the Rust receiver stops this stream for a while; what was stored meanwhile is not its own."""
+    contexts = iter([Context(Socket([raw(1)])), Context(Socket([raw(9)]))])
+    monkeypatch.setattr("src.data_ingestion.binance_ws.websockets.connect", lambda *_a, **_k: next(contexts))
+    order = []
+
+    async def recover(trade):
+        order.append(("recover", trade.trade_id))
+
+    async def handle(trade):
+        order.append(("handle", trade.trade_id))
+        stream.stop()
+
+    stream = BinanceTradeStream("wss://stream.binance.com/ws", "BTCUSDT", handle, recovery_handler=recover)
+    await asyncio.wait_for(stream.run(), 5)
+    stream.reopen()
+    await asyncio.wait_for(stream.run(), 5)
+    assert order == [("handle", 1), ("recover", 9), ("handle", 9)]
+
+
+@pytest.mark.asyncio
+async def test_a_write_that_outlives_the_stop_is_reported_until_it_is_done(monkeypatch) -> None:
+    monkeypatch.setattr("src.data_ingestion.binance_ws.SESSION_CLEANUP_SECONDS", 0.05)
+    monkeypatch.setattr("src.data_ingestion.binance_ws.websockets.connect", lambda *_a, **_k: Context(Socket([raw(1)])))
+    committed = asyncio.Event()
+
+    async def handle(_trade):
+        stream.stop()
+        while not committed.is_set():
+            try:
+                await committed.wait()
+            except asyncio.CancelledError:
+                pass  # a commit under way is not given up
+
+    stream = BinanceTradeStream("wss://stream.binance.com/ws", "BTCUSDT", handle)
+    await asyncio.wait_for(stream.run(), 5)
+    assert stream.finishing()
+    committed.set()
+    await asyncio.sleep(0.05)
+    assert not stream.finishing()

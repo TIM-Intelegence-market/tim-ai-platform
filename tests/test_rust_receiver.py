@@ -59,7 +59,7 @@ class Cursors:
     """Stands in for the store: the cursor is what the program left in its file, stored when the file last changed."""
 
     def __init__(self, folder: Path) -> None:
-        self.folder, self.older, self.answers = folder, 0.0, True
+        self.folder, self.older, self.answers, self.state = folder, 0.0, True, "NORMAL"
 
     async def get_cursor(self, symbol: str) -> CursorState | None:
         if not self.answers:
@@ -68,7 +68,7 @@ class Cursors:
         if not file.exists():
             return None
         at = datetime.fromtimestamp(file.stat().st_mtime, tz=timezone.utc) - timedelta(seconds=self.older)
-        return CursorState("BINANCE", "SPOT", symbol, "AGG_TRADE", int(file.read_text()), at, at, at, 1, "", "NORMAL", at)
+        return CursorState("BINANCE", "SPOT", symbol, "AGG_TRADE", int(file.read_text()), at, at, at, 1, "", self.state, at)
 
 
 @pytest.fixture
@@ -290,34 +290,185 @@ def test_single_unread_cursors_do_not_keep_a_program_that_stands_still(folder: P
     assert asyncio.run(asyncio.wait_for(_receiver(folder, cursors).run(), 15)) == "no trade stored for 2 s"
 
 
+def test_the_way_back_opens_after_a_calm_time_without_a_break(folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every single disturbance starts the time anew: no answer, an open gap, an old trade, no program."""
+    monkeypatch.setattr(rust_receiver, "RETURN_AFTER_SECONDS", 0.5)
+    monkeypatch.setattr(rust_receiver, "FRESH_SECONDS", 5.0)
+    cursors, program = Cursors(folder), folder / "tim-receiver"
+    receiver = _receiver(folder, cursors)
+
+    async def disturbed(disturb, calm_again) -> None:
+        task = asyncio.create_task(receiver.wait_until_calm())
+        await asyncio.sleep(0.3)
+        disturb()
+        await asyncio.sleep(0.8)
+        assert not task.done()
+        calm_again()
+        os.utime(folder / "cursor")
+        began = time.monotonic()
+        assert await asyncio.wait_for(task, 5) is True
+        assert time.monotonic() - began >= 0.4  # the calm before the disturbance does not count
+
+    async def run() -> None:
+        await disturbed(lambda: setattr(cursors, "answers", False), lambda: setattr(cursors, "answers", True))
+        await disturbed(lambda: setattr(cursors, "state", "GAP_DETECTED"), lambda: setattr(cursors, "state", "NORMAL"))
+        await disturbed(lambda: setattr(cursors, "older", 6.0), lambda: setattr(cursors, "older", 0.0))
+        await disturbed(lambda: program.chmod(0o644), lambda: program.chmod(0o755))
+        task = asyncio.create_task(receiver.wait_until_calm())
+        await asyncio.sleep(0.2)
+        receiver.stop()
+        assert await asyncio.wait_for(task, 5) is False
+
+    asyncio.run(run())
+    assert _starts(folder) == []  # waiting starts nothing
+
+
+def test_a_program_that_keeps_failing_waits_longer_for_its_next_return(folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(rust_receiver, "MAX_STARTS", 0)  # given up at once
+    receiver = _receiver(folder, Cursors(folder))
+    waits = []
+    for _ in range(8):
+        asyncio.run(receiver.run())
+        waits.append(receiver._return_after / 60)
+    assert waits == [10, 20, 40, 80, 160, 320, 360, 360]
+    monkeypatch.setattr(rust_receiver, "STEADY_SECONDS", 0.0)  # it ran long enough this time
+    asyncio.run(receiver.run())
+    assert receiver._return_after == rust_receiver.RETURN_AFTER_SECONDS
+
+
 class _Stream:
+    """Runs until it is stopped, like BinanceTradeStream."""
+
     def __init__(self, events: list) -> None:
-        self.events = events
+        self.events, self.stopped, self.error, self.last_writes = events, asyncio.Event(), None, 0
 
     async def run(self) -> None:
         self.events.append("python stream runs")
+        if self.error is not None:
+            raise self.error
+        await self.stopped.wait()
+        await asyncio.sleep(0.05)  # what it still has to finish
+        self.events.append("python stream ended")
 
     def stop(self) -> None:
         self.events.append("python stream stopped")
+        self.stopped.set()
+
+    def finishing(self) -> bool:
+        self.last_writes -= 1
+        if self.last_writes >= 0:
+            self.events.append("python still writes")
+        return self.last_writes >= 0
+
+    def reopen(self) -> None:
+        self.events.append("python stream reopened")
+        self.stopped.clear()
 
 
 class _Receiver:
-    def __init__(self, events: list, reason: str | None) -> None:
-        self.events, self.reason = events, reason
+    """Gives up with the reasons in order. ``calm``: whether the trades are calm after each of them; None never ends."""
+
+    def __init__(self, events: list, reasons: list[str | None], calm: list) -> None:
+        self.events, self.reasons, self.calm, self.stopped = events, reasons, calm, asyncio.Event()
 
     async def run(self) -> str | None:
         self.events.append("rust receiver runs")
         await asyncio.sleep(0)
         self.events.append("rust receiver ended")
-        return self.reason
+        return None if self.stopped.is_set() else self.reasons.pop(0)
+
+    async def wait_until_calm(self) -> bool:
+        await asyncio.sleep(0.05)
+        calm = self.calm.pop(0)
+        if isinstance(calm, Exception):
+            raise calm
+        if calm is None:
+            await self.stopped.wait()
+            return False
+        return calm
 
     def stop(self) -> None:
         self.events.append("rust receiver stopped")
+        self.stopped.set()
 
 
 def _app(receiver: _Receiver | None, events: list) -> SimpleNamespace:
     state = SimpleNamespace(lock=threading.Lock(), system_health={})
-    return SimpleNamespace(rust_receiver=receiver, stream=_Stream(events), dashboard_state=state, worker_stop=asyncio.Event())
+    return SimpleNamespace(rust_receiver=receiver, stream=_Stream(events), dashboard_state=state, worker_stop=asyncio.Event(),
+                           ingest_latency=SimpleNamespace(flush=lambda: None))
+
+
+RUST = ["rust receiver runs", "rust receiver ended"]
+
+
+def _run_and_stop(app: SimpleNamespace, until: int = 3) -> None:
+    """_receive_trades until so many events have happened, then the stop of the runtime."""
+    from main import TIMApplication
+
+    async def run() -> None:
+        task = asyncio.create_task(TIMApplication._receive_trades(app))
+        await _until(lambda: len(app.stream.events) >= until)
+        await asyncio.sleep(0.2)
+        assert not task.done()
+        TIMApplication.request_stop(app)
+        await asyncio.wait_for(task, 5)
+
+    asyncio.run(run())
+
+
+def test_the_runtime_returns_to_the_rust_receiver_when_the_trades_are_calm() -> None:
+    from main import TIMApplication
+
+    events: list = []
+    app = _app(_Receiver(events, ["no trade stored for 120 s", None], [True]), events)
+    asyncio.run(TIMApplication._receive_trades(app))
+    assert events == [*RUST, "python stream runs", "python stream stopped", "python stream ended", "python stream reopened", *RUST]
+    assert app.dashboard_state.system_health == {"trade_receiver": "rust"}
+
+    events.clear()  # a last write of Python that goes on holds the program back
+    app = _app(_Receiver(events, ["one", None], [True]), events)
+    app.stream.last_writes = 2
+    asyncio.run(TIMApplication._receive_trades(app))
+    assert events[4:-2] == ["python stream ended", "python still writes", "python still writes", "python stream reopened"]
+
+    events.clear()  # a second time: Python begins again only after the program has ended
+    app = _app(_Receiver(events, ["one", "two"], [True, None]), events)
+    _run_and_stop(app, until=9)
+    assert events[:9] == [*RUST, "python stream runs", "python stream stopped", "python stream ended", "python stream reopened",
+                          *RUST, "python stream runs"]
+    assert events[9:] == ["python stream stopped", "rust receiver stopped", "python stream ended"]
+    assert app.dashboard_state.system_health == {"trade_receiver": "python (two)"}
+
+
+def test_a_stop_during_the_way_back_starts_no_receiver() -> None:
+    from main import TIMApplication
+
+    events: list = []
+    app = _app(_Receiver(events, ["one"], [True]), events)
+
+    async def run() -> None:
+        task = asyncio.create_task(TIMApplication._receive_trades(app))
+        await _until(lambda: "python stream stopped" in events)  # it is still finishing
+        TIMApplication.request_stop(app)
+        await asyncio.wait_for(task, 5)
+
+    asyncio.run(run())
+    assert events.count("rust receiver runs") == 1 and "python stream reopened" not in events
+
+
+def test_python_goes_on_when_the_way_back_cannot_be_watched_and_its_own_error_is_not_hidden() -> None:
+    from main import TIMApplication
+
+    events: list = []
+    app = _app(_Receiver(events, ["one"], [RuntimeError("broken")]), events)
+    _run_and_stop(app)
+    assert events == [*RUST, "python stream runs", "python stream stopped", "rust receiver stopped", "python stream ended"]
+
+    events.clear()
+    app = _app(_Receiver(events, ["one"], [None]), events)
+    app.stream.error = ValueError("stream")
+    with pytest.raises(ValueError, match="stream"):
+        asyncio.run(asyncio.wait_for(TIMApplication._receive_trades(app), 5))
 
 
 def test_the_runtime_lets_python_receive_only_after_the_rust_receiver_gave_up() -> None:
@@ -325,27 +476,21 @@ def test_the_runtime_lets_python_receive_only_after_the_rust_receiver_gave_up() 
 
     events: list = []
     app = _app(None, events)  # not switched on: Python's stream, and nothing is said about a receiver
-    asyncio.run(TIMApplication._receive_trades(app))
-    assert events == ["python stream runs"] and app.dashboard_state.system_health == {}
+    _run_and_stop(app, until=1)
+    assert events == ["python stream runs", "python stream stopped", "python stream ended"]
+    assert app.dashboard_state.system_health == {} and app.worker_stop.is_set()
 
     events.clear()
-    app = _app(_Receiver(events, "exit code 2"), events)
-    asyncio.run(TIMApplication._receive_trades(app))
-    assert events == ["rust receiver runs", "rust receiver ended", "python stream runs"]
+    app = _app(_Receiver(events, ["exit code 2"], [None]), events)
+    _run_and_stop(app)
+    assert events == [*RUST, "python stream runs", "python stream stopped", "rust receiver stopped", "python stream ended"]
     assert app.dashboard_state.system_health == {"trade_receiver": "python (exit code 2)"}
 
     events.clear()
-    app = _app(_Receiver(events, None), events)  # the stop was requested: nobody receives any more
+    app = _app(_Receiver(events, [None], []), events)  # the stop was requested: nobody receives any more
     asyncio.run(TIMApplication._receive_trades(app))
-    assert events == ["rust receiver runs", "rust receiver ended"]
+    assert events == RUST
     assert app.dashboard_state.system_health == {"trade_receiver": "rust"}
-
-    events.clear()
-    TIMApplication.request_stop(app)
-    assert events == ["python stream stopped", "rust receiver stopped"] and app.worker_stop.is_set()
-    events.clear()
-    TIMApplication.request_stop(_app(None, events))
-    assert events == ["python stream stopped"]
 
 
 def test_the_cursor_is_published_as_a_stored_trade_publishes_it() -> None:
