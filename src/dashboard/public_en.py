@@ -75,6 +75,10 @@ GROUPS_EN = {
 }
 # Ordered (pattern, replacement) pairs for labels, names and notes of the drawings.
 TEXT_EN: tuple[tuple[str, str], ...] = (
+    (r"^Summe (\S+) Käufe$", r"\1 bought"),
+    (r"^Summe (\S+) Verkäufe$", r"\1 sold"),
+    (r"^(\d+) große Market Orders in (\d+) min am selben Preis, zusammen (\d+) BTC \(größte (\d+)\); Anzeige, kein Signal$",
+     r"\1 large market orders within \2 min at one price, \3 BTC together (largest \4); display, not a signal"),
     (r"POC lfd\.", "POC (running)"),
     (r"\blfd\.", "running"),
     (r"Trend Hochs", "Trend highs"),
