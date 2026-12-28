@@ -181,7 +181,7 @@ def test_old_market_data_are_never_called_live() -> None:
 
 # 26. and 27.12.2026: under overload `timctl status` needed more than its 10 s. That counted as "TIM is not running", and
 # the watchdog restarted a TIM whose dashboard answered and whose trades were seconds old (once 8 minutes without data).
-def _runtime_probe(monkeypatch, tmp_path, script: str, hang_until=None, ps: str = "") -> dict:
+def _runtime_probe(monkeypatch, tmp_path, script: str, hang_until=None, ps: str | None = "") -> dict:
     import asyncio
 
     from src.operational import watchdog as module
@@ -199,7 +199,7 @@ def _runtime_probe(monkeypatch, tmp_path, script: str, hang_until=None, ps: str 
 
     async def listed(program, *arguments, **options):
         if program == "/bin/ps":
-            program, arguments = "/bin/echo", (ps,)
+            program, arguments = ("/bin/false", ()) if ps is None else ("/bin/echo", (ps,))
         return await spawn(program, *arguments, **options)
 
     if hang_until is not None:
@@ -238,6 +238,11 @@ STOPPED = "print('{\"service\": {\"loaded\": false, \"state\": \"STOPPED\", \"pi
 def test_stopped_is_not_believed_while_the_process_runs(monkeypatch, tmp_path) -> None:
     probe = _runtime_probe(monkeypatch, tmp_path, STOPPED, ps=f"123 python {tmp_path / 'main.py'}")
     assert probe["collector_pids"] == [123] and probe["runtime_running"] is None and probe["runtime_probe_error"]
+
+
+def test_stopped_is_not_believed_without_a_process_list(monkeypatch, tmp_path) -> None:
+    probe = _runtime_probe(monkeypatch, tmp_path, STOPPED, ps=None)
+    assert probe["collector_pids"] == [] and probe["runtime_running"] is None and probe["runtime_probe_error"]
 
 
 def test_a_stopped_service_is_still_restarted(monkeypatch, tmp_path) -> None:

@@ -213,35 +213,37 @@ class IndependentWatchdog:
         self.dashboard_url = dashboard_url
         self.thresholds = thresholds or WatchdogThresholds()
 
-    async def _runtime(self) -> dict[str, Any]:
-        process, error = None, None
+    @staticmethod
+    async def _output(limit: float, *command: str) -> bytes:
+        """Output of a local command; raises when it did not run, failed or took too long, and leaves no process behind."""
+        process = await asyncio.create_subprocess_exec(
+            *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
         try:
-            process = await asyncio.create_subprocess_exec(
-                sys.executable,
-                str(self.root / "scripts/timctl"),
-                "status",
-                cwd=self.root,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, _ = await asyncio.wait_for(process.communicate(), timeout=10)
-            payload = json.loads(stdout) if process.returncode == 0 else {}
-        except (OSError, ValueError, asyncio.TimeoutError) as exc:
-            payload, error = {}, type(exc).__name__
-            if process is not None and process.returncode is None:
-                process.kill()  # else every timed-out probe stays behind and adds to the load
+            stdout, _ = await asyncio.wait_for(process.communicate(), timeout=limit)
+        except asyncio.TimeoutError:
+            if process.returncode is None:
+                process.kill()
                 await process.wait()
+            raise
+        if process.returncode != 0:
+            raise OSError(f"exit code {process.returncode}")
+        return stdout
+
+    async def _runtime(self) -> dict[str, Any]:
+        payload, error = None, None
+        try:
+            payload = json.loads(await self._output(10, sys.executable, str(self.root / "scripts/timctl"), "status"))
+        except (OSError, ValueError, asyncio.TimeoutError) as exc:
+            error = type(exc).__name__
         service = payload.get("service") if isinstance(payload, dict) else None
         if not (isinstance(service, dict) and isinstance(service.get("loaded"), bool) and isinstance(service.get("state"), str)):
             service, error = {}, error or "no service state in the answer"
         runtime_pid = service.get("pid")
         collector_pids: list[int] = []
+        processes_known = True
         try:
-            process = await asyncio.create_subprocess_exec(
-                "/bin/ps", "-axo", "pid=,command=", stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, _ = await asyncio.wait_for(process.communicate(), timeout=5)
+            stdout = await self._output(5, "/bin/ps", "-axo", "pid=,command=")
             canonical_main = str(self.root / "main.py")
             for line in stdout.decode("utf-8", errors="replace").splitlines():
                 if canonical_main not in line:
@@ -251,9 +253,10 @@ class IndependentWatchdog:
                 except (ValueError, IndexError):
                     continue
         except (OSError, asyncio.TimeoutError):
-            collector_pids = []
-        if service.get("loaded") is False and collector_pids:
-            error = "reported stopped, but its process runs"  # timctl also says STOPPED when launchctl itself failed
+            processes_known = False
+        # timctl also says STOPPED when launchctl itself failed, so it is only believed without a TIM process.
+        if service.get("loaded") is False and (collector_pids or not processes_known):
+            error = "reported stopped, but its process runs" if collector_pids else "reported stopped, process list unavailable"
         return {
             "runtime_running": None if error else service.get("loaded") is True and service.get("state") == "RUNNING",
             "runtime_probe_error": error,
