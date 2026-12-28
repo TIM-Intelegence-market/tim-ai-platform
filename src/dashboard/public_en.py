@@ -56,6 +56,7 @@ GROUPS_EN = {
     "bubbles": "Volume bubbles (large market orders; perp: Binance + Bybit)",
     "bubbles_exo": "Market order bubbles, Exo style (medium ×3, large ×4.5)",
     "tape": "Big order zones (several large market orders at one price: count | buy share)",
+    "monkey": "Monkey Bands (heavier side of the order book, 6 exchanges, BTC only)",
     "depth": "Live order book at the right edge (limit orders: red sell, green buy)",
     "vp_range": "Volume profile range (240 candles, 130 rows, VA 70 %, nodes)",
     "vpoc": "VPOC per candle (delta side, 50 % threshold, trapped)",

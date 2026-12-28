@@ -166,10 +166,10 @@ def test_the_menu_is_sorted_by_time_and_topic_and_no_layout_is_gone():
     start = SCRIPT[SCRIPT.index("const START_V2"):SCRIPT.index("function activeLayout()")]
     assert "=== 'tim:read'" in start and "removeItem" in start and "own:" not in start
     rows = [row for row in SCRIPT.splitlines() if "{ id: 'tim:" in row]
-    assert len(rows) == 31  # the 22 from before, the overview, four by time and auction, VWAP, Elliott, structure
+    assert len(rows) == 32  # the 22 from before, the overview, four by time and auction, VWAP, Elliott, structure, Monkey Bands
     by = {part: [row.split("'")[1][4:] for row in rows if f"part: '{part}'" in row] for part in ("start", "byTime", "byTopic")}
     assert by == {"start": ["overview"], "byTime": ["quarter", "hour", "four", "daily"],
-                  "byTopic": ["auction", "tpo", "vp", "vwap", "orderflow", "footprint", "elliott", "structure", "gex", "positioning", "macro"]}
+                  "byTopic": ["auction", "tpo", "vp", "vwap", "orderflow", "footprint", "monkey", "elliott", "structure", "gex", "positioning", "macro"]}
     assert all("clean: true" in row for row in rows if "part:" in row)  # only its own subject
     for target in SCRIPT[SCRIPT.index("const OVER_LAYERS"):].split("]];")[0].split("'tim:")[1:]:
         assert target.split("'")[0] in by["byTopic"]

@@ -68,6 +68,13 @@ LAYOUTS: tuple[tuple[str, str, str, str, str, str, str], ...] = (
      "Buying minus selling at each price inside every candle, zoomed in, large orders, the sum per candle and open positions at the bottom.",
      "Kauf minus Verkauf an jedem Preis in jeder Kerze, nah herangeholt, große Orders, unten die Summe je Kerze und offene Positionen.",
      "Understanding the market candle by candle.", "Kerze für Kerze verstehen."),
+    ("tim:monkey", "Monkey Bands", "Monkey Bands",
+     "Bitcoin, coloured zones 1 to 10 % away from the price: green below where more buy orders wait, red above where more sell orders wait, "
+     "the brighter the stronger. The record starts on 28 December 2026 and grows from there.",
+     "Bitcoin, farbige Zonen 1 bis 10 % neben dem Preis: grün darunter, wo mehr Kaufaufträge warten, rot darüber, wo mehr Verkaufsaufträge warten, "
+     "je heller, desto stärker. Die Aufzeichnung beginnt am 28. Dezember 2026 und wächst ab dann.",
+     "Seeing which side of the order book is heavier. Orders can be pulled, no signal.",
+     "Sehen, welche Seite im Orderbuch schwerer wiegt. Aufträge können verschwinden, kein Signal."),
     ("tim:elliott", "Elliott wave", "Elliott Wave",
      "One possible wave count (1 to 5, then A, B, C) on 1 hour, 4 hours or day, and the price at which it ends. Random prices mostly give a count too.",
      "Eine mögliche Wellenzählung (1 bis 5, dann A, B, C) auf 1 Stunde, 4 Stunden oder Tag und der Preis, an dem sie endet. Auch Zufallskurse ergeben meist eine Zählung.",

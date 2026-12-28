@@ -695,13 +695,14 @@ class DashboardServer:
             liquidation = dict(state.liquidation)
             perp, open_interest = perp_chart_inputs(state, symbol)
             bybit = dict(getattr(state, "bybit_flow", None) or {})
+            monkey = dict(getattr(state, "monkey_bands", None) or {})
         paths = plan_journal_paths(state)
         # Read once per answer: the reading below builds up to two more charts from the same inputs.
         inputs = dict(footprint=footprint, plan_journals=load_plan_journals(paths), gamma=gamma, market_picture=market_picture(paths),
                       gamma_zones=gamma_zones, gamma_zone_watch=load_zone_watch(state.gamma_zone_watch_path),
                       gamma_log=getattr(state, "gamma_log_path", None),
                       gamma_zone_history=getattr(state, "gamma_zone_history_path", None),
-                      liquidation=liquidation, perp=perp, open_interest=open_interest, bybit=bybit, market=market,
+                      liquidation=liquidation, perp=perp, open_interest=open_interest, bybit=bybit, monkey=monkey, market=market,
                       context=chart_context(symbol))
         series = state.chart_series()
         prefetch_candles(symbol, (tf, BASE_TF, BIG_TF), market, series, footprint, perp)

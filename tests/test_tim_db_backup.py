@@ -479,7 +479,7 @@ def test_files_backup_brings_back_every_small_folder_byte_for_byte(tmp_path: Pat
     """22.12.2026: journal, Bybit flow, macro, news and research were in no backup."""
     import tarfile
 
-    names = ("journal", "bybit_flow", "macro", "news", "research", "hermes", "candle_audit")
+    names = ("journal", "bybit_flow", "macro", "news", "research", "hermes", "candle_audit", "monkey_bands")
     for name in names:
         (tmp_path / "data" / name / "sub").mkdir(parents=True)
         (tmp_path / "data" / name / "sub" / "a.jsonl").write_text(f"{name}\n")
