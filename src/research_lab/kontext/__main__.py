@@ -1,4 +1,4 @@
-"""``python -m src.research_lab.kontext quellen|lage|basis --root DIR`` (public feeds, no key, no orders)."""
+"""``python -m src.research_lab.kontext quellen|lage|basis|maerkte --root DIR`` (public feeds, no key, no orders)."""
 from __future__ import annotations
 
 import argparse
@@ -9,7 +9,7 @@ import threading
 import time
 from pathlib import Path
 
-from src.research_lab.kontext import basis, lage, quellen
+from src.research_lab.kontext import basis, lage, maerkte, quellen
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -28,6 +28,9 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--options-flow", type=Path, nargs="+", default=list(basis.OPTIONS_DIRS))
     b.add_argument("--book-root", type=Path, default=basis.BOOK_ROOT)
     b.add_argument("--limit", type=float, default=basis.LIMIT_S, help="seconds after which the run stops reading")
+    m = sub.add_parser("maerkte")
+    m.add_argument("--root", type=Path, required=True)
+    m.add_argument("--max-calls", type=int, default=maerkte.MAX_CALLS)
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     root = a.root.expanduser()
@@ -39,6 +42,10 @@ def main(argv: list[str] | None = None) -> int:
         out = basis.run_once(basis.Sources(root, a.tim_data, tuple(a.options_flow), a.book_root), limit=a.limit)
         used = resource.getrusage(resource.RUSAGE_SELF)
         logging.getLogger("kontext").info("%s, %.0f s, %.1f s CPU", out or "ein anderer Lauf rechnet noch", time.monotonic() - started, used.ru_utime + used.ru_stime)
+        return 0
+    if a.cmd == "maerkte":
+        counts = maerkte.run_once(root, max_calls=a.max_calls)
+        logging.getLogger("kontext").info("maerkte %s", counts)
         return 0
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
