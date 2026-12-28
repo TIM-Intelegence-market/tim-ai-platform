@@ -59,7 +59,7 @@ class Cursors:
     """Stands in for the store: the cursor is what the program left in its file, stored when the file last changed."""
 
     def __init__(self, folder: Path) -> None:
-        self.folder, self.older, self.answers, self.state = folder, 0.0, True, "NORMAL"
+        self.folder, self.older, self.answers, self.state, self.late = folder, 0.0, True, "NORMAL", 0.0
 
     async def get_cursor(self, symbol: str) -> CursorState | None:
         if not self.answers:
@@ -68,7 +68,8 @@ class Cursors:
         if not file.exists():
             return None
         at = datetime.fromtimestamp(file.stat().st_mtime, tz=timezone.utc) - timedelta(seconds=self.older)
-        return CursorState("BINANCE", "SPOT", symbol, "AGG_TRADE", int(file.read_text()), at, at, at, 1, "", self.state, at)
+        traded = at - timedelta(seconds=self.late)  # stored just now, but late at the exchange
+        return CursorState("BINANCE", "SPOT", symbol, "AGG_TRADE", int(file.read_text()), traded, traded, at, 1, "", self.state, at)
 
 
 @pytest.fixture
@@ -291,7 +292,7 @@ def test_single_unread_cursors_do_not_keep_a_program_that_stands_still(folder: P
 
 
 def test_the_way_back_opens_after_a_calm_time_without_a_break(folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every single disturbance starts the time anew: no answer, an open gap, an old trade, no program."""
+    """Every single disturbance starts the time anew: an open gap, an old trade, no program."""
     monkeypatch.setattr(rust_receiver, "RETURN_AFTER_SECONDS", 0.5)
     monkeypatch.setattr(rust_receiver, "FRESH_SECONDS", 5.0)
     cursors, program = Cursors(folder), folder / "tim-receiver"
@@ -310,9 +311,8 @@ def test_the_way_back_opens_after_a_calm_time_without_a_break(folder: Path, monk
         assert time.monotonic() - began >= 0.4  # the calm before the disturbance does not count
 
     async def run() -> None:
-        await disturbed(lambda: setattr(cursors, "answers", False), lambda: setattr(cursors, "answers", True))
         await disturbed(lambda: setattr(cursors, "state", "GAP_DETECTED"), lambda: setattr(cursors, "state", "NORMAL"))
-        await disturbed(lambda: setattr(cursors, "older", 6.0), lambda: setattr(cursors, "older", 0.0))
+        await disturbed(lambda: setattr(cursors, "late", 6.0), lambda: setattr(cursors, "late", 0.0))
         await disturbed(lambda: program.chmod(0o644), lambda: program.chmod(0o755))
         task = asyncio.create_task(receiver.wait_until_calm())
         await asyncio.sleep(0.2)
@@ -323,6 +323,41 @@ def test_the_way_back_opens_after_a_calm_time_without_a_break(folder: Path, monk
     assert _starts(folder) == []  # waiting starts nothing
 
 
+def test_time_without_an_answer_does_not_count_as_calm_and_does_not_undo_it(folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(rust_receiver, "RETURN_AFTER_SECONDS", 1.0)
+    cursors = Cursors(folder)
+
+    async def run() -> None:
+        began = time.monotonic()
+        task = asyncio.create_task(_receiver(folder, cursors).wait_until_calm())
+        await asyncio.sleep(0.6)
+        cursors.answers = False
+        await asyncio.sleep(1.2)
+        assert not task.done()
+        cursors.answers = True
+        assert await asyncio.wait_for(task, 5) is True
+        assert 2.1 <= time.monotonic() - began < 2.75  # 1.0 calm and 1.2 without an answer; anew it would be 2.8
+
+    asyncio.run(run())
+
+
+def test_what_holds_the_way_back_is_said_once_in_a_while(folder: Path, caplog: pytest.LogCaptureFixture) -> None:
+    cursors = Cursors(folder)
+    cursors.state = "CATCHING_UP"
+
+    async def run() -> None:
+        receiver = _receiver(folder, cursors)
+        task = asyncio.create_task(receiver.wait_until_calm())
+        await asyncio.sleep(0.5)
+        receiver.stop()
+        await task
+
+    with caplog.at_level("INFO"):
+        asyncio.run(run())
+    assert [r.getMessage() for r in caplog.records if "no way back yet" in r.getMessage()] == [
+        "Rust trade receiver: no way back yet (open gap: CATCHING_UP)"]
+
+
 def test_a_program_that_keeps_failing_waits_longer_for_its_next_return(folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(rust_receiver, "MAX_STARTS", 0)  # given up at once
     receiver = _receiver(folder, Cursors(folder))
@@ -330,7 +365,12 @@ def test_a_program_that_keeps_failing_waits_longer_for_its_next_return(folder: P
     for _ in range(8):
         asyncio.run(receiver.run())
         waits.append(receiver._return_after / 60)
-    assert waits == [10, 20, 40, 80, 160, 320, 360, 360]
+    assert waits == [10, 20, 40, 80, 120, 120, 120, 120]
+    monkeypatch.setattr(rust_receiver, "POLL_SECONDS", 0.05)
+    receiver._return_after = 0.6  # and it is this time that is waited for
+    began = time.monotonic()
+    assert asyncio.run(asyncio.wait_for(receiver.wait_until_calm(), 5)) is True
+    assert 0.6 <= time.monotonic() - began < 5
     monkeypatch.setattr(rust_receiver, "STEADY_SECONDS", 0.0)  # it ran long enough this time
     asyncio.run(receiver.run())
     assert receiver._return_after == rust_receiver.RETURN_AFTER_SECONDS
@@ -438,6 +478,34 @@ def test_the_runtime_returns_to_the_rust_receiver_when_the_trades_are_calm() -> 
                           *RUST, "python stream runs"]
     assert events[9:] == ["python stream stopped", "rust receiver stopped", "python stream ended"]
     assert app.dashboard_state.system_health == {"trade_receiver": "python (two)"}
+
+
+def test_python_goes_on_when_its_last_write_does_not_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Neither two writers nor nobody: the program does not begin beside it, and the wait has a bound."""
+    monkeypatch.setattr("main.LAST_WRITE_SECONDS", 0.25)
+    events: list = []
+    app = _app(_Receiver(events, ["one"], [True, None]), events)
+    app.stream.last_writes = 10_000
+    _run_and_stop(app, until=10)
+    assert events.count("rust receiver runs") == 1 and events.count("python stream runs") == 2
+    assert app.dashboard_state.system_health == {"trade_receiver": "python (one)"}
+
+
+def test_a_stop_while_the_last_write_is_awaited_wins() -> None:
+    from main import TIMApplication
+
+    events: list = []
+    app = _app(_Receiver(events, ["one"], [True]), events)
+    app.stream.last_writes = 10_000
+
+    async def run() -> None:
+        task = asyncio.create_task(TIMApplication._receive_trades(app))
+        await _until(lambda: "python still writes" in events)
+        TIMApplication.request_stop(app)
+        await asyncio.wait_for(task, 2)
+
+    asyncio.run(run())
+    assert events.count("python stream runs") == 1 and events.count("rust receiver runs") == 1
 
 
 def test_a_stop_during_the_way_back_starts_no_receiver() -> None:

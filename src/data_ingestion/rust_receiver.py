@@ -42,13 +42,14 @@ POLL_SECONDS = 1.0
 CURSOR_SECONDS = 5.0  # one read of the cursor; a busy pool must not hold a stop back for long
 END_SECONDS = 5.0  # between asking the program to end and killing it
 CURSOR_TRIES = 6  # before a start: a database that does not answer is asked again, a second apart
-# The way back from Python: so long without a break the newest stored trade was young and no gap was open.
+# The way back from Python: so long the newest stored trade was young and no gap was open, without a break.
 RETURN_AFTER_SECONDS = 600.0
 FRESH_SECONDS = 15.0  # older than this at the exchange, the state of the trades is called late as well
 # A program given up again before it ran this long waits twice as long the next time, up to the maximum: every change
 # costs a short pause, and one that keeps failing must not cost it every ten minutes.
 STEADY_SECONDS = 3600.0
-RETURN_MAX_SECONDS = 6 * 3600.0
+RETURN_MAX_SECONDS = 2 * 3600.0
+SAY_SECONDS = 600.0  # what holds the way back goes into the log at most this often
 _NO_ANSWER = object()
 
 
@@ -94,21 +95,37 @@ class RustReceiver:
         """While Python receives: True once run() may be called again, False after stop().
 
         Calm is a program that can be run, a cursor that can be read, no open gap (``NORMAL``) and a newest trade that is
-        young at the exchange. Anything else, also a single cursor without an answer, starts the time anew."""
-        since = None
+        young at the exchange. Anything else starts the time anew. A cursor without an answer says nothing, as in _watch:
+        such a time does not count."""
+        calm_for, before, said = 0.0, None, None
         while not await self._stopped_within(POLL_SECONDS):
             asked = time.monotonic()
             cursor = await self._cursor()
-            traded = None if cursor is _NO_ANSWER or cursor is None else cursor.last_trade_time
-            calm = (traded is not None and cursor.recovery_state == "NORMAL" and self._runnable()
-                    and (datetime.now(timezone.utc) - traded).total_seconds() <= FRESH_SECONDS)
-            if not calm:
-                since = None
-            elif since is None:
-                since = asked
-            elif asked - since >= (self._return_after or RETURN_AFTER_SECONDS):
-                return True
+            if cursor is _NO_ANSWER:
+                before = None
+                continue
+            against = self._not_calm(cursor)
+            if against is None:
+                calm_for += 0.0 if before is None else asked - before
+                before = asked
+                if calm_for >= (self._return_after or RETURN_AFTER_SECONDS):
+                    return True
+                continue
+            calm_for, before = 0.0, None
+            if said is None or asked - said >= SAY_SECONDS:  # a gap nobody can fill holds the way back for good
+                said = asked
+                log.info("Rust trade receiver: no way back yet (%s)", against)
         return False
+
+    def _not_calm(self, cursor: Any) -> str | None:
+        if not self._runnable():
+            return "the program cannot be run"
+        if cursor is None or cursor.last_trade_time is None:
+            return "no durable cursor"
+        if cursor.recovery_state != "NORMAL":
+            return f"open gap: {cursor.recovery_state}"
+        age = (datetime.now(timezone.utc) - cursor.last_trade_time).total_seconds()
+        return f"the newest trade is {age:.0f} s old" if age > FRESH_SECONDS else None
 
     def _runnable(self) -> bool:
         return self.binary.is_absolute() and self.binary.is_file() and os.access(self.binary, os.X_OK)

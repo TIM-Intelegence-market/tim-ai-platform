@@ -496,10 +496,13 @@ nur auf Uzis eigenes Wort.
     den Cursor weiter jede Sekunde. War er 10 Minuten ohne Unterbrechung in Ordnung, endet Pythons Empfang und Rust wird
     neu gestartet, mit denselben Prüfungen wie sonst. In Ordnung heißt: Er lässt sich lesen, sein neuester Trade ist an der
     Börse höchstens 15 s alt, es ist keine Lücke offen (`recovery_state` = `NORMAL`) und das Programm ist ausführbar.
-    Ein einziger anderer Stand beginnt die 10 Minuten neu. Gibt Rust wieder auf, bevor es eine Stunde lief,
-    verdoppelt sich die Wartezeit bis höchstens 6 Stunden; nach einer Stunde Lauf gelten wieder 10 Minuten.
+    Ein einziger anderer Stand beginnt die 10 Minuten neu; Zeit, in der sich der Cursor nicht lesen lässt, zählt nicht mit. Gibt Rust wieder auf, bevor es eine Stunde lief,
+    verdoppelt sich die Wartezeit bis höchstens 2 Stunden; nach einer Stunde Lauf gelten wieder 10 Minuten.
     Das gilt auch, wenn Rust beim Start von TIM wegen eines zu alten Cursors gar nicht begann. Handelt die Börse über
-    längere Zeit seltener als alle 15 s, bleibt Python: Dann ist die Lage nicht zu beurteilen.
+    längere Zeit seltener als alle 15 s, bleibt Python: Dann ist die Lage nicht zu beurteilen. Ebenso, solange irgendeine
+    Lücke offen ist, auch eine alte, die der Lückenfüller nicht schließen kann (Grenzen in `DATENLUECKEN_NACHHOLEN.md`).
+    Was die Rückkehr aufhält, steht höchstens alle 10 Minuten im Log. Endet Pythons letztes Schreiben nicht binnen 60 s,
+    empfängt Python weiter und die ruhige Zeit beginnt neu.
 - **Rückweg von Hand:** Variable entfernen, TIM neu starten.
 - **Schutz:** `database=` nimmt nur eine Datenbank auf demselben Rechner mit genau diesem Namen, und nur mit der Adresse aus
   `TIM_ENGINE_DATABASE_URL`; die Adresse der Testdatenbank gilt dafür nie. Die Verbindungen heißen `tim-receiver`

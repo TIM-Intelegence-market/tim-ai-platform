@@ -183,6 +183,13 @@ async def test_a_write_that_outlives_the_stop_is_reported_until_it_is_done(monke
     stream = BinanceTradeStream("wss://stream.binance.com/ws", "BTCUSDT", handle)
     await asyncio.wait_for(stream.run(), 5)
     assert stream.finishing()
+    stream.reopen()  # a later connection does not hide it
+    monkeypatch.setattr("src.data_ingestion.binance_ws.websockets.connect", lambda *_a, **_k: Context(Socket(["no trade"])))
+    again = asyncio.create_task(stream.run())
+    await asyncio.sleep(0.2)
+    stream.stop()
+    await asyncio.wait_for(again, 5)
+    assert stream.finishing()
     committed.set()
     await asyncio.sleep(0.05)
     assert not stream.finishing()
