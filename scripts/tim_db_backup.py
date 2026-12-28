@@ -614,8 +614,6 @@ def own_data_sources(root: Path = ROOT, home: Path | None = None) -> dict[str, P
         **{name: root / "data" / name for name in ("journal", "bybit_flow", "macro", "news", "research", "hermes")},
         # receipts of repaired candles, the only way back; the folder appears with the first repair
         **({"candle_audit": root / "data/candle_audit"} if (root / "data/candle_audit").is_dir() else {}),
-        # order book weight, no exchange hands it out again (28.12.2026); the folder appears with the first reading
-        **({"monkey_bands": root / "data/monkey_bands"} if (root / "data/monkey_bands").is_dir() else {}),
         "liquidations": data_root(),
         "depth": home / "TIM-research/depth",
         "bitunix": home / "TIM-research/bitunix",

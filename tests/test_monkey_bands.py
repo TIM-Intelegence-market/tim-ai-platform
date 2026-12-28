@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -71,7 +71,7 @@ def test_strength_uses_the_thresholds_of_the_band_and_side() -> None:
 def test_a_reading_adds_up_all_six_exchanges_and_survives_a_restart(tmp_path: Path) -> None:
     bands = mb.MonkeyBands(tmp_path, _fetch(_answers(3, 1)), lambda: T0)
     assert bands.read() and not bands.errors
-    row = json.loads((tmp_path / f"BTCUSDT-{datetime.fromtimestamp(T0, timezone.utc):%Y-%m}.jsonl").read_text())
+    row = json.loads((tmp_path / f"BTCUSDT-{datetime.fromtimestamp(T0, UTC):%Y-%m}.jsonl").read_text())
     assert [band[2] for band in row["bands"]] == [6, 6, 6, 6] and row["mid"] == 1000
     assert bands.rows[0][1][0] == pytest.approx(0.5, abs=0.05)
     with next(tmp_path.glob("*.jsonl")).open("a") as file:
@@ -105,7 +105,7 @@ def _store(*rows: tuple[int, float]) -> dict:
 
 
 def _at(seconds: int) -> datetime:
-    return datetime.fromtimestamp(seconds, timezone.utc)
+    return datetime.fromtimestamp(seconds, UTC)
 
 
 def test_a_candle_takes_the_last_reading_before_its_close() -> None:

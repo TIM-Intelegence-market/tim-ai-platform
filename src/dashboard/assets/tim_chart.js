@@ -1666,7 +1666,7 @@
       const zones = model.monkey.points.filter(p => !seen || (local(p[0]) >= seen.from && local(p[0]) <= seen.to)).flatMap(p => this.zones(p));
       return zones.length ? { priceRange: { minValue: Math.min(...zones.map(z => z[0])), maxValue: Math.max(...zones.map(z => z[1])) } } : null;
     },
-    paneViews() { return [this.view]; },
+    paneViews() { return [this.view, this.note]; },
     text() {
       if (symbol !== 'BTCUSDT') return EN ? 'Monkey Bands: BTC only' : 'Monkey Bands: nur für BTC';
       const m = model.monkey;
@@ -1697,10 +1697,30 @@
                   ctx.fillRect(left, top, right - left, Math.max(1, bottom - top));
                 }
               }
-              const say = monkey.text();
+            });
+          },
+        };
+      },
+    },
+    note: {  // over the volume bars; wraps on a phone
+      zOrder() { return 'top'; },
+      renderer() {
+        return {
+          draw(target) {
+            if (!monkey.visible || !monkey.chart || !model) return;
+            target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
               ctx.font = '600 11px system-ui, sans-serif'; ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
-              ctx.fillStyle = 'rgba(11,15,22,0.82)'; ctx.fillRect(6, mediaSize.height - 24, ctx.measureText(say).width + 12, 18);
-              ctx.fillStyle = '#80fae0'; ctx.fillText(say, 12, mediaSize.height - 14.5);
+              const lines = [];
+              for (const word of monkey.text().split(' ')) {
+                const longer = lines.length ? `${lines[lines.length - 1]} ${word}` : word;
+                if (lines.length && ctx.measureText(longer).width <= mediaSize.width - 24) lines[lines.length - 1] = longer;
+                else lines.push(word);
+              }
+              const top = mediaSize.height - 8 - 15 * lines.length;
+              ctx.fillStyle = 'rgba(11,15,22,0.82)';
+              ctx.fillRect(6, top - 2, Math.max(...lines.map(line => ctx.measureText(line).width)) + 12, 15 * lines.length + 4);
+              ctx.fillStyle = '#80fae0';
+              lines.forEach((line, i) => ctx.fillText(line, 12, top + 7.5 + 15 * i));
             });
           },
         };

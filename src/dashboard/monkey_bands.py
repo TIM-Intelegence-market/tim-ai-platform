@@ -26,7 +26,7 @@ import time
 from bisect import bisect_left
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.request import Request, urlopen
@@ -134,7 +134,7 @@ class MonkeyBands:
         self.errors: dict[str, str] = {}
 
     def load(self) -> None:
-        oldest = datetime.fromtimestamp(self.clock(), timezone.utc) - timedelta(days=DAYS_KEPT)
+        oldest = datetime.fromtimestamp(self.clock(), UTC) - timedelta(days=DAYS_KEPT)
         rows: dict[int, dict[str, Any]] = {}
         for path in sorted(self.directory.glob(f"{SYMBOL}-*.jsonl")):
             if path.stem[-7:] < oldest.strftime("%Y-%m"):
@@ -181,7 +181,7 @@ class MonkeyBands:
         if self.errors:
             row["failed"] = sorted(self.errors)
         self.directory.mkdir(parents=True, exist_ok=True)
-        month = datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m")
+        month = datetime.fromtimestamp(now, UTC).strftime("%Y-%m")
         with (self.directory / f"{SYMBOL}-{month}.jsonl").open("a", encoding="utf-8") as file:
             file.write(json.dumps(row, separators=(",", ":")) + "\n")
         self.rows.append((int(now), self._ratios(bands)))
@@ -231,8 +231,8 @@ def chart_bands(store: Mapping[str, Any] | None, candles: Sequence[Mapping[str, 
             points.append([opened, float(candle["close"]), *lit])
         current = [{"ratio": None if r is None else round(r, 2), "strength": s} for r, s in zip(ratios, lit, strict=True)]
     return {"bands": [[inner, outer] for inner, outer, _, _ in BANDS], "points": points, "now": current,
-            "venues": list(store.get("venues") or []), "since": datetime.fromtimestamp(times[0], timezone.utc).isoformat(),
-            "updated_at": datetime.fromtimestamp(times[-1], timezone.utc).isoformat()}
+            "venues": list(store.get("venues") or []), "since": datetime.fromtimestamp(times[0], UTC).isoformat(),
+            "updated_at": datetime.fromtimestamp(times[-1], UTC).isoformat()}
 
 
 async def run(state: Any, stop: Any, directory: Path | str = DATA_DIR, log: Any = None, bands: MonkeyBands | None = None) -> None:
@@ -263,5 +263,5 @@ async def run(state: Any, stop: Any, directory: Path | str = DATA_DIR, log: Any 
         wait = EVERY_S - (bands.clock() + LEAD_S) % EVERY_S
         try:
             await asyncio.wait_for(stop.wait(), timeout=max(1.0, wait))
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass

@@ -40,7 +40,7 @@ TIM nur Spot. Alles hier ist Anzeige, nichts davon handelt, schreibt einen Plan 
 - Monkey Bands (seit 28.12.2026): `src/dashboard/monkey_bands.py` fragt alle 2 Minuten das Spot-Orderbuch von sechs
   Börsen ab (öffentliche Abfragen, kein Schlüssel), rechnet je Abstand vom Preis (1–2,5 / 2,5–4,5 / 4,5–7 / 7–10 %)
   `(Käufe - Verkäufe) / (Käufe + Verkäufe)` in USD und speichert je Messung eine Zeile unter `data/monkey_bands/`
-  (in der täglichen Sicherung). Keine Börse gibt altes Orderbuch heraus: die Geschichte beginnt mit der ersten Messung.
+  (noch nicht in der täglichen Sicherung). Keine Börse gibt altes Orderbuch heraus: die Geschichte beginnt mit der ersten Messung.
   Ab 4,5 % reichen nur Coinbase, Kraken und Bitfinex weit genug. Nur BTC, nur Anzeige, kein Signal.
 - Zweite Börse für die Bubbles (seit 09.11.2026, Issue #162): `src/dashboard/bybit_flow.py` liest den
   öffentlichen Websocket `publicTrade.BTCUSDT` (`wss://stream.bybit.com/v5/public/linear`, derselbe Host
