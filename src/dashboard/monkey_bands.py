@@ -222,7 +222,7 @@ def chart_bands(store: Mapping[str, Any] | None, candles: Sequence[Mapping[str, 
     points: list[list[float]] = []
     side = [0] * len(BANDS)
     dark = [0] * len(BANDS)
-    current = None
+    current, shown = None, 0
     last_close = int(candles[-1]["time"]) + interval_s
     if interval_s > 7 * 86_400:  # a month ends with the calendar, not after 31 days
         last_close = int((datetime.fromtimestamp(int(candles[-1]["time"]), UTC) + timedelta(days=32)).replace(day=1).timestamp())
@@ -235,7 +235,7 @@ def chart_bands(store: Mapping[str, Any] | None, candles: Sequence[Mapping[str, 
         if k < 0 or times[k] < oldest:
             side, dark, current = [0] * len(BANDS), [0] * len(BANDS), None
             continue
-        ratios = rows[k][1]
+        shown, ratios = rows[k]
         lit, flipped = [], []
         for b, ratio in enumerate(ratios):
             sign = 0 if not ratio else (1 if ratio > 0 else -1)
@@ -248,8 +248,8 @@ def chart_bands(store: Mapping[str, Any] | None, candles: Sequence[Mapping[str, 
         if any(lit):
             points.append([opened, float(candle["close"]), *lit])
         current = [{"ratio": None if r is None else round(r, 2), "strength": s, "flipped": f} for r, s, f in zip(ratios, lit, flipped, strict=True)]
-    if times[-1] < now.timestamp() - READING_MAX_AGE_S or int(now.timestamp()) >= last_close + READING_MAX_AGE_S:
-        current = None  # no reading for a while, or the candles themselves are old: nothing counts as the present
+    if shown < now.timestamp() - READING_MAX_AGE_S:
+        current = None  # the reading behind the newest candle is old (no readings or no new candles): not the present
     return {"bands": [[inner, outer] for inner, outer, _, _ in BANDS], "points": points, "now": current,
             "venues": list(store.get("venues") or []), "since": datetime.fromtimestamp(times[0], UTC).isoformat(),
             "updated_at": datetime.fromtimestamp(times[-1], UTC).isoformat()}

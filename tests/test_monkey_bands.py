@@ -119,8 +119,10 @@ def test_the_open_candle_shows_no_old_reading() -> None:
     # the candles stopped coming: the closed candle keeps its reading, but it is not the present
     stale = mb.chart_bands(store, _candles(1), 3600, "BTCUSDT", _at(T0 + 7200))
     assert stale["now"] is None and len(stale["points"]) == 1
-    fresh = mb.chart_bands(_store((T0 + 10, 0.5), (T0 + 7190, 0.5)), _candles(1), 3600, "BTCUSDT", _at(T0 + 7200))
-    assert fresh["now"] is None
+    # nor right after the close, when a newer reading exists that belongs to the candle that is still missing
+    late = _store((T0 + 10, 0.5), (T0 + 3610, -0.7))
+    for seconds in range(260, 8000, 20):
+        assert mb.chart_bands(late, _candles(1), 3600, "BTCUSDT", _at(T0 + seconds))["now"] is None
 
 
 def test_a_month_ends_with_the_calendar() -> None:
