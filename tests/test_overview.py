@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from src.dashboard import chart_live
+from src.dashboard import bubble_sum, chart_live
 from src.dashboard import overview as module
 from src.dashboard.app import DashboardState
 from src.dashboard.chart_live import KlineCache, build_live_chart
@@ -221,3 +221,59 @@ def test_browser_the_name_of_a_view_by_time_fits_the_candles(monkeypatch):
 def test_a_page_with_its_own_layout_keeps_the_way_back_to_it():
     rule = SCRIPT[SCRIPT.index("function listed("):SCRIPT.index("function matchTimeframe()")]
     assert "item.id === START_LAYOUT" in rule and "hasTabs()" in rule and "symbol === 'USDTD'" in rule
+
+
+SLOT_CHECK = """
+const { chromium } = require('playwright'), base = process.argv[1];
+(async () => {
+  const browser = await chromium.launch(), page = await browser.newPage();
+  await page.addInitScript(() => {
+    let real;  // keep both charts (candles and the windows below) reachable
+    window.charts = [];
+    Object.defineProperty(window, 'LightweightCharts', { configurable: true, get: () => real, set: lib => {
+      real = { ...lib, createChart: (...args) => { const chart = lib.createChart(...args); window.charts.push(chart); return chart; } };
+    } });
+  });
+  await page.route('**/api/chart/live*', async route => {
+    const answer = await route.fetch(), model = await answer.json(), bars = model.candles, step = model.interval_seconds;
+    const at = bars.length - 40, price = bars[at].close, flip = { group: 'gamma', tf: 'Opt', name: 'Gamma Flip', label: 'Gamma Flip', key: 'flip', past: true, color: '#ffb020', style: 'solid' };
+    for (let i = 0; i < 6; i += 1) model.drawings.push({ ...flip, t1: bars[at + i].time, t2: bars[at + i + 1].time, p1: price + i, p2: price + i });
+    model.drawings.push({ ...flip, past: false, key: 'other', group: 'day', t1: bars[at].time + step / 3, t2: bars[at + 20].time + step / 2, p1: price, p2: price });
+    model.drawings.push({ ...flip, past: false, key: 'early', group: 'day', t1: bars[0].time - 5 * step, t2: bars[at].time, p1: price, p2: price });
+    await route.fulfill({ response: answer, json: model });
+  });
+  await page.goto(base + '/chart?symbol=BTCUSDT&tf=1h');
+  await page.waitForFunction(() => document.querySelector('#tc-live-status').textContent && window.charts.length > 1);
+  await page.selectOption('#tc-live-layout', 'tim:hour');
+  await page.waitForTimeout(500);
+  const slots = await page.evaluate(async () => {
+    const { candles } = await (await fetch('/api/chart/live?symbol=BTCUSDT&tf=1h&market=spot')).json(), scale = window.charts[0].timeScale();
+    return [candles.length, 1 + scale.coordinateToLogical(scale.timeToCoordinate(candles[candles.length - 1].time))];
+  });
+  await browser.close();
+  console.log(JSON.stringify(slots));
+})().catch(error => { console.error(error); process.exit(1); });
+"""
+
+
+def test_browser_lines_never_push_the_candles_away_from_the_windows_below(monkeypatch):
+    if not shutil.which("node") or subprocess.run(["node", "-e", "require('playwright')"], capture_output=True, timeout=30, check=False).returncode:
+        pytest.skip("node with playwright not installed")
+    monkeypatch.setattr(chart_live, "CACHE", KlineCache(fake_fetch()))
+    server = PublicDashboardServer(DashboardState(), "127.0.0.1", 0)
+    server.start()
+    try:
+        result = subprocess.run(["node", "-e", SLOT_CHECK, f"http://127.0.0.1:{server.httpd.server_address[1]}"],
+                                capture_output=True, text=True, timeout=120, check=False)
+    finally:
+        server.stop()
+    assert result.returncode == 0, result.stdout + result.stderr
+    candles, place = json.loads(result.stdout)
+    assert candles > 100 and place == candles  # the newest candle sits in the place of its number
+
+
+def test_summed_bubbles_are_english_on_the_english_page():
+    found = [{"time": 1000.0, "end": 1120.0, "price": 100.0, "quantity": 618.0, "orders": 15, "biggest": 215.4, "side": side} for side in (1, -1)]
+    shown = english_chart_model({"drawings": bubble_sum.drawings(found, 2000.0)})["drawings"]
+    assert [d["label"] for d in shown] == ["618 bought", "618 sold"]
+    assert shown[0]["note"] == "15 large market orders within 2 min at one price, 618 BTC together (largest 215); display, not a signal"

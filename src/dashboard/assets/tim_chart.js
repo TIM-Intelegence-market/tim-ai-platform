@@ -2666,14 +2666,14 @@
       const steps = plan.stop_steps || [];
       const trailing = !closed && steps.length > 1;
       if (trailing) {
-        const points = steps.map(([time, value]) => ({ time: local(time), value }));
-        if (plan.t2 > steps[steps.length - 1][0]) points.push({ time: local(plan.t2), value: steps[steps.length - 1][1] });
+        const points = [...steps];
+        if (plan.t2 > steps[steps.length - 1][0]) points.push([plan.t2, steps[steps.length - 1][1]]);
         const series = chart.addLineSeries({
           color: '#ffb020', lineWidth: 2, lineStyle: LWC.LineStyle.Solid, lineType: LWC.LineType.WithSteps,
           lastValueVisible: false, priceLineVisible: false, crosshairMarkerVisible: false,
           title: T.slNow, visible: groups.has(plan.group), autoscaleInfoProvider: () => null,
         });
-        series.setData(points);
+        series.setData(linePoints(points));
         lines.push({ series, group: plan.group, plan });
       }
       // Box (zones, targets, labels): the positions primitive. A plan without targets keeps the old lines.
@@ -2692,7 +2692,7 @@
           crosshairMarkerVisible: false, title, visible: groups.has(plan.group),
           autoscaleInfoProvider: () => null,
         });
-        series.setData([{ time: local(plan.t1), value }, { time: local(plan.t2), value }]);
+        series.setData(linePoints([[plan.t1, value], [plan.t2, value]]));
         lines.push({ series, group: plan.group, plan });
       }
     }
@@ -2805,6 +2805,7 @@
   function applyVisibility(groups) {
     planMarkers(groups);
     for (const item of lines) item.series.applyOptions({ visible: groups.has(item.group) });
+    for (const series of flipTrail) series.applyOptions({ visible: groups.has('gamma') });
     labelLines(groups);
     tpo.visible = groups.has('tpo');
     vp.visible = groups.has('vp');
@@ -2820,6 +2821,22 @@
     if (reading.requestUpdate) reading.requestUpdate();
     if (tpo.requestUpdate) tpo.requestUpdate();
     showOverview();
+  }
+
+  // A chart line may only use times of candles: every other time gets a place of its own on the time axis, which
+  // pushes the candles apart while the windows below stay put (28.12.2026: 46 such places on BTC 15m, all from the
+  // flip trail). Each time moves to the candle it falls into; later than the newest candle stays as it is.
+  function onCandle(time) {
+    const bars = model.candles;
+    if (!bars.length || time >= bars[bars.length - 1].time + (model.interval_seconds || 0)) return time;
+    let low = 0, high = bars.length - 1;
+    while (low < high) { const mid = (low + high + 1) >> 1; if (bars[mid].time <= time) low = mid; else high = mid - 1; }
+    return bars[low].time;
+  }
+  function linePoints(pairs) {  // [time, price] in rising order; two in one candle: the later one counts
+    const points = new Map();
+    for (const [time, value] of pairs) points.set(local(onCandle(time)), value);
+    return [...points].map(([time, value]) => ({ time, value }));
   }
 
   function drawLines() {
@@ -2838,19 +2855,18 @@
         autoscaleInfoProvider: () => null,  // levels never squeeze the candles
       });
       // A running line (VWAP) brings its own points; levels and segments have two.
-      const points = d.curve ? d.curve.map(([t, v]) => ({ time: local(t), value: v }))
-        : [{ time: local(d.t1), value: d.p1 }, { time: local(d.t2), value: d.p2 }];
+      const points = d.curve ? [...d.curve] : [[d.t1, d.p1], [d.t2, d.p2]];
       const mid = d.tm != null && d.tm > d.t1 && d.tm < d.t2;
-      if (mid) points.splice(1, 0, { time: local(d.tm), value: d.p1 });  // BOS/MSS: horizontal, label in the middle
+      if (mid) points.splice(1, 0, [d.tm, d.p1]);  // BOS/MSS: horizontal, label in the middle
       // Uzi 21.11.2026 "schreib die einfach auf den Chart": a name centred on the line start stood half outside the
       // chart when the line began at the left edge. Flat levels carry their name a few candles into the line instead.
       d.tl = null;
       const step = model.interval_seconds || 0;
       if (!mid && !d.curve && step && d.p1 === d.p2 && d.t2 - d.t1 >= 2 * NAME_SHIFT * step) {
         d.tl = d.t1 + NAME_SHIFT * step;
-        points.splice(1, 0, { time: local(d.tl), value: d.p1 });
+        points.splice(1, 0, [d.tl, d.p1]);
       }
-      series.setData(points);
+      series.setData(linePoints(points));
       lines.push({ series, group: d.group, drawing: d });
     }
     drawFlipTrail(groups);
@@ -2876,18 +2892,11 @@
     }
     chains.forEach((chain, index) => {
       const series = chart.addLineSeries({
-        color: 'rgba(255,176,32,0.45)', lineWidth: 1, lineStyle: LWC.LineStyle.Solid, lastValueVisible: false,
+        color: 'rgba(255,176,32,0.45)', lineWidth: 1, lineStyle: LWC.LineStyle.Solid, lineType: LWC.LineType.WithSteps, lastValueVisible: false,
         priceLineVisible: false, crosshairMarkerVisible: false, title: '', visible: groups.has('gamma'),
         autoscaleInfoProvider: () => null,
       });
-      const points = [];
-      let at = -Infinity;  // times must rise; a stretch that starts where the last one ended starts one second later
-      for (const d of chain) {
-        const t1 = Math.max(d.t1, at + 1), t2 = Math.max(d.t2, t1 + 1);
-        points.push({ time: local(t1), value: d.p1 }, { time: local(t2), value: d.p2 });
-        at = t2;
-      }
-      series.setData(points);
+      series.setData(linePoints(chain.flatMap(d => [[d.t1, d.p1], [d.t2, d.p2]])));
       if (index === chains.length - 1) {
         const mid = chain[Math.floor(chain.length / 2)];
         series.setMarkers([{ time: local(mid.t1), position: 'belowBar',
@@ -2945,7 +2954,7 @@
       // Uzi 21.11.2026: the names stand on the chart only; the price axis keeps the number without a name.
       const text = named.has(item) ? d.label + (d.clipped ? ' ←' : '') : '';
       const marker = {
-        time: local(mid ? d.tm : d.tl || d.t1), position,
+        time: local(onCandle(mid ? d.tm : d.tl || d.t1)), position,
         color: d.color, shape: structure ? (d.direction === 'UP' ? 'arrowUp' : 'arrowDown') : 'circle', size: structure ? 0.6 : 0.4,
         text,
       };
