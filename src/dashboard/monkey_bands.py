@@ -20,10 +20,11 @@ Display only, no signal: a waiting order can be pulled at any moment. Public end
 from __future__ import annotations
 
 import gzip
+import io
 import json
 import math
 import time
-from bisect import bisect_left
+from bisect import bisect_left, insort
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -93,7 +94,7 @@ def fetch_json(url: str) -> Any:
             if len(raw) > MAX_BYTES or time.monotonic() > deadline:
                 raise ValueError("answer too large or too slow")
         if response.headers.get("Content-Encoding") == "gzip":
-            raw = gzip.decompress(raw)
+            raw = gzip.GzipFile(fileobj=io.BytesIO(raw)).read(MAX_BYTES + 1)
     if len(raw) > MAX_BYTES:
         raise ValueError("answer too large")
     return json.loads(raw)
@@ -196,7 +197,7 @@ class MonkeyBands:
                 if file.read(1) != b"\n":  # a line cut off by a crash must not swallow this one
                     file.write(b"\n")
             file.write(json.dumps(row, separators=(",", ":")).encode() + b"\n")
-        self.rows.append(self._reading(int(now), bands))
+        insort(self.rows, self._reading(int(now), bands), key=lambda row: row[0])  # in order even if the clock was set back
         while self.rows[0][0] < now - DAYS_KEPT * 86_400:
             self.rows.pop(0)
         return True
@@ -249,8 +250,7 @@ def chart_bands(store: Mapping[str, Any] | None, candles: Sequence[Mapping[str, 
     if shown < now.timestamp() - READING_MAX_AGE_S:
         current = None  # the reading behind the newest candle is old (no readings or no new candles): not the present
     return {"bands": [[inner, outer] for inner, outer, _, _ in BANDS], "points": points, "now": current,
-            "venues": list(venues), "since": datetime.fromtimestamp(times[0], UTC).isoformat(),
-            "updated_at": datetime.fromtimestamp(times[-1], UTC).isoformat()}
+            "venues": list(venues), "since": datetime.fromtimestamp(times[0], UTC).isoformat()}
 
 
 async def run(state: Any, stop: Any, directory: Path | str = DATA_DIR, log: Any = None, bands: MonkeyBands | None = None) -> None:

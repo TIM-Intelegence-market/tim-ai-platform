@@ -96,6 +96,14 @@ def test_a_reading_carries_the_time_of_the_last_answer(tmp_path: Path) -> None:
     assert bands.read() and bands.rows[0][0] == T0 + 20  # not in the candle that closed at T0
 
 
+def test_a_clock_set_back_keeps_the_readings_in_order(tmp_path: Path) -> None:
+    now = [T0 + 100.0]
+    bands = mb.MonkeyBands(tmp_path, _fetch(_answers(3, 1)), lambda: now[0])
+    assert bands.read()
+    now[0] = T0 + 50.0
+    assert bands.read() and [row[0] for row in bands.rows] == [T0 + 50, T0 + 100]
+
+
 def test_the_same_distance_counts_on_both_sides() -> None:
     sums = mb.band_sums([(999.0, 1.0), (989.0, 1.0)], [(1001.0, 1.0), (1011.0, 1.0)])
     assert sums["bands"][0] == [989, 1011]
