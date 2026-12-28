@@ -1,3 +1,7 @@
+import os
+
+import pytest
+
 from src.operational.watchdog import WatchdogThresholds, evaluate_watchdog, restartable_failures
 
 
@@ -172,3 +176,53 @@ def test_old_market_data_are_never_called_live() -> None:
     assert seen(0.5, 61.0, 0.5) == ("DELAYED", "GREEN")
     assert seen(181.0, 181.0, 181.0) == ("DELAYED", "RED")
     assert seen(None, None, None) == ("UNKNOWN", "RED")
+
+
+
+# 26. and 27.12.2026: under overload `timctl status` needed more than its 10 s. That counted as "TIM is not running", and
+# the watchdog restarted a TIM whose dashboard answered and whose trades were seconds old (once 8 minutes without data).
+def _runtime_probe(monkeypatch, tmp_path, script: str, limit: float = 10.0) -> dict:
+    import asyncio
+
+    from src.operational import watchdog as module
+
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts/timctl").write_text(script, encoding="utf-8")
+    original = asyncio.wait_for
+    monkeypatch.setattr(module.asyncio, "wait_for", lambda task, timeout: original(task, min(timeout, limit)))
+    return asyncio.run(module.IndependentWatchdog(tmp_path, "postgresql:///x")._runtime())
+
+
+def _with(**facts) -> dict:
+    return evaluate_watchdog({**healthy_observation(), **facts}, WatchdogThresholds())
+
+
+def test_a_status_probe_without_an_answer_is_shown_but_restarts_nothing(monkeypatch, tmp_path) -> None:
+    pid_file = tmp_path / "pid"
+    script = f"import os, time\nopen({str(pid_file)!r}, 'w').write(str(os.getpid()))\ntime.sleep(60)\n"
+    probe = _runtime_probe(monkeypatch, tmp_path, script, limit=2.0)
+    assert probe["runtime_running"] is None and probe["runtime_probe_error"] == "TimeoutError"
+    with pytest.raises(ProcessLookupError):  # the probe is not left behind
+        os.kill(int(pid_file.read_text()), 0)
+    report = _with(runtime_running=None, runtime_probe_error="TimeoutError")
+    check = report["checks"]["runtime_process"]
+    assert report["status"] == check["status"] == "RED" and check["value"] == "UNKNOWN" and "TimeoutError" in check["reason"]
+    assert restartable_failures(report) == ()
+
+
+@pytest.mark.parametrize("script", ["print('{\"status\": \"BLOCKED\"}'); raise SystemExit(2)", "print('no json')", "print('[]')"])
+def test_a_blocked_or_unreadable_answer_is_unknown_too(monkeypatch, tmp_path, script: str) -> None:
+    probe = _runtime_probe(monkeypatch, tmp_path, script)
+    assert probe["runtime_running"] is None and probe["runtime_probe_error"]
+
+
+def test_a_stopped_service_is_still_restarted(monkeypatch, tmp_path) -> None:
+    probe = _runtime_probe(monkeypatch, tmp_path, "print('{\"service\": {\"loaded\": false, \"state\": \"STOPPED\", \"pid\": null}}')")
+    assert probe["runtime_running"] is False and probe["runtime_probe_error"] is None
+    assert restartable_failures(_with(runtime_running=False)) == ("runtime_process",)
+
+
+def test_a_dead_runtime_is_restarted_even_when_the_status_probe_hangs() -> None:
+    dead = {"runtime_running": None, "runtime_probe_error": "TimeoutError", "dashboard_healthy": False, "dashboard_status": "UNAVAILABLE"}
+    assert restartable_failures(_with(**dead)) == ("dashboard",)
+    assert restartable_failures(_with(**dead, data_age_seconds=200)) == ("dashboard", "data_age")

@@ -42,6 +42,10 @@ RESTARTABLE_CHECKS = frozenset({
     "data_age",
     "cursor_age",
 })
+# The status command gave no answer. Under overload it ran into its time limit while TIM was alive, and three
+# restarts on nothing else (26. and 27.12.2026) caused the outage they were meant to end. Shown RED, but no proof of a
+# dead process: that shows in the dashboard and the data ages.
+UNKNOWN = "UNKNOWN"
 
 
 def _check(status: str, value: Any, reason: str) -> dict[str, Any]:
@@ -68,10 +72,11 @@ def evaluate_watchdog(observed: dict[str, Any], thresholds: WatchdogThresholds) 
     """Pure fail-closed policy evaluation over independently collected facts."""
     checks: dict[str, dict[str, Any]] = {}
     database_failed = observed.get("database_healthy") is False
+    runtime_error = observed.get("runtime_probe_error")
     checks["runtime_process"] = _check(
         "GREEN" if observed.get("runtime_running") is True else "RED",
-        observed.get("runtime_running"),
-        "launchd reports the canonical TIM service running",
+        UNKNOWN if runtime_error else observed.get("runtime_running"),
+        "launchd reports the canonical TIM service running" + (f"; no value: status probe failed ({runtime_error})" if runtime_error else ""),
     )
     collector_count = observed.get("collector_process_count")
     collector_pids = observed.get("collector_pids")
@@ -184,7 +189,7 @@ def restartable_failures(report: dict[str, Any]) -> tuple[str, ...]:
         return ()
     return tuple(
         name for name in sorted(RESTARTABLE_CHECKS)
-        if isinstance(checks.get(name), dict) and checks[name].get("status") == "RED"
+        if isinstance(checks.get(name), dict) and checks[name].get("status") == "RED" and checks[name].get("value") != UNKNOWN
     )
 
 
@@ -209,6 +214,7 @@ class IndependentWatchdog:
         self.thresholds = thresholds or WatchdogThresholds()
 
     async def _runtime(self) -> dict[str, Any]:
+        process, error = None, None
         try:
             process = await asyncio.create_subprocess_exec(
                 sys.executable,
@@ -220,9 +226,14 @@ class IndependentWatchdog:
             )
             stdout, _ = await asyncio.wait_for(process.communicate(), timeout=10)
             payload = json.loads(stdout) if process.returncode == 0 else {}
-        except (OSError, ValueError, asyncio.TimeoutError):
-            payload = {}
-        service = payload.get("service", {}) if isinstance(payload, dict) else {}
+        except (OSError, ValueError, asyncio.TimeoutError) as exc:
+            payload, error = {}, type(exc).__name__
+            if process is not None and process.returncode is None:
+                process.kill()  # else every timed-out probe stays behind and adds to the load
+                await process.wait()
+        service = payload.get("service") if isinstance(payload, dict) else None
+        if not isinstance(service, dict):
+            service, error = {}, error or "no service in the answer"
         runtime_pid = service.get("pid")
         collector_pids: list[int] = []
         try:
@@ -242,7 +253,8 @@ class IndependentWatchdog:
         except (OSError, asyncio.TimeoutError):
             collector_pids = []
         return {
-            "runtime_running": service.get("loaded") is True and service.get("state") == "RUNNING",
+            "runtime_running": None if error else service.get("loaded") is True and service.get("state") == "RUNNING",
+            "runtime_probe_error": error,
             "runtime_pid": runtime_pid,
             "collector_process_count": len(collector_pids),
             "collector_pids": sorted(collector_pids),
