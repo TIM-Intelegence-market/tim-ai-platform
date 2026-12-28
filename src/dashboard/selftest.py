@@ -22,7 +22,8 @@ FIRST_AFTER_S = 180.0  # the runtime needs its first candles and the first marke
 RESULT_FILE = Path("data/operational/selftest.json")
 CANDLE_OLD_S = 300.0
 PAGES = ("/journal", "/group", "/bitcoin", "/desk", "/live", "/chart", "/analyses", "/guide")
-NAME_PAGES = ("/group", "/bitcoin")  # also rendered in German for the name check
+NAME_PAGES = ("/group", "/bitcoin")  # searched for names
+GERMAN_PAGES = NAME_PAGES + ("/desk", "/analyses", "/guide")  # pages with a German version
 GUARD_TEXT = "could not be shown"  # what a page writes in place of a part that failed
 PAUSE_WORDS = ("still running",)
 DONE_DATE = re.compile(r"(?<!will be )checked\s+on\s+(\d{1,2} [A-Z][a-z]{2} \d{4})", re.IGNORECASE)
@@ -114,7 +115,7 @@ def check_live(ctx: Mapping[str, Any]) -> str | None:
 
 
 CHECKS: tuple[tuple[str, str, Callable[[Mapping[str, Any]], str | None]], ...] = (
-    ("render", "The main pages can be built, no part missing", check_render),
+    ("render", "Every page can be built, no part missing", check_render),
     ("names", "Members see no names from the group", check_names),
     ("pause", "The pause is visible in the journal", check_pause),
     ("future", "Nothing in the future is shown as done", check_future),
@@ -152,22 +153,34 @@ def _candle_age(server: Any, now: float) -> float | None:
     return now - max(datetime.fromisoformat(t).timestamp() for t in newest) if newest else None
 
 
+def _views(server: Any) -> list[tuple[str, str, dict[str, str]]]:
+    """Every page a visitor can open, as (path, role, query)."""
+    from src.dashboard.public_en import JOURNAL_KEYS
+
+    views = [(path, role, {}) for path in PAGES for role in ("member", "owner")]
+    views += [(path, "member-de", {"lang": "de"}) for path in GERMAN_PAGES] + [("/logins", "owner", {})]
+    try:
+        journals = server.journals()
+    except Exception:  # noqa: BLE001 - the journal page itself reports it
+        journals = {}
+    for key in JOURNAL_KEYS:  # the journals with a page; the newest plan stands for the page of one trade
+        entries = [e for e in (journals.get(key) or {}).get("entries") or [] if e.get("id")]
+        if entries:
+            newest = max(entries, key=lambda e: str(e.get("created_at") or ""))
+            views.append(("/journal/trade", f"member, {key}", {"rule": key, "id": str(newest["id"])}))
+    return views
+
+
 def context(server: Any, now: float | None = None) -> dict[str, Any]:
     from src.dashboard import paper_pause
 
     now = time.time() if now is None else now
     pages: dict[tuple[str, str], str | None] = {}
-    for path in PAGES:
-        for role in ("member", "owner"):
-            try:
-                pages[(path, role)] = server.render_page(path, {}, member=True, owner=role == "owner")
-            except Exception:  # noqa: BLE001 - a page that cannot be built is what the first check reports
-                pages[(path, role)] = None
-    for path in NAME_PAGES:
+    for path, role, query in _views(server):
         try:
-            pages[(path, "member-de")] = server.render_page(path, {"lang": "de"}, member=True, owner=False)
-        except Exception:  # noqa: BLE001
-            pages[(path, "member-de")] = None
+            pages[(path, role)] = server.render_page(path, query, member=True, owner=role == "owner")
+        except Exception:  # noqa: BLE001 - a page that cannot be built is what the first check reports
+            pages[(path, role)] = None
 
     def read(what: Callable[[], Any]) -> Any:
         try:  # a broken file is a finding of its check, never the end of the run

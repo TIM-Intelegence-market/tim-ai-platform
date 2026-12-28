@@ -155,6 +155,26 @@ def test_run_on_the_real_server_writes_the_result_and_only_the_owner_sees_it(tmp
     assert "Self-test" not in member
 
 
+def test_every_page_a_visitor_can_open_is_built(tmp_path, monkeypatch):
+    """Until 28.12.2026 one plan's page, the logins and most German pages were not looked at."""
+    from src.dashboard import public_server
+
+    monkeypatch.chdir(tmp_path)
+    server = PublicDashboardServer(DashboardState(), "127.0.0.1", 0)
+    server.group_view_dir = tmp_path
+    server.journals = lambda: {"short": {"entries": [{"id": "aaaaaa", "created_at": "2026-12-20T10:00:00+00:00", "status": "CLOSED"},
+                                                     {"id": "bbbbbb", "created_at": "2026-12-19T10:00:00+00:00", "status": "CLOSED"}]},
+                               "mid": {"entries": []}, "gehirn": {"entries": [{"id": "cccccc"}]}}  # the last one has no page
+    pages = selftest.context(server, NOW)["pages"]
+    assert all(pages.values()), [key for key, page in pages.items() if not page]
+    assert {path for path, _ in pages} == set(public_server.PAGES) - {"/reading", "/name"}  # both are switched off
+    assert "aaaaaa" in pages[("/journal/trade", "member, short")] and ("/journal/trade", "member, mid") not in pages
+    assert {path for path, role in pages if role == "member-de"} == set(selftest.GERMAN_PAGES)
+    assert ("/logins", "member") not in pages
+    server.journals = lambda: {"short": {"entries": [{"id": "no such id"}]}}
+    assert "/journal/trade (member, short)" in failed(selftest.evaluate(selftest.context(server, NOW)))["render"]
+
+
 def test_box_before_the_first_run_and_when_all_pass():
     assert "not run yet" in selftest.box({}, journal_active._when, journal_active._safe)
     clean = selftest.box(selftest.evaluate(ctx()), journal_active._when, journal_active._safe)
