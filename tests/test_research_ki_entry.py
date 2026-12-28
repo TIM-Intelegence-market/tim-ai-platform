@@ -54,6 +54,25 @@ def test_overlapping_marks_make_one_strong_zone():
     assert any("meistgehandelter Preis" in z["sources"] for z in found)
 
 
+def test_mark_aendert_weder_marks_noch_letzten_bruch():
+    c = falling_into_zone()
+    extra = [
+        {"group": "structure", "label": "15m Strong Low", "price": 60000.0, "start": "2026-11-20T18:00:00+00:00"},
+        {"group": "week", "label": "1W VAL", "price": 59980.0},
+    ]
+    ohne = model(c, extra=extra)
+    mit = model(c, extra=[{**d, "mark": f"BTC 15m Struktur {d['label']}"} for d in extra])
+    for d in mit["drawings"]:
+        d["mark"] = f"BTC 15m Marke {d['label']}"
+    known_by = float(c[-1]["time"]) + 900
+    marks_ohne, marks_mit = zones.marks(ohne, 60100.0, known_by), zones.marks(mit, 60100.0, known_by)
+    assert marks_mit == marks_ohne and any(m["label"] == "15m Strong Low" for m in marks_mit)
+    zone_ohne, zone_mit = zones.build(ohne, 60100.0, c[:-1])[0], zones.build(mit, 60100.0, c[:-1])[0]
+    context_ohne, context_mit = decide.build_context(ohne, zone_ohne, now_after(c)), decide.build_context(mit, zone_mit, now_after(c))
+    assert context_mit == context_ohne
+    assert context_mit["trend"]["letzter_bruch"] == "30m BOS ↓ bei 60700"
+
+
 def test_rejections_add_strength():
     c = falling_into_zone()
     c[5] = candle(5, 60200, 60210, 60030, 60150)     # earlier wick into the zone, closed above

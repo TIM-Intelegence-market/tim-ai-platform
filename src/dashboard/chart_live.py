@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urlencode
 from urllib.request import urlopen
+from zoneinfo import ZoneInfo
 
 from src.dashboard.chart_model import _nice_step, analytical_series, clean_candles, structure_events, swing_points
 from src.options_gamma.snapshot import PROFILE_COLUMNS
@@ -177,6 +178,9 @@ PLAN_JOURNALS = {"lagebild": ("plans_lagebild", "Lagebild"), "gehirn": ("plans_g
                  "short": ("plans_short", "Regel 15m"), "mid": ("plans_mid", "Regel 1h"), "long": ("plans_long", "Regel 1D"),
                  "tim": ("plans_old", "TIM 30m"), "struct": ("plans_old", "Struktur 30m"), "level": ("plans_old", "Level 30m"),
                  "vp": ("plans_old", "VP 30m")}
+# Timeframe each paper journal reads (B2): shown on the chart beside paper and market so a trade mark says where it comes from.
+PLAN_TIMEFRAMES = {"lagebild": "1D/4h", "gehirn": "4h/15m/1m", "short": "15m", "mid": "1h", "long": "1D",
+                   "tim": "30m", "struct": "30m", "level": "30m", "vp": "30m"}
 PLAN_LIMIT = 40  # newest plans drawn per chart
 PLAN_SHOWN = {"OPEN", "FILLED", "CLOSED"}
 # Fibonacci retracement of the newest swing leg, drawn like TradingView's Fib tool (Uzi 30.10.2026):
@@ -791,7 +795,13 @@ def market_structure(candles: Sequence[Mapping[str, Any]], timeframe: str, width
     return {"events": events, "trend": trend, "protected": protected, "target": target}
 
 
-def structure_drawings(candles: Sequence[Mapping[str, Any]], timeframe: str) -> list[dict[str, Any]]:
+def _with_mark(row: dict[str, Any], market: str, name: str) -> dict[str, Any]:
+    if market:
+        row["mark"] = f"{market} {row['tf']} {name}"
+    return row
+
+
+def structure_drawings(candles: Sequence[Mapping[str, Any]], timeframe: str, market: str = "") -> list[dict[str, Any]]:
     """Newest BOS/MSS as segments from the broken level to the break, plus the open structure levels.
 
     The open levels run to the newest candle: "Strong Low"/"Strong High" (a close beyond = MSS)
@@ -803,28 +813,31 @@ def structure_drawings(candles: Sequence[Mapping[str, Any]], timeframe: str) -> 
     for event in structure["events"][-MAX_STRUCTURE:]:
         arrow = "↑" if event["direction"] == "UP" else "↓"
         what = "Bruch des Swings" if event["kind"] == "BOS" else "Bruch des " + ("Strong Low" if event["direction"] == "DOWN" else "Strong High")
-        result.append({"group": "structure", "tf": timeframe, "name": f"{event['kind']} {arrow}", "label": f"{timeframe} {event['kind']} {arrow}",
-                       "price": event["level"], "start": event["swing_time"], "end": event["break_time"],
-                       "direction": event["direction"], "note": f"{what}, per Schlusskurs (Docht zählt nicht)"})
+        row = {"group": "structure", "tf": timeframe, "name": f"{event['kind']} {arrow}", "label": f"{timeframe} {event['kind']} {arrow}",
+               "price": event["level"], "start": event["swing_time"], "end": event["break_time"],
+               "direction": event["direction"], "note": f"{what}, per Schlusskurs (Docht zählt nicht)"}
+        result.append(_with_mark(row, market, f"Struktur {event['kind']} {arrow}"))
     trend = structure["trend"]
     if trend:
         level = structure["protected"]
         name = "Strong Low" if trend == "UP" else "Strong High"
         if level:
-            result.append({"group": "structure", "tf": timeframe, "name": name, "label": f"{timeframe} {name}", "open": True,
-                           "price": level["price"], "start": closed[level["index"]]["open_time"].isoformat(),
-                           "direction": "DOWN" if trend == "UP" else "UP",
-                           "note": f"Trend {'auf' if trend == 'UP' else 'ab'}wärts; Schlusskurs {'darunter' if trend == 'UP' else 'darüber'} = MSS"})
+            row = {"group": "structure", "tf": timeframe, "name": name, "label": f"{timeframe} {name}", "open": True,
+                   "price": level["price"], "start": closed[level["index"]]["open_time"].isoformat(),
+                   "direction": "DOWN" if trend == "UP" else "UP",
+                   "note": f"Trend {'auf' if trend == 'UP' else 'ab'}wärts; Schlusskurs {'darunter' if trend == 'UP' else 'darüber'} = MSS"}
+            result.append(_with_mark(row, market, f"Struktur {name}"))
         target = structure["target"]
         if target:
             arrow = "↑" if trend == "UP" else "↓"
-            result.append({"group": "structure", "tf": timeframe, "name": f"BOS-Ziel {arrow}", "label": f"{timeframe} BOS-Ziel {arrow}", "open": True,
-                           "price": target["price"], "start": closed[target["index"]]["open_time"].isoformat(), "direction": trend,
-                           "note": f"Schlusskurs {'darüber' if trend == 'UP' else 'darunter'} = BOS"})
+            row = {"group": "structure", "tf": timeframe, "name": f"BOS-Ziel {arrow}", "label": f"{timeframe} BOS-Ziel {arrow}", "open": True,
+                   "price": target["price"], "start": closed[target["index"]]["open_time"].isoformat(), "direction": trend,
+                   "note": f"Schlusskurs {'darüber' if trend == 'UP' else 'darunter'} = BOS"}
+            result.append(_with_mark(row, market, f"Struktur BOS-Ziel {arrow}"))
     return result
 
 
-def trend_drawings(candles: Sequence[Mapping[str, Any]], timeframe: str, width: int = TREND_PIVOT) -> list[dict[str, Any]]:
+def trend_drawings(candles: Sequence[Mapping[str, Any]], timeframe: str, width: int = TREND_PIVOT, market: str = "") -> list[dict[str, Any]]:
     """Trend lines through the last two confirmed swing highs and the last two swing lows.
 
     Straight in candle steps (as the chart's time axis), drawn to the newest
@@ -854,11 +867,12 @@ def trend_drawings(candles: Sequence[Mapping[str, Any]], timeframe: str, width: 
             continue
         arrow = "↑" if slope > 0 else "↓" if slope < 0 else "→"
         suffix = " gebrochen" if broken else ""
-        result.append({"group": "trend", "tf": timeframe, "name": f"{name} {arrow}{suffix}", "label": f"{timeframe} {name} {arrow}{suffix}",
-                       "price": end_price, "start": closed[first["index"]]["open_time"].isoformat(), "broken": broken,
-                       "end": closed[end]["open_time"].isoformat(), "start_price": first["price"],
-                       "anchor_time": closed[second["index"]]["open_time"].isoformat(), "anchor_price": second["price"],
-                       "note": f"durch die letzten zwei Swing-{'Hochs' if kind == 'HIGH' else 'Tiefs'} ({width} Kerzen je Seite)"})
+        row = {"group": "trend", "tf": timeframe, "name": f"{name} {arrow}{suffix}", "label": f"{timeframe} {name} {arrow}{suffix}",
+               "price": end_price, "start": closed[first["index"]]["open_time"].isoformat(), "broken": broken,
+               "end": closed[end]["open_time"].isoformat(), "start_price": first["price"],
+               "anchor_time": closed[second["index"]]["open_time"].isoformat(), "anchor_price": second["price"],
+               "note": f"durch die letzten zwei Swing-{'Hochs' if kind == 'HIGH' else 'Tiefs'} ({width} Kerzen je Seite)"}
+        result.append(_with_mark(row, market, f"{name} {arrow}{suffix}"))
     return result
 
 
@@ -959,7 +973,7 @@ def average_range(candles: Sequence[Mapping[str, Any]], bars: int = FIB_ATR_BARS
 
 
 def fib_retracement(candles: Sequence[Mapping[str, Any]], timeframe: str,
-                    mult: float = FIB_ATR_MULT) -> dict[str, Any] | None:
+                    mult: float = FIB_ATR_MULT, market: str = "") -> dict[str, Any] | None:
     """Fibonacci retracement of the newest swing leg, like a Fib drawn by hand in TradingView.
 
     Swings come from a zigzag on the closed candles' wicks: a high or low counts once price moved
@@ -1001,7 +1015,7 @@ def fib_retracement(candles: Sequence[Mapping[str, Any]], timeframe: str,
     levels = [{"ratio": ratio, "price": end["price"] - span * ratio} for ratio in FIB_RATIOS]
     side, anchors = ("Long", "Swing-Tief → Hoch") if up else ("Short", "Swing-Hoch → Tief")
     finished = chosen != len(legs) - 1
-    return {"group": "fib", "tf": timeframe, "direction": "UP" if up else "DOWN",
+    return {"group": "fib", "tf": timeframe, "market": market, "direction": "UP" if up else "DOWN",
             "start": _epoch(closed[start["index"]]["open_time"]), "start_price": start["price"],
             "end": _epoch(closed[end["index"]]["open_time"]), "end_price": end["price"],
             "finished": finished, "levels": levels, "threshold": round(threshold, 8),
@@ -1260,6 +1274,7 @@ def gehirn_entries(state: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 PLAIN_JOURNALS = {"lagebild": lagebild_entries, "gehirn": gehirn_entries}  # plain JSON files, no event log
 MARKET_PICTURE_MAX_AGE_S = 2 * 3600  # the runtime writes a new picture at least every 30 minutes
+BERLIN = ZoneInfo("Europe/Berlin")
 PLAN_MARKET = {"gehirn": "perp"}  # the KI-Gehirn trades BTCUSDT perp prices; every other journal prices on spot
 
 
@@ -1316,7 +1331,10 @@ def load_plan_journals(paths: Mapping[str, Any]) -> dict[str, list[dict[str, Any
 
 
 def market_picture(paths: Mapping[str, Any], now: datetime | None = None) -> dict[str, Any] | None:
-    """The Lagebild's current verdict for the chart while the paper pause hides its open trades; None if unknown or old."""
+    """The Lagebild's current verdict for the chart while the paper pause hides its open trades; None if unknown or old.
+
+    ``when`` is the picture's own time in Berlin, the zone the chart label names next to the price.
+    """
     from src.dashboard.paper_pause import paused
 
     path = paths.get("lagebild")
@@ -1325,10 +1343,12 @@ def market_picture(paths: Mapping[str, Any], now: datetime | None = None) -> dic
     try:
         state = json.loads(Path(path).read_text(encoding="utf-8"))
         latest = state["bilder"][-1]
-        age = (now or datetime.now(timezone.utc)).timestamp() - _epoch(latest["zeit"])
+        made = _epoch(latest["zeit"])
+        age = (now or datetime.now(timezone.utc)).timestamp() - made
         if state.get("lage_unbekannt") or latest["lage"] not in ("LONG", "SHORT", "NEUTRAL") or not 0 <= age <= MARKET_PICTURE_MAX_AGE_S:
             return None
-        return {"side": latest["lage"], "as_of": latest["zeit"]}
+        return {"market": "BTC", "side": latest["lage"], "as_of": latest["zeit"],
+                "when": datetime.fromtimestamp(made, BERLIN).strftime("%d.%m. %H:%M")}
     except Exception:  # noqa: BLE001 - a journal must never break the chart
         return None
 
@@ -1378,6 +1398,7 @@ def plan_overlays(journals: Mapping[str, Sequence[Mapping[str, Any]]], times: Se
                         steps.append([when, price, kind])
             plans.append({
                 "id": entry.get("id"), "journal": key, "group": layer, "label": label, "market": PLAN_MARKET.get(key, "spot"),
+                "timeframe": PLAN_TIMEFRAMES.get(key),
                 "direction": entry.get("direction"),
                 "status": entry.get("status"), "entry": float(entry.get("fill_price") or entry["entry"]), "stop": float(entry["stop"]),
                 "targets": [float(t) for t in entry.get("targets") or [] if t is not None], "t1": t1, "t2": t2,
@@ -1445,7 +1466,8 @@ def _usdt_dominance_model(model: dict[str, Any], timeframe: str, context: Mappin
     model["last_closed"] = next((c["close_time"].isoformat() for c in reversed(candles) if c["closed"]), None)
     model["stale_after_seconds"] = seconds + 900
     model["candle_market"] = "spot"
-    drawings = structure_drawings(candles, timeframe) + trend_drawings(candles, timeframe) + ud.indicator_drawings(candles, timeframe)
+    market_name = tab_label(model["symbol"])
+    drawings = structure_drawings(candles, timeframe, market_name) + trend_drawings(candles, timeframe, market=market_name) + ud.indicator_drawings(candles, timeframe)
     model["drawings"] = place_drawings(drawings, [_epoch(c["open_time"]) for c in candles])
     model["tpo"], model["volume_profile"], model["footprint"] = [], [], {"step": None, "bars": [], "note": None}
     model["bubbles"] = {"items": [], "min_usd": None, "max_usd": None, "note": None}
@@ -1623,7 +1645,8 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
     drawings = level_drawings(level_source, now, trades, tpo_series, index_session=symbol in INDEX_SYMBOLS)
     if INTERVAL_SECONDS[timeframe] >= 86400:
         drawings = [d for d in drawings if d["group"] not in INTRADAY_ONLY]
-    drawings += structure_drawings(candles, timeframe) + trend_drawings(candles, timeframe)
+    market_name = tab_label(symbol)
+    drawings += structure_drawings(candles, timeframe, market_name) + trend_drawings(candles, timeframe, market=market_name)
     from src.dashboard.htf_levels import build_htf_levels
 
     drawings += vwap_drawings(build_htf_levels(level_source, now, trades=trades)["vwaps"], candles, timeframe, now, trades)
@@ -1719,7 +1742,7 @@ def build_live_chart(symbol: str | None, timeframe: str | None, runtime_series: 
             model["notes"].append("Dominanz: letzter Tageswert älter als 3 Tage, ausgeblendet.")
             model["dominance"] = None
     model["drawings"] = place_drawings(drawings, times)
-    model["fib"] = fib_retracement(candles, timeframe)
+    model["fib"] = fib_retracement(candles, timeframe, market=tab_label(symbol))
     model["plans"] = plan_overlays(plan_journals, times) if plan_journals and symbol == "BTCUSDT" else []
     model["market_picture"] = dict(market_picture) if market_picture and symbol == "BTCUSDT" else None
     model["plans_market"] = "spot"  # the paper journals price on Binance spot (KI-Gehirn: perp, its label says so on a spot chart)

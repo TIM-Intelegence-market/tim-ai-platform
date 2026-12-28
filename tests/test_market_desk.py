@@ -108,6 +108,8 @@ def test_desk_needs_login_members_see_it_and_csp_fits(server, tmp_path):  # noqa
     assert _get(base + "/desk", headers={"Authorization": ""})[0] == 401
     status, headers, body = _get(base + "/desk?lang=de")
     assert status == 200 and "Markt-Read BTC" in body and "MIT DEM TREND" in body
+    assert "Markt-Read (1h, BTC): Wenn-Dann-Marke aus den Karten oben" in body
+    assert "Markt-Read (1h, BTC): Ziel Short / Ziel Long" in body
     style = re.search(r"<style>(.*?)</style>", body, re.S).group(1)
     assert base64.b64encode(hashlib.sha256(style.encode()).digest()).decode() in headers["Content-Security-Policy"]
     assert public_auth.may_open("member", "/desk") and "/desk" in public_auth.PROTECTED
@@ -126,7 +128,12 @@ def test_chart_lines_name_every_level_and_merge_close_ones() -> None:
                             "liq": [{"label": "x", "price": 48975.0}]}}
     lines = market_desk.chart_lines(desk, "de")
     titles = {line["title"] for line in lines}
-    assert "Ziel Long (ungetestet) · POC gestern" in titles and "Wenn-Dann-Marke (ungetestet)" in titles
+    assert "Markt-Read (1h, BTC): Ziel Long (ungetestet) · POC gestern" in titles
+    assert "Markt-Read (1h, BTC): Wenn-Dann-Marke (ungetestet)" in titles
+    assert "POC gestern" not in titles  # only the merged directional line carries the prefix
+    english = {line["title"] for line in market_desk.chart_lines(desk)}
+    assert "Market read (1h, BTC): Target long (untested) · POC yesterday" in english
+    assert "POC yesterday" not in english
     assert sum(line["price"] == 44431.0 for line in lines) == 1
     assert not any(line["price"] == 60000.0 for line in lines)  # far away: only in the columns
     assert market_desk.chart_lines({"status": "EMPTY"}) == []
@@ -141,6 +148,46 @@ def test_verdict_names_lean_trade_status_and_next_zone() -> None:
     html = desk_page(desk, "de")
     assert "TIM jetzt: SHORT-Neigung" in html and "Der Trade" in html and "Ungültig bei" in html
     assert market_desk.verdict({"status": "EMPTY"}) is None
+
+
+def test_verdict_stays_as_in_7e047b21_and_only_line_titles_get_the_prefix() -> None:
+    short = market_desk.build(_model([50_000, 49_000, 48_000, 47_000, 46_000, 45_000]), "DOWN", None, "down", now=NOW)
+    long = market_desk.build(_model([45_000, 46_000, 47_000, 48_000, 49_000, 50_000], drift=0.0006), "UP", None, "up", now=NOW)
+    neutral = market_desk.build(_model([45_000] * 6, wave=0.0, drift=0.0), None, None, None, now=NOW)
+    at_level = {**short, "price": 46673.27540908112}
+    cases = [
+        (short,
+         ("short", "strong", {"structure": -1, "value": -1, "flow": -1, "usd": 0}, {"side": "short", "kind": "with_trend",
+          "level": 46673.27540908112, "target": 45400.59447345636}, "wait", 1.7608965854554157),
+         (46050.0, "#7db4ff", False, False, 2), (45731.8, "#56c8f5", False, False, 1),
+         ("High-volume node (HVN)", "Previous day low (PDL)"), ("Volumen-Hoch (HVN)", "Vortag-Tief (PDL)")),
+        (long,
+         ("long", "strong", {"structure": 1, "value": 1, "flow": 1, "usd": 0}, {"side": "long", "kind": "with_trend",
+          "level": 54747.25889394139, "target": 55876.82760269359}, "wait", -1.368436273645605),
+         (55876.8, "#26a69a", True, False, 1), (55479.8, "#56c8f5", False, False, 1),
+         ("Market read (1h, BTC): Target long (untested)", "Previous day high (PDH)"),
+         ("Markt-Read (1h, BTC): Ziel Long (ungetestet)", "Vortag-Hoch (PDH)")),
+        (neutral,
+         ("neutral", "none", {"structure": 0, "value": 0, "flow": 0, "usd": 0}, {"side": "short", "kind": "fail_up",
+          "level": 45800.0, "target": 45000.0}, "wait", -8.4),
+         (50100.0, "#3ddc97", False, False, 1), (49900.0, "#ff6b6b", False, False, 1),
+         ("Monday high · Weekend high · Previous day high (PDH)", "Monday low · Weekend low · Previous day low (PDL)"),
+         ("Montag-Hoch · Wochenende oben · Vortag-Hoch (PDH)", "Montag-Tief · Wochenende unten · Vortag-Tief (PDL)")),
+        (at_level,
+         ("short", "strong", {"structure": -1, "value": -1, "flow": -1, "usd": 0}, {"side": "short", "kind": "with_trend",
+          "level": 46673.27540908112, "target": 45400.59447345636}, "at_level", 0.0),
+         (46673.3, "#e8ecf3", False, False, 2), (46400.9, "#ffb86b", False, True, 1),
+         ("Market read (1h, BTC): If-then level (untested)", "Market read (1h, BTC): OTE Short 0.786"),
+         ("Markt-Read (1h, BTC): Wenn-Dann-Marke (ungetestet)", "Markt-Read (1h, BTC): OTE Short 0.786")),
+    ]
+    for desk, expected, above, below, en_titles, de_titles in cases:
+        for lang, titles in (("en", en_titles), ("de", de_titles)):
+            v = market_desk.verdict(desk, lang)
+            assert (v["lean"], v["strength"], v["votes"], v["trade"], v["status"], v["distance_pct"]) == expected
+            for side, old_line, title in (("above", above, titles[0]), ("below", below, titles[1])):
+                line = v[side]
+                assert (line["price"], line["color"], line["dashed"], line["dotted"], line["width"]) == old_line
+                assert line["title"] == title
 
 
 def test_crossing_a_named_line_is_found() -> None:
@@ -240,7 +287,7 @@ def test_marks_previous_day_ema_month_open_and_ote() -> None:
     assert few["ema_1h"] is None and few["ema_4h"] is None and few["month_open"] is None and few["ote"] is None
     desk = {"status": "OK", "price": 43_000.0, "plans": [], "auction": {}, "marks": marks}
     titles = {x["title"] for x in market_desk.chart_lines(desk, "de")}
-    assert {"OTE Long 0.618", "OTE Long 0.786"} <= titles
+    assert {"Markt-Read (1h, BTC): OTE Long 0.618", "Markt-Read (1h, BTC): OTE Long 0.786"} <= titles
     near_pd = {x["title"] for x in market_desk.chart_lines(dict(desk, price=49_000.0), "de")}
     assert {"Vortag-Hoch (PDH)", "Vortag-Tief (PDL)", "Monatsanfang"} <= near_pd
 

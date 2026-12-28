@@ -6,6 +6,8 @@ import hashlib
 import json
 import math
 import re
+import shutil
+import subprocess
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError
@@ -79,11 +81,18 @@ def test_live_chart_draws_labelled_segments_from_their_origin() -> None:
     assert any(label.startswith("1M High · Vormonat ") for label in labels), labels
     assert any(label.startswith("1M Low · Vormonat ") for label in labels), labels
     times = [c["time"] for c in model["candles"]]
+    market = chart_live.tab_label(model["symbol"])
     for d in model["drawings"]:
         assert d["label"].startswith(d["tf"]) and d["label"].strip()
+        if d["group"] in ("structure", "trend"):
+            assert d["mark"].startswith(f"{market} {d['tf']} "), d["mark"]
+        if d["group"] == "structure":
+            assert d["mark"].startswith(f"{market} {d['tf']} Struktur "), d["mark"]
         assert d["t1"] in times and d["t2"] in times and d["t1"] < d["t2"], d
         if d["group"] not in ("trend", "structure") and not d.get("curve"):  # a VWAP line runs with price
             assert d["t2"] == times[-1] and d["p1"] == d["p2"] == d["price"]
+    if model["fib"]:
+        assert model["fib"]["market"] == market and model["fib"]["tf"] == model["timeframe"]
     # Levels are segments, not lines across the chart: the previous day starts yesterday, not at the first candle.
     day = next(d for d in model["drawings"] if d["label"] == "1D VAH")
     assert day["t1"] == int(datetime(2026, 10, 25, tzinfo=timezone.utc).timestamp()) and not day["clipped"]
@@ -157,8 +166,9 @@ def test_trend_line_ends_where_a_close_breaks_it() -> None:
     highs = [10, 11, 12, 20, 12, 11, 10, 11, 12, 18, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 25, 26, 27]
     candles = [{"open_time": start + timedelta(hours=i), "open": h - 1, "high": h, "low": h - 2, "close": h - 0.5, "closed": True}
                for i, h in enumerate(highs)]
-    lines = trend_drawings(candles, "1h", width=2)
+    lines = trend_drawings(candles, "1h", width=2, market="BTC")
     upper = next(d for d in lines if "Hochs" in d["label"])
+    assert upper["label"] == "1h Trend Hochs ↓ gebrochen" and upper["mark"] == "BTC 1h Trend Hochs ↓ gebrochen"
     assert upper["start_price"] == 20 and upper["anchor_price"] == 18 and upper["broken"] and "gebrochen" in upper["label"]
     assert upper["end"] == candles[20]["open_time"].isoformat()  # first close above the falling line
     times = [int(c["open_time"].timestamp()) for c in candles]
@@ -329,10 +339,13 @@ def test_structure_drawings_show_open_levels_and_labels() -> None:
     path = [100, 120, 140, 160, 150, 140, 130, 140, 160, 180, 200, 190, 180, 185, 195, 205, 215]
     candles = _path(path)
     candles.append({**candles[-1], "open_time": candles[-1]["open_time"] + timedelta(hours=1), "close": 400, "high": 410, "closed": False})
-    drawings = structure_drawings(candles, "1h")
+    drawings = structure_drawings(candles, "1h", market="BTC")
     names = [d["name"] for d in drawings]
     assert "Strong Low" in names
     assert all(d["label"].startswith("1h ") for d in drawings)
+    assert all(d["mark"].startswith("BTC 1h Struktur ") for d in drawings)
+    from src.dashboard.public_en import english_text
+    assert all("Structure" in english_text(d["mark"]) for d in drawings)
     for d in drawings:
         assert d["price"] < 400  # the open candle never sets a level
     finished = [d for d in drawings if not d.get("open")]
@@ -342,6 +355,32 @@ def test_structure_drawings_show_open_levels_and_labels() -> None:
         assert d["finished"] is (not d.get("open"))
         if not d.get("open"):
             assert d["t1"] < d["tm"] < d["t2"] or d["t2"] - d["t1"] <= 3600
+
+
+def test_market_only_adds_mark_and_keeps_old_labels_and_names() -> None:
+    path = [120, 110, 100, 110, 120, 130, 140, 130, 120, 110, 100, 110, 120, 130, 140, 150, 160, 150, 140, 130, 120, 110, 100]
+    candles = _path(path)
+    for build, pattern in (
+        (structure_drawings, r"^1h (BOS|MSS) [↑↓]$|^1h Strong (Low|High)$|^1h BOS-Ziel [↑↓]$"),
+        (trend_drawings, r"^1h Trend (Hochs|Tiefs) [↑↓→]( gebrochen)?$"),
+    ):
+        plain = build(candles, "1h")
+        with_market = build(candles, "1h", market="BTC")
+        assert plain and len(plain) == len(with_market)
+        assert [d["label"] for d in with_market] == [d["label"] for d in plain]
+        assert [d["name"] for d in with_market] == [d["name"] for d in plain]
+        assert all("mark" not in d for d in plain)
+        assert all(re.fullmatch(pattern, d["label"]) for d in plain), [d["label"] for d in plain]
+        method = "Struktur" if build is structure_drawings else "Trend"
+        assert all(d["mark"].startswith(f"BTC 1h {method} ") for d in with_market)
+    from src.dashboard.public_en import english_chart_model
+    drawings = structure_drawings(candles, "1h", market="BTC")
+    english = english_chart_model({"drawings": drawings})["drawings"]
+    assert all(d["mark"].startswith("BTC 1h Structure ") for d in english)
+    trend = trend_drawings(candles, "1h", market="BTC")
+    translated = {d["mark"] for d in english_chart_model({"drawings": trend})["drawings"]}
+    assert all(m.startswith("BTC 1h Trend ") for m in translated)
+    assert "mark" not in english_chart_model({"drawings": [{"label": "1h BOS ↑"}]})["drawings"][0]
 
 
 def test_running_plan_carries_its_stop_steps():
@@ -368,6 +407,30 @@ def test_trades_are_drawn_as_position_boxes_and_the_moved_stop_stays_a_step_line
         assert text in script
     assert "lineType: LWC.LineType.WithSteps" in script and "title: T.slNow" in script
     assert "positions.groups = groups;" in script  # the box follows the plan layer's checkbox
+    # Paper trades say paper, market and timeframe on every label/marker (B2), without doubling a timeframe already in the name.
+    assert "function paperPlanName(plan)" in script and "`${EN ? 'Paper' : 'Papier'} · BTC · ${plan.label}${tf}`" in script
+    assert script.count("paperPlanName(plan)") >= 3
+    assert "const name = `${paperPlanName(plan)} · ${g.long ? 'Long' : 'Short'}`;" in script
+    assert "`${paperPlanName(plan)} ${long ? 'Long' : 'Short'}`" in script
+    assert "String(plan.label || '').toLowerCase().includes(String(plan.timeframe).toLowerCase())" in script
+    # N5: only the axis title of the entry line stays short; box labels and arrows keep the full name.
+    assert "const entryLeg = [plan.entry, '#70a7ff', 2, waiting ? 'dashed' : 'solid', `${plan.label} ${side}`];" in script
+    assert "const entryLeg = [plan.entry, '#70a7ff', 2, waiting ? 'dashed' : 'solid', `${name} ${side}`];" not in script
+
+
+def test_tape_order_book_and_gex_labels_name_method_market_and_time():
+    """B2/N1/N2: Tape names its timeframe, order book keeps its old short marks, GEX names market and time."""
+    script = (Path(__file__).resolve().parents[1] / "src/dashboard/assets/tim_chart.js").read_text(encoding="utf-8")
+    # N1: spanCandles only sizes the price rows, it is not the window of the zones.
+    assert "Tape ${model.timeframe || '?'} · ${z.hits}× ${who} · ${shortQty(z.qty)} ${unit}" in script
+    assert "TAPE_T.window" not in script and "spanCandles` candles" not in script and "spanCandles` Kerzen" not in script
+    # N2: buy/sell in the order book is a resting order, not a direction; the old short marks return exactly.
+    assert "book: 'Order book', at: 'as of'" not in script and "book: 'Orderbuch', at: 'Stand'" not in script
+    assert "bookClock" not in script and "bookStamp" not in script
+    assert "${DEPTH_T.book}" not in script and "DEPTH_T.at" not in script
+    assert "const text = w ? `${b.ask ? DEPTH_T.sell : DEPTH_T.buy} ${where} · ${shortQty(b.qty)} ${unit} · ${standText(w)}` : `${where} · ${shortQty(b.qty)}`;" in script
+    assert "Deribit, ${gexUnit} index" in script and "stamp.slice(0, 10)} ${stamp.slice(11, 16)} UTC" in script
+    assert "const name = narrow() ? d.label : d.mark || d.label;" in script  # Runde 4: breit weiter d.mark, schmal d.label
 
 
 def test_lines_on_the_same_spot_share_one_name_and_one_axis_box():
@@ -545,6 +608,8 @@ def test_lagebild_and_gehirn_trades_become_chart_plans(tmp_path) -> None:
     plans = chart_live.plan_overlays(journals, times)
     assert {p["group"] for p in plans} == {"plans_lagebild", "plans_gehirn"}
     assert next(p for p in plans if p["id"] == "l1")["stop_now"] == 100.14
+    assert next(p for p in plans if p["id"] == "l1")["timeframe"] == "1D/4h"
+    assert next(p for p in plans if p["id"] == "g1")["timeframe"] == "4h/15m/1m"
 
 
 def test_plan_limit_is_per_layer_and_gehirn_says_perp() -> None:
@@ -567,3 +632,170 @@ def test_english_plan_labels_keep_the_market() -> None:
 
     model = {"plans": [{"label": "KI-Gehirn (Perp)"}, {"label": "Lagebild (Spot)"}, {"label": "Regel 15m"}, {"label": "Struktur 30m (Spot)"}]}
     assert [p["label"] for p in english_chart_model(model)["plans"]] == ["AI brain (perp)", "Market picture (spot)", "Rule 15m", "Structure 30m (spot)"]
+
+
+def _node(js: str) -> str:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node fehlt: der Skript-Ausschnitt wird nicht ausgefuehrt")
+    return subprocess.run([node, "-e", js], capture_output=True, text=True, check=True, timeout=60).stdout
+
+
+def _chart_script() -> str:
+    return (Path(__file__).resolve().parents[1] / "src/dashboard/assets/tim_chart.js").read_text(encoding="utf-8")
+
+
+def test_narrow_names_that_cover_each_other_or_reach_past_the_edge_get_no_room():
+    """Runde 4: die reine Zeichenregel (Rechtecke rein, sichtbare Texte raus) mit node: der Name nahe am Preis
+    zuerst; ein Text, der einen schon gesetzten ueberdeckt oder links oder rechts aus der Zeichenflaeche ragt,
+    bleibt weg, zwei getrennte bleiben beide."""
+    script = _chart_script()
+    start = script.index("function visibleTexts(rects, left, right, gap = 4) {")
+    rule = script[start:script.index("\n  }\n", start) + 4]
+    out = _node(rule + """
+const a = { id: 'a', x: 100, y: 100, w: 80, h: 12 }, b = { id: 'b', x: 150, y: 100, w: 60, h: 12 };
+const c = { id: 'c', x: 300, y: 100, w: 60, h: 12 }, d = { id: 'd', x: 100, y: 140, w: 80, h: 12 }, e = { id: 'e', x: -10, y: 100, w: 30, h: 12 };
+const names = rects => visibleTexts(rects, 0, 390).map(r => r.id);
+console.log(JSON.stringify([names([a, b]), names([b, a]), names([a, c]), names([a, d]), names([a, e]), names([{ id: 'f', x: 340, y: 100, w: 60, h: 12 }])]));
+""")
+    # a und b liegen uebereinander: der zuerst genannte (naeher am Preis) bleibt; c und d sind getrennt; e und f ragen ueber den Rand.
+    assert json.loads(out) == [["a"], ["b"], ["a", "c"], ["a", "d"], ["a"], []]
+
+
+def test_narrow_chart_shows_the_short_label_and_the_wide_chart_the_long_name():
+    """Runde 4: narrow() misst den eigenen Chart-Behaelter (nicht den Bildschirm) bei jedem Zeichnen neu und
+    steuert in labelLines d.label gegen d.mark; nach dem Zusammenfassen gleicher Hoehen fallen ueberdeckte Namen weg."""
+    script = _chart_script()
+    assert "const NARROW_PX = 600;" in script and "const narrow = () => box.clientWidth < NARROW_PX;" in script
+    block = script[script.index("function labelLines(groups) {"):script.index("function setLegend(bar)")]
+    assert "const name = narrow() ? d.label : d.mark || d.label;" in block
+    assert "const text = named.has(item) ? name + (d.clipped ? ' ←' : '') : '';" in block
+    assert "if (narrow()) hideCoveredNames(markers);" in block          # erst hinter twin, wie bestellt
+    assert block.index("twin.series.setMarkers([twin.marker]);") < block.index("if (narrow()) hideCoveredNames(markers);")
+    # Das Rechteck: x aus timeToCoordinate, Breite mit measureText in der Schrift des Charts, y aus dem Preis der Linie,
+    # eine Textzeile hoch; ist x oder y nicht bestimmbar, bleibt der Text.
+    assert "const x = scale.timeToCoordinate(m.marker.time), y = m.series.priceToCoordinate(m.price);" in block
+    assert "if (x === null || y === null) continue;" in block
+    assert "nameCtx.measureText(m.marker.text).width" in block and "rects.push({ x: x - w / 2, y: mitte - 6, w, h: 12, m });" in block
+    assert "nameCtx.font = NAME_FONT;" in block          # measureText in der Schrift des Charts (12 px, Familie der Bibliothek)
+    assert "const NAME_FONT = '12px -apple-system, BlinkMacSystemFont, \\'Trebuchet MS\\', Roboto, Ubuntu, sans-serif';" in script
+    assert "Math.abs(a.price - model.last) - Math.abs(b.price - model.last)" in block   # naeher am aktuellen Preis zuerst
+    assert "const stay = new Set(visibleTexts(rects, 0, right));" in block
+    assert "const scale = chart.timeScale(), right = scale.width(), barSpacing = scale.options().barSpacing;" in block
+    # Korrektur zu Runde 4: Form und Abstand kommen aus dem aktuellen Kerzenabstand (nameOffset), nicht aus festen Werten.
+    assert "const mitte = y + nameOffset(barSpacing, m.marker.size, m.marker.position === 'aboveBar');" in block
+    assert "NAME_SHAPE" not in script
+    assert "r.m.marker.text = ''; r.m.series.setMarkers([r.m.marker]);" in block
+
+
+def test_narrow_market_picture_is_two_short_lines_and_never_reads_like_tims_stand():
+    """Runde 4: die Lagebild-Marke am Handy hat genau zwei Zeilen und kein "Stand" am Anfang."""
+    script = _chart_script()
+    start = script.index("const lines = narrow() ? [")
+    lines = script[start:script.index("PT.own];", start) + len("PT.own];")]
+    assert lines.count("`${PT.notStand} · ${when}`") == 1
+    assert "`${PT.now} ${picture.market || 'BTC'}: ${PT.sides[picture.side]}, ${PT.untested}`" in lines
+    # Der weite Text bleibt daneben, hinter if (!narrow()).
+    tail = script[start:script.index("label(ctx, lines.join('\\n')", start)]
+    assert "if (!narrow()) {" in tail and "const stamp = `${PT.standAt} ${when} Berlin`;" in tail
+    assert "const when = picture.when || (EN ? 'time unknown' : 'Zeit unbekannt');" in script   # Zeit unbekannt: der vorhandene Text
+    for word in ("now: 'Market picture'", "untested: 'untested'", "notStand: \"not TIM's stand\"", "now: 'Lagebild'", "untested: 'ungetestet'", "notStand: 'nicht TIMs Stand'"):
+        assert word in script
+    pt = script[script.index("const PT = EN"):script.index("  // Paper trade labels")]
+    out = _node("let EN;\nconst lage = (en, when) => {\n  EN = en;\n" + pt + "\nconst narrow = () => true, picture = { market: 'BTC', side: 'LONG' };\n" + lines
+                + "\nreturn lines; };\nconsole.log(JSON.stringify([lage(false, '27.12. 15:07'), lage(true, '27.12. 15:07'), lage(false, 'Zeit unbekannt')]));\n")
+    assert json.loads(out) == [["Lagebild BTC: Long, ungetestet", "nicht TIMs Stand · 27.12. 15:07"],
+                               ["Market picture BTC: Long, untested", "not TIM's stand · 27.12. 15:07"],
+                               ["Lagebild BTC: Long, ungetestet", "nicht TIMs Stand · Zeit unbekannt"]]
+
+
+def test_wide_charts_keep_every_long_text():
+    """Runde 4: breit bleibt alles wie bisher; nur narrow() kuerzt Fib, Tape, GEX-Fusszeile, Papier-Trades und die Namen."""
+    script = _chart_script()
+    for text in (
+        "` · ${narrow() ? '' : leg.market ? `${leg.market} ` : ''}Fib ${leg.tf}`",                         # Fib: schmal ohne Markt
+        ": `Tape ${model.timeframe || '?'} · ${z.hits}× ${who} · ${shortQty(z.qty)} ${unit}${verdictText}`;",  # Tape: breit mit Vorsatz
+        "? `${z.hits}× ${who} · ${shortQty(z.qty)} ${unit}${verdictText}`",                                 # Tape: schmal wie 7e047b21
+        ": `Deribit, ${gexUnit} index ${gexSpot}${stamp ? ` · ${stamp.slice(0, 10)} ${stamp.slice(11, 16)} UTC` : ''} · ${gexTail}`, 10, 46);",
+        "? `Deribit, index ${gexSpot}${stamp ? ` · ${stamp.slice(11, 16)} UTC` : ''} · ${gexTail}`",        # GEX-Fusszeile: schmal wie 7e047b21
+        "if (narrow()) return `${EN ? 'Paper' : 'Papier'} ${plan.label}`;",                                # Papier-Trades: das Wort bleibt
+        "`${EN ? 'Paper' : 'Papier'} · BTC · ${plan.label}${tf}`",
+        ": [`${PT.now} · ${picture.market || 'BTC'} · ${PT.sides[picture.side]}`, PT.own];",
+    ):
+        assert text in script
+
+
+def _library_marker_math() -> str:
+    """The vendor file's functions xt, oi, ui, ci (candle gap to marker size and gap), lifted out verbatim."""
+    lib = (Path(__file__).resolve().parents[1] / "src/dashboard/assets/vendor/lightweight-charts-4.2.3.standalone.production.js").read_text(encoding="utf-8")
+    parts = []
+    for name, pattern in (
+        ("xt", r"function xt\(t\)\{const i=Math\.ceil\(t\);return i%2==0\?i-1:i\}"),
+        ("oi", r"function oi\(t,i\)\{return xt\(Math\.min\(Math\.max\(t,12\),30\)\*i\)\}"),
+        ("ui", r"function ui\(t\)\{return function\(t\)\{const i=Math\.ceil\(t\);return i%2!=0\?i-1:i\}\(oi\(t,1\)\)\}"),
+        ("ci", r"function ci\(t\)\{return Math\.max\(oi\(t,\.1\),3\)\}"),
+    ):
+        match = re.search(pattern, lib)
+        assert match, f"{name} nicht mehr so in der Bibliothek"
+        parts.append(match.group(0))
+    return "\n".join(parts)
+
+
+def _script_from_to(script: str, start: str, end_marker: str) -> str:
+    start_at = script.index(start)
+    return script[start_at:script.index(end_marker, start_at) + len(end_marker)]
+
+
+def test_name_offset_follows_the_library_for_every_candle_gap():
+    """Korrektur zu Runde 4 (PRUEFUNG3): nameOffset gegen die Funktionen xt, oi, ui, ci der mitgelieferten
+    Bibliothek, mit node gerechnet: Kerzenabstand 3, 12, 20, 30, 50 px, Groessen 0,4 und 0,6, beide Richtungen."""
+    script = _chart_script()
+    out = _node(_library_marker_math() + "\n" + _script_from_to(script, "  const libXt = t =>", "\n    return above ? -(d + r + 0.6 * 12) : d + 2 * r + 0.6 * 12;\n  }")
+                + """
+const rows = [];
+for (const gap of [3, 12, 20, 30, 50]) for (const size of [0.4, 0.6]) for (const above of [true, false]) {
+  const d = ui(gap) * size, r = ci(gap), library = above ? -(d + r + 0.6 * 12) : d + 2 * r + 0.6 * 12;
+  rows.push([gap, size, above, nameOffset(gap, size, above), library]);
+}
+console.log(JSON.stringify(rows));
+""")
+    rows = json.loads(out)
+    assert [(g, s, a) for g, s, a, *_ in rows] == [(g, s, a) for g in (3, 12, 20, 30, 50) for s in (0.4, 0.6) for a in (True, False)]
+    # ui(gap) is 10, 10, 18, 28, 28 (xt makes it odd, ui even; a small gap gives 10, not 12), ci(gap) is always 3.
+    expected = {-14.2: ((3, 0.4, True), (12, 0.4, True)), 17.2: ((3, 0.4, False), (12, 0.4, False)),
+                -16.2: ((3, 0.6, True), (12, 0.6, True)), 19.2: ((3, 0.6, False), (12, 0.6, False)),
+                -17.4: ((20, 0.4, True),), 20.4: ((20, 0.4, False),), -21.0: ((20, 0.6, True),), 24.0: ((20, 0.6, False),),
+                -21.4: ((30, 0.4, True), (50, 0.4, True)), 24.4: ((30, 0.4, False), (50, 0.4, False)),
+                -27.0: ((30, 0.6, True), (50, 0.6, True)), 30.0: ((30, 0.6, False), (50, 0.6, False))}
+    seen = {}
+    for gap, size, above, offset, library in rows:
+        assert offset == library, (gap, size, above, offset, library)      # exactly the library's number
+        seen.setdefault(round(offset, 6), []).append((gap, size, above))
+    assert {k: tuple(v) for k, v in seen.items()} == expected
+
+
+def test_zoomed_in_names_on_one_height_count_as_covered():
+    """Korrektur zu Runde 4, Beispiel aus PRUEFUNG3: 30 px Kerzenabstand, Groessen 0,6 und 0,4, Preis-y 121 und 100,
+    gleiches x. Die echten Textmitten liegen 94,0 und 78,6 px, zu nah fuer 12 px Schrift und 4 px Abstand: nur ein
+    Text bleibt. Mit den festen Werten aus Runde 4 (7,2 / 4,8 px) galten die beiden als getrennt."""
+    script = _chart_script()
+    rect = _script_from_to(script, "const w = nameCtx.measureText(m.marker.text).width;", "rects.push({ x: x - w / 2, y: mitte - 6, w, h: 12, m });")
+    rule = _script_from_to(script, "function visibleTexts(rects, left, right, gap = 4) {", "\n  }\n")
+    mine = _script_from_to(script, "  const libXt = t =>", "\n    return above ? -(d + r + 0.6 * 12) : d + 2 * r + 0.6 * 12;\n  }")
+    out = _node(_library_marker_math() + "\n" + mine + "\n" + rule + """
+const markers = [
+  { price: 2, marker: { text: 'BTC 1h Structure BOS', size: 0.6, position: 'aboveBar' }, series: { priceToCoordinate: () => 121 } },
+  { price: 1, marker: { text: 'BTC 1h Trend highs', size: 0.4, position: 'aboveBar' }, series: { priceToCoordinate: () => 100 } } ];
+const scale = { timeToCoordinate: () => 200 }, nameCtx = { measureText: t => ({ width: t.length * 6 }) }, rects = [], barSpacing = 30;
+for (const m of markers) {
+  const x = scale.timeToCoordinate(m.marker.time), y = m.series.priceToCoordinate(m.price);
+""" + rect + """
+}
+const stay = visibleTexts(rects, 0, 390);
+const alt = [121, 100].map((y, i) => { const mitte = y - ([7.2, 4.8][i] + 3 + 0.6 * 12); return { x: 150, y: mitte - 6, w: 100, h: 12 }; });
+console.log(JSON.stringify({ mitte: rects.map(r => r.y + 6), stay: stay.map(r => r.m.marker.text), alt: visibleTexts(alt, 0, 390).length }));
+""")
+    data = json.loads(out)
+    assert [round(v, 6) for v in data["mitte"]] == [94.0, 78.6]
+    assert data["stay"] == ["BTC 1h Structure BOS"]      # the first one, the name nearest to the price in the chart
+    assert data["alt"] == 2

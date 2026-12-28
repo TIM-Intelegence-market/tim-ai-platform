@@ -40,6 +40,21 @@ def test_zonen_buendeln_alle_arten_an_einem_preis():
     assert pk.anlass(paket) == zone
 
 
+def test_mark_wird_nicht_als_linie_gelesen_und_alte_labels_bleiben():
+    drawings = [
+        {"group": "gamma_ob", "label": "Gamma-Zone Put Wall", "price": 45000.0, "band": [44980.0, 45020.0]},
+        {"group": "week", "label": "1W Low", "price": 45030.0},
+        {"group": "day", "label": "1D Low", "price": 45025.0},
+    ]
+    ohne = pk.linien({"1m": chart("1m", 60, drawings=drawings)})
+    mit = pk.linien({"1m": chart("1m", 60, drawings=[{**d, "mark": f"BTC 1m Struktur {d['label']}"} for d in drawings])})
+    assert mit == ohne
+    assert [line["label"] for line in mit] == ["Gamma-Zone Put Wall", "1D Low", "1W Low"]
+    paket_mit = pk.bauen({"1m": chart("1m", 60, drawings=[{**d, "mark": f"BTC 1m Struktur {d['label']}"} for d in drawings])}, TIEFE, T0)
+    assert not any("BTC 1m Struktur" in b for z in paket_mit["zonen"] for b in z["belege"])
+    assert any("Gamma-Zone Put Wall" in b for z in paket_mit["zonen"] for b in z["belege"])
+
+
 def test_offene_baender_der_liquidations_heatmap_zaehlen():
     heat = {"step": 50.0, "cells": [{"side": "long", "price": 44750.0, "usd": 7.2e6, "start": 1, "end": None},
                                      {"side": "long", "price": 44900.0, "usd": 5.2e6, "start": 1, "end": T0 - 5}]

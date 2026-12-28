@@ -83,6 +83,7 @@ TEXT_EN: tuple[tuple[str, str], ...] = (
     (r"\blfd\.", "running"),
     (r"Trend Hochs", "Trend highs"),
     (r"Trend Tiefs", "Trend lows"),
+    (r"\bStruktur\b", "Structure"),
     (r" gebrochen\b", " broken"),
     (r"^Vortag ", "Prior day "),
     (r"^Wochenende\b", "Weekend"),
@@ -279,8 +280,12 @@ def english_note(note: Any) -> Any:
 def english_chart_model(model: Mapping[str, Any]) -> dict[str, Any]:
     out = dict(model)
     out["groups"] = {key: GROUPS_EN.get(key, value) for key, value in (model.get("groups") or {}).items()}
-    out["drawings"] = [{**d, "name": english_text(d.get("name")), "label": english_text(d.get("label")), "note": english_text(d.get("note"))}
-                       for d in model.get("drawings") or []]
+    out["drawings"] = []
+    for d in model.get("drawings") or []:
+        translated = {**d, "name": english_text(d.get("name")), "label": english_text(d.get("label")), "note": english_text(d.get("note"))}
+        if "mark" in d:
+            translated["mark"] = english_text(d["mark"])
+        out["drawings"].append(translated)
     out["notes"] = [english_note(n) for n in model.get("notes") or []]
     plan_labels = {"Struktur 30m": "Structure 30m", "Lagebild": "Market picture", "KI-Gehirn": "AI brain", "Regel": "Rule"}
 
@@ -1222,8 +1227,8 @@ def chart_key(t: Any) -> str:
                                                    "POC: the most traded price of the day (fair price)")),
         ("naked", t("Gelb gestrichelt", "Yellow dashed"), t("nackter POC: alter fairer Preis, nie wieder erreicht (Magnet)",
                                                           "naked POC: an old fair price never revisited (magnet)")),
-        ("trig", t("Weiße Linie", "White line"), t("Wenn-Dann-Marke aus den Karten oben", "if-then level from the cards above")),
-        ("tgt", t("Rot / grün gestrichelt", "Red / green dashed"), t("Ziel Short / Ziel Long", "target short / target long")),
+        ("trig", t("Weiße Linie", "White line"), t("Markt-Read (1h, BTC): Wenn-Dann-Marke aus den Karten oben", "Market read (1h, BTC): if-then level from the cards above")),
+        ("tgt", t("Rot / grün gestrichelt", "Red / green dashed"), t("Markt-Read (1h, BTC): Ziel Short / Ziel Long", "Market read (1h, BTC): target short / target long")),
         ("val", t("Blau gestrichelt", "Blue dashed"), t("Wertbereich des letzten vollen Tages oben / unten", "value high / low of the last full day")),
         ("rng", t("Orange", "Orange"), t("Spanne mehrerer Tage (oben, POC, unten), nur wenn Tage überlappen",
                                          "range of several days (high, POC, low), only when days overlap")),
@@ -1231,10 +1236,10 @@ def chart_key(t: Any) -> str:
                                                                  "Monday high / Monday low: the week's marks")),
         ("wk", t("Grau gestrichelt", "Grey dashed"), t("Wochenende oben / unten (Sa+So als eine ruhige Spanne)",
                                                       "weekend high / low (Sat+Sun as one quiet range)")),
-        ("imb", t("Grün / rot fein gestrichelt", "Green / red fine dashed"), t("Kauf- / Verkaufs-Imbalance, noch nicht wieder angelaufen",
-                                                                            "buy / sell imbalance, not revisited yet")),
-        ("abs", t("Weiß gestrichelt", "White dashed"), t("Absorption: eine Seite drückte, der Preis lief trotzdem dagegen",
-                                                        "absorption: one side pushed, price still went against it")),
+        ("imb", t("Grün / rot fein gestrichelt", "Green / red fine dashed"), t("Markt-Read (1h, BTC): Kauf- / Verkaufs-Imbalance, noch nicht wieder angelaufen",
+                                                                            "Market read (1h, BTC): buy / sell imbalance, not revisited yet")),
+        ("abs", t("Weiß gestrichelt", "White dashed"), t("Markt-Read (1h, BTC): Absorption: eine Seite drückte, der Preis lief trotzdem dagegen",
+                                                        "Market read (1h, BTC): absorption: one side pushed, price still went against it")),
         ("sess", t("Gelb gestrichelt mit Namen", "Yellow dashed with a name"), t("POC der letzten Sitzung (Asien, London, New York)",
                                                                               "POC of the last session (Asia, London, New York)")),
         ("pdh", t("Hellblau", "Light blue"), t("Vortag-Hoch / Vortag-Tief (PDH / PDL)", "previous day high / low (PDH / PDL)")),
@@ -1243,8 +1248,8 @@ def chart_key(t: Any) -> str:
         ("hvn", t("Hellblau dick / orange gepunktet", "Thick light blue / orange dotted"),
          t("HVN: Preis bleibt gern hängen / LVN: dünne Stelle, Preis läuft schnell durch (Summe aller Tagesprofile)",
            "HVN: price tends to stall / LVN: thin spot, price runs through fast (all day profiles added up)")),
-        ("ote", t("Hellorange gepunktet", "Light orange dotted"), t("OTE-Zone: 61,8–78,6 % Rücklauf der letzten großen Bewegung",
-                                                                   "OTE zone: 61.8–78.6 % pullback of the last big move")),
+        ("ote", t("Hellorange gepunktet", "Light orange dotted"), t("Markt-Read (1h, BTC): OTE-Zone: 61,8–78,6 % Rücklauf der letzten großen Bewegung",
+                                                                   "Market read (1h, BTC): OTE zone: 61.8–78.6 % pullback of the last big move")),
         ("mopen", t("Olivgrün gestrichelt", "Olive dashed"), t("Monatsanfang: Eröffnungskurs des Monats", "monthly open")),
         ("wall", t("Grün / rot gestrichelt", "Green / red dashed"), t("Call-Wand / Put-Wand (Optionen), nur wenn nah",
                                                                      "call wall / put wall (options), only when near")),
