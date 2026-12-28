@@ -42,6 +42,10 @@ RESTARTABLE_CHECKS = frozenset({
     "data_age",
     "cursor_age",
 })
+# The status command gave no answer. Under overload it ran into its time limit while TIM was alive, and three
+# restarts on nothing else (26. and 27.12.2026) caused the outage they were meant to end. Shown RED, but no proof of a
+# dead process: that shows in the dashboard and the data ages.
+UNKNOWN = "UNKNOWN"
 
 
 def _check(status: str, value: Any, reason: str) -> dict[str, Any]:
@@ -68,10 +72,11 @@ def evaluate_watchdog(observed: dict[str, Any], thresholds: WatchdogThresholds) 
     """Pure fail-closed policy evaluation over independently collected facts."""
     checks: dict[str, dict[str, Any]] = {}
     database_failed = observed.get("database_healthy") is False
+    runtime_error = observed.get("runtime_probe_error")
     checks["runtime_process"] = _check(
         "GREEN" if observed.get("runtime_running") is True else "RED",
-        observed.get("runtime_running"),
-        "launchd reports the canonical TIM service running",
+        UNKNOWN if runtime_error else observed.get("runtime_running"),
+        "launchd reports the canonical TIM service running" + (f"; no value: status probe failed ({runtime_error})" if runtime_error else ""),
     )
     collector_count = observed.get("collector_process_count")
     collector_pids = observed.get("collector_pids")
@@ -184,7 +189,7 @@ def restartable_failures(report: dict[str, Any]) -> tuple[str, ...]:
         return ()
     return tuple(
         name for name in sorted(RESTARTABLE_CHECKS)
-        if isinstance(checks.get(name), dict) and checks[name].get("status") == "RED"
+        if isinstance(checks.get(name), dict) and checks[name].get("status") == "RED" and checks[name].get("value") != UNKNOWN
     )
 
 
@@ -208,29 +213,37 @@ class IndependentWatchdog:
         self.dashboard_url = dashboard_url
         self.thresholds = thresholds or WatchdogThresholds()
 
-    async def _runtime(self) -> dict[str, Any]:
+    @staticmethod
+    async def _output(limit: float, *command: str) -> bytes:
+        """Output of a local command; raises when it did not run, failed or took too long, and leaves no process behind."""
+        process = await asyncio.create_subprocess_exec(
+            *command, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
         try:
-            process = await asyncio.create_subprocess_exec(
-                sys.executable,
-                str(self.root / "scripts/timctl"),
-                "status",
-                cwd=self.root,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, _ = await asyncio.wait_for(process.communicate(), timeout=10)
-            payload = json.loads(stdout) if process.returncode == 0 else {}
-        except (OSError, ValueError, asyncio.TimeoutError):
-            payload = {}
-        service = payload.get("service", {}) if isinstance(payload, dict) else {}
+            stdout, _ = await asyncio.wait_for(process.communicate(), timeout=limit)
+        except asyncio.TimeoutError:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+            raise
+        if process.returncode != 0:
+            raise OSError(f"exit code {process.returncode}")
+        return stdout
+
+    async def _runtime(self) -> dict[str, Any]:
+        payload, error = None, None
+        try:
+            payload = json.loads(await self._output(10, sys.executable, str(self.root / "scripts/timctl"), "status"))
+        except (OSError, ValueError, asyncio.TimeoutError) as exc:
+            error = type(exc).__name__
+        service = payload.get("service") if isinstance(payload, dict) else None
+        if not (isinstance(service, dict) and isinstance(service.get("loaded"), bool) and isinstance(service.get("state"), str)):
+            service, error = {}, error or "no service state in the answer"
         runtime_pid = service.get("pid")
         collector_pids: list[int] = []
+        processes_known = True
         try:
-            process = await asyncio.create_subprocess_exec(
-                "/bin/ps", "-axo", "pid=,command=", stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, _ = await asyncio.wait_for(process.communicate(), timeout=5)
+            stdout = await self._output(5, "/bin/ps", "-axo", "pid=,command=")
             canonical_main = str(self.root / "main.py")
             for line in stdout.decode("utf-8", errors="replace").splitlines():
                 if canonical_main not in line:
@@ -240,9 +253,13 @@ class IndependentWatchdog:
                 except (ValueError, IndexError):
                     continue
         except (OSError, asyncio.TimeoutError):
-            collector_pids = []
+            processes_known = False
+        # timctl also says STOPPED when launchctl itself failed, so it is only believed without a TIM process.
+        if service.get("loaded") is False and (collector_pids or not processes_known):
+            error = "reported stopped, but its process runs" if collector_pids else "reported stopped, process list unavailable"
         return {
-            "runtime_running": service.get("loaded") is True and service.get("state") == "RUNNING",
+            "runtime_running": None if error else service.get("loaded") is True and service.get("state") == "RUNNING",
+            "runtime_probe_error": error,
             "runtime_pid": runtime_pid,
             "collector_process_count": len(collector_pids),
             "collector_pids": sorted(collector_pids),

@@ -50,6 +50,15 @@ def test_every_number_of_the_producer_has_a_name(tmp_path):
     assert text.count("bs-v'>missing<") == len(bv.NUMBERS) and "calm" not in text
 
 
+def test_block_keeps_its_own_time_and_says_it_is_no_direction_or_signal():
+    row = {**ROW, "hour": HOUR}
+    de, en = bv.block("de", row, HOUR + 700), bv.block("en", row, HOUR + 700)
+    assert "Stand 26.12. 22:00 Berlin, jede Stunde neu" in de
+    assert "Beschreibung, keine Richtung und kein Signal" in de
+    assert "As of 26.12. 22:00 Berlin, new every hour" in en
+    assert "A description, not a direction and not a signal" in en
+
+
 def test_summary_in_both_languages():
     row = {**ROW, "hour": HOUR}
     de, en = bv.block("de", row, HOUR + 700), bv.block("en", row, HOUR + 700)

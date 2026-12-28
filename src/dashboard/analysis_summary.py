@@ -42,9 +42,17 @@ JOURNALS = (("short", "15m"), ("mid", "1h"), ("long", "1D"), ("tim", "30m TIM"),
 JOURNALS_EN = {"30m Struktur": "30m structure"}
 
 BIAS_DE = {"LONG": "Long-Bias (1D und 4h aufwärts)", "SHORT": "Short-Bias (1D und 4h abwärts)",
-           "NEUTRAL": "kein klarer Bias (1D und 4h uneins)", "UNKNOWN": "Bias unbekannt (zu wenig 1D/4h-Kerzen)"}
+           "NEUTRAL": "kein klarer Bias (1D und 4h uneins)", "UNKNOWN": "Bias unbekannt (1D/4h noch nicht bestimmbar)"}
 BIAS_EN = {"LONG": "long bias (1D and 4h up)", "SHORT": "short bias (1D and 4h down)",
-           "NEUTRAL": "no clear bias (1D and 4h disagree)", "UNKNOWN": "bias unknown (too few 1D/4h candles)"}
+           "NEUTRAL": "no clear bias (1D and 4h disagree)", "UNKNOWN": "bias unknown (1D/4h not yet determinable)"}
+NEUTRAL_DE = {"disagree": "kein klarer Bias, 1D und 4h uneins",
+              "one_no_trend": "kein klarer Bias, einer von beiden ohne klaren Trend",
+              "both_no_trend": "kein klarer Bias, 1D und 4h ohne klaren Trend"}
+NEUTRAL_EN = {"disagree": "no clear bias, 1D and 4h disagree",
+              "one_no_trend": "no clear bias, one of them without a clear trend",
+              "both_no_trend": "no clear bias, 1D and 4h without a clear trend"}
+HTF_STATE_DE = {"UP": "aufwärts", "DOWN": "abwärts", "RANGE": "ohne klaren Trend", "UNKNOWN": "noch nicht bestimmbar"}
+HTF_STATE_EN = {"UP": "up", "DOWN": "down", "RANGE": "without a clear trend", "UNKNOWN": "not yet determinable"}
 LOCATION_DE = {"ABOVE_ACCEPTED": "über dem Vortages-Value und dort angenommen",
                "ABOVE_NOT_ACCEPTED": "über dem Vortages-VAH, aber noch nicht angenommen",
                "IN_VALUE": "im Vortages-Value", "BELOW_NOT_ACCEPTED": "unter dem Vortages-VAL, aber noch nicht angenommen",
@@ -111,6 +119,18 @@ def _structure(series: Mapping[str, Sequence[Mapping[str, Any]]], now: datetime)
     return rows
 
 
+def _bias_detail(htf: Mapping[str, Any]) -> str | None:
+    daily = (htf.get("1D") or {}).get("state")
+    four = (htf.get("4h") or {}).get("state")
+    if daily in ("UP", "DOWN") and four in ("UP", "DOWN") and daily != four:
+        return "disagree"
+    if daily == four == "RANGE":
+        return "both_no_trend"
+    if (daily == "RANGE" and four in ("UP", "DOWN")) or (four == "RANGE" and daily in ("UP", "DOWN")):
+        return "one_no_trend"
+    return None
+
+
 def _levels(references: Sequence[Mapping[str, Any]], last: float) -> dict[str, list[dict[str, Any]]]:
     main = [r for r in references if r.get("price") and str(r.get("label", "")).startswith(MAIN_LEVEL_PREFIXES)]
 
@@ -170,12 +190,15 @@ def build_summary(series: Mapping[str, Sequence[Mapping[str, Any]]], journals: M
     except (KeyError, TypeError, ValueError):  # a broken store falls back to the candle estimate
         profiles = None
     prep = build_session_map(clean, now, profiles=profiles)
+    bias_info = prep.get("bias") or {}
+    bias = bias_info.get("bias") or "UNKNOWN"
     result.update(
         profile_source=prep.get("profile_source", "Kerzen-Schätzung"),
         available=True, last=float(last["close"]), last_close_time=_iso(last["close_time"]), age_seconds=age,
         stale=age > STALE_SECONDS,
-        bias=(prep.get("bias") or {}).get("bias") or "UNKNOWN",
-        weekly_confirms=bool((prep.get("bias") or {}).get("weekly_confirms")),
+        bias=bias,
+        bias_detail=_bias_detail(prep.get("htf") or {}) if bias == "NEUTRAL" else None,
+        weekly_confirms=bool(bias_info.get("weekly_confirms")),
         htf={label: (info or {}).get("state", "UNKNOWN") for label, info in (prep.get("htf") or {}).items()},
         location=(prep.get("location") or {}).get("state", "UNKNOWN"),
         value_context=_value_context(prep.get("value_context") or {}),
@@ -308,6 +331,28 @@ def _context_text(context: Mapping[str, Any] | None, de: bool) -> str:
     return text + "</p>"
 
 
+def _bias_sentence(summary: Mapping[str, Any], de: bool) -> str:
+    bias = summary["bias"]
+    htf = summary.get("htf") or {}
+    daily, four = htf.get("1D"), htf.get("4h")
+    states = HTF_STATE_DE if de else HTF_STATE_EN
+    neutral = NEUTRAL_DE if de else NEUTRAL_EN
+    fallback = BIAS_DE if de else BIAS_EN
+    if bias == "NEUTRAL":
+        detail = summary.get("bias_detail")
+        if detail in neutral:
+            text = neutral[detail]
+            if detail in ("disagree", "one_no_trend") and daily and four:
+                text += f" (1D {states.get(daily, states['UNKNOWN'])}, 4h {states.get(four, states['UNKNOWN'])})"
+            return text
+        return fallback["NEUTRAL"]
+    if bias == "UNKNOWN":
+        if daily and four:
+            return f"{'Bias unbekannt' if de else 'bias unknown'} (1D {states.get(daily, states['UNKNOWN'])}, 4h {states.get(four, states['UNKNOWN'])})"
+        return fallback["UNKNOWN"]
+    return fallback.get(bias, bias)
+
+
 def _render(summary: Mapping[str, Any], de: bool) -> str:
     eyebrow = "Was TIM gerade sagt" if de else "What TIM's analysis says now"
     if not summary.get("available"):
@@ -315,29 +360,29 @@ def _render(summary: Mapping[str, Any], de: bool) -> str:
                 else "No BTC candles from the runtime yet: no summary.")
         return f"<section class='cc-section tc-summary' data-summary='{SCHEMA}'><p class='cc-section__eyebrow'>{eyebrow}</p><p class='empty'>{text}</p></section>"
     price = _price_de if de else _price_en
-    bias = (BIAS_DE if de else BIAS_EN).get(summary["bias"], summary["bias"])
-    if summary.get("weekly_confirms"):
+    bias = _bias_sentence(summary, de)
+    if summary.get("weekly_confirms") and summary["bias"] in ("LONG", "SHORT"):
         bias += ", Woche bestätigt" if de else ", week confirms"
     location = (LOCATION_DE if de else LOCATION_EN).get(summary.get("location"))
     stamp = _local(summary["last_close_time"])
     moment = _as_datetime(summary["last_close_time"])
     zone = moment.astimezone(LOCAL).tzname() if moment else ""
     if de:
-        head = f"BTC {_safe(price(summary['last']))} $ (30m-Schluss {_safe(stamp)}). Übergeordnet: {_safe(bias)}."
+        head = f"BTC {_safe(price(summary['last']))} $ (30m-Schluss {_safe(stamp)}). Übergeordnet (Trend-Bias aus den letzten Hochs und Tiefs, 1D und 4h): {_safe(bias)}."
         where = f" Der Kurs liegt {_safe(location)}." if location else ""
         levels = (f"Nächste Level darüber: {_level_text(summary['levels']['above'], True, 'above')}. "
                   f"Darunter: {_level_text(summary['levels']['below'], True, 'below')}.")
-        structure_head = "Struktur je Zeitrahmen (BOS/MSS wie im Chart, nur per Schlusskurs):"
+        structure_head = "Struktur je Zeitrahmen (BOS/MSS wie im Chart, nur per Schlusskurs). Das ist eine andere Messung als der Trend-Bias oben und darf davon abweichen:"
         source = ("Tages-Value aus TIMs echten Trades (wie Chart und Level-Übersicht)" if summary.get("profile_source") == "echte Trades"
                   else "Tages-Value aus Kerzen geschätzt (Trade-Speicher nicht verfügbar)")
         footer = (f"Automatisch aus TIMs Analyse, alle zwei Minuten neu. {source}. Nur Beobachtung und Papier, keine Order, keine Empfehlung.")
         stale = "<p class='sev sev--warn'>Achtung: Daten veraltet, die Zusammenfassung ist nicht aktuell.</p>" if summary.get("stale") else ""
     else:
-        head = f"BTC ${_safe(price(summary['last']))} (30m close {_safe(stamp)} {_safe(zone)}). Higher timeframes: {_safe(bias)}."
+        head = f"BTC ${_safe(price(summary['last']))} (30m close {_safe(stamp)} {_safe(zone)}). Higher timeframes (trend bias from the last highs and lows, 1D and 4h): {_safe(bias)}."
         where = f" Price is {_safe(location)}." if location else ""
         levels = (f"Nearest levels above: {_level_text(summary['levels']['above'], False, 'above')}. "
                   f"Below: {_level_text(summary['levels']['below'], False, 'below')}.")
-        structure_head = "Structure per timeframe (BOS/MSS as drawn in the chart, closes only):"
+        structure_head = "Structure per timeframe (BOS/MSS as drawn in the chart, closes only). This is a different measurement from the trend bias above and may differ from it:"
         source = ("Day value from TIM's own trades (as in the chart)" if summary.get("profile_source") == "echte Trades"
                   else "Day value estimated from candles (trade store not available)")
         footer = f"Generated automatically from TIM's analysis, refreshed every two minutes. {source}. Observation and paper tracking only: no orders, not advice."
