@@ -221,6 +221,7 @@ def test_live_chart_carries_trades_only_for_the_collected_symbol() -> None:
     assert "Noch keine Trades" in none["footprint"]["note"]
     daily = build_live_chart("BTCUSDT", "1d", cache=KlineCache(fake_fetch()), now=NOW, footprint=state.footprint)
     assert daily["volume_profile"] == [] and daily["footprint"]["bars"] == []
+    assert daily["cvd"]["spot"] and not daily["cvd"]["perp"]  # buying minus selling per day, for the days with stored trades
     minute = build_live_chart("BTCUSDT", "1m", cache=KlineCache(fake_fetch()), now=NOW, footprint=state.footprint)
     assert minute["footprint"]["bars"] and minute["footprint"]["bar_seconds"] == 60 and minute["cvd"]["spot"]
 

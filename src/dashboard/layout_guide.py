@@ -10,39 +10,95 @@ from __future__ import annotations
 from src.dashboard.helpers import _safe
 
 # Layout id in tim_chart.js -> (English name on the page, German name, English: what you see, German, English: good for, German)
+# Out of the chart's menu since 28.12.2026 (Uzi: "aufräumen") and so out of the guide; SHOW_MIXED in tim_chart.js brings them back.
+HIDDEN = frozenset(f"tim:{name}" for name in ("read", "trades", "pro", "exo", "exovp", "exotpo", "usdtd", "gammazones", "desk", "ai",
+                                                "tape", "mine", "nasdaq", "order", "standard"))
 LAYOUTS: tuple[tuple[str, str, str, str, str, str, str], ...] = (
-    ("tim:read", "Read", "Lesen",
-     "The basic lines, the trading hours of Asia, London and New York, the average price (VWAP) and TIM's 1-hour plans.",
-     "Grundlinien, Handelszeiten von Asien, London und New York, Durchschnittspreis (VWAP), TIMs Pläne auf 1 Stunde.",
-     "A calm overview; the chart starts here.", "Start, ruhiger Überblick."),
-    ("tim:orderflow", "Orderflow", "Orderflow",
-     "Buying and selling at each price inside a candle (footprint), large single orders as bubbles, whether buyers or "
-     "sellers push (CVD), open positions (open interest), real forced closes (liquidations), the average price.",
-     "Kauf und Verkauf je Preis in der Kerze (Footprint), große Einzelorders als Blasen, ob Käufer oder Verkäufer drücken "
-     "(CVD), offene Positionen (Open Interest), echte Zwangsschließungen (Liquidationen), Durchschnittspreis.",
-     "Seeing who is pushing right now.", "Sehen, wer gerade Druck macht."),
-    ("tim:footprint", "Footprint", "Footprint",
-     "Buying minus selling as bars in every candle, large orders, buying and selling per candle at the bottom, open positions.",
-     "Kauf minus Verkauf als Balken in jeder Kerze, große Orders, Kauf und Verkauf je Kerze unten, offene Positionen.",
-     "Understanding the market candle by candle.", "Kerze für Kerze verstehen."),
+    ("tim:overview", "TIM overview", "TIM Gesamtbild",
+     "The next zones above and below the price, where important prices of several layers lie close together (bright: several "
+     "layers, pale: one). Above the chart one arrow per layer (auction, TPO, volume profile, VWAP, orderflow) and the sum in one line.",
+     "Die nächsten Zonen über und unter dem Preis, an denen wichtige Preise mehrerer Ebenen dicht beieinander liegen (hell: "
+     "mehrere Ebenen, blass: eine). Über dem Chart ein Pfeil je Ebene (Auktion, TPO, Volume Profile, VWAP, Orderflow) und die Summe in einer Zeile.",
+     "Everything at a glance; the chart starts here.", "Start: alles auf einen Blick."),
+    ("tim:quarter", "15 minutes: who is pushing", "15 Minuten: wer drückt",
+     "The overview for today with order flow: large orders as bubbles, places hit again and again, real forced closes, US dates, and below "
+     "buying minus selling per candle, summed up (CVD) and open positions.",
+     "Das Gesamtbild für heute mit Orderflow: große Orders als Blasen, mehrfach getroffene Preise, echte Zwangsschließungen, US-Termine und unten "
+     "Kauf minus Verkauf je Kerze, aufsummiert (CVD) und offene Positionen.",
+     "The timing: who is pushing right now.", "Das Timing: wer macht gerade Druck."),
+    ("tim:hour", "1 hour: today", "1 Stunde: heute",
+     "The overview for today: the next zones, where most was traded each day (bars), large orders as bubbles, real forced closes, US dates; "
+     "below buying minus selling, CVD and open positions.",
+     "Das Gesamtbild für heute: die nächsten Zonen, wo an jedem Tag am meisten gehandelt wurde (Balken), große Orders als Blasen, echte "
+     "Zwangsschließungen, US-Termine; unten Kauf minus Verkauf, CVD und offene Positionen.",
+     "The view for today.", "Der Blick auf heute."),
+    ("tim:four", "4 hours: this week", "4 Stunden: diese Woche",
+     "The overview for the week: zones from last week, this week and the month, breaks of the structure (BOS / MSS), one possible Elliott "
+     "count, large orders as bubbles, US dates; below buying minus selling, CVD and open positions.",
+     "Das Gesamtbild für die Woche: Zonen aus Vorwoche, dieser Woche und dem Monat, Strukturbrüche (BOS / MSS), eine mögliche "
+     "Elliott-Zählung, große Orders als Blasen, US-Termine; unten Kauf minus Verkauf, CVD und offene Positionen.",
+     "The view for the next days.", "Der Blick auf die nächsten Tage."),
+    ("tim:daily", "Day: month and quarter", "Tag: Monat und Quartal",
+     "The overview from far away: zones from last month, last quarter and the average prices, structure, one possible Elliott count, US "
+     "dates (CPI, FOMC); below buying minus selling per day (about two weeks back), open positions and funding.",
+     "Das Gesamtbild aus der Ferne: Zonen aus Vormonat, Vorquartal und den Durchschnittspreisen, Struktur, eine mögliche "
+     "Elliott-Zählung, US-Termine (CPI, FOMC); unten Kauf minus Verkauf je Tag (etwa zwei Wochen zurück), offene Positionen und Funding.",
+     "The big direction.", "Die große Richtung."),
+    ("tim:auction", "Auction", "Auktion",
+     "High, low and fair-price area of yesterday and last week, the trading hours of Asia, London and New York, the first 90 minutes, last weekend and Monday.",
+     "Hoch, Tief und Bereich des fairen Preises von gestern und der Vorwoche, Handelszeiten von Asien, London und New York, die ersten 90 Minuten, letztes Wochenende und Montag.",
+     "Seeing whether the price is inside or outside its old range.", "Sehen, ob der Preis in seiner alten Spanne liegt oder draußen."),
     ("tim:tpo", "TPO", "TPO",
-     "Day profiles made of letters: where the price spent how much time; a month profile, trading hours, the range of the first hour.",
-     "Tagesprofile aus Buchstaben: wo der Preis wie lange war; Monatsprofil, Handelszeiten, Spanne der ersten Stunde.",
+     "Day profiles made of letters: where the price spent how much time, plus the same for this and last month as lines.",
+     "Tagesprofile aus Buchstaben: wo der Preis wie lange war, dazu dasselbe für diesen und den letzten Monat als Linien.",
      "Where the market finds its \"fair\" price.", "Wo der Markt seinen \"fairen\" Preis findet."),
     ("tim:vp", "Volume profile", "Volume Profile",
-     "How much was traded at each price (bars at the right of each day), the average price with its bands.",
-     "Wie viel an jedem Preis gehandelt wurde (Balken rechts am Tag), Durchschnittspreis mit Bändern.",
+     "How much was traded at each price (bars for each day), the running price with the most trading and old ones not reached again (naked POC).",
+     "Wie viel an jedem Preis gehandelt wurde (Balken je Tag), der laufende Preis mit dem meisten Handel und alte, die noch nicht wieder erreicht wurden (naked POC).",
      "Important prices with a lot of trading.", "Wichtige Preise mit viel Handel."),
+    ("tim:vwap", "VWAP", "VWAP",
+     "The average price of the week, month, quarter and year, with bands around the week.",
+     "Der Durchschnittspreis von Woche, Monat, Quartal und Jahr, mit Bändern um die Woche.",
+     "Seeing whether the price is dear or cheap against its average.", "Sehen, ob der Preis über oder unter seinem Durchschnitt liegt."),
+    ("tim:orderflow", "Orderflow", "Orderflow",
+     "Large single orders as bubbles, buying minus selling per candle and summed up (CVD), open positions (open interest), real forced closes (liquidations).",
+     "Große Einzelorders als Blasen, Kauf minus Verkauf je Kerze und aufsummiert (CVD), offene Positionen (Open Interest), echte Zwangsschließungen (Liquidationen).",
+     "Seeing who is pushing right now.", "Sehen, wer gerade Druck macht."),
+    ("tim:footprint", "Footprint", "Footprint",
+     "Buying minus selling at each price inside every candle, zoomed in, large orders, the sum per candle and open positions at the bottom.",
+     "Kauf minus Verkauf an jedem Preis in jeder Kerze, nah herangeholt, große Orders, unten die Summe je Kerze und offene Positionen.",
+     "Understanding the market candle by candle.", "Kerze für Kerze verstehen."),
+    ("tim:elliott", "Elliott wave", "Elliott Wave",
+     "One possible wave count (1 to 5, then A, B, C) on 1 hour, 4 hours or day, and the price at which it ends. Random prices mostly give a count too.",
+     "Eine mögliche Wellenzählung (1 bis 5, dann A, B, C) auf 1 Stunde, 4 Stunden oder Tag und der Preis, an dem sie endet. Auch Zufallskurse ergeben meist eine Zählung.",
+     "A drawing aid, not proof.", "Zeichenhilfe, kein Beweis."),
+    ("tim:structure", "Structure", "Struktur",
+     "Marks when the trend goes on or turns (BOS / MSS) and trend lines.",
+     "Markierungen, wenn der Trend weiterläuft oder kippt (BOS / MSS) und Trendlinien.",
+     "Seeing the trend and where it would turn.", "Trend sehen und wo er kippen würde."),
+    ("tim:gex", "GEX", "GEX",
+     "Bitcoin 1 h perp, options view: three separate columns per price step at the right edge (open interest, model gamma, "
+     "options traded in 24 hours; calls blue, puts orange), plus the option lines (flip, call gamma wall, put gamma wall, max pain, "
+     "expected move) and the zones where an option line meets a wall in the perp order book. The dealer position is an assumption, no signal.",
+     "Bitcoin 1 Std Perp, Options-Ansicht: drei getrennte Spalten je Preisstufe am rechten Rand (offener Bestand, Modell-Gamma, "
+     "in 24 Stunden gehandelte Optionen; Calls blau, Puts orange), dazu die Options-Linien (Flip, Call-Gamma-Wand, Put-Gamma-Wand, "
+     "Max Pain, erwartete Spanne) und die Zonen, an denen eine Options-Linie auf eine Wand im Perp-Orderbuch trifft. Die Händler-Position ist eine Annahme, kein Signal.",
+     "Seeing where the options sit and whether swings get amplified or dampened.",
+     "Sehen, wo die Optionen liegen und ob Ausschläge verstärkt oder gedämpft werden."),
     ("tim:positioning", "Positioning", "Positionierung",
      "Open positions, funding (shows whether too many bet on rising or falling prices), the price gap of US buyers "
-     "(Coinbase premium), a liquidation map (an estimate only), real liquidations, option levels (gamma).",
+     "(Coinbase premium), a liquidation map (an estimate only) and real liquidations.",
      "Offene Positionen, Funding (zeigt, ob zu viele auf steigende oder fallende Kurse setzen), Preisunterschied bei "
-     "US-Käufern (Coinbase-Premium), Liquidations-Karte (nur Schätzung), echte Liquidationen, Options-Level (Gamma).",
+     "US-Käufern (Coinbase-Premium), Liquidations-Karte (nur Schätzung) und echte Liquidationen.",
      "How the other traders are placed.", "Wie die anderen Händler aufgestellt sind."),
     ("tim:macro", "Macro", "Makro",
      "The share of Bitcoin and USDT in the crypto market, important US dates (inflation CPI, rate decision FOMC), quarter and year lines.",
      "Anteil von Bitcoin und USDT am Kryptomarkt, wichtige US-Termine (Inflation CPI, Zinsentscheid FOMC), Quartals- und Jahreslinien.",
      "The big picture and the dates when prices can jump.", "Großes Bild und Termine, an denen es knallen kann."),
+    ("tim:read", "Read", "Lesen",
+     "The basic lines, the trading hours of Asia, London and New York, the average price (VWAP) and TIM's 1-hour plans.",
+     "Grundlinien, Handelszeiten von Asien, London und New York, Durchschnittspreis (VWAP), TIMs Pläne auf 1 Stunde.",
+     "A calm look at the basic lines.", "Ruhiger Blick auf die Grundlinien."),
     ("tim:trades", "TIM's trades", "TIMs Trades",
      "TIM's paper plans for short (15 min), mid (1 hour) and long (1 day). Visible after logging in.",
      "TIMs Papier-Pläne für kurz (15 Min), mittel (1 Std) und lang (1 Tag). Sichtbar nach dem Anmelden.",
@@ -119,22 +175,13 @@ LAYOUTS: tuple[tuple[str, str, str, str, str, str, str], ...] = (
     ("tim:order", "My order", "Meine Reihenfolge",
      "Bitcoin 30 min perp, the layers in a fixed order of reading: the day's levels with the fair-price area and untouched "
      "POCs (auction), the letter profile of the day (TPO), trading per price (volume profile), VWAP with its bands, then "
-     "order flow: large market orders, buying minus selling per candle and summed up (CVD). Rhythm and Elliott wave have no "
-     "layer in TIM yet.",
+     "order flow: large market orders, buying minus selling per candle and summed up (CVD). Elliott wave has a layout of its "
+     "own.",
      "Bitcoin 30 Min Perp, die Ebenen in fester Lese-Reihenfolge: Tageslevel mit dem Bereich des fairen Preises und "
      "unberührten POCs (Auktion), das Buchstaben-Profil des Tages (TPO), Handel je Preis (Volume Profile), VWAP mit Bändern, "
-     "dann Orderflow: große Market Orders, Kauf minus Verkauf je Kerze und aufsummiert (CVD). Für Rhythmus und Elliott Wave "
-     "hat TIM noch keine Ebene.",
+     "dann Orderflow: große Market Orders, Kauf minus Verkauf je Kerze und aufsummiert (CVD). Elliott Wave hat ein "
+     "eigenes Layout.",
      "Reading the market top down, always in the same order.", "Den Markt von oben nach unten lesen, immer in derselben Reihenfolge."),
-    ("tim:gex", "GEX", "GEX",
-     "Bitcoin 1 h perp, options view: three separate columns per price step at the right edge (open interest, model gamma, "
-     "options traded in 24 hours; calls blue, puts orange), plus the option lines (flip, call gamma wall, put gamma wall, max pain, "
-     "expected move) and the zones where an option line meets a wall in the perp order book. The dealer position is an assumption, no signal.",
-     "Bitcoin 1 Std Perp, Options-Ansicht: drei getrennte Spalten je Preisstufe am rechten Rand (offener Bestand, Modell-Gamma, "
-     "in 24 Stunden gehandelte Optionen; Calls blau, Puts orange), dazu die Options-Linien (Flip, Call-Gamma-Wand, Put-Gamma-Wand, "
-     "Max Pain, erwartete Spanne) und die Zonen, an denen eine Options-Linie auf eine Wand im Perp-Orderbuch trifft. Die Händler-Position ist eine Annahme, kein Signal.",
-     "Seeing where the options sit and whether swings get amplified or dampened.",
-     "Sehen, wo die Optionen liegen und ob Ausschläge verstärkt oder gedämpft werden."),
     ("tim:standard", "TIM standard", "TIM Standard",
      "Every standard layer at once.", "Alle Standard-Ebenen auf einmal.",
      "A large screen; too full on a phone.", "Großer Bildschirm; am Handy zu voll."),
@@ -153,7 +200,7 @@ TEXT = {
                  "Above the chart there is <b>Layout</b> with a drop-down list. Tap it and choose a layout.",
                  "Some layouts switch coin, timeframe or market by themselves (for example to Bitcoin, 15 minutes, perp). "
                  "That is on purpose, so the picture fits.",
-                 "On your very first visit the chart starts with the layout <b>Read</b>."],
+                 "On your very first visit the chart starts with the layout <b>TIM overview</b>."],
         "market": "<b>Spot or perp:</b> spot is buying Bitcoin itself, perp are futures (trading with leverage). Some "
                   "displays look different on perp, because other people trade there.",
         "own_h": "Change and keep your own layout",
@@ -166,14 +213,14 @@ TEXT = {
                 "(numbers, bars or profile).",
                 "<b>2 charts:</b> opens a second chart next to the first, with its own coin, timeframe and layout.",
                 "<b>Untick all</b> empties the chart, <b>Reset lines</b> brings back the default."],
-        "base_h": "What almost every TIM layout always shows",
-        "base_intro": "So you find your way in every layout, these lines are almost always there:",
+        "base_h": "What Reset lines brings back",
+        "base_intro": "The layouts under \"By timeframe\" and \"By topic\" show only their own subject. \"Reset lines\" also brings these:",
         "base": ["<b>Important prices of the day, week and month</b>, for example high, low and the price with the most trading.",
                  "<b>Open trading prices</b> (naked POC): prices where a lot was traded before and that the price has not "
                  "reached again since. The price often comes back to them.",
                  "<b>Structure</b> (BOS / MSS): marks when the trend goes on or turns.",
                  "<b>Trend lines</b>."],
-        "base_note": "Without these basic lines (\"clean\"): the three Exo layouts, USDT.D, Gamma zones and TIM AI overlay.",
+        "base_note": "The mixed layouts from before are no longer in the list. Every single layer is still under \"Edit layout\".",
         "table_h": "All layouts at a glance",
         "cols": ("Layout", "What you see", "Good for"),
         "know_h": "Good to know",
@@ -181,8 +228,8 @@ TEXT = {
                  "The <b>legend</b> below the chart (tap to open) explains every colour and symbol.",
                  "<b>Controls:</b> mouse wheel = zoom, drag = move. Phone: two fingers = zoom, one finger = move. "
                  "\"Go to now\" jumps to the last candle, \"Show all\" shows the whole history.",
-                 "<b>Tip to start:</b> Read for the overview, TIM's trades to see TIM's plans, Gamma zones or TIM AI "
-                 "overlay for an explanation on Bitcoin."],
+                 "<b>Tip to start:</b> TIM overview for the whole picture, then the view of your timeframe."
+                 " The topic views go into detail."],
     },
     "de": {
         "title": "Layout-Anleitung",
@@ -197,7 +244,7 @@ TEXT = {
                  "Über dem Chart steht <b>Layout</b> mit einem Auswahlfeld. Antippen und ein Layout wählen.",
                  "Manche Layouts stellen selbst Münze, Zeitrahmen oder Markt um (zum Beispiel auf Bitcoin, 15 Minuten, "
                  "Perp). Das ist gewollt, damit das Bild passt.",
-                 "Beim allerersten Besuch startet der Chart mit dem Layout <b>Lesen</b> (Read)."],
+                 "Beim allerersten Besuch startet der Chart mit dem Layout <b>TIM Gesamtbild</b> (TIM overview)."],
         "market": "<b>Spot oder Perp:</b> Spot ist der normale Kauf von Bitcoin, Perp sind die Futures (Handel mit Hebel). "
                   "Manche Anzeigen sehen auf Perp anders aus, weil dort andere Leute handeln.",
         "own_h": "Selbst anpassen und speichern",
@@ -211,14 +258,14 @@ TEXT = {
                 "Kerze (Zahlen, Balken oder Profil).",
                 "<b>2 Charts</b> (2 charts): öffnet einen zweiten Chart daneben, mit eigener Münze, eigenem Zeitrahmen und eigenem Layout.",
                 "<b>Alles abwählen</b> (Untick all) macht den Chart leer, <b>Linien zurücksetzen</b> (Reset lines) holt die Grundeinstellung zurück."],
-        "base_h": "Was fast jedes TIM-Layout immer zeigt",
-        "base_intro": "Damit du dich in jedem Layout zurechtfindest, sind diese Linien fast immer dabei:",
+        "base_h": "Was Linien zurücksetzen zurückholt",
+        "base_intro": "Die Layouts unter \"Nach Zeit\" und \"Nach Thema\" zeigen nur ihr eigenes Thema. \"Linien zurücksetzen\" holt zusätzlich diese:",
         "base": ["<b>Wichtige Preise von Tag, Woche und Monat</b>, zum Beispiel Hoch, Tief und der Preis mit dem meisten Handel.",
                  "<b>Offene Handelspreise</b> (naked POC): Preise, an denen früher sehr viel gehandelt wurde und die der "
                  "Kurs seitdem nicht mehr erreicht hat. Der Kurs läuft oft dorthin zurück.",
                  "<b>Struktur</b> (BOS / MSS): Markierungen, wenn der Trend weiterläuft oder kippt.",
                  "<b>Trendlinien</b>."],
-        "base_note": "Ohne diese Grundlinien (\"sauber\"): die drei Exo-Layouts, USDT.D, Gamma-Zonen und TIM-KI-Deutung.",
+        "base_note": "Die gemischten Layouts von früher stehen nicht mehr in der Liste. Jede einzelne Ebene gibt es weiter unter \"Layout bearbeiten\".",
         "table_h": "Alle Layouts auf einen Blick",
         "cols": ("Layout", "Was du siehst", "Gut für"),
         "know_h": "Wichtig zu wissen",
@@ -226,8 +273,8 @@ TEXT = {
                  "Die <b>Legende</b> unter dem Chart (aufklappen) erklärt jede Farbe und jedes Symbol.",
                  "<b>Bedienung:</b> Mausrad = zoomen, ziehen = verschieben. Am Handy: zwei Finger = zoomen, ein Finger = "
                  "verschieben. \"Zu jetzt\" (Go to now) springt zur letzten Kerze, \"Alles zeigen\" (Show all) zeigt den ganzen Verlauf.",
-                 "<b>Tipp zum Start:</b> Lesen für den Überblick, TIMs Trades um TIMs Pläne zu sehen, Gamma-Zonen oder "
-                 "TIM-KI-Deutung für eine Erklärung an Bitcoin."],
+                 "<b>Tipp zum Start:</b> TIM Gesamtbild für den Überblick, danach die Ansicht deines Zeitrahmens. "
+                 "Die Ansichten nach Thema gehen ins Detail."],
     },
 }
 
@@ -330,7 +377,9 @@ def guide_body(lang: str) -> str:
     # One card per layout instead of a table: a table needs sideways scrolling on a phone.
     cards = ""
     see_label, good_label = t["cols"][1], t["cols"][2]
-    for _, name_en, name_de, see_en, see_de, good_en, good_de in LAYOUTS:
+    for layout, name_en, name_de, see_en, see_de, good_en, good_de in LAYOUTS:
+        if layout in HIDDEN:
+            continue
         name = _safe(name_en)
         if de:
             name = _safe(name_de) + (f" ({_safe(name_en)})" if name_en.lower() != name_de.lower() else "")

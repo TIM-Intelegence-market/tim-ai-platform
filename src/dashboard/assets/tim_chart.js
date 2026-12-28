@@ -55,6 +55,7 @@
   const legend = document.getElementById('tc-live-legend' + PANE);
   const status = document.getElementById('tc-live-status' + PANE);
   const dayBox = document.getElementById('tc-live-day' + PANE);  // only on /chart
+  const overBox = document.getElementById('tc-live-overview' + PANE);  // only on /chart
   const layers = document.getElementById('tc-live-layers' + PANE);
   const STORE = 'tim-chart-layers-v1' + PANE + SPACE;
   const NAME_SHIFT = 20;  // candles a level's name sits inside its line (not centred on the line start)
@@ -67,7 +68,14 @@
       node.classList.toggle('tc-tab--active', on);
       if (on) node.setAttribute('aria-current', 'page'); else node.removeAttribute('aria-current');
     });
-    if (!PANE) return;
+    if (!PANE) {  // another coin is another page here: its link takes the timeframe along
+      root.querySelectorAll('a[data-symbol]').forEach(node => {
+        const missing = { NDX: ['3m', '6h', '12h', '3d'], USDTD: ['1m', '3m'] }[node.dataset.symbol];
+        if (missing && missing.includes(timeframe)) return;  // no candles there: keep the link of the page
+        const url = new URL(node.href); url.searchParams.set('tf', timeframe); node.href = url.pathname + url.search;
+      });
+      return;
+    }
     root.querySelectorAll('a[data-symbol]').forEach(node => {
       const on = node.dataset.symbol === symbol;
       node.classList.toggle('tc-tab--active', on);
@@ -344,6 +352,7 @@
   function layoutBands(groups) {
     const shown = ['delta', 'cvd', 'oi', 'funding', 'premium', 'dominance'].filter(key => groups.has(key) && bandHasData(key));
     // One window of SUB_ROW px per shown indicator, stacked in the lower chart; the candles keep their full height.
+    const opened = subBox.hidden && shown.length > 0;
     subBox.hidden = !shown.length;
     subBox.style.height = shown.length * SUB_ROW + 'px';
     const share = 1 / Math.max(1, shown.length);
@@ -352,6 +361,8 @@
       for (const id of BAND_SCALES[key]) sub.priceScale(id).applyOptions({ scaleMargins: margins, visible: false });
     });
     subLines.lines = shown.length;
+    // Data set while the lower chart was hidden stayed invisible until the next refresh: draw it again once it has a size.
+    if (opened) setTimeout(() => { syncSubTimes(); drawBands(); alignSub(); }, 60);
     setTimeout(alignSub, 0); setTimeout(alignSub, 120);  // after the lower chart took its new size
     deltaBars.applyOptions({ visible: shown.includes('delta') });
     cvdSpot.applyOptions({ visible: shown.includes('cvd') });
@@ -1509,6 +1520,121 @@
   };
   candles.attachPrimitive(zoneFill);
 
+  // TIM overview (layer "overview", overview.py): the zone at the price and the two next ones above and below, across the
+  // chart, with their names at the right. Stronger colour = several layers meet there. Neutral colours, no direction.
+  const overview = {
+    chart: null, series: null, requestUpdate: null, visible: false,
+    attached(param) { this.chart = param.chart; this.series = param.series; this.requestUpdate = param.requestUpdate; },
+    detached() { this.chart = null; this.series = null; },
+    updateAllViews() {},
+    near() {
+      const all = (model && model.overview && model.overview.zones) || [], last = model && model.last;
+      return all.filter(z => z.high < last).slice(-2).concat(all.filter(z => z.low <= last && z.high >= last), all.filter(z => z.low > last).slice(0, 2));
+    },
+    autoscaleInfo() {  // the next zones stay in view, a far one never squeezes the candles
+      if (!this.visible) return null;
+      const reach = { week: 0.08, month: 0.15 }[model.overview && model.overview.view] || 0.04;
+      const close = this.near().filter(z => Math.abs(z.low / model.last - 1) < reach && Math.abs(z.high / model.last - 1) < reach);
+      return close.length ? { priceRange: { minValue: Math.min(...close.map(z => z.low)), maxValue: Math.max(...close.map(z => z.high)) } } : null;
+    },
+    paneViews() { return [this.view]; },
+    view: {
+      zOrder() { return 'bottom'; },
+      renderer() {
+        return {
+          draw(target) {
+            if (!overview.visible || !overview.series || !model) return;
+            const shown = overview.near();
+            target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
+              ctx.font = '600 12px system-ui, sans-serif'; ctx.textAlign = 'right'; ctx.textBaseline = 'middle';
+              let under = -Infinity;
+              for (const zone of shown.sort((a, b) => b.high - a.high)) {
+                const top = overview.series.priceToCoordinate(zone.high), bottom = overview.series.priceToCoordinate(zone.low);
+                if (top === null || bottom === null) continue;
+                const middle = (top + bottom) / 2, height = Math.max(5, bottom - top), several = zone.layers.length > 1;
+                ctx.fillStyle = several ? 'rgba(240,207,107,0.20)' : 'rgba(150,170,195,0.13)';
+                ctx.fillRect(0, middle - height / 2, mediaSize.width, height);
+                const names = EN ? zone.en : zone.de;
+                const text = names[0] + (names.length > 1 ? ` +${names.length - 1}` : '');
+                const y = Math.max(middle, under + 17); under = y;
+                if (middle < 0 || middle > mediaSize.height) continue;
+                const width = ctx.measureText(text).width;
+                ctx.fillStyle = 'rgba(11,15,22,0.82)'; ctx.fillRect(mediaSize.width - width - 14, y - 8, width + 10, 16);
+                ctx.fillStyle = several ? '#f0cf6b' : '#c3cad6'; ctx.fillText(text, mediaSize.width - 9, y);
+              }
+            });
+          },
+        };
+      },
+    },
+  };
+  candles.attachPrimitive(overview);
+
+  // Elliott wave (layer "elliott", elliott.py): one possible count as a line with its numbers, the price that ends it as a
+  // dashed line and one sentence at the top left, also when there is no count. A drawing aid, no signal.
+  const ELLIOTT_TF = { '1h': '1h', '4h': '4h', '1d': EN ? 'day' : 'Tag' };
+  const elliott = {
+    chart: null, series: null, requestUpdate: null, visible: false,
+    attached(param) { this.chart = param.chart; this.series = param.series; this.requestUpdate = param.requestUpdate; },
+    detached() { this.chart = null; this.series = null; },
+    updateAllViews() {},
+    autoscaleInfo() {  // the turning points in view keep room for their numbers and for the sentence at the top
+      if (!this.visible || !model || !model.elliott || !this.chart) return null;
+      const seen = this.chart.timeScale().getVisibleRange();
+      const prices = model.elliott.points.filter(p => !seen || local(p.time) >= seen.from).map(p => p.price);
+      if (prices.length < 2) return null;
+      const low = Math.min(...prices), high = Math.max(...prices), room = (high - low) * 0.12;
+      return { priceRange: { minValue: low - room, maxValue: high + room } };
+    },
+    paneViews() { return [this.view]; },
+    text() {
+      const name = ELLIOTT_TF[model.timeframe], e = model.elliott;
+      if (symbol === 'USDTD') return EN ? 'Elliott wave: not for USDT.D' : 'Elliott Wave: nicht für USDT.D';
+      if (!name) return EN ? 'Elliott wave: only on 1h, 4h and day' : 'Elliott Wave: nur auf 1h, 4h und Tag';
+      if (!e) return EN ? `Elliott ${name}: no valid count right now` : `Elliott ${name}: gerade keine gültige Zählung`;
+      return EN ? `Elliott ${name}: maybe wave ${e.wave}, no signal` : `Elliott ${name}: evtl. Welle ${e.wave}, kein Signal`;
+    },
+    view: {
+      zOrder() { return 'top'; },
+      renderer() {
+        return {
+          draw(target) {
+            if (!elliott.visible || !elliott.series || !model) return;
+            target.useMediaCoordinateSpace(({ context: ctx, mediaSize }) => {
+              const color = '#d9a7ff', back = 'rgba(11,15,22,0.82)', e = model.elliott;
+              ctx.textBaseline = 'middle'; ctx.font = '600 12px system-ui, sans-serif';
+              if (e) {
+                const scale = elliott.chart.timeScale();
+                const at = e.points.map(p => ({ x: scale.timeToCoordinate(local(p.time)), y: elliott.series.priceToCoordinate(p.price), wave: p.wave }))
+                  .filter(p => p.x !== null && p.y !== null);
+                ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.beginPath();
+                at.forEach((p, i) => (i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y))); ctx.stroke();
+                ctx.textAlign = 'center';
+                e.points.length === at.length && at.forEach((p, i) => {
+                  if (!p.wave) return;
+                  const y = p.y + (p.y < at[i - 1].y ? -15 : 15);  // above a high, below a low
+                  ctx.fillStyle = back; ctx.beginPath(); ctx.arc(p.x, y, 10, 0, 2 * Math.PI); ctx.fill();
+                  ctx.lineWidth = 1.5; ctx.stroke(); ctx.fillStyle = color; ctx.fillText(p.wave, p.x, y + 0.5);
+                });
+                const y = elliott.series.priceToCoordinate(e.end);
+                if (y !== null && y > 0 && y < mediaSize.height) {
+                  ctx.lineWidth = 1; ctx.setLineDash([6, 5]); ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(mediaSize.width, y); ctx.stroke(); ctx.setLineDash([]);
+                  const end = EN ? `Count ends at a close ${e.end_below ? 'below' : 'above'} ${fmt(e.end)}` : `Zählung endet bei Schlusskurs ${e.end_below ? 'unter' : 'über'} ${fmt(e.end)}`;
+                  ctx.textAlign = 'left'; ctx.fillStyle = back; ctx.fillRect(6, y - 9, ctx.measureText(end).width + 12, 18);
+                  ctx.fillStyle = color; ctx.fillText(end, 12, y + 0.5);
+                }
+              }
+              const say = elliott.text();
+              ctx.textAlign = 'left'; ctx.fillStyle = back; ctx.fillRect(6, 6, ctx.measureText(say).width + 12, 20);
+              ctx.fillStyle = color; ctx.fillText(say, 12, 16.5);
+            });
+          },
+        };
+      },
+    },
+  };
+  candles.attachPrimitive(elliott);
+
   // Options per strike (layer "gex", Gamma V2): three separate columns at the right edge, never on one scale:
   // open interest (observed, BTC), GEX (model, USD per 1 %) and 24 h option volume (observed, BTC).
   // Colour says the option type (calls blue, puts orange), not long or short. Display only, no signal.
@@ -2199,11 +2325,11 @@
       }
     } catch (error) { /* private window: defaults */ }
     if (!model) return new Set();
-    // First visit (nothing saved): the page's own layout if it has one, else the Lesen layout, not every default layer.
+    // First visit (nothing saved): the page's own layout if it has one, else the TIM overview, not every default layer.
     const all = new Set(Object.keys(model.groups));
     const fixed = START_LAYOUT && !PANE ? findLayout(START_LAYOUT) : null;
     if (fixed && fixed.groups) return new Set((fixed.clean ? fixed.groups : BASE.concat(fixed.groups)).filter(key => all.has(key)));
-    return new Set(BASE.concat(READ).filter(key => all.has(key)));
+    return new Set(['overview'].filter(key => all.has(key)));
   }
   function saveGroups(groups) {
     try {
@@ -2223,12 +2349,16 @@
     ? { label: 'Layout', tim: 'TIM layouts (each with levels and structure)', own: 'My layouts', changed: 'changed, not saved', save: 'Save as…', rename: 'Rename', remove: 'Delete',
         ask: 'Name of the layout:', taken: 'This name belongs to a TIM layout.', confirm: name => `Delete layout "${name}"?`,
         fpDelta: 'Footprint: delta bars', fpCells: 'Footprint: bid × ask', fpProfile: 'Footprint: profile', other: 'Other', footprint: 'Footprint', tpo: 'TPO', vp: 'Volume profile',
+        overview: 'TIM overview (start)', start: 'Start', byTime: 'By timeframe', byTopic: 'By topic', more: 'More (combined views)',
+        quarter: '15 minutes: who is pushing', hour: '1 hour: today', four: '4 hours: this week', daily: 'Day: month and quarter', auction: 'Auction', elliott: 'Elliott wave',
         standard: 'TIM standard (all default layers)', read: 'Read (few layers, start)', pro: 'Orderflow Pro (BTC 15m perp)', orderflow: 'Orderflow', profile: 'Profiles (VP, TPO)', levels: 'Levels',
         vwap: 'VWAP', structure: 'Structure', positioning: 'Positioning', macro: 'Macro', trades: "TIM's trades",
         exo: 'Exo workspace: VWAP, bubbles, OI, CVD', exoVp: 'Exo profile: VP range, VPOC', exoTpo: 'Exo TPO: sessions and profiles', usdtd: 'USDT.D (dominance)', gammaZones: 'Gamma zones (BTC 30m): zones, reaction, no signal', desk: 'Market read (BTC 1h): day profiles, naked POCs, CVD, OI', ai: 'TIM AI overlay (BTC 30m): reading in boxes, no signal', tape: 'Tape & order book (BTC 1m perp): big orders, live book', mine: 'My trading (BTC 15m): zones, big orders, order book', nasdaq: 'Nasdaq (5m): levels, volume, buying vs. selling estimated, no gamma yet', order: 'My order (BTC 30m): auction, TPO, volume profile, VWAP, order flow', gex: 'Options (BTC 1h): open interest, model GEX, volume per strike, no signal' }
     : { label: 'Layout', tim: 'TIM-Layouts (immer mit Level und Struktur)', own: 'Eigene Layouts', changed: 'geändert, nicht gespeichert', save: 'Speichern unter…', rename: 'Umbenennen', remove: 'Löschen',
         ask: 'Name des Layouts:', taken: 'Dieser Name gehört zu einem TIM-Layout.', confirm: name => `Layout "${name}" löschen?`,
         fpDelta: 'Footprint: Delta-Balken', fpCells: 'Footprint: Bid × Ask', fpProfile: 'Footprint: Profil', other: 'Sonstiges', footprint: 'Footprint', tpo: 'TPO', vp: 'Volume Profile',
+        overview: 'TIM Gesamtbild (Start)', start: 'Start', byTime: 'Nach Zeit', byTopic: 'Nach Thema', more: 'Mehr (gemischte Ansichten)',
+        quarter: '15 Minuten: wer drückt', hour: '1 Stunde: heute', four: '4 Stunden: diese Woche', daily: 'Tag: Monat und Quartal', auction: 'Auktion', elliott: 'Elliott Wave',
         standard: 'TIM Standard (alle Standard-Ebenen)', read: 'Lesen (wenige Ebenen, Start)', pro: 'Orderflow Pro (BTC 15m Perp)', orderflow: 'Orderflow', profile: 'Profile (VP, TPO)', levels: 'Level',
         vwap: 'VWAP', structure: 'Struktur', positioning: 'Positionierung', macro: 'Makro', trades: 'TIMs Trades',
         exo: 'Exo-Workspace: VWAP, Bubbles, OI, CVD', exoVp: 'Exo-Profil: VP-Range, VPOC', exoTpo: 'Exo-TPO: Sessions und Profile', usdtd: 'USDT.D (Dominanz)', gammaZones: 'Gamma-Zonen (BTC 30m): Zonen, Reaktion, kein Signal', desk: 'Markt-Read (BTC 1h): Tagesprofile, nackte POCs, CVD, OI', ai: 'TIM-KI-Deutung (BTC 30m): Erklärung in Kästen, kein Signal', tape: 'Tape & Orderbuch (BTC 1m Perp): Großorders, Orderbuch live', mine: 'Mein Trading (BTC 15m): Zonen, Großorders, Orderbuch', nasdaq: 'Nasdaq (5m): Level, Volumen, Kauf/Verkauf geschätzt, Gamma fehlt noch', order: 'Meine Reihenfolge (BTC 30m): Auktion, TPO, Volume Profile, VWAP, Orderflow', gex: 'Optionen (BTC 1h): Bestand, Modell-GEX, Volumen je Preisstufe, kein Signal' };
@@ -2237,12 +2367,12 @@
   const CATEGORIES = [
     { name: L.orderflow, groups: ['fp', 'bubbles', 'bubbles_exo', 'absorb', 'tape', 'depth', 'vpoc', 'delta', 'cvd'] },
     { name: L.profile, groups: ['vp', 'vp_range', 'tpo', 'tpo_month', 'naked', 'running'] },
-    { name: L.levels, groups: ['day', 'week', 'month', 'quarter', 'year', 'session', 'ib'] },
+    { name: L.levels, groups: ['day', 'week', 'month', 'quarter', 'year', 'session', 'ib', 'monday'] },
     { name: L.vwap, groups: ['vwap', 'vwap_bands'] },
-    { name: L.structure, groups: ['structure', 'trend', 'fib'] },
+    { name: L.structure, groups: ['structure', 'trend', 'fib', 'elliott'] },
     { name: L.positioning, groups: ['oi', 'funding', 'premium', 'liq', 'liqev', 'gamma', 'gamma_ob', 'gex'] },
     { name: L.macro, groups: ['dominance', 'macro'] },
-    { name: L.trades, groups: ['plans_lagebild', 'plans_gehirn', 'plans_short', 'plans_mid', 'plans_long', 'plans_old', 'reading', 'reading_de'] },
+    { name: L.trades, groups: ['plans_lagebild', 'plans_gehirn', 'plans_short', 'plans_mid', 'plans_long', 'plans_old', 'reading', 'reading_de', 'overview'] },
     { name: L.usdtd, groups: ['usdtd_swing', 'usdtd_sr', 'usdtd_ema'] },
   ];
   // The layouts are working views (Uzi 09.11.2026: one click for everything orderflow, TPO, footprint or
@@ -2251,16 +2381,41 @@
   // Uzi 10.11.2026 "footprint im OF Pro als Profil"); without fp a TIM layout shows bid × ask.
   const BASE = ['day', 'week', 'month', 'naked', 'structure', 'trend'];
   // Lesen (Hermes 17.11.2026: 21 of 35 layers were on at the first visit): the base levels, sessions, VWAP and
-  // TIM's mid-term plans, about nine layers. A first visit starts here; "TIM Standard" keeps every default layer.
+  // TIM's mid-term plans, about nine layers. The start until 27.12.2026, now the overview is; "TIM Standard" keeps every default layer.
   const READ = ['vwap', 'plans_lagebild', 'plans_gehirn'];  // Uzi 15.12.2026: Lagebild and KI-Gehirn instead of the old 1h rule
+  const INTRADAY = ['1m', '3m', '5m', '15m', '30m', '1h', '2h', '4h'];  // where day profiles and trades exist
+  const SHOW_MIXED = false;  // the menu lists the mixed layouts (those without a part) only while one of them is on
   const TIM_LAYOUTS = [
+    // TIM overview (Uzi 27.12.2026: so many indicators and layouts, "keine einheitliche Ansicht von TIM"): the start.
+    // Only the zones where several layers agree and one line per layer above the chart.
+    { id: 'tim:overview', name: L.overview, part: 'start', clean: true, groups: ['overview'] },
+    // One view per timeframe (Uzi 28.12.2026: "eine 4 Stunden, 1 Stunden und eine Tagesansicht ... mit den richtigen
+    // Indikatoren und der richtigen Sichtweise"): the overview looks at the day, the week or month and quarter, and only
+    // what helps at that distance joins it. Structure and wave count on 4h and day, order flow in every one of them (Uzi
+    // 28.12.2026: "Volume Bubbles ... und Order Flow allgemein fehlt mir"). 15m is for the timing: who is pushing right now.
+    // TIM keeps the single trades for 14 days: no bubbles on the day chart, they would lie on 14 candles.
+    { id: 'tim:quarter', name: L.quarter, part: 'byTime', tf: '15m', market: 'perp', clean: true, groups: ['overview', 'bubbles', 'absorb', 'liqev', 'macro', 'delta', 'cvd', 'oi'] },
+    { id: 'tim:hour', name: L.hour, part: 'byTime', tf: '1h', clean: true, groups: ['overview', 'vp', 'bubbles', 'liqev', 'macro', 'delta', 'cvd', 'oi'] },
+    { id: 'tim:four', name: L.four, part: 'byTime', tf: '4h', clean: true, groups: ['overview', 'structure', 'elliott', 'bubbles', 'macro', 'delta', 'cvd', 'oi'] },
+    { id: 'tim:daily', name: L.daily, part: 'byTime', tf: '1d', clean: true, groups: ['overview', 'structure', 'elliott', 'macro', 'delta', 'oi', 'funding'] },
+    // One view per topic, in his order of reading (Uzi 28.12.2026: "ein Layout für Auction, eins für TPO, eins für Footprint"):
+    // clean, only the topic itself. only: the timeframes the topic exists on; elsewhere the view goes to its tf.
+    { id: 'tim:auction', name: L.auction, part: 'byTopic', tf: '30m', only: INTRADAY, clean: true, groups: ['day', 'week', 'session', 'ib', 'monday'] },
+    { id: 'tim:tpo', name: L.tpo, part: 'byTopic', tf: '30m', only: INTRADAY, clean: true, groups: ['tpo', 'tpo_month'] },
+    { id: 'tim:vp', name: L.vp, part: 'byTopic', tf: '30m', only: INTRADAY, clean: true, groups: ['vp', 'running', 'naked'] },
+    { id: 'tim:vwap', name: L.vwap, part: 'byTopic', clean: true, groups: ['vwap', 'vwap_bands'] },
+    { id: 'tim:orderflow', name: L.orderflow, part: 'byTopic', tf: '15m', only: INTRADAY, market: 'perp', clean: true, groups: ['bubbles', 'absorb', 'delta', 'cvd', 'oi', 'liqev'] },
+    { id: 'tim:footprint', name: L.footprint, part: 'byTopic', tf: '30m', only: INTRADAY, market: 'perp', fp: 'delta', clean: true, view: 40, groups: ['fp', 'bubbles', 'delta', 'oi'] },
+    { id: 'tim:elliott', name: L.elliott, part: 'byTopic', tf: '4h', only: ['1h', '4h', '1d'], clean: true, groups: ['elliott'] },
+    { id: 'tim:structure', name: L.structure, part: 'byTopic', clean: true, groups: ['structure', 'trend'] },
+    // GEX (Uzi 22.12.2026: "gex als eigenes layout"): only options. The GEX bars per strike at the right edge, the gamma
+    // lines (flip, walls, max pain, expected move) and the zones confirmed by an order book wall. Display, no signal.
+    { id: 'tim:gex', name: L.gex, part: 'byTopic', symbol: 'BTCUSDT', tf: '1h', market: 'perp', clean: true, groups: ['gex', 'gamma', 'gamma_ob'] },
+    { id: 'tim:positioning', name: L.positioning, part: 'byTopic', clean: true, groups: ['oi', 'funding', 'premium', 'liq', 'liqev'] },
+    { id: 'tim:macro', name: L.macro, part: 'byTopic', clean: true, groups: ['dominance', 'macro', 'quarter', 'year'] },
+    // Everything below mixes several topics. Not in the menu since 28.12.2026 (Uzi: "aufräumen"), nothing is deleted: a saved
+    // choice, the pages /desk and /reading and "Reset lines" still use them. SHOW_MIXED = true lists them again.
     { id: 'tim:read', name: L.read, groups: READ },
-    { id: 'tim:orderflow', name: L.orderflow, market: 'perp', groups: ['fp', 'bubbles', 'absorb', 'cvd', 'oi', 'liqev', 'vwap'] },
-    { id: 'tim:footprint', name: L.footprint, market: 'perp', fp: 'delta', groups: ['fp', 'bubbles', 'delta', 'oi'] },
-    { id: 'tim:tpo', name: L.tpo, groups: ['tpo', 'tpo_month', 'running', 'session', 'ib'] },
-    { id: 'tim:vp', name: L.vp, groups: ['vp', 'running', 'vwap', 'vwap_bands'] },
-    { id: 'tim:positioning', name: L.positioning, groups: ['oi', 'funding', 'premium', 'liq', 'liqev', 'gamma', 'gamma_ob', 'gex'] },
-    { id: 'tim:macro', name: L.macro, groups: ['dominance', 'macro', 'quarter', 'year'] },
     { id: 'tim:trades', name: L.trades, groups: ['plans_lagebild', 'plans_gehirn'] },
     { id: 'tim:pro', name: L.pro, symbol: 'BTCUSDT', tf: '15m', market: 'perp', fp: 'profile', groups: ['fp', 'bubbles', 'absorb', 'vp', 'cvd', 'oi'] },
     // The three Exo layouts copy the PDF's workspaces (Uzi 15.11.2026: "1 zu 1"). clean: no TIM base levels, like the PDF.
@@ -2298,12 +2453,9 @@
     { id: 'tim:nasdaq', name: L.nasdaq, symbol: 'NDX', tf: '5m', clean: true, groups: ['day', 'week', 'session', 'ib', 'vwap', 'vp', 'delta'] },
     // Meine Reihenfolge (Uzi 22.12.2026: "ATM, TPO, Volume Profile, VWAP, Orderflow, Rhythm, Elliott Wave"): the layers in
     // his order of reading. Auction = day levels with value area and untouched POCs, then the TPO day profile, the volume
-    // profile, VWAP with bands, and order flow (big market orders, delta per candle, CVD). TIM has no layer for rhythm
-    // and Elliott wave yet, so they are missing here. Display, no signal.
+    // profile, VWAP with bands, and order flow (big market orders, delta per candle, CVD). Elliott has a view
+    // of its own (tim:elliott, from 1h up). Display, no signal.
     { id: 'tim:order', name: L.order, symbol: 'BTCUSDT', tf: '30m', market: 'perp', clean: true, groups: ['day', 'naked', 'tpo', 'vp', 'vwap', 'vwap_bands', 'bubbles', 'delta', 'cvd'] },
-    // GEX (Uzi 22.12.2026: "gex als eigenes layout"): only options. The GEX bars per strike at the right edge, the gamma
-    // lines (flip, walls, max pain, expected move) and the zones confirmed by an order book wall. Display, no signal.
-    { id: 'tim:gex', name: L.gex, symbol: 'BTCUSDT', tf: '1h', market: 'perp', clean: true, groups: ['gex', 'gamma', 'gamma_ob'] },
     { id: 'tim:standard', name: L.standard, groups: null },
   ];
   function ownLayouts() {
@@ -2313,18 +2465,43 @@
     } catch (error) { return []; }
   }
   function storeOwn(list) { try { localStorage.setItem(LAYOUT_STORE, JSON.stringify(list)); } catch (error) { /* ignore */ } }
-  // Nothing stored yet: a first visit shows the standard layout, a visitor with ticks from before the layouts has "changed".
+  // Nothing stored yet: a first visit shows the TIM overview, a visitor with ticks from before the layouts has "changed".
+  // Uzi 27.12.2026: whoever still sits on the old start (Lesen) gets the new one, once; every other choice stays.
+  const START_V2 = 'tim-chart-start-v2' + PANE + SPACE;
+  try {
+    if (!SPACE && !localStorage.getItem(START_V2)) {
+      if (localStorage.getItem(LAYOUT_ACTIVE) === 'tim:read') { localStorage.removeItem(LAYOUT_ACTIVE); localStorage.removeItem(STORE); }
+      localStorage.setItem(START_V2, '1');
+    }
+  } catch (error) { /* ignore */ }
   function activeLayout() {
     try {
       const id = localStorage.getItem(LAYOUT_ACTIVE);
-      if (id === null) return localStorage.getItem(STORE) === null ? (START_LAYOUT && !PANE ? START_LAYOUT : 'tim:read') : '';
+      if (id === null) return localStorage.getItem(STORE) === null ? (START_LAYOUT && !PANE ? START_LAYOUT : 'tim:overview') : '';
       return id === '-' ? '' : id;
-    } catch (error) { return START_LAYOUT && !PANE ? START_LAYOUT : 'tim:read'; }  // no storage: shownGroups shows the same layers
+    } catch (error) { return START_LAYOUT && !PANE ? START_LAYOUT : 'tim:overview'; }  // no storage: shownGroups shows the same layers
   }
   function setActiveLayout(id) { try { localStorage.setItem(LAYOUT_ACTIVE, id || '-'); } catch (error) { /* ignore */ } }
   function findLayout(id) {
     if (id.startsWith('own:')) { const own = ownLayouts().find(item => item.name === id.slice(4)); return own ? { ...own, id } : null; }
     return TIM_LAYOUTS.find(item => item.id === id) || null;
+  }
+  const hasTabs = () => !!root.querySelector('a[data-tf]');  // /desk and /reading show one fixed timeframe
+  // In the menu: the views by time only where the timeframe can change; of the mixed ones the one that is on, the page's own
+  // layout (the way back on /desk and /reading) and the USDT.D view on the USDT.D tab, which has no other.
+  function listed(item, active) {
+    if (item.id === active || item.id === START_LAYOUT) return true;
+    if (item.part) return item.part !== 'byTime' || hasTabs();
+    return SHOW_MIXED || (item.id === 'tim:usdtd' && symbol === 'USDTD');
+  }
+  // The name of a view by time always fits the candles: a timeframe in the address picks its view (none for it: the
+  // overview), without one the saved view brings its own timeframe.
+  function matchTimeframe() {
+    const here = findLayout(activeLayout());
+    if (!here || here.part !== 'byTime' || here.tf === timeframe || !hasTabs()) return;
+    if (!PANE && !new URL(location.href).searchParams.has('tf')) { timeframe = host.dataset.tf = here.tf; markTabs(); return; }
+    const there = TIM_LAYOUTS.find(item => item.part === 'byTime' && item.tf === timeframe) || findLayout('tim:overview');
+    saveGroups(new Set(there.groups)); setActiveLayout(there.id);
   }
   function buildLayouts() {
     if (!layoutBox) return;
@@ -2340,9 +2517,13 @@
       parent.append(option);
     };
     if (!findLayout(active)) add(select, '', '– ' + L.changed + ' –');
-    const tim = document.createElement('optgroup'); tim.label = L.tim;
-    for (const item of TIM_LAYOUTS) add(tim, item.id, item.name);
-    select.append(tim);
+    for (const part of ['start', 'byTime', 'byTopic', 'more']) {
+      const items = TIM_LAYOUTS.filter(item => (item.part || 'more') === part && listed(item, active));
+      if (!items.length) continue;
+      const group = document.createElement('optgroup'); group.label = L[part];
+      for (const item of items) add(group, item.id, item.name);
+      select.append(group);
+    }
     const own = ownLayouts();
     if (own.length) {
       const mine = document.createElement('optgroup'); mine.label = L.own;
@@ -2351,6 +2532,16 @@
     }
     select.addEventListener('change', () => { if (select.value) applyLayout(select.value); });
     caption.append(select);
+    if (overBox) {  // one click to the start view and to the three timeframe views from any layout
+      const quick = EN ? { overview: 'TIM overview', quarter: '15 min', hour: '1 hour', four: '4 hours', daily: 'Day' } : { overview: 'TIM Gesamtbild', quarter: '15 Min', hour: '1 Stunde', four: '4 Stunden', daily: 'Tag' };
+      for (const [key, name] of Object.entries(quick)) {
+        const node = document.createElement('button'), on = active === 'tim:' + key;
+        node.type = 'button'; node.className = 'tc-tab' + (on ? ' tc-tab--active' : ''); node.textContent = name;
+        node.setAttribute('aria-pressed', on ? 'true' : 'false');
+        node.addEventListener('click', () => applyLayout('tim:' + key));
+        layoutBox.append(node);
+      }
+    }
     layoutBox.append(caption);
     const button = (text, handler, enabled = true) => {
       const node = document.createElement('button');
@@ -2371,6 +2562,8 @@
     const all = new Set(Object.keys(model.groups));
     const wanted = layout.id.startsWith('own:') ? layout.groups : layout.groups ? (layout.clean ? layout.groups : BASE.concat(layout.groups)) : model.default_groups;
     const groups = new Set(wanted.filter(key => all.has(key)));
+    const zones = groups.has('overview') && !shownGroups().has('overview');  // the zone names need room at the right edge
+    const zoomed = (findLayout(activeLayout()) || {}).view;  // a close-up ends with its layout
     saveGroups(groups);
     setActiveLayout(id);
     if (layout.fp || !layout.id.startsWith('own:')) setFpStyle(layout.fp || 'cells');
@@ -2391,9 +2584,9 @@
     applyVisibility(groups);
     // The AI overlay explains the last 24 candles: show those, with room for the boxes.
     if (layout.id === 'tim:ai' && model.candles.length) chart.timeScale().setVisibleLogicalRange(viewRange(34));
-    else if (layout.view && model.candles.length) chart.timeScale().setVisibleLogicalRange(viewRange(layout.view));
+    else if ((layout.view || zoomed || zones) && model.candles.length) chart.timeScale().setVisibleLogicalRange(viewRange(layout.view || 168));
     buildLayouts();
-    const tab = layout.tf && layout.tf !== timeframe ? root.querySelector(`a[data-tf='${layout.tf}']`) : null;
+    const tab = layout.tf && layout.tf !== timeframe && !(layout.only || []).includes(timeframe) ? root.querySelector(`a[data-tf='${layout.tf}']`) : null;
     if (tab) tab.click(); else if (reload) { showMarket(); load(); }
   }
   function askName(preset) {
@@ -2571,6 +2764,9 @@
     if (shownGroups().has('vp_range')) to = count + EXO.vp.offset + EXO.vp.width + 3;  // room for the profile right of the last candle
     if (shownGroups().has('gex')) to = Math.max(to, count + Math.round(width * 0.25));  // room for the three option columns at the right edge
     if (shownGroups().has('depth')) to = Math.max(to, count + Math.round(width * 0.25));  // room for the order book at the right edge
+    if (shownGroups().has('overview') && model.overview) {  // room for the names of the zones, never over the candles
+      to = Math.max(to, count + Math.ceil(width * Math.min(0.48, 175 / Math.max(1, box.clientWidth - 80))));
+    }
     const ev = shownGroups().has('macro') && (model.macro_ahead || [])[0];
     const step = model.interval_seconds, last = model.candles.length ? model.candles[model.candles.length - 1] : null;
     if (ev && step && last) {
@@ -2590,6 +2786,8 @@
     bubbles.exo = groups.has('bubbles_exo') && !groups.has('bubbles');
     vwapFill.visible = groups.has('vwap_bands');
     zoneFill.visible = groups.has('gamma_ob');
+    overview.visible = groups.has('overview');
+    elliott.visible = groups.has('elliott');
     gexBars.visible = groups.has('gex');
     const rangeOn = groups.has('vp_range');
     const openRange = rangeOn && !vpr.visible && model && model.candles.length;  // newly switched on: make room right of the candles
@@ -2602,7 +2800,7 @@
     depth.visible = depthOn;
     if (openDepth) chart.timeScale().setVisibleLogicalRange(viewRange(168));
     if (depthOn) depth.poll(); else depth.stop();
-    for (const layer of [bubbles, vwapFill, zoneFill, gexBars, vpr, vpoc, tape, depth]) if (layer.requestUpdate) layer.requestUpdate();
+    for (const layer of [bubbles, vwapFill, zoneFill, overview, elliott, gexBars, vpr, vpoc, tape, depth]) if (layer.requestUpdate) layer.requestUpdate();
   }
   function applyVisibility(groups) {
     planMarkers(groups);
@@ -2621,6 +2819,7 @@
     reading.groups = groups;
     if (reading.requestUpdate) reading.requestUpdate();
     if (tpo.requestUpdate) tpo.requestUpdate();
+    showOverview();
   }
 
   function drawLines() {
@@ -2798,6 +2997,49 @@
     dayBox.replaceChildren(name, text);
   }
 
+  // TIM overview above the chart: the sum in one line, one button per layer (opens its own layout), the way up and down.
+  const OVER_LAYERS = [['auction', EN ? 'Auction' : 'Auktion', 'tim:auction'], ['tpo', 'TPO', 'tim:tpo'], ['vp', 'Volume Profile', 'tim:vp'],
+    ['vwap', 'VWAP', 'tim:vwap'], ['flow', 'Orderflow', 'tim:orderflow'], ['structure', EN ? 'Structure' : 'Struktur', 'tim:structure']];
+  function showOverview() {
+    if (!overBox) return;
+    overBox.hidden = !model || !shownGroups().has('overview');
+    if (overBox.hidden) return;
+    const o = model.overview;
+    const make = (tag, cls, text) => { const node = document.createElement(tag); node.className = cls; node.textContent = text; return node; };
+    if (!o) {
+      overBox.replaceChildren(make('span', 'tc-over__note', EN ? 'Too little data for the overview here: choose another coin or timeframe.' : 'Hier fehlen Daten für das Gesamtbild: bitte andere Münze oder anderen Zeitrahmen wählen.'));
+      return;
+    }
+    const lean = EN ? { 1: 'rather up', '-1': 'rather down', 0: 'no clear picture' } : { 1: 'eher aufwärts', '-1': 'eher abwärts', 0: 'kein klares Bild' };
+    const count = EN ? `${o.up} up, ${o.down} down, ${o.neutral} neutral` : `${o.up} hoch, ${o.down} runter, ${o.neutral} neutral`;
+    const view = EN ? { day: 'Today', week: 'This week', month: 'Month and quarter' } : { day: 'Heute', week: 'Diese Woche', month: 'Monat und Quartal' };
+    const head = make('b', 'tc-over__sum', o.up + o.down + o.neutral ? `${view[o.view]}: ${lean[o.lean]} (${count})` : `${view[o.view]}: ${EN ? 'no values yet' : 'noch keine Werte'}`);
+    const row = make('div', 'tc-over__row', '');
+    for (const [key, name, target] of OVER_LAYERS) {
+      if (!(key in o.votes)) continue;  // this layer says nothing at this distance
+      const v = o.votes[key];
+      const say = v === null || v === undefined ? (EN ? 'no data' : 'keine Daten') : v > 0 ? (EN ? 'up' : 'hoch') : v < 0 ? (EN ? 'down' : 'runter') : 'neutral';
+      const node = make('button', 'tc-over__layer tc-over__layer--' + (v > 0 ? 'up' : v < 0 ? 'down' : 'flat'), `${name} ${v > 0 ? '▲' : v < 0 ? '▼' : '–'}`);
+      node.type = 'button';
+      node.setAttribute('aria-label', `${name}: ${say}. ${EN ? 'Open the details' : 'Einzelheiten öffnen'}`);
+      node.title = EN ? 'Open the details' : 'Einzelheiten öffnen';
+      node.addEventListener('click', () => applyLayout(target));
+      row.append(node);
+    }
+    const way = up => {
+      const side = o.zones.filter(z => (up ? z.high > model.last : z.low < model.last));
+      if (!up) side.reverse();
+      if (!side.length) return EN ? `${up ? 'Above' : 'Below'}: no mark left` : `${up ? 'Oben' : 'Unten'}: keine Marke mehr`;
+      const edge = fmt(up ? side[0].high : side[0].low), room = side[1] && fmt(up ? side[1].low : side[1].high);
+      return `${EN ? (up ? 'Above' : 'Below') : (up ? 'Über' : 'Unter')} ${edge}: ${room ? (EN ? `next mark ${room}` : `nächste Marke ${room}`) : (EN ? 'no further mark' : 'dahinter keine Marke')}`;
+    };
+    const note = (o.day_young ? (EN ? 'There are no values for today yet. ' : 'Für heute gibt es noch keine Werte. ') : '')
+      + (EN ? 'Describes the situation, not a signal.' : 'Beschreibt nur die Lage, kein Signal.');
+    const focused = [...overBox.querySelectorAll('button')].indexOf(document.activeElement);  // the 5 s refresh keeps the keyboard focus
+    overBox.replaceChildren(head, row, make('span', 'tc-over__way', way(true)), make('span', 'tc-over__way', way(false)), make('span', 'tc-over__note', note));
+    if (focused >= 0) overBox.querySelectorAll('button')[focused].focus();
+  }
+
   let hovering = false;  // the legend shows the bar under the mouse: the live price must not overwrite it
   chart.subscribeCrosshairMove(param => {
     const bar = param && param.time ? param.seriesData.get(candles) : null;
@@ -2879,6 +3121,7 @@
       }
       setLegend(null);
       showDayLight();
+      showOverview();
       const notes = (model.notes || []).concat(model.footprint && model.footprint.note ? [model.footprint.note] : []).join(' · ');
       const trades = model.trades_updated_at ? ` · Trades: ${model.trade_source} (${T.asOf} ${new Date(model.trades_updated_at).toLocaleTimeString(LOCALE)})` : '';
       const h = model.perp_health;
@@ -2907,6 +3150,10 @@
     const tab = event.target.closest && event.target.closest('a[data-tf]');
     if (tab) {
       event.preventDefault();
+      // Inside the timeframe views (1 hour, 4 hours, day) the tab brings the view of that timeframe, not only its candles.
+      const here = findLayout(activeLayout()), there = TIM_LAYOUTS.find(item => item.part === 'byTime' && item.tf === tab.dataset.tf);
+      if (here && here.part === 'byTime' && there && there !== here && model) { applyLayout(there.id); return; }
+      if (here && here.part === 'byTime' && !there && model) applyLayout('tim:overview');  // no view for this timeframe: its name must not stay
       timeframe = tab.dataset.tf;
       markTabs();
       if (PANE) rememberPane();
@@ -2922,7 +3169,7 @@
     const coin = PANE && event.target.closest && event.target.closest('a[data-symbol]');
     if (coin) {  // second pane: the coin changes in place, the page (and the first chart) stays
       event.preventDefault();
-      if (coin.dataset.symbol !== symbol) { symbol = coin.dataset.symbol; markTabs(); rememberPane(); load(); }
+      if (coin.dataset.symbol !== symbol) { symbol = coin.dataset.symbol; markTabs(); rememberPane(); buildLayouts(); load(); }
       return;
     }
     const action = event.target.closest && event.target.closest('[data-action]');
@@ -2971,6 +3218,7 @@
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) { load(); tick(); } else { clearTimeout(timer); clearTimeout(tickTimer); }
   });
+  matchTimeframe();
   load();
   tick();
   return {
