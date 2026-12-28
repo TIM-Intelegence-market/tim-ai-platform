@@ -461,7 +461,9 @@ def chart_page(symbol: str | None, timeframe: str | None, summary: str = "", bel
         if cut:
             body += ("<details class='pub-fold pub-moves'><summary>Why did the price move? Recent large moves explained</summary>"
                      + cut + moves + "</details>")
-        body += "</div><p id='tc-text-age' class='cc-note' hidden></p>"
+        body += "</div>"
+    if summary or below:
+        body += "<p id='tc-text-age' class='cc-note' hidden></p>"
     return shell("Chart", "/chart", body + below, extra_css=DESK_CSS)
 
 
@@ -1284,8 +1286,8 @@ def chart_key(t: Any) -> str:
     )
     rows = "".join(f"<li><span class='dk-sw dk-sw--{cls}'></span><span><b>{_safe(name)}</b>: {_safe(text)}</span></li>"
                    for cls, name, text in items)
-    more = t("Linien weiter als 8 % vom Kurs weg stehen nur in den Spalten unten. Alles andere (Gamma, Liquidationen, VWAP, Struktur) unter „Ebenen einzeln“.",
-             "Lines more than 8 % from the price are only listed in the columns below. Everything else (gamma, liquidations, VWAP, structure) under “Single layers”.")
+    more = t("Linien weiter als 8 % vom Kurs weg stehen nur unten unter „Alle Zahlen“. Alles andere (Gamma, Liquidationen, VWAP, Struktur) unter „Ebenen einzeln“.",
+             "Lines more than 8 % from the price are only listed below under “All numbers”. Everything else (gamma, liquidations, VWAP, structure) under “Single layers”.")
     return (f"<details class='dk-more'><summary>{t('Was bedeuten die Linien im Chart?', 'What do the lines on the chart mean?')}</summary>"
             f"<ul class='dk-key' aria-label='{_safe(t('Legende', 'Legend'))}'>{rows}</ul><p class='dk-note'>{_safe(more)}</p></details>")
 
@@ -1419,8 +1421,11 @@ def desk_topics(desk: Mapping[str, Any], lang: str) -> str:
         f"<tr><td><span class='dk-tag'>{kind.upper()}</span> {md._k(z['low'])}–{md._k(z['high'])}</td>"
         f"<td class='dk-num'>{md._k(z['mid'])}{_rel(z['mid'])}</td></tr>"
         for kind in ("hvn", "lvn") for z in nd.get(kind) or [])
+    price_text = r["price"]
+    if (pr.get("break") or {}).get("state") in ("holding", "confirmed"):  # the vote follows the break, the sentence alone names the old pattern
+        price_text += " " + md.break_text(desk, lang)
     marks = f"<div class='dk-box'><h3>{t('Nächste Marken über und unter dem Kurs', 'Nearest marks above and below the price')}</h3>{desk_marks(desk, lang, t)}</div>"
-    position = topic("dk-p", t("2 Preis", "2 Price"), "structure", r["price"], marks,
+    position = topic("dk-p", t("2 Preis", "2 Price"), "structure", price_text, marks,
         f"<div class='dk-box'><h3>{t('Struktur', 'Structure')}</h3><table class='dk-table'>"
         f"<tr><td>{_safe(pr['tf'])}</td><td><span class='dk-tag dk-tag--{_safe(pr['structure'])}'>{_safe(struct)}</span></td></tr>"
         f"<tr><td>{t('Letztes Hoch', 'Last swing high')}</td><td class='dk-num'>{md._k(pr['last_high'])}</td></tr>"

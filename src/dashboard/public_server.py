@@ -424,13 +424,13 @@ class PublicDashboardServer:
         return text
 
     def desk_html(self) -> str:
-        """The market read under the chart; a failure only hides it."""
+        """The market read under the chart. A failure shows the waiting text: a missing box would stop the refresh of the whole page text."""
         from src.dashboard import public_en
 
         try:
             return public_en.desk_under_chart(self.desk)
         except Exception:  # noqa: BLE001 - the chart must still render
-            return ""
+            return public_en.desk_under_chart(None)
 
     def live_status(self) -> dict[str, Any] | None:
         """The live trader's status file; missing, too big or broken means "no live data"."""

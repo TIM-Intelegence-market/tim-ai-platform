@@ -112,6 +112,14 @@ def test_lower_part_has_three_topics_with_the_tables_folded_and_says_nothing_twi
     assert "▼ down" in public_en.desk_topics(desk, "en")
 
 
+def test_the_price_topic_explains_a_break_that_overrules_the_old_pattern():
+    desk = _broken_up(3, 1.0)
+    assert desk["price_read"]["break"]["state"] in ("holding", "confirmed")
+    for lang in ("en", "de"):
+        price = public_en.desk_topics(desk, lang).split("<article class='dk-topic")[2]
+        assert market_desk.break_text(desk, lang) in price.split("<div class='dk-box'>")[0]
+
+
 def test_nearest_marks_stand_in_order_around_the_price():
     desk = market_desk.build(_model([50_000, 49_000, 48_000, 47_000, 46_000, 45_000]), "DOWN", None, None, now=NOW)
     table = public_en.desk_marks(desk, "en", lambda _, english: english)
@@ -125,6 +133,9 @@ def test_the_read_stands_under_the_chart_for_members_only(server):  # noqa: F811
     public.desk_thread.join(timeout=30)
     public.desk = None
     assert "it appears here in a minute" in public.desk_html()
+    public.desk = {"status": "OK"}  # broken: the box stays, so the page text goes on refreshing
+    assert "id='tc-desk' data-fresh" in public.desk_html()
+    assert "id='tc-text-age'" in public_en.chart_page("BTCUSDT", "1h", "", public.desk_html())
     public.desk = market_desk.build(_model([50_000, 49_000, 48_000, 47_000, 46_000, 45_000]), "DOWN", None, None, now=NOW)
     status, headers, body = _get(base + "/chart")
     assert status == 200 and body.index("id='tc-live-chart'") < body.index("id='tc-desk' data-fresh") and "1 Auction" in body
