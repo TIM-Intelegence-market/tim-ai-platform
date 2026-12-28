@@ -178,7 +178,7 @@ class MonkeyBands:
                 self.last[name] = (now, job.result())
             except Exception as error:  # noqa: BLE001 - one exchange down must not stop the others
                 self.errors[name] = f"{type(error).__name__}: {error}"[:200]
-        used = {name: found for name, (at, found) in self.last.items() if now - at <= CARRY_S}
+        used = {name: found for name, (at, found) in self.last.items() if 0 <= now - at <= CARRY_S}
         if len(used) < MIN_VENUES or len(self.errors) == len(VENUES):
             return False
         bands: list[list[float] | None] = []

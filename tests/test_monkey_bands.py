@@ -98,10 +98,12 @@ def test_a_reading_carries_the_time_of_the_last_answer(tmp_path: Path) -> None:
 
 def test_a_clock_set_back_keeps_the_readings_in_order(tmp_path: Path) -> None:
     now = [T0 + 100.0]
-    bands = mb.MonkeyBands(tmp_path, _fetch(_answers(3, 1)), lambda: now[0])
+    answers = _answers(3, 1)
+    bands = mb.MonkeyBands(tmp_path, _fetch(answers), lambda: now[0])
     assert bands.read()
-    now[0] = T0 + 50.0
+    now[0], answers["api.binance.com"] = T0 + 50.0, TimeoutError("slow")
     assert bands.read() and [row[0] for row in bands.rows] == [T0 + 50, T0 + 100]
+    assert bands.rows[0][2] == (5,) * 4  # the failed exchange's reading is from "later" and does not count
 
 
 def test_the_same_distance_counts_on_both_sides() -> None:
