@@ -54,6 +54,7 @@ DATA_DIR = Path("data/monkey_bands")
 Levels = list[tuple[float, float]]
 Books = tuple[Levels, Levels]  # bids, asks as (price, quantity)
 Fetch = Callable[[str], Any]
+Reading = tuple[int, tuple[float | None, ...], tuple[int, ...]]  # time s, ratio per band, venues behind each band
 
 
 def _pairs(rows: Sequence[Sequence[Any]]) -> Levels:
@@ -137,9 +138,8 @@ class MonkeyBands:
         self.directory = Path(directory)
         self.fetch = fetch or fetch_json
         self.clock = clock or time.time
-        self.rows: list[tuple[int, tuple[float | None, ...]]] = []  # (time s, ratio per band)
+        self.rows: list[Reading] = []
         self.last: dict[str, tuple[float, dict[str, Any]]] = {}     # venue -> (time, band_sums)
-        self.venues: list[int] = [0] * len(BANDS)                   # venues behind each band of the newest reading
         self.errors: dict[str, str] = {}
 
     def load(self) -> None:
@@ -155,13 +155,12 @@ class MonkeyBands:
                         rows[int(row["t"])] = row
                 except (ValueError, KeyError, TypeError):
                     continue  # a line cut off by a crash
-        self.rows = [(t, self._ratios(row["bands"])) for t, row in sorted(rows.items()) if t >= oldest.timestamp()]
-        if rows:
-            self.venues = [b[2] if b else 0 for b in rows[max(rows)]["bands"]]
+        self.rows = [self._reading(t, row["bands"]) for t, row in sorted(rows.items()) if t >= oldest.timestamp()]
 
     @staticmethod
-    def _ratios(bands: Sequence[Sequence[float] | None]) -> tuple[float | None, ...]:
-        return tuple((b[0] - b[1]) / (b[0] + b[1]) if b and b[0] + b[1] > 0 else None for b in bands)
+    def _reading(t: int, bands: Sequence[Sequence[float] | None]) -> Reading:
+        ratios = tuple((b[0] - b[1]) / (b[0] + b[1]) if b and b[0] + b[1] > 0 else None for b in bands)
+        return t, ratios, tuple(int(b[2]) if b else 0 for b in bands)
 
     def _venue(self, name: str) -> dict[str, Any]:
         url, parse = VENUES[name]
@@ -197,15 +196,14 @@ class MonkeyBands:
                 if file.read(1) != b"\n":  # a line cut off by a crash must not swallow this one
                     file.write(b"\n")
             file.write(json.dumps(row, separators=(",", ":")).encode() + b"\n")
-        self.rows.append((int(now), self._ratios(bands)))
-        self.venues = [b[2] if b else 0 for b in bands]
+        self.rows.append(self._reading(int(now), bands))
         while self.rows[0][0] < now - DAYS_KEPT * 86_400:
             self.rows.pop(0)
         return True
 
     def store(self) -> dict[str, Any]:
         """What the chart needs (``DashboardState.monkey_bands``)."""
-        return {"symbol": SYMBOL, "rows": list(self.rows), "venues": list(self.venues)}
+        return {"symbol": SYMBOL, "rows": list(self.rows)}
 
 
 def chart_bands(store: Mapping[str, Any] | None, candles: Sequence[Mapping[str, Any]], interval_s: int, symbol: str,
@@ -218,11 +216,11 @@ def chart_bands(store: Mapping[str, Any] | None, candles: Sequence[Mapping[str, 
     if not store or store.get("symbol") != symbol or not store.get("rows") or not candles:
         return None
     rows = store["rows"]
-    times = [t for t, _ in rows]
+    times = [row[0] for row in rows]
     points: list[list[float]] = []
     side = [0] * len(BANDS)
     dark = [0] * len(BANDS)
-    current, shown = None, 0
+    current, shown, venues = None, 0, ()
     last_close = int(candles[-1]["time"]) + interval_s
     if interval_s > 7 * 86_400:  # a month ends with the calendar, not after 31 days
         last_close = int((datetime.fromtimestamp(int(candles[-1]["time"]), UTC) + timedelta(days=32)).replace(day=1).timestamp())
@@ -235,7 +233,7 @@ def chart_bands(store: Mapping[str, Any] | None, candles: Sequence[Mapping[str, 
         if k < 0 or times[k] < oldest:
             side, dark, current = [0] * len(BANDS), [0] * len(BANDS), None
             continue
-        shown, ratios = rows[k]
+        shown, ratios, venues = rows[k]
         lit, flipped = [], []
         for b, ratio in enumerate(ratios):
             sign = 0 if not ratio else (1 if ratio > 0 else -1)
@@ -251,7 +249,7 @@ def chart_bands(store: Mapping[str, Any] | None, candles: Sequence[Mapping[str, 
     if shown < now.timestamp() - READING_MAX_AGE_S:
         current = None  # the reading behind the newest candle is old (no readings or no new candles): not the present
     return {"bands": [[inner, outer] for inner, outer, _, _ in BANDS], "points": points, "now": current,
-            "venues": list(store.get("venues") or []), "since": datetime.fromtimestamp(times[0], UTC).isoformat(),
+            "venues": list(venues), "since": datetime.fromtimestamp(times[0], UTC).isoformat(),
             "updated_at": datetime.fromtimestamp(times[-1], UTC).isoformat()}
 
 

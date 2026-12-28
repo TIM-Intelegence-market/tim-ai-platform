@@ -108,7 +108,7 @@ def test_a_band_never_rests_on_one_exchange(tmp_path: Path) -> None:
     answers.update({"api.binance.com": short, "api.exchange.coinbase.com": short, "api.bybit.com": {"result": {"b": bids, "a": asks}},
                     "www.okx.com": {"data": [short]}, "api-pub.bitfinex.com": [[p, 1, q] for p, q in bids] + [[p, 1, -q] for p, q in asks]})
     bands = mb.MonkeyBands(tmp_path, _fetch(answers), lambda: T0)
-    assert bands.read() and bands.venues == [6, 6, 0, 0] and bands.rows[0][1][2:] == (None, None)
+    assert bands.read() and bands.rows[-1][2] == (6, 6, 0, 0) and bands.rows[0][1][2:] == (None, None)
 
 
 def test_the_open_candle_shows_no_old_reading() -> None:
@@ -125,6 +125,12 @@ def test_the_open_candle_shows_no_old_reading() -> None:
         assert mb.chart_bands(late, _candles(1), 3600, "BTCUSDT", _at(T0 + seconds))["now"] is None
 
 
+def test_the_exchanges_belong_to_the_reading_that_is_shown() -> None:
+    store = _store((T0 + 3590, 0.5), (T0 + 3610, 0.7))  # six exchanges, then two in the candle still missing
+    model = mb.chart_bands(store, _candles(1), 3600, "BTCUSDT", _at(T0 + 3620))
+    assert model["now"][0]["ratio"] == 0.5 and model["venues"][0] == 6
+
+
 def test_a_month_ends_with_the_calendar() -> None:
     february, march = (int(datetime(2027, m, 1, tzinfo=UTC).timestamp()) for m in (2, 3))
     store = _store((march - 60, 0.5), (march + 3600, -0.7))
@@ -138,9 +144,9 @@ def test_a_failed_exchange_keeps_its_last_reading_for_ten_minutes_then_drops_out
     assert bands.read()
     answers["api.kraken.com"] = TimeoutError("slow")
     now[0] += 120
-    assert bands.read() and bands.venues == [6] * 4 and list(bands.errors) == ["kraken"]
+    assert bands.read() and bands.rows[-1][2] == (6,) * 4 and list(bands.errors) == ["kraken"]
     now[0] += 600
-    assert bands.read() and bands.venues == [5] * 4
+    assert bands.read() and bands.rows[-1][2] == (5,) * 4
     for host in answers:
         answers[host] = TimeoutError("offline")
     now[0] += 120
@@ -151,8 +157,8 @@ def _candles(n: int, step: int = 3600) -> list[dict[str, float]]:
     return [{"time": T0 + i * step, "close": 1000.0 + i} for i in range(n)]
 
 
-def _store(*rows: tuple[int, float]) -> dict:
-    return {"symbol": "BTCUSDT", "rows": [(t, (r, None, None, None)) for t, r in rows], "venues": [6, 6, 3, 3]}
+def _store(*rows: tuple[int, float], venues: tuple[int, ...] = (6, 2, 5)) -> dict:
+    return {"symbol": "BTCUSDT", "rows": [(t, (r, None, None, None), (venues[i % 3], 0, 0, 0)) for i, (t, r) in enumerate(rows)]}
 
 
 def _at(seconds: int) -> datetime:
