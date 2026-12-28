@@ -128,7 +128,7 @@ GROUP_NAMES = {
     "bubbles_exo": "Market Order Bubbles Exo-Stil (Medium ×3, Large ×4,5)",
     "tape": "Großorder-Zonen (mehrere große Market Orders am selben Preis: Anzahl | Käuferanteil)",
     "depth": "Orderbuch live am rechten Rand (Limit-Orders: rot Verkauf, grün Kauf)",
-    "monkey": "Monkey Bands (Übergewicht im Orderbuch, 6 Börsen, nur BTC)",
+    "monkey": "Monkey Bands (Übergewicht im Orderbuch, bis zu 6 Börsen, nur BTC)",
     "vp_range": "Volume Profile Range (240 Kerzen, 130 Zeilen, VA 70 %, Nodes)",
     "vpoc": "VPOC je Kerze (Delta-Seite, Schwelle 50 %, Trapped)",
     "plans_lagebild": "Lagebild-Trades (ein Gesamturteil, Papier)", "plans_gehirn": "KI-Gehirn-Trades (Papier)",

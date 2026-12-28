@@ -116,6 +116,18 @@ def test_the_open_candle_shows_no_old_reading() -> None:
     assert mb.chart_bands(store, _candles(1), 3600, "BTCUSDT", _at(T0 + 200))["now"][0]["strength"] == 2
     old = mb.chart_bands(store, _candles(1), 3600, "BTCUSDT", _at(T0 + 3500))
     assert old["now"] is None and old["points"] == []
+    # the candles stopped coming: the closed candle keeps its reading, but it is not the present
+    stale = mb.chart_bands(store, _candles(1), 3600, "BTCUSDT", _at(T0 + 7200))
+    assert stale["now"] is None and len(stale["points"]) == 1
+    fresh = mb.chart_bands(_store((T0 + 10, 0.5), (T0 + 7190, 0.5)), _candles(1), 3600, "BTCUSDT", _at(T0 + 7200))
+    assert fresh["now"] is None
+
+
+def test_a_month_ends_with_the_calendar() -> None:
+    february, march = (int(datetime(2027, m, 1, tzinfo=UTC).timestamp()) for m in (2, 3))
+    store = _store((march - 60, 0.5), (march + 3600, -0.7))
+    model = mb.chart_bands(store, [{"time": february, "close": 1.0}], 31 * 86_400, "BTCUSDT", _at(march + 3700))
+    assert [p[2] for p in model["points"]] == [2] and model["now"] is None
 
 
 def test_a_failed_exchange_keeps_its_last_reading_for_ten_minutes_then_drops_out(tmp_path: Path) -> None:
