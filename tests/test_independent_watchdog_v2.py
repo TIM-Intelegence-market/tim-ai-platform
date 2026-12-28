@@ -181,15 +181,30 @@ def test_old_market_data_are_never_called_live() -> None:
 
 # 26. and 27.12.2026: under overload `timctl status` needed more than its 10 s. That counted as "TIM is not running", and
 # the watchdog restarted a TIM whose dashboard answered and whose trades were seconds old (once 8 minutes without data).
-def _runtime_probe(monkeypatch, tmp_path, script: str, limit: float = 10.0) -> dict:
+def _runtime_probe(monkeypatch, tmp_path, script: str, hang_until=None, ps: str = "") -> dict:
     import asyncio
 
     from src.operational import watchdog as module
 
     (tmp_path / "scripts").mkdir()
     (tmp_path / "scripts/timctl").write_text(script, encoding="utf-8")
-    original = asyncio.wait_for
-    monkeypatch.setattr(module.asyncio, "wait_for", lambda task, timeout: original(task, min(timeout, limit)))
+    original, spawn = asyncio.wait_for, asyncio.create_subprocess_exec
+
+    async def time_out_once_it_runs(task, timeout):
+        if timeout != 10:  # only the status probe has 10 s
+            return await original(task, timeout)
+        while not (hang_until.exists() and hang_until.read_text()):
+            await asyncio.sleep(0.05)
+        return await original(task, 0.1)
+
+    async def listed(program, *arguments, **options):
+        if program == "/bin/ps":
+            program, arguments = "/bin/echo", (ps,)
+        return await spawn(program, *arguments, **options)
+
+    if hang_until is not None:
+        monkeypatch.setattr(module.asyncio, "wait_for", time_out_once_it_runs)
+    monkeypatch.setattr(module.asyncio, "create_subprocess_exec", listed)
     return asyncio.run(module.IndependentWatchdog(tmp_path, "postgresql:///x")._runtime())
 
 
@@ -200,7 +215,7 @@ def _with(**facts) -> dict:
 def test_a_status_probe_without_an_answer_is_shown_but_restarts_nothing(monkeypatch, tmp_path) -> None:
     pid_file = tmp_path / "pid"
     script = f"import os, time\nopen({str(pid_file)!r}, 'w').write(str(os.getpid()))\ntime.sleep(60)\n"
-    probe = _runtime_probe(monkeypatch, tmp_path, script, limit=2.0)
+    probe = _runtime_probe(monkeypatch, tmp_path, script, hang_until=pid_file)
     assert probe["runtime_running"] is None and probe["runtime_probe_error"] == "TimeoutError"
     with pytest.raises(ProcessLookupError):  # the probe is not left behind
         os.kill(int(pid_file.read_text()), 0)
@@ -210,14 +225,23 @@ def test_a_status_probe_without_an_answer_is_shown_but_restarts_nothing(monkeypa
     assert restartable_failures(report) == ()
 
 
-@pytest.mark.parametrize("script", ["print('{\"status\": \"BLOCKED\"}'); raise SystemExit(2)", "print('no json')", "print('[]')"])
+@pytest.mark.parametrize("script", ["print('{\"status\": \"BLOCKED\"}'); raise SystemExit(2)", "print('no json')", "print('[]')",
+                                    "print('{\"service\": {}}')", "print('{\"service\": {\"loaded\": true}}')"])
 def test_a_blocked_or_unreadable_answer_is_unknown_too(monkeypatch, tmp_path, script: str) -> None:
     probe = _runtime_probe(monkeypatch, tmp_path, script)
     assert probe["runtime_running"] is None and probe["runtime_probe_error"]
 
 
+STOPPED = "print('{\"service\": {\"loaded\": false, \"state\": \"STOPPED\", \"pid\": null}}')"
+
+
+def test_stopped_is_not_believed_while_the_process_runs(monkeypatch, tmp_path) -> None:
+    probe = _runtime_probe(monkeypatch, tmp_path, STOPPED, ps=f"123 python {tmp_path / 'main.py'}")
+    assert probe["collector_pids"] == [123] and probe["runtime_running"] is None and probe["runtime_probe_error"]
+
+
 def test_a_stopped_service_is_still_restarted(monkeypatch, tmp_path) -> None:
-    probe = _runtime_probe(monkeypatch, tmp_path, "print('{\"service\": {\"loaded\": false, \"state\": \"STOPPED\", \"pid\": null}}')")
+    probe = _runtime_probe(monkeypatch, tmp_path, STOPPED)
     assert probe["runtime_running"] is False and probe["runtime_probe_error"] is None
     assert restartable_failures(_with(runtime_running=False)) == ("runtime_process",)
 

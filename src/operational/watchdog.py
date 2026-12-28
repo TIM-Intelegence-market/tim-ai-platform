@@ -232,8 +232,8 @@ class IndependentWatchdog:
                 process.kill()  # else every timed-out probe stays behind and adds to the load
                 await process.wait()
         service = payload.get("service") if isinstance(payload, dict) else None
-        if not isinstance(service, dict):
-            service, error = {}, error or "no service in the answer"
+        if not (isinstance(service, dict) and isinstance(service.get("loaded"), bool) and isinstance(service.get("state"), str)):
+            service, error = {}, error or "no service state in the answer"
         runtime_pid = service.get("pid")
         collector_pids: list[int] = []
         try:
@@ -252,6 +252,8 @@ class IndependentWatchdog:
                     continue
         except (OSError, asyncio.TimeoutError):
             collector_pids = []
+        if service.get("loaded") is False and collector_pids:
+            error = "reported stopped, but its process runs"  # timctl also says STOPPED when launchctl itself failed
         return {
             "runtime_running": None if error else service.get("loaded") is True and service.get("state") == "RUNNING",
             "runtime_probe_error": error,
