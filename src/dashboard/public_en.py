@@ -1221,11 +1221,14 @@ def desk_now(desk: Mapping[str, Any], t: Any) -> str:
         f"{t('unten', 'below')}: {_safe(v['below']['title'])} {k(v['below']['price'])}" if v["below"] else "") if x)
     if zone:
         rows.append((t("Nächste Zone", "Next zone"), zone))
-    from src.dashboard import usd_context
+    from src.dashboard import maerkte_view, usd_context
 
     usd = usd_context.text(desk.get("usd"), t("de", "en"))
     if usd:
         rows.append((t("Dollar & US-Märkte", "Dollar & US markets"), usd))
+    markets = maerkte_view.text(t("de", "en"))
+    if markets:
+        rows.append((t("Zusammenhang mit US-Markt & Gold", "Link to US stocks & gold"), markets))
     week = md.week_text(desk, t("de", "en"))
     if week:
         rows.append((t("Woche", "Week"), week))
