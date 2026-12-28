@@ -62,6 +62,7 @@ PLAN_JOURNAL_INTERVAL_SECONDS = 60  # paper journal of the Setup-Pfad plans
 FOOTPRINT_INTERVAL_SECONDS = 120  # chart footprint / volume profile from aggregated aggTrades
 ORDERFLOW_LIVE_INTERVAL_SECONDS = 10  # live orderflow state (src/orderflow/live_state.py) from new spot aggTrades
 MAX_LIVE_BUNDLE = 500
+LAST_WRITE_SECONDS = 60.0  # what TIM's own stream still writes after its end, before the Rust receiver may begin
 
 
 def live_bundle_size(value: str | None) -> int:
@@ -174,7 +175,7 @@ class TIMApplication:
             recovery_on_connect=True,
         )
         # TIM_TRADE_RECEIVER: the built tim-receiver file (tools/rust/receiver). Set, that program stores the live trades,
-        # started and watched by rust_receiver.py, and self.stream takes over only when it gives up. Not set: as before.
+        # started and watched by rust_receiver.py, and self.stream takes over while it has given up. Not set: as before.
         self.rust_receiver = None
         if os.environ.get("TIM_TRADE_RECEIVER"):
             if self.gap_filler is None:
@@ -257,8 +258,9 @@ class TIMApplication:
 
     async def _receive_trades(self) -> None:
         """The live trades until TIM stops: through the Rust receiver where it is switched on, through self.stream
-        where it is not, and from the moment the Rust receiver has given up."""
-        if self.rust_receiver is not None:
+        where it is not, and from the moment the Rust receiver has given up until the trades have been calm for a while.
+        One writer at a time: each is over before the other begins."""
+        while self.rust_receiver is not None:
             with self.dashboard_state.lock:
                 self.dashboard_state.system_health["trade_receiver"] = "rust"
             reason = await self.rust_receiver.run()
@@ -266,7 +268,41 @@ class TIMApplication:
                 return  # stop requested
             with self.dashboard_state.lock:
                 self.dashboard_state.system_health["trade_receiver"] = f"python ({reason})"
+            while not (back := await TIMApplication._receive_until_calm(self)):
+                if back is None:
+                    return
+            log.info("Trades calm again: the Rust trade receiver takes over from TIM's own stream")
         await self.stream.run()
+
+    async def _receive_until_calm(self) -> bool | None:
+        """self.stream, until the Rust receiver may have the trades again: True, and the stream is over. False: it is not
+        over for certain, so it has to go on. None: TIM stops."""
+        stream = asyncio.create_task(self.stream.run(), name="tim-trade-stream")
+        calm = asyncio.create_task(self.rust_receiver.wait_until_calm(), name="tim-rust-receiver-return")
+        try:
+            await asyncio.wait({stream, calm}, return_when=asyncio.FIRST_COMPLETED)
+            back = calm.done() and calm.exception() is None and calm.result()
+            if calm.done() and calm.exception() is not None:
+                log.error("Rust trade receiver: no way back until the next restart", exc_info=calm.exception())
+            if back:
+                self.stream.stop()
+            await stream  # to its end: after stop(), or with its own error as before
+            # A last write can outlive its cancellation. Nobody receives meanwhile, so this has a bound.
+            until = time.monotonic() + LAST_WRITE_SECONDS
+            while back and self.stream.finishing() and time.monotonic() < until and not self.worker_stop.is_set():
+                await asyncio.sleep(0.1)
+        finally:
+            calm.cancel()
+            stream.cancel()
+            await asyncio.gather(stream, calm, return_exceptions=True)
+            self.ingest_latency.flush()  # the minute Python has begun; the program writes its own lines
+        if not back or self.worker_stop.is_set():
+            return None
+        over = not self.stream.finishing()
+        if not over:
+            log.warning("A last write of TIM's own stream does not end; it goes on instead of the Rust trade receiver")
+        self.stream.reopen()
+        return over
 
     async def on_trade(self, trade: Trade) -> None:
         """Compatibility alias: live ingress is persistence-only."""

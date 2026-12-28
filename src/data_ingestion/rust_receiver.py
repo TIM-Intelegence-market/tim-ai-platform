@@ -8,8 +8,11 @@ The program is believed nothing it does not show. Once a second this module read
 alone says whether trades arrive. A cursor that cannot be read says nothing: TIM's own pool may be busy while the
 program stores, so such a time does not count. A program that ends by itself is started again after a pause. When it cannot be started, keeps ending,
 lets the cursor stand still or would begin too far behind, ``run`` returns the reason and the caller's own stream takes
-over for the rest of the process. Never both at once: ``run`` returns only after the program has ended and was
-collected.
+over. Never both at once: ``run`` returns only after the program has ended and was collected.
+
+Since 28.12.2026 the way back needs no restart of TIM: ``wait_until_calm`` watches the same cursor while Python receives.
+Once it has shown fresh trades and no open gap without a break for a while, the caller ends its stream and calls ``run``
+again.
 """
 from __future__ import annotations
 
@@ -39,6 +42,14 @@ POLL_SECONDS = 1.0
 CURSOR_SECONDS = 5.0  # one read of the cursor; a busy pool must not hold a stop back for long
 END_SECONDS = 5.0  # between asking the program to end and killing it
 CURSOR_TRIES = 6  # before a start: a database that does not answer is asked again, a second apart
+# The way back from Python: so long the newest stored trade was young and no gap was open, without a break.
+RETURN_AFTER_SECONDS = 600.0
+FRESH_SECONDS = 15.0  # older than this at the exchange, the state of the trades is called late as well
+# A program given up again before it ran this long waits twice as long the next time, up to the maximum: every change
+# costs a short pause, and one that keeps failing must not cost it every ten minutes.
+STEADY_SECONDS = 3600.0
+RETURN_MAX_SECONDS = 2 * 3600.0
+SAY_SECONDS = 600.0  # what holds the way back goes into the log at most this often
 _NO_ANSWER = object()
 
 
@@ -57,6 +68,7 @@ class RustReceiver:
         self.on_minute = on_minute
         self._stop = asyncio.Event()
         self._starts: deque[float] = deque()
+        self._return_after: float | None = None  # not given up yet
 
     def stop(self) -> None:
         """Request shutdown; run() ends the program and returns None."""
@@ -64,14 +76,59 @@ class RustReceiver:
 
     async def run(self) -> str | None:
         """Keep the program running until stop() (None) or until Python has to take over (the reason)."""
+        began = time.monotonic()
         try:
             reason = await self._run()
         except Exception as error:  # noqa: BLE001 - whatever fails here, the trades go on through Python
             log.exception("Rust trade receiver: the supervision failed")
             reason = f"supervision failed: {type(error).__name__}"
         if reason is not None:
-            log.warning("Rust trade receiver given up (%s); TIM's own stream takes over until the next restart", reason)
+            if self._return_after is None or time.monotonic() - began >= STEADY_SECONDS:
+                self._return_after = RETURN_AFTER_SECONDS
+            else:
+                self._return_after = min(2 * self._return_after, RETURN_MAX_SECONDS)
+            log.warning("Rust trade receiver given up (%s); TIM's own stream takes over, the way back opens after %.0f calm "
+                        "minutes", reason, self._return_after / 60)
         return reason
+
+    async def wait_until_calm(self) -> bool:
+        """While Python receives: True once run() may be called again, False after stop().
+
+        Calm is a program that can be run, a cursor that can be read, no open gap (``NORMAL``) and a newest trade that is
+        young at the exchange. Anything else starts the time anew. A cursor without an answer says nothing, as in _watch:
+        such a time does not count."""
+        calm_for, before, said = 0.0, None, None
+        while not await self._stopped_within(POLL_SECONDS):
+            asked = time.monotonic()
+            cursor = await self._cursor()
+            if cursor is _NO_ANSWER:
+                before = None
+                continue
+            against = self._not_calm(cursor)
+            if against is None:
+                calm_for += 0.0 if before is None else asked - before
+                before = asked
+                if calm_for >= (self._return_after or RETURN_AFTER_SECONDS):
+                    return True
+                continue
+            calm_for, before = 0.0, None
+            if said is None or asked - said >= SAY_SECONDS:  # a gap nobody can fill holds the way back for good
+                said = asked
+                log.info("Rust trade receiver: no way back yet (%s)", against)
+        return False
+
+    def _not_calm(self, cursor: Any) -> str | None:
+        if not self._runnable():
+            return "the program cannot be run"
+        if cursor is None or cursor.last_trade_time is None:
+            return "no durable cursor"
+        if cursor.recovery_state != "NORMAL":
+            return f"open gap: {cursor.recovery_state}"
+        age = (datetime.now(timezone.utc) - cursor.last_trade_time).total_seconds()
+        return f"the newest trade is {age:.0f} s old" if age > FRESH_SECONDS else None
+
+    def _runnable(self) -> bool:
+        return self.binary.is_absolute() and self.binary.is_file() and os.access(self.binary, os.X_OK)
 
     async def _run(self) -> str | None:
         ended = None
@@ -117,7 +174,7 @@ class RustReceiver:
 
     async def _refused(self, ended: str) -> str | None:
         """Why the program is not started (again); None when it may be."""
-        if not (self.binary.is_absolute() and self.binary.is_file() and os.access(self.binary, os.X_OK)):
+        if not self._runnable():
             return "TIM_TRADE_RECEIVER does not name a program that can be run"
         if len(self._starts) >= MAX_STARTS:
             return f"{MAX_STARTS} starts within {START_WINDOW_SECONDS:.0f} s, last end: {ended}"
