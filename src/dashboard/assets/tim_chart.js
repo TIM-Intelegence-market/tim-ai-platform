@@ -1672,10 +1672,13 @@
       const m = model.monkey;
       if (!m) return EN ? 'Monkey Bands: no reading yet' : 'Monkey Bands: noch keine Messung';
       const since = `${EN ? 'recorded since' : 'Aufnahme seit'} ${FULL_FMT.format(new Date(Date.parse(m.since)))}`;
-      if (!m.now) return `Monkey Bands: ${EN ? 'no fresh reading' : 'keine frische Messung'} · ${since}`;
+      if (!m.now || m.now.every(b => b.ratio === null)) return `Monkey Bands: ${EN ? 'no fresh reading' : 'keine frische Messung'} · ${since}`;
       const words = EN ? ['weak', 'medium', 'strong'] : ['schwach', 'mittel', 'stark'];
-      const lit = m.now.map((b, i) => [b.strength, m.bands[i]]).filter(item => item[0]).map(([s, [inner, outer]]) =>
-        `${s > 0 ? (EN ? 'buyers' : 'Käufer') : (EN ? 'sellers' : 'Verkäufer')} ${words[Math.abs(s) - 1]} (${[inner, outer].map(v => v.toLocaleString(EN ? 'en-US' : 'de-DE')).join('–')} %)`);
+      const lit = m.now.map((b, i) => [b, m.bands[i]]).filter(([b]) => b.strength || b.flipped || b.ratio === null).map(([b, edges]) => {
+        const s = b.strength, side = s > 0 ? (EN ? 'buyers' : 'Käufer') : (EN ? 'sellers' : 'Verkäufer');
+        const say = s ? `${side} ${words[Math.abs(s) - 1]}` : b.ratio === null ? (EN ? 'no data' : 'keine Daten') : (EN ? 'just flipped' : 'gerade gekippt');
+        return `${say} (${edges.map(v => v.toLocaleString(EN ? 'en-US' : 'de-DE')).join('–')} %)`;
+      });
       return `Monkey Bands: ${lit.join(', ') || (EN ? 'balanced' : 'ausgeglichen')} · ${since}`;
     },
     view: {

@@ -76,9 +76,46 @@ def test_a_reading_adds_up_all_six_exchanges_and_survives_a_restart(tmp_path: Pa
     assert bands.rows[0][1][0] == pytest.approx(0.5, abs=0.05)
     with next(tmp_path.glob("*.jsonl")).open("a") as file:
         file.write('{"t": 17')  # cut off by a crash
-    again = mb.MonkeyBands(tmp_path, clock=lambda: T0 + 60)
+    again = mb.MonkeyBands(tmp_path, _fetch(_answers(3, 1)), lambda: T0 + 60)
     again.load()
     assert again.store() == bands.store()
+    assert again.read()  # the next reading starts a line of its own
+    third = mb.MonkeyBands(tmp_path, clock=lambda: T0 + 90)
+    third.load()
+    assert third.store() == again.store() and len(third.rows) == 2
+
+
+def test_a_reading_carries_the_time_of_the_last_answer(tmp_path: Path) -> None:
+    now, fetch = [float(T0 - 5)], _fetch(_answers(3, 1))
+
+    def slow(url: str) -> object:
+        now[0] = T0 + 20.0
+        return fetch(url)
+
+    bands = mb.MonkeyBands(tmp_path, slow, lambda: now[0])
+    assert bands.read() and bands.rows[0][0] == T0 + 20  # not in the candle that closed at T0
+
+
+def test_the_same_distance_counts_on_both_sides() -> None:
+    sums = mb.band_sums([(999.0, 1.0), (989.0, 1.0)], [(1001.0, 1.0), (1011.0, 1.0)])
+    assert sums["bands"][0] == [989, 1011]
+
+
+def test_a_band_never_rests_on_one_exchange(tmp_path: Path) -> None:
+    answers = _answers(3, 1)
+    bids, asks = _book(3, 1, 4.0)
+    short = {"bids": bids, "asks": asks}
+    answers.update({"api.binance.com": short, "api.exchange.coinbase.com": short, "api.bybit.com": {"result": {"b": bids, "a": asks}},
+                    "www.okx.com": {"data": [short]}, "api-pub.bitfinex.com": [[p, 1, q] for p, q in bids] + [[p, 1, -q] for p, q in asks]})
+    bands = mb.MonkeyBands(tmp_path, _fetch(answers), lambda: T0)
+    assert bands.read() and bands.venues == [6, 6, 0, 0] and bands.rows[0][1][2:] == (None, None)
+
+
+def test_the_open_candle_shows_no_old_reading() -> None:
+    store = _store((T0 + 10, 0.5))
+    assert mb.chart_bands(store, _candles(1), 3600, "BTCUSDT", _at(T0 + 200))["now"][0]["strength"] == 2
+    old = mb.chart_bands(store, _candles(1), 3600, "BTCUSDT", _at(T0 + 3500))
+    assert old["now"] is None and old["points"] == []
 
 
 def test_a_failed_exchange_keeps_its_last_reading_for_ten_minutes_then_drops_out(tmp_path: Path) -> None:
@@ -123,7 +160,7 @@ def test_after_a_flip_the_band_stays_dark_for_two_candles() -> None:
     model = mb.chart_bands(store, _candles(5), 3600, "BTCUSDT", _at(T0 + 5 * 3600))
     assert [(p[0] - T0) // 3600 for p in model["points"]] == [0, 3, 4]
     assert [p[2] for p in model["points"]] == [2, -2, -2]
-    assert model["now"][0] == {"ratio": -0.5, "strength": -2} and model["now"][1] == {"ratio": None, "strength": 0}
+    assert model["now"][0] == {"ratio": -0.5, "strength": -2, "flipped": False} and model["now"][1] == {"ratio": None, "strength": 0, "flipped": False}
 
 
 def test_one_minute_candles_share_a_reading_but_not_an_old_one() -> None:

@@ -172,7 +172,7 @@ def monkey_tile(data_root: Path, now: datetime) -> Tile:
     if last is None:
         return unavailable(tile_id, name, "Noch keine Messung gespeichert", source)
     failed = last.get("failed") or []
-    return make_tile(tile_id, name, f"{sum(_count_lines(path) for path in files)} Messungen", "WARN" if len(failed) > 1 else "PASS",
+    return make_tile(tile_id, name, f"{_count_lines(files[-1])} Messungen in {files[-1].stem[-7:]}", "WARN" if len(failed) > 1 else "PASS",
                      reason=f"Ohne Antwort: {', '.join(failed)}" if failed else "", source=source,
                      as_of=_iso(float(last.get("t") or 0)), max_age_seconds=MONKEY_MAX_AGE, now=now)
 

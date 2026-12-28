@@ -42,11 +42,13 @@ BANDS = (
 FLIP_LOCK = 2            # candles a band stays dark after its ratio changed sign
 EVERY_S = 120            # one reading every two minutes ...
 LEAD_S = 10              # ... ten seconds before the full one, so a closing candle ends on a fresh reading
-READING_MAX_AGE_S = 240  # on 1m and 3m a candle may use a reading this old
+READING_MAX_AGE_S = 240  # the open candle, and candles shorter than this, may use a reading this old
 CARRY_S = 600            # a venue that fails keeps its last reading this long, so one failed call does not colour a band
 MIN_VENUES = 4           # fewer venues than this: no reading at all
+MIN_BAND_VENUES = 2      # a band never rests on one venue alone
 DAYS_KEPT = 400          # in memory; the files keep everything
 MAX_BYTES = 20_000_000
+TIMEOUT_S = 20
 DATA_DIR = Path("data/monkey_bands")
 
 Levels = list[tuple[float, float]]
@@ -82,8 +84,13 @@ VENUES: dict[str, tuple[str, Callable[[Any], Books]]] = {
 
 def fetch_json(url: str) -> Any:
     request = Request(url, headers={"Accept-Encoding": "gzip", "User-Agent": "python-client"})
-    with urlopen(request, timeout=20) as response:
-        raw = response.read(MAX_BYTES + 1)
+    deadline = time.monotonic() + TIMEOUT_S  # for the whole answer: the socket timeout alone lets a trickle run on
+    with urlopen(request, timeout=TIMEOUT_S) as response:
+        raw = b""
+        while chunk := response.read1(1 << 18):
+            raw += chunk
+            if len(raw) > MAX_BYTES or time.monotonic() > deadline:
+                raise ValueError("answer too large or too slow")
         if response.headers.get("Content-Encoding") == "gzip":
             raw = gzip.decompress(raw)
     if len(raw) > MAX_BYTES:
@@ -101,15 +108,17 @@ def band_sums(bids: Levels, asks: Levels) -> dict[str, Any]:
     if best_bid >= best_ask:
         raise ValueError("crossed book")
     mid = (best_bid + best_ask) / 2
-    reach = min(1 - min(p for p, _ in bids) / mid, max(p for p, _ in asks) / mid - 1) * 100
+    # one formula and one rounding for both sides: a level at the same distance is in or out on both
+    below = [(round((mid - p) / mid * 100, 9), p * q) for p, q in bids]
+    above = [(round((p - mid) / mid * 100, 9), p * q) for p, q in asks]
+    reach = min(max(d for d, _ in below), max(d for d, _ in above))
     sums: list[list[float] | None] = []
     for inner, outer, _, _ in BANDS:
         end = min(outer, reach)
         if end <= inner:
             sums.append(None)
             continue
-        low, high = inner / 100, end / 100
-        sums.append([sum(p * q for p, q in bids if low < 1 - p / mid <= high), sum(p * q for p, q in asks if low < p / mid - 1 <= high)])
+        sums.append([sum(usd for d, usd in side if inner < d <= end) for side in (below, above)])
     return {"mid": mid, "reach": round(reach, 2), "bands": sums}
 
 
@@ -146,7 +155,7 @@ class MonkeyBands:
                         rows[int(row["t"])] = row
                 except (ValueError, KeyError, TypeError):
                     continue  # a line cut off by a crash
-        self.rows = [(t, self._ratios(row["bands"])) for t, row in sorted(rows.items())]
+        self.rows = [(t, self._ratios(row["bands"])) for t, row in sorted(rows.items()) if t >= oldest.timestamp()]
         if rows:
             self.venues = [b[2] if b else 0 for b in rows[max(rows)]["bands"]]
 
@@ -160,10 +169,10 @@ class MonkeyBands:
 
     def read(self) -> bool:
         """Ask every venue once, add them up and append the reading. False when too few venues answered."""
-        now = self.clock()
         self.errors = {}
         with ThreadPoolExecutor(3) as pool:
             jobs = {name: pool.submit(self._venue, name) for name in VENUES}
+        now = self.clock()  # after the last answer: a reading never lands in a candle that closed before it was known
         for name, job in jobs.items():
             try:
                 self.last[name] = (now, job.result())
@@ -175,15 +184,19 @@ class MonkeyBands:
         bands: list[list[float] | None] = []
         for i in range(len(BANDS)):
             parts = [found["bands"][i] for found in used.values() if found["bands"][i]]
-            bands.append([round(sum(p[0] for p in parts)), round(sum(p[1] for p in parts)), len(parts)] if parts else None)
+            bands.append([round(sum(p[0] for p in parts)), round(sum(p[1] for p in parts)), len(parts)] if len(parts) >= MIN_BAND_VENUES else None)
         row = {"t": int(now), "mid": round(sorted(f["mid"] for f in used.values())[len(used) // 2], 2), "bands": bands,
                "reach": {name: found["reach"] for name, found in used.items()}}
         if self.errors:
             row["failed"] = sorted(self.errors)
         self.directory.mkdir(parents=True, exist_ok=True)
         month = datetime.fromtimestamp(now, UTC).strftime("%Y-%m")
-        with (self.directory / f"{SYMBOL}-{month}.jsonl").open("a", encoding="utf-8") as file:
-            file.write(json.dumps(row, separators=(",", ":")) + "\n")
+        with (self.directory / f"{SYMBOL}-{month}.jsonl").open("ab+") as file:
+            if file.tell():
+                file.seek(-1, 2)
+                if file.read(1) != b"\n":  # a line cut off by a crash must not swallow this one
+                    file.write(b"\n")
+            file.write(json.dumps(row, separators=(",", ":")).encode() + b"\n")
         self.rows.append((int(now), self._ratios(bands)))
         self.venues = [b[2] if b else 0 for b in bands]
         while self.rows[0][0] < now - DAYS_KEPT * 86_400:
@@ -199,9 +212,9 @@ def chart_bands(store: Mapping[str, Any] | None, candles: Sequence[Mapping[str, 
                 now: datetime) -> dict[str, Any] | None:
     """The layer for the shown candles; None without a record for this symbol.
 
-    A candle takes the last reading before its close (the open candle the newest one). ``points``: ``[candle time,
-    close, strength of band 1..4]`` with -3 to 3, only candles with a lit band. ``now``: ratio and strength per band
-    of the newest candle, None without a reading for it."""
+    A closed candle takes the last reading before its close, the open candle the newest one if it is fresh.
+    ``points``: ``[candle time, close, strength of band 1..4]`` with -3 to 3, only candles with a lit band. ``now``:
+    ratio, strength and ``flipped`` (dark after a change of sign) per band of the newest candle, None without a reading."""
     if not store or store.get("symbol") != symbol or not store.get("rows") or not candles:
         return None
     rows = store["rows"]
@@ -214,22 +227,24 @@ def chart_bands(store: Mapping[str, Any] | None, candles: Sequence[Mapping[str, 
         opened = int(candle["time"])
         closes = int(candles[i + 1]["time"]) if i + 1 < len(candles) else opened + interval_s
         end = min(closes, int(now.timestamp()) + 1)
+        oldest = end - READING_MAX_AGE_S if end < closes else min(opened, end - READING_MAX_AGE_S)
         k = bisect_left(times, end) - 1
-        if k < 0 or times[k] < min(opened, end - READING_MAX_AGE_S):
+        if k < 0 or times[k] < oldest:
             side, dark, current = [0] * len(BANDS), [0] * len(BANDS), None
             continue
         ratios = rows[k][1]
-        lit = []
+        lit, flipped = [], []
         for b, ratio in enumerate(ratios):
             sign = 0 if not ratio else (1 if ratio > 0 else -1)
             if sign and side[b] and sign != side[b]:
                 dark[b] = FLIP_LOCK
             side[b] = sign or side[b]
             lit.append(0 if dark[b] else strength(ratio, b))
+            flipped.append(dark[b] > 0)
             dark[b] = max(0, dark[b] - 1)
         if any(lit):
             points.append([opened, float(candle["close"]), *lit])
-        current = [{"ratio": None if r is None else round(r, 2), "strength": s} for r, s in zip(ratios, lit, strict=True)]
+        current = [{"ratio": None if r is None else round(r, 2), "strength": s, "flipped": f} for r, s, f in zip(ratios, lit, flipped, strict=True)]
     return {"bands": [[inner, outer] for inner, outer, _, _ in BANDS], "points": points, "now": current,
             "venues": list(store.get("venues") or []), "since": datetime.fromtimestamp(times[0], UTC).isoformat(),
             "updated_at": datetime.fromtimestamp(times[-1], UTC).isoformat()}
