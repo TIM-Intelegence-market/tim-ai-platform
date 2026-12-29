@@ -331,7 +331,7 @@ class ChainMerge:
 
 class SyncWatch:
     """Applies the written rows to a :class:`.book.Book` per symbol, exactly as the reader will, and reports when that
-    book lost its chain without a gap row (a snapshot that did not fit, a repeated update, an invalid quantity).
+    book lost its chain without a gap row (a snapshot that did not fit or was refused, a repeated update, an invalid quantity).
 
     ``row(...)`` returns the seconds after which a new snapshot is needed, or None. Rows themselves are not changed."""
 
@@ -341,23 +341,26 @@ class SyncWatch:
         self.total_misses = 0
 
     def row(self, symbol: str, row: dict) -> float | None:
-        book, kind = self.books.setdefault(symbol, Book()), row["kind"]
+        book, kind, lost = self.books.setdefault(symbol, Book()), row["kind"], False
         try:
             if kind == "gap":
                 book.reset()
             elif kind == "snapshot" and not book.synced:
+                lost = True                    # stays so when the book refuses the snapshot, silently or by raising
                 book.load_snapshot(row["msg"])
+                lost = book.last_u is None
             elif kind == "depth":
                 result = book.apply(row["msg"])
+                lost = result == "break"
                 if result == "applied":
                     self.misses.pop(symbol, None)
-                elif result == "break":
-                    n = self.misses[symbol] = self.misses.get(symbol, 0) + 1
-                    self.total_misses += 1
-                    return min(RESYNC_RETRY_SECONDS * 2 ** min(n - 1, 10), RESYNC_RETRY_MAX_SECONDS)
-        except (KeyError, TypeError, ValueError, AttributeError):
+        except (ArithmeticError, AttributeError, KeyError, TypeError, ValueError):
             pass   # a malformed message is stored as before; watching it must never stop the recording
-        return None
+        if not lost:
+            return None
+        n = self.misses[symbol] = self.misses.get(symbol, 0) + 1
+        self.total_misses += 1
+        return min(RESYNC_RETRY_SECONDS * 2 ** min(n - 1, 10), RESYNC_RETRY_MAX_SECONDS)
 
 
 def handle(raw: str | bytes, writer: DayWriter, recv_ms: int) -> str | None:
@@ -496,11 +499,12 @@ async def record(
         if nxt is not None and now >= nxt and not state["snapshot_busy"]:
             state["snapshot_busy"], state["last_snapshot"] = True, now
             state["next_snapshot"] = float("inf")   # a gap or a miss meanwhile asks for an earlier one: that one stays
+            ok = False
             try:
                 ok = await take_snapshots()
-            finally:
+            finally:   # also after an exception: a next snapshot is always due
                 state["snapshot_busy"] = False
-            snapshot_at(clock() + (snapshot_every if ok else 60.0))
+                snapshot_at(clock() + (snapshot_every if ok else 60.0))
         if now >= state["next_flush"]:
             writer.flush()
             heartbeat("running")

@@ -96,3 +96,36 @@ def test_snapshots_keep_their_distance_however_often_the_chain_breaks(tmp_path, 
     counts = _record(tmp_path, monkeypatch, clock, [_line(lambda n: Broken(clock, start=1))], snapshot, 120)
     assert counts["gaps"] > 50 and len(calls) > 10
     assert min(b - a for a, b in zip(calls, calls[1:])) >= binance.RESYNC_RETRY_SECONDS
+
+
+def test_a_refused_snapshot_is_asked_for_again():
+    watch = binance.SyncWatch()
+    refused = {"kind": "snapshot", "recv_ms": 1, "msg": {"lastUpdateId": 1, "bids": [["1", "NaN"]], "asks": []}}
+    endless = {"kind": "snapshot", "recv_ms": 1, "msg": {"lastUpdateId": float("inf"), "bids": [], "asks": []}}
+    assert [watch.row("BTCUSDT", r) for r in (refused, endless, snap(2), depth(2))] == [2, 4, None, None]
+
+
+def test_an_exception_while_snapshotting_leaves_a_next_snapshot_due(tmp_path, monkeypatch):
+    clock = Clock()
+    feed, calls, real = FeedWS(clock, start=1000), [], binance.SyncWatch.row
+
+    def row(self, symbol, r):
+        if r["kind"] == "snapshot" and len(calls) == 1:
+            raise RuntimeError("unexpected")
+        return real(self, symbol, r)
+
+    def snapshot(symbol, limit):
+        calls.append(clock())
+        return {"lastUpdateId": feed.u, "bids": [], "asks": []}
+
+    monkeypatch.setattr(binance.SyncWatch, "row", row)
+    _record(tmp_path, monkeypatch, clock, [_line(lambda n: feed)], snapshot, 120)
+    assert len(calls) == 2 and calls[1] - calls[0] < 70
+
+
+def test_two_symbols_are_watched_apart():
+    watch = binance.SyncWatch()
+    for symbol in ("BTCUSDT", "ETHUSDT"):
+        watch.row(symbol, snap(1))
+    assert watch.row("BTCUSDT", depth(1)) is None and watch.row("ETHUSDT", depth(5)) == 2
+    assert watch.books["BTCUSDT"].synced and not watch.books["ETHUSDT"].synced
