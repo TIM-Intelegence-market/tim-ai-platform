@@ -17,9 +17,11 @@ def snap(u: int) -> dict:
 
 
 def test_watch_agrees_with_the_book():
-    """SyncWatch and Book judge the same rows the same way, over fits, misses, old updates and gaps."""
+    """SyncWatch and a reader judge the same rows the same way: fits, misses, old and repeated updates, bad values."""
+    bad = {"kind": "depth", "recv_ms": 25, "msg": {**upd(25), "b": [["1", "NaN"]]}}
     rows = [depth(1), snap(1), depth(2), depth(3), snap(3), depth(4), snap(6), depth(5), depth(6), depth(7), snap(1),
-            depth(8), {"kind": "gap", "from_ms": 8, "to_ms": 9}, depth(20), snap(21), depth(21), depth(22)]
+            depth(8), {"kind": "gap", "from_ms": 8, "to_ms": 9}, depth(20), snap(21), depth(21), depth(22),
+            depth(22), depth(23), snap(24), depth(24), bad, depth(26), snap(27), depth(27)]
     watch, b, misses = binance.SyncWatch(), book.Book(), 0
     for row in rows:
         retry = watch.row("BTCUSDT", row)
@@ -32,8 +34,8 @@ def test_watch_agrees_with_the_book():
             missed = b.apply(row["msg"]) == "break"
             misses += missed
             assert (retry is not None) == missed
-        assert b.synced == ("BTCUSDT" in watch.synced)
-    assert misses == watch.total_misses == 2 and b.synced
+        assert b.synced == watch.books["BTCUSDT"].synced
+    assert misses == watch.total_misses == 4 and b.synced
 
 
 def test_retry_waits_longer_after_each_miss_and_starts_over_after_a_fit():
@@ -68,3 +70,29 @@ def test_late_snapshots_are_repeated_within_seconds(tmp_path, monkeypatch):
     counts = _record(tmp_path, monkeypatch, clock, [_line(lambda n: feed)], snapshot, 120)
     assert len(calls) == 4 and calls[-1] - calls[0] < 20 and counts["snapshot_misses"] == 3
     assert len(list(book.replay(_rows(tmp_path)))) > 150
+
+
+def test_a_malformed_message_never_stops_the_recording():
+    watch = binance.SyncWatch()
+    watch.row("BTCUSDT", snap(1))
+    for msg in ({}, {"u": 2}, {"u": "x", "U": 1, "pu": 1}, {**upd(1), "b": [["1"]]}):
+        assert watch.row("BTCUSDT", {"kind": "depth", "recv_ms": 1, "msg": msg}) is None
+
+
+def test_snapshots_keep_their_distance_however_often_the_chain_breaks(tmp_path, monkeypatch):
+    clock = Clock()
+    calls = []
+
+    class Broken(FeedWS):
+        """Every update jumps ahead: a gap twice a second."""
+        async def recv(self):
+            self.u += 10
+            return await super().recv()
+
+    def snapshot(symbol, limit):
+        calls.append(clock())
+        return {"lastUpdateId": 1, "bids": [], "asks": []}
+
+    counts = _record(tmp_path, monkeypatch, clock, [_line(lambda n: Broken(clock, start=1))], snapshot, 120)
+    assert counts["gaps"] > 50 and len(calls) > 10
+    assert min(b - a for a, b in zip(calls, calls[1:])) >= binance.RESYNC_RETRY_SECONDS
