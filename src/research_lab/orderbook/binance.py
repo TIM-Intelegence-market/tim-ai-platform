@@ -45,6 +45,11 @@ WS_BASE = "wss://fstream.binance.com/stream?streams="
 REST_DEPTH = "https://fapi.binance.com/fapi/v1/depth?symbol={symbol}&limit={limit}"
 SNAPSHOT_LIMITS = (5, 10, 20, 50, 100, 500, 1000)
 SNAPSHOT_EVERY = 600.0   # seconds; weight 20 per 1000-level snapshot, far below the 2400/min limit
+# After a gap the book needs a snapshot the next update fits to (``U <= lastUpdateId``). A snapshot that arrives behind
+# the stream does not fit; the next one is then asked for after these seconds (doubling up to the maximum) instead of
+# after SNAPSHOT_EVERY (PS5 28.12.2026: eight misses in a row, 80 min without a usable book).
+RESYNC_RETRY_SECONDS = 2.0
+RESYNC_RETRY_MAX_SECONDS = 60.0
 FLUSH_EVERY = 5.0
 # P37 / P21-1-03: depth@100ms pushes about every 100 ms for BTCUSDT (P35-B: ~847 000 updates a day, one every ~0.1 s);
 # 60 s without a single update is a dead feed. Wide enough for a short exchange hiccup, short against a 24 h day.
@@ -320,6 +325,39 @@ class ChainMerge:
         return min(times) if times else None
 
 
+class SyncWatch:
+    """Follows the written rows with the rule of :class:`.book.Book` and reports a snapshot that did not fit.
+
+    ``row(...)`` returns the seconds after which a new snapshot is needed, or None. Rows themselves are not changed."""
+
+    def __init__(self) -> None:
+        self.snapshot_id: dict[str, int] = {}   # snapshot written, waiting for the first fitting update
+        self.synced: set[str] = set()
+        self.misses: dict[str, int] = {}        # in a row, per symbol
+        self.total_misses = 0
+
+    def row(self, symbol: str, row: dict) -> float | None:
+        kind, msg = row["kind"], row.get("msg")
+        if kind == "gap":
+            self.synced.discard(symbol)
+            self.snapshot_id.pop(symbol, None)
+        elif kind == "snapshot" and symbol not in self.synced and isinstance(msg.get("lastUpdateId"), int):
+            self.snapshot_id[symbol] = msg["lastUpdateId"]
+        elif kind == "depth" and symbol in self.snapshot_id:
+            first, u, snap = msg.get("U"), msg.get("u"), self.snapshot_id[symbol]
+            if not (isinstance(first, int) and isinstance(u, int)) or u < snap:
+                return None
+            del self.snapshot_id[symbol]
+            if first <= snap:
+                self.synced.add(symbol)
+                self.misses.pop(symbol, None)
+                return None
+            n = self.misses[symbol] = self.misses.get(symbol, 0) + 1
+            self.total_misses += 1
+            return min(RESYNC_RETRY_SECONDS * 2 ** min(n - 1, 10), RESYNC_RETRY_MAX_SECONDS)
+        return None
+
+
 def handle(raw: str | bytes, writer: DayWriter, recv_ms: int) -> str | None:
     """Store one combined-stream message. ``"depth"``, ``"rejected"`` (foreign symbol) or None (anything else)."""
     try:
@@ -370,11 +408,22 @@ async def record(
     state = {"next_snapshot": None, "next_flush": clock() + FLUSH_EVERY, "snapshot_busy": False}
     connected_at: dict[str, float | None] = {name: None for name in names}
 
-    def on_gap(symbol: str, recv_ms: int) -> None:  # book.py resets on the gap row: a snapshot must follow it
+    def snapshot_at(when: float) -> None:
         nxt = state["next_snapshot"]
-        state["next_snapshot"] = recv_ms / 1000 + 1.0 if nxt is None else min(nxt, recv_ms / 1000 + 1.0)
+        state["next_snapshot"] = when if nxt is None else min(nxt, when)
 
-    merge = ChainMerge(writer.write)
+    def on_gap(symbol: str, recv_ms: int) -> None:  # book.py resets on the gap row: a snapshot must follow it
+        snapshot_at(recv_ms / 1000 + 1.0)
+
+    sync = SyncWatch()
+
+    def store(symbol: str, row: dict, now_ms: int) -> None:
+        writer.write(symbol, row, now_ms)
+        retry = sync.row(symbol, row)
+        if retry is not None:
+            snapshot_at(clock() + retry)
+
+    merge = ChainMerge(store)
     loop_lag = LoopLag()
     line_lag = {name: LoopLag() for name in names}
 
@@ -398,6 +447,7 @@ async def record(
         counts["held_max_ms"], counts["gaps_by_reason"] = merge.held_max_ms, dict(merge.gaps_by_reason)
         counts["gaps"] = restart_rows[0] + merge.gaps
         counts["exchange_chain_gaps"] = merge.exchange_gaps
+        counts["snapshot_misses"] = sync.total_misses
         counts["loop"] = {"lag_max_ms": loop_lag.max_ms, "per_minute": loop_lag.per_minute()}
 
     restart_rows = [0]
@@ -429,7 +479,7 @@ async def record(
                 ok = False
                 continue
             now_ms = int(clock() * 1000)
-            writer.write(s, {"kind": "snapshot", "recv_ms": now_ms, "msg": snap}, now_ms)
+            store(s, {"kind": "snapshot", "recv_ms": now_ms, "msg": snap}, now_ms)
             counts["snapshot"] += 1
         return ok
 
@@ -439,12 +489,12 @@ async def record(
         nxt = state["next_snapshot"]
         if nxt is not None and now >= nxt and not state["snapshot_busy"]:
             state["snapshot_busy"] = True
+            state["next_snapshot"] = float("inf")   # a gap or a miss meanwhile asks for an earlier one: that one stays
             try:
                 ok = await take_snapshots()
             finally:
                 state["snapshot_busy"] = False
-            if state["next_snapshot"] == nxt:   # a gap during the snapshot asked for an earlier one: keep that
-                state["next_snapshot"] = clock() + (snapshot_every if ok else 60.0)
+            snapshot_at(clock() + (snapshot_every if ok else 60.0))
         if now >= state["next_flush"]:
             writer.flush()
             heartbeat("running")

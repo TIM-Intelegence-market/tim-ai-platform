@@ -1,0 +1,70 @@
+"""After a gap the recorder must get a snapshot the next update fits to (PS5 28.12.2026: snapshots behind the stream,
+80 min without a usable book because the next try came only after ten minutes)."""
+from __future__ import annotations
+
+import asyncio
+
+from src.research_lab.orderbook import binance, book
+from tests.test_orderbook_two_lines import Clock, FeedWS, _line, _no_sleep, _rows, upd
+
+
+def depth(u: int) -> dict:
+    return {"kind": "depth", "recv_ms": u, "msg": upd(u)}
+
+
+def snap(u: int) -> dict:
+    return {"kind": "snapshot", "recv_ms": u, "msg": {"lastUpdateId": u, "bids": [], "asks": []}}
+
+
+def test_watch_agrees_with_the_book():
+    """SyncWatch and Book judge the same rows the same way, over fits, misses, old updates and gaps."""
+    rows = [depth(1), snap(1), depth(2), depth(3), snap(3), depth(4), snap(6), depth(5), depth(6), depth(7), snap(1),
+            depth(8), {"kind": "gap", "from_ms": 8, "to_ms": 9}, depth(20), snap(21), depth(21), depth(22)]
+    watch, b, misses = binance.SyncWatch(), book.Book(), 0
+    for row in rows:
+        retry = watch.row("BTCUSDT", row)
+        if row["kind"] == "gap":
+            b.reset()
+        elif row["kind"] == "snapshot":
+            if not b.synced:
+                b.load_snapshot(row["msg"])
+        else:
+            missed = b.apply(row["msg"]) == "break"
+            misses += missed
+            assert (retry is not None) == missed
+        assert b.synced == ("BTCUSDT" in watch.synced)
+    assert misses == watch.total_misses == 2 and b.synced
+
+
+def test_retry_waits_longer_after_each_miss_and_starts_over_after_a_fit():
+    watch = binance.SyncWatch()
+
+    def miss(u):
+        watch.row("BTCUSDT", snap(u))
+        return watch.row("BTCUSDT", depth(u + 5))
+
+    assert [miss(u) for u in range(0, 80, 10)] == [2, 4, 8, 16, 32, 60, 60, 60]
+    watch.row("BTCUSDT", snap(100))
+    assert watch.row("BTCUSDT", depth(100)) is None
+    watch.row("BTCUSDT", {"kind": "gap", "from_ms": 1, "to_ms": 2})
+    assert miss(200) == 2
+
+
+def _record(tmp_path, monkeypatch, clock, lines, snapshot, seconds):
+    monkeypatch.setattr(binance.asyncio, "sleep", _no_sleep)
+    return asyncio.run(binance.record(tmp_path, ["BTCUSDT"], stop_after=seconds, connect=lines, snapshot=snapshot,
+                                      clock=clock, disk_free=lambda _: 10**12))
+
+
+def test_late_snapshots_are_repeated_within_seconds(tmp_path, monkeypatch):
+    clock = Clock()
+    feed = FeedWS(clock, start=1000)
+    calls = []
+
+    def snapshot(symbol, limit):
+        calls.append(clock())
+        return {"lastUpdateId": feed.u - 50 if len(calls) <= 3 else feed.u, "bids": [], "asks": []}
+
+    counts = _record(tmp_path, monkeypatch, clock, [_line(lambda n: feed)], snapshot, 120)
+    assert len(calls) == 4 and calls[-1] - calls[0] < 20 and counts["snapshot_misses"] == 3
+    assert len(list(book.replay(_rows(tmp_path)))) > 150
