@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
@@ -310,6 +311,7 @@ async def test_the_service_restarts_only_after_a_written_candle(monkeypatch, wri
     calls = []
     monkeypatch.setattr("src.database.connection.Database", FakeDatabase)
     monkeypatch.setattr(candle_audit, "audit_day", audited)
+    monkeypatch.setattr(candle_audit, "service_pid", lambda _service: 100)
     monkeypatch.setattr(candle_audit.subprocess, "run", lambda command, **_kwargs: calls.append(command))
     job = candle_audit.run(SYMBOL, date(2026, 12, 20), date(2026, 12, 22), apply=True, restart="com.tim.runtime")
     if fails:
@@ -325,3 +327,52 @@ def test_contradicting_day_choices_are_refused(monkeypatch, arguments) -> None:
     monkeypatch.setattr("sys.argv", ["candle_audit", *arguments])
     with pytest.raises(SystemExit):
         candle_audit.main()
+
+
+def launchd(monkeypatch, code: int, pids: list[int | None]) -> list[list[str]]:
+    """Fake launchctl: kickstart ends with ``code``, each later look at the service returns the next of ``pids``."""
+    kickstarts: list[list[str]] = []
+    seen = iter(pids)
+
+    def fake_run(command, **_kwargs):
+        kickstarts.append(command)
+        if code:
+            raise subprocess.CalledProcessError(code, command)
+
+    monkeypatch.setattr(candle_audit.subprocess, "run", fake_run)
+    monkeypatch.setattr(candle_audit, "service_pid", lambda _service: next(seen, pids[-1]))
+    monkeypatch.setattr(candle_audit.time, "sleep", lambda _seconds: None)
+    return kickstarts
+
+
+@pytest.mark.parametrize("pids", [[100, 200], [100, 100, None, 200], [None, None, 200]])
+def test_a_restart_already_in_progress_counts_once_a_new_process_runs(monkeypatch, pids) -> None:
+    # 2026-12-28 01:11: launchctl answered 37 although the runtime had stopped and come back after the repair.
+    kickstarts = launchd(monkeypatch, 37, pids)
+    candle_audit.restart_service("com.tim.runtime")
+    assert len(kickstarts) == 1  # never a second restart of the live service
+
+
+@pytest.mark.parametrize("pids", [[100, 100], [100, None], [None, None]])
+def test_a_restart_in_progress_without_a_new_process_still_fails(monkeypatch, pids) -> None:
+    kickstarts = launchd(monkeypatch, 37, pids)
+    with pytest.raises(subprocess.CalledProcessError):
+        candle_audit.restart_service("com.tim.runtime")
+    assert len(kickstarts) == 1
+
+
+def test_any_other_launchctl_error_fails_at_once(monkeypatch) -> None:
+    launchd(monkeypatch, 113, [100, 200])
+    with pytest.raises(subprocess.CalledProcessError):
+        candle_audit.restart_service("com.tim.runtime")
+
+
+@pytest.mark.parametrize("code, output, pid", [
+    (0, '{\n\t"LastExitStatus" = 0;\n\t"PID" = 821;\n};\n', 821), (0, '{\n\t"LastExitStatus" = 0;\n};\n', None), (113, "", None)])
+def test_the_process_number_of_a_service_is_read_from_launchctl(monkeypatch, code, output, pid) -> None:
+    def fake_run(command, **_kwargs):
+        assert command == ["launchctl", "list", "com.tim.runtime"]
+        return subprocess.CompletedProcess(command, code, stdout=output)
+
+    monkeypatch.setattr(candle_audit.subprocess, "run", fake_run)
+    assert candle_audit.service_pid("com.tim.runtime") == pid
