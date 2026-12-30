@@ -231,29 +231,36 @@ async def audit_day(connection: Any, symbol: str, day: datetime, *, apply: bool,
 
 
 def service_pid(service: str) -> int | None:
-    """PID of a launchd service, or None if it is not loaded, has no process or cannot be read."""
-    result = subprocess.run(["launchctl", "list", service], capture_output=True, text=True, timeout=30)
-    if result.returncode != 0:
-        return None
+    """PID of a launchd service, or None if launchctl answered that it has no process; errors go to the caller."""
+    result = subprocess.run(["launchctl", "list", service], capture_output=True, text=True, check=True, timeout=5)
     match = re.search(r'"PID" = (\d+);', result.stdout)
     return int(match.group(1)) if match else None
 
 
 def restart_service(service: str) -> None:
     """Kickstart a launchd service; code 37 counts as done once a new process is there."""
-    before = service_pid(service)
+    try:
+        before = service_pid(service)
+    except (subprocess.SubprocessError, OSError):
+        before = None
+        unknown = True
+    else:
+        unknown = False
     try:
         subprocess.run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{service}"], check=True, timeout=120)
     except subprocess.CalledProcessError as error:
-        if error.returncode != 37:
+        if error.returncode != 37 or unknown:
             raise
-        for attempt in range(60):
+        for attempt in range(120):
             if attempt:
                 time.sleep(1)
-            after = service_pid(service)
+            try:
+                after = service_pid(service)
+            except (subprocess.SubprocessError, OSError):
+                continue
             if after is not None and after != before:
                 return
-        raise
+        raise error
 
 
 def last_finished_days(count: int, now: datetime) -> tuple[date, date]:
