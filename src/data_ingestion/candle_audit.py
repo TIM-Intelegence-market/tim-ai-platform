@@ -35,7 +35,9 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import subprocess
+import time
 from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 from math import fsum, isclose
@@ -228,6 +230,39 @@ async def audit_day(connection: Any, symbol: str, day: datetime, *, apply: bool,
     return report
 
 
+def service_pid(service: str) -> int | None:
+    """PID of a launchd service, or None if launchctl answered that it has no process; errors go to the caller."""
+    result = subprocess.run(["launchctl", "list", service], capture_output=True, text=True, check=True, timeout=5)
+    match = re.search(r'"PID" = (\d+);', result.stdout)
+    return int(match.group(1)) if match else None
+
+
+def restart_service(service: str) -> None:
+    """Kickstart a launchd service; code 37 counts as done once a new process is there."""
+    try:
+        before = service_pid(service)
+    except (subprocess.SubprocessError, OSError):
+        before = None
+        unknown = True
+    else:
+        unknown = False
+    try:
+        subprocess.run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{service}"], check=True, timeout=120)
+    except subprocess.CalledProcessError as error:
+        if error.returncode != 37 or unknown:
+            raise
+        for attempt in range(120):
+            if attempt:
+                time.sleep(1)
+            try:
+                after = service_pid(service)
+            except (subprocess.SubprocessError, OSError):
+                continue
+            if after is not None and after != before:
+                return
+        raise error
+
+
 def last_finished_days(count: int, now: datetime) -> tuple[date, date]:
     end = (now.astimezone(timezone.utc) - 10 * MINUTE).date()  # audit_day waits ten minutes for late trades
     return end - count * DAY, end
@@ -257,7 +292,7 @@ async def run(symbol: str, first: date | None, end: date | None, *, apply: bool,
             await database.close()
         finally:  # also when a later day failed: the earlier days are committed
             if restart and written:
-                subprocess.run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{restart}"], check=True, timeout=120)
+                restart_service(restart)
                 print(json.dumps({"restarted": restart}), flush=True)
     return 0
 
