@@ -1,0 +1,23 @@
+# Network of the four self-fix users (docs/SELF_FIX_MAC.md). Loaded below com.apple/*, applies to nobody else.
+# 611 publisher, 612 reviewer, 613 builder: only their own proxy. 614 tester: only its database and its own helper servers.
+pass out quick on lo0 inet proto tcp from any to 127.0.0.1 port 18611 user 611
+pass out quick on lo0 inet proto tcp from any to 127.0.0.1 port 18612 user 612
+pass out quick on lo0 inet proto tcp from any to 127.0.0.1 port 18613 user 613
+pass out quick on lo0 inet proto tcp from any to 127.0.0.1 port 5435 user 614
+pass out quick on lo0 inet proto tcp from any to 127.0.0.1 port 49152:65535 user 614
+block return out quick inet proto tcp all user 611
+block return out quick inet proto udp all user 611
+block return out quick inet6 proto tcp all user 611
+block return out quick inet6 proto udp all user 611
+block return out quick inet proto tcp all user 612
+block return out quick inet proto udp all user 612
+block return out quick inet6 proto tcp all user 612
+block return out quick inet6 proto udp all user 612
+block return out quick inet proto tcp all user 613
+block return out quick inet proto udp all user 613
+block return out quick inet6 proto tcp all user 613
+block return out quick inet6 proto udp all user 613
+block return out quick inet proto tcp all user 614
+block return out quick inet proto udp all user 614
+block return out quick inet6 proto tcp all user 614
+block return out quick inet6 proto udp all user 614

@@ -108,7 +108,8 @@ class Reviewer:
         """The model gets no token. Its answer counts only with the random mark, which the change cannot contain."""
         nonce = secrets.token_hex(8)
         question = f"{QUESTION.format(nonce=nonce)}\n<<<AENDERUNG {nonce}\n{change}\nAENDERUNG {nonce}>>>\n"
-        environment = {key: value for key, value in os.environ.items() if key in {"PATH", "HOME", "LANG", "USER", "LOGNAME", "TMPDIR"}}
+        names = {"PATH", "HOME", "LANG", "USER", "LOGNAME", "TMPDIR", "HTTPS_PROXY", "SSL_CERT_FILE"}
+        environment = {key: value for key, value in os.environ.items() if key in names}
         try:
             answer = self.runner(self.model, input=question.encode(), cwd=folder, check=True, capture_output=True,
                                  timeout=self.limit, env=environment).stdout.decode("utf-8", "replace")

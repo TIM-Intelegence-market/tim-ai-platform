@@ -12,6 +12,7 @@ import pytest
 
 from scripts import auto_merge_controller as amc
 from scripts import self_fix_loop as sfl
+from scripts import self_fix_resolve as sfx
 from scripts import self_fix_review as sfr
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -969,3 +970,112 @@ def test_lock_is_really_exclusive(world):
         with pytest.raises(BlockingIOError):
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         os.close(handle)
+
+
+# --- the operator's helper (scripts/self_fix_resolve.py) ------------------------------------------------------------------
+
+def helper(world):
+    return sfx.Resolver(world.config, world.store, world.hub, world.commands)
+
+
+def test_the_helper_does_nothing_while_the_loop_is_on(world):
+    world.tick()
+    run = world.store.current()["run"]
+    for call in (lambda: helper(world).close(run, "n"), lambda: helper(world).measured(run, "n"), lambda: helper(world).accept(run, 50, "n"),
+                 lambda: helper(world).replace("current.json", "n", b"{}")):
+        with pytest.raises(sfl.LoopError, match="switched on"):
+            call()
+
+
+def test_a_foreign_commit_on_our_branch_is_closed_by_the_operator_only_after_two_readings(world):
+    world.tick()
+    run, pull = world.store.current()["run"], world.hub.pulls[0]
+    pull["head"]["sha"] = "d" * 40
+    with pytest.raises(sfl.LoopError, match="another head"):
+        world.tick(1)
+    switch_off(world)
+    with pytest.raises(sfl.LoopError, match="still open"):
+        helper(world).close(run, "n")
+    pull["state"] = "closed"
+    assert helper(world).close(run, "n") == "review withdrawn; call again"
+    assert helper(world).close(run, "n").startswith("first reading")
+    world.hub.time += timedelta(minutes=9)
+    assert helper(world).close(run, "n").startswith("first reading")
+    world.hub.time += timedelta(minutes=10)
+    assert helper(world).close(run, "gesehen") == "ended-unmerged"
+    assert [(item["state"], item["note"]) for item in world.store.archived()] == [("ended-unmerged", "gesehen")]
+
+
+def test_the_helper_never_turns_a_merge_into_not_merged(world):
+    world.tick()
+    run, pull = world.store.current()["run"], world.hub.pulls[0]
+    pull["head"]["sha"] = "d" * 40
+    world.hub.merge(pull)
+    switch_off(world)
+    assert helper(world).close(run, "n").startswith("it was merged") and world.store.current()["state"] == "merged"
+    assert helper(world).measured(run, "n") == "measured"
+    switch_off_and_on(world)
+    world.slip("2.json", fault=8)
+    assert world.tick(30) == "published"  # the accepted merge does not block a second time
+
+
+def test_a_merge_announced_outside_of_the_workflow_is_left_to_the_operator(world):
+    world.tick()
+    record = world.store.current()
+    world.hub.notes = [{"state": "pending", "description": f"{record['key']} pr=50 sha={record['head']} run=local-{'0' * 16}"}]
+    switch_off(world)
+    for _ in range(3):
+        try:
+            world.tick(0.5)
+        except sfl.LoopError as error:
+            assert "outside" in str(error)
+    world.hub.pulls[0]["state"] = "closed"
+    while world.store.current():
+        helper(world).close(record["run"], "n")
+        world.hub.time += timedelta(minutes=11)
+    assert world.archived() == ["ended-unmerged"]
+
+
+def test_a_second_merge_of_an_archived_attempt_is_accepted_one_by_one(world):
+    world.tick()
+    world.hub.merge(world.hub.pulls[0])
+    world.commands.measured = "fixed"
+    world.tick(), world.tick()
+    record = world.store.archived()[0]
+    for _ in range(2):
+        world.hub.merge(world.hub.add_pull(record["branch"]))
+    world.slip("2.json", fault=8)
+    with pytest.raises(sfl.LoopError, match="another way"):
+        world.tick(30)
+    switch_off(world)
+    with pytest.raises(sfl.LoopError, match="not a merge"):
+        world.hub.pull = lambda number: {"merged_at": "x", "head": {"ref": "other", "sha": "c" * 40}}
+        helper(world).accept(record["run"], 51, "n")
+    world.hub.pull = lambda number: world.hub.pull_of(number, record["branch"])
+    helper(world).accept(record["run"], 51, "n")
+    switch_off_and_on(world)
+    with pytest.raises(sfl.LoopError, match="another way"):
+        world.tick()
+    switch_off(world)
+    helper(world).accept(record["run"], 52, "n")
+    switch_off_and_on(world)
+    assert world.tick() == "published"
+
+
+def test_only_an_unreadable_record_can_be_replaced_and_the_old_one_is_kept(world):
+    world.tick()
+    good = world.store.current()
+    switch_off(world)
+    raw = json.dumps({**good, "state": "publishing"}).encode()
+    with pytest.raises(sfl.LoopError, match="readable"):
+        helper(world).replace("current.json", "n", raw)
+    world.store.current_path.write_text("{")
+    for name, data in (("current.json", b"{}"), ("current.json", json.dumps({**good, "state": "measured"}).encode()),
+                       ("checkpoint.json", raw), ("../inbox/1.json", raw), ("archive/" + "0" * 16 + ".json", raw)):
+        with pytest.raises(sfl.LoopError):
+            helper(world).replace(name, "n", data)
+    assert helper(world).replace("current.json", "n", raw) == "replaced"
+    assert (world.state / f"current.damaged-{good['run']}").read_text() == "{"
+    world.hub.pulls[0]["state"] = "closed"
+    finish(world)
+    assert world.archived() == ["ended-unmerged"]

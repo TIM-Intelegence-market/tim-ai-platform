@@ -1,0 +1,60 @@
+# Abschottung der Selbst-Beheben-Benutzer am Mac
+
+**Status: gebaut, nicht eingerichtet, nicht aktiv.** Gehört zu [`SELF_FIX_LOOP.md`](SELF_FIX_LOOP.md). Die Dateien liegen in `ops/selffix/`.
+Das Einrichten braucht einmal das Passwort des Betreibers. Es schaltet nichts ein, startet keinen Dienst und hinterlegt keinen Zugang.
+
+## Was entsteht
+
+| Benutzer | Nummer | Netz | Zusätzlich |
+|---|---|---|---|
+| `tim-sf-publisher` | 611 | nur über seinen Vermittler: GitHub | darf per sudo nur die Kommandos aus `ops/selffix/sudoers` starten |
+| `tim-sf-reviewer` | 612 | nur über seinen Vermittler: GitHub, OpenAI | das Modell läuft in Codex' eigener Nur-Lese-Sandbox ohne Netz für Befehle |
+| `tim-sf-builder` | 613 | nur über seinen Vermittler: opencode.ai | macOS-Sandbox; das Modell hat keine Werkzeuge |
+| `tim-sf-tester` | 614 | nur dieser Mac: eigene Datenbank (Port 5435) und eigene Hilfsserver | macOS-Sandbox |
+
+Alle vier haben eine eigene Gruppe, kein Passwort, keine Shell und sind nicht in `staff`, denn `staff` darf in den Hauptordner des Betreibers.
+
+- `/Library/TIM-selffix`: Programme, Regeln, Einstellungen, eigenes Python, `gh`, Codex und opencode in festen Fassungen mit Prüfsumme. Alles gehört root.
+- `/private/var/tim-selffix`: Ordner der Benutzer, Eingang für Fehlerzettel (schreibt nur der Betreiber), `secrets` und `control` (liest nur root).
+- `/etc/sudoers.d/tim-selffix`: die erlaubten Kommandos des Veröffentlichers.
+
+## Wie ein Kommando läuft
+
+`launch.py` ist das einzige Programm, das als root läuft. Je Start prüft es, dass die Ausbruchsversuche für genau diese Dateien und diese
+macOS-Fassung bestanden sind, lädt die Netzregeln und liest sie zurück, startet den Vermittler als `nobody`, wechselt in den Benutzer der Rolle
+und beendet am Ende **jeden** Prozess dieses Benutzers, auch abgekoppelte. Zeitgrenzen: Erbauer 15 Minuten, Prüfer 30, Tester 90, Veröffentlicher 6 Stunden.
+Es startet nicht bei weniger als 15 GB freiem Platz, der Tester auch nicht bei einer Last über 15. Alles läuft mit niedriger Priorität.
+
+Die Netzregeln liegen unter dem Anker `com.apple/tim-selffix`, den die vorhandene `/etc/pf.conf` schon auswertet; die Datei selbst bleibt unverändert.
+Die Regeln gelten nur für die vier Nummern. Ist pf aus, schaltet `launch.py` es ein; der Rückbau nimmt das zurück.
+
+## Einrichten, prüfen, entfernen
+
+`install.py install --operator NAME` richtet ein und führt danach alle Versuche aus. Scheitert ein Schritt oder gelingt ein Ausbruch, wird alles wieder entfernt.
+`install.py check` wiederholt die Versuche; nach jedem macOS-Update ist das nötig, vorher startet nichts.
+`install.py remove` entfernt alles und hebt nur das Protokoll der Vorgänge auf. Es löscht nur Benutzer und Gruppen mit dem Vermerk „TIM Selbst-Beheben“.
+
+Gestartet wird aus einer Kopie, die root gehört, und nur mit der geprüften Prüfsumme (sonst könnte jemand die Datei zwischen Prüfung und Passwort tauschen).
+
+## Ausbruchsversuche (`ops/selffix/probe.py`)
+
+Jeder Benutzer versucht: Hauptordner des Betreibers, `TIM-live`, Anmeldedaten, Ordner der anderen Rollen und Zugänge lesen; Programme, Regeln, sudoers und
+Dienste ändern; die Ports 5432 bis 5434, die Ports der anderen Rollen und das Internet direkt erreichen; die Netzregeln abschalten; root werden; fremde Kommandos
+starten; einen Prozess über die Zeitgrenze retten. Erbauer und Tester dazu: Namen auflösen, launchd einen Auftrag geben, außerhalb des Arbeitsordners schreiben.
+Diese beiden werden zweimal geprüft, mit und ohne Sandbox, damit Benutzerrechte und Netzregeln auch allein halten.
+Ein Ziel, das es nicht gibt oder das nicht antwortet, steht als „nicht prüfbar“ im Bericht und zählt nie als Erfolg.
+
+## Hilfsbefehl bei gesperrten Vorgängen
+
+`launch resolve show`, `close RUN NOTIZ`, `measured RUN NOTIZ`, `accept RUN PR NOTIZ`, `replace DATEI NOTIZ` (siehe `scripts/self_fix_resolve.py`).
+Nur mit Passwort des Betreibers und nur bei ausgeschaltetem Ablauf.
+
+## Was das nicht leistet
+
+- Wer als Betreiber (`uzi61`) Programme startet, kann Fehlerzettel schreiben. Zugänge und Programme der Rollen bleiben ihm ohne Passwort verschlossen.
+- Veröffentlicher und Prüfer können Namen auflösen und für alle lesbare Ordner lesen, zum Beispiel die Aufnahmen unter `/Users/Shared`. Sie führen keinen fremden Code aus.
+- Der Tester darf auf diesem Mac Ports ab 49152 erreichen, weil Tests eigene Hilfsserver starten. Programme, die beim Start dort schon lauschen, sperrt die
+  Sandbox einzeln; eines, das erst während des Laufs beginnt, nicht.
+- Die Nachmessung antwortet bis Paket 5c immer „offen“. Ein eingespielter Fehler sperrt deshalb den nächsten, bis der Betreiber `measured` sagt.
+- Die Zugänge (`secrets/*.token`) und das regelmäßige Erneuern des Prüfer-Tokens kommen mit den GitHub-Apps in Paket 5a.
+- Das Gratis-Modell des Erbauers hat eine Nutzungsgrenze. Ist sie erreicht, endet der Versuch ohne Änderung und zählt für den Tag.

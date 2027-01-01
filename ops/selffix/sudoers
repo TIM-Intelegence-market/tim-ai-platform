@@ -1,0 +1,6 @@
+# The publisher may start exactly these commands. launch.py checks every argument again.
+Cmnd_Alias TIM_SELFFIX = /Library/TIM-selffix/bin/launch builder, /Library/TIM-selffix/bin/launch tester, \
+    /Library/TIM-selffix/bin/launch tester tests/test_selffix_*.py, /Library/TIM-selffix/bin/launch reviewer judge, \
+    /Library/TIM-selffix/bin/launch reviewer pass, /Library/TIM-selffix/bin/launch reviewer withdraw, /Library/TIM-selffix/bin/launch measure
+Defaults!TIM_SELFFIX env_reset, !setenv
+tim-sf-publisher ALL = (root) NOPASSWD: TIM_SELFFIX

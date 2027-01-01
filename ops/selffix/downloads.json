@@ -1,0 +1,10 @@
+[
+  {"into": "python", "from": "python", "sha256": "d48c41b0e03bb060c3a87e18b00e4b1947671fb0286fa6c9066e1637f40c82c8",
+   "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.13.18%2B20261215-aarch64-apple-darwin-install_only_stripped.tar.gz"},
+  {"into": "gh", "from": "gh_2.108.0_macOS_arm64", "sha256": "1d64e18a3b08c9c22109179b4c7e71efee59851afdcf36a67f0dbedbb77dc509",
+   "url": "https://github.com/cli/cli/releases/download/v2.108.0/gh_2.108.0_macOS_arm64.zip"},
+  {"into": "codex", "from": "package/vendor/aarch64-apple-darwin", "sha256": "e5a1b67b210b12e19e9c4b2e6d4718900bf11c2807e893f50e18c7fec930c543",
+   "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.174.0-darwin-arm64.tgz"},
+  {"into": "opencode", "from": "package", "sha256": "7abf8124df8dcb4c8dc08811fdc686acc4bbed6417869e5fe7982420836b3cd8",
+   "url": "https://registry.npmjs.org/opencode-darwin-arm64/-/opencode-darwin-arm64-1.19.6.tgz"}
+]

@@ -421,6 +421,8 @@ class Loop:
                 continue
             merge = (pull.get("number"), pull.get("merge_commit_sha"))
             record = next((item for item in archive if item["branch"] == head["ref"] or item.get("head") == head["sha"]), None)
+            if record is not None and merge[0] in record.get("accepted", []):
+                continue  # the operator looked at it (scripts/self_fix_resolve.py)
             ours = record is not None and (record["branch"], record.get("head")) == (head["ref"], head["sha"])
             if record is None or (ours and record.get("merge") and (record.get("pull"), record["merge"]) == merge):
                 continue  # not our work, or exactly the merge that was already followed up

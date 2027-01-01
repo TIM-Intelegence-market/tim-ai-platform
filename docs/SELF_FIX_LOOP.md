@@ -62,6 +62,6 @@ Nicht Lesbares ändert keinen Zustand und sperrt neue Arbeit. Ein Zeitablauf all
 - Nach einem Absturz kann ein Kommando bis zu seiner Zeitgrenze weiterlaufen. Seine Antwort liest niemand mehr, und der verworfene Versuch zählt für
   den Tag. Es bekommt die Sperre des Veröffentlichers absichtlich nicht in die Hand.
 - Einige Sperren löst nur der Betreiber nach eigener Prüfung: unlesbarer Zustand, fremder Stand auf dem Branch, ein Merge außerhalb des Workflows.
-  Ein Hilfsbefehl dafür fehlt noch.
+  Dafür gibt es `scripts/self_fix_resolve.py` (nur bei ausgeschaltetem Schalter, Fakten kommen weiter von GitHub).
 - Bewegt sich `platform-main` nach der Veröffentlichung, endet der Versuch und zählt für den Tag.
-- Einrichtung am Mac, Zugänge und das Verhalten des echten GitHub sind noch nicht erprobt.
+- Die Einrichtung am Mac steht in [`SELF_FIX_MAC.md`](SELF_FIX_MAC.md). Sie, die Zugänge und das Verhalten des echten GitHub sind noch nicht erprobt.
