@@ -4,17 +4,17 @@
 Der Runner arbeitet nur noch mit einer eigenen Worker-Identität (Patch P6 für PR #146); der Controller nur mit einer eigenen
 Merger-Identität. Keine Zugangsdaten stehen in Git, in einer PR-Beschreibung oder in Logs.
 
-## 1. Zwei getrennte Identitäten
+## 1. Arbeiter und Merger (die dritte Identität, der Prüfer, steht in 1a)
 
 | | **Worker** | **Merger** |
 |---|---|---|
 | Aufgabe | eigenen Branch `claude/issue-N-*` pushen, Draft-PR öffnen, Issue-Labels und -Kommentare setzen, PR-Branch aktualisieren | PRs nach `platform-main` mergen, die der Controller freigegeben hat |
 | Typ (empfohlen) | **GitHub App** „TIM Worker“, nur auf diesem Repository installiert. Alternative: ein separates Maschinenkonto mit fein abgestuftem Token | **GitHub App** „TIM Merger“, nur auf diesem Repository installiert |
-| Repository-Rechte der App | Contents: Read and write · Pull requests: Read and write · Issues: Read and write · Metadata: Read | Contents: Read and write · Pull requests: Read and write · Checks: Read · Commit statuses: Read · Actions: Read · **Administration: Read-only** (nur um Ruleset und Bypass-Konfiguration zu prüfen; kein Schreiben) · Metadata: Read |
+| Repository-Rechte der App | Contents: Read and write · Pull requests: Read and write · Issues: Read and write · Metadata: Read | Contents: Read and write · Pull requests: Read and write · Checks: Read · **Commit statuses: Read and write** (nur für die Merge-Reservierung, [`AUTO_MERGE_RULESET.md`](AUTO_MERGE_RULESET.md) §5a) · Actions: Read · **Administration: Read-only** (nur um Ruleset und Bypass-Konfiguration zu prüfen; kein Schreiben) · Metadata: Read |
 | **Nie** gewähren | Workflows (damit kann der Worker keine `.github/workflows/**` pushen, GitHub lehnt das selbst ab), Actions, Administration, Commit statuses, Checks, Secrets, Environments | Workflows, Administration, Secrets, Issues |
-| Ruleset-Rolle | **kein** Bypass | **einziger** Bypass-Akteur des Rulesets „platform-main restrict updates“ und **in keinem anderen**; im Ruleset „platform-main merge conditions“ (Pflicht-Checks) steht kein Bypass-Akteur |
+| Ruleset-Rolle | **kein** Bypass | Bypass-Akteur (neben den Admins) des Rulesets „platform-main restrict updates“ und **in keinem anderen**; im Ruleset „platform-main merge conditions“ (Pflicht-Checks) steht kein Bypass-Akteur |
 | Erkennung | Autor-Login `tim-worker[bot]` (Eintrag `worker_logins` der Merge-Policy) | führt den Merge aus; der Controller verlangt `TIM_MERGER_TOKEN_KIND=app` |
-| Token-/Schlüsselort | privater Schlüssel (`.pem`) im **macOS-Schlüsselbund** des Rechners, auf dem der Runner läuft; der Launcher holt ihn, erzeugt ein Installations-Token (läuft nach ca. 1 Stunde ab) und setzt nur `TIM_WORKER_GH_TOKEN` und `TIM_WORKER_LOGIN` für den Runner-Prozess | privater Schlüssel als **Actions-Secret** `TIM_MERGER_APP_PRIVATE_KEY` und App-ID als Repository-Variable `TIM_MERGER_APP_ID`; `actions/create-github-app-token` erzeugt pro Lauf ein Kurzzeit-Token |
+| Token-/Schlüsselort | privater Schlüssel (`.pem`) im **macOS-Schlüsselbund** des Rechners, auf dem der Runner läuft; der Launcher holt ihn, erzeugt ein Installations-Token (läuft nach ca. 1 Stunde ab) und setzt nur `TIM_WORKER_GH_TOKEN` und `TIM_WORKER_LOGIN` für den Runner-Prozess | privater Schlüssel als Secret `TIM_MERGER_APP_PRIVATE_KEY` und App-ID als Variable `TIM_MERGER_APP_ID`, **beide nur im Environment `tim-merger`** (Abschnitt 1a); `actions/create-github-app-token` erzeugt pro Lauf ein Kurzzeit-Token |
 | Rotation | Schlüssel alle 90 Tage: neuen Schlüssel erzeugen, im Schlüsselbund ersetzen, alten in den App-Einstellungen löschen | wie links; Secret ersetzen, alten Schlüssel löschen |
 | Widerruf | App-Installation aussetzen oder Schlüssel löschen; Wirkung sofort, laufende Installations-Token enden spätestens nach 1 Stunde | wie links; zusätzlich Bypass-Eintrag im Ruleset entfernen oder `enabled: false` setzen |
 
@@ -22,6 +22,19 @@ Der Worker ist **nicht** der Inhaber und darf weder Admin- noch Maintain-Rechte 
 schreibenden Aktion (GraphQL-`viewer` gleich `TIM_WORKER_LOGIN`; `permissions.admin` und `permissions.maintain` müssen `false`
 sein; fehlen die Angaben, bricht er ab). Das ist ein Prüfschritt im Runner und **keine** GitHub-seitige Durchsetzung; ob GitHub
 diese Felder für Installations-Token liefert, ist im Pilot zu bestätigen.
+
+## 1a. Dritte Identität: der Prüfer, und der Ort des Merger-Schlüssels (2027-01-01)
+
+**Prüfer:** eigene GitHub App, einziges Schreibrecht **Commit statuses: Read and write** (dazu Metadata: Read). Sie setzt nur `tim-review/head` auf den
+geprüften SHA. Ihr Schlüssel liegt bei dem macOS-Benutzer, unter dem Codex prüft; das ist ein anderer als der des Arbeiters. Könnte der Arbeiter diesen
+Schlüssel lesen, schriebe er sein eigenes Urteil.
+
+**Merger-Schlüssel nur im Environment `tim-merger`**, beschränkt auf den Branch `platform-main`. Ein gewöhnliches Repository-Secret kann jeder Workflow auf
+jedem Branch lesen, den ein Konto mit Schreibrecht pusht. Der Arbeiter käme so an die Merger-Identität, auch wenn sein PR nie gemergt wird. Das
+Maschinenkonto `tim-issue-worker-t330` ist keine App; ob sein Token Workflow-Dateien pushen darf, ist noch zu prüfen (Versuch 18).
+
+Das Environment samt Branch-Beschränkung muss bestehen, **bevor** der Controller-Workflow je gestartet wird: GitHub legt ein fehlendes Environment
+beim ersten Lauf sonst ohne jede Beschränkung an. Der Nachweis läuft zuerst mit einem harmlosen Testwert statt des echten Schlüssels.
 
 ## 2. Was der Controller-Workflow an PR-Code abgibt: nichts
 
@@ -70,7 +83,7 @@ und jeden lokal abgelegten Schlüssel lesen, und damit mit Inhaber- oder Admin-R
    Der Worker-App-Schlüssel liegt ausschließlich im Schlüsselbund dieses Benutzers.
 3. Der Inhaber-Benutzer schützt seine Daten: Home-Verzeichnis auf `700` (macOS-Standard erlaubt anderen Benutzern das Auflisten),
    `~/.config/gh` bleibt `700`, keine Schlüsseldateien in gemeinsam lesbaren Ordnern (`/Users/Shared`, `/tmp`, das Repository).
-4. Der **Merger-Schlüssel** existiert nur als Actions-Secret von GitHub. Es gibt keine lokale Kopie (auch nicht „zur Sicherheit“,
+4. Der **Merger-Schlüssel** existiert nur als Secret im Environment `tim-merger`. Es gibt keine lokale Kopie (auch nicht „zur Sicherheit“,
    nicht im Downloads-Ordner, nicht im Passwortmanager des Runner-Benutzers). Sollte eine lokale Kopie unvermeidbar sein, gehört sie
    in den Schlüsselbund des Inhabers und gilt für den Pilot als „muss unlesbar sein“.
 5. Der Runner-Benutzer ist weder Admin noch Maintainer des Repositorys und hat keine eigene `gh`-Anmeldung mit persönlichen Rechten

@@ -39,7 +39,7 @@ extra, solange es `TIM_DURABLE_TEST_DATABASE_URL` liest. Lokal ändert sich nich
 
 Pflicht-Checks im Ruleset „platform-main merge conditions“ seit 2026-10-13: `test` und `pr-gate/head`. `TIM full suite` ist kein Pflicht-Check mehr. Das Ruleset hat keine Bypass-Akteure, auch Admins können einen roten oder fehlenden Pflicht-Check nicht übergehen.
 
-Offen für die Auto-Merge-Pipeline: `.github/auto-merge-policy.json` verlangt noch `TIM full suite` als Check im PR. Bevor der Controller eingeschaltet wird, muss entweder dieser Eintrag weg oder `TIM full suite` wieder im PR laufen. Solange der Controller aus ist (`enabled: false`), hat das keine Wirkung.
+Seit 2027-01-01 verlangt auch `.github/auto-merge-policy.json` `TIM full suite` nicht mehr.
 
 ## Einrichtung (einmalig, auf dem Mac mini)
 

@@ -1,5 +1,5 @@
 {
-  "name": "platform-main merge conditions",
+  "name": "platform-main merge conditionsgo",
   "target": "branch",
   "enforcement": "active",
   "conditions": {
@@ -17,6 +17,10 @@
       "parameters": {
         "required_approving_review_count": 0,
         "dismiss_stale_reviews_on_push": false,
+        "required_reviewers": [],
+        "dismissal_restriction": {"enabled": false, "allowed_actors": []},
+        "require_extra_approval_for_unattributed_changes": false,
+        "allowed_merge_methods": ["merge", "squash", "rebase"],
         "require_code_owner_review": false,
         "require_last_push_approval": false,
         "required_review_thread_resolution": false
@@ -25,11 +29,10 @@
     {
       "type": "required_status_checks",
       "parameters": {
-        "strict_required_status_checks_policy": true,
+        "strict_required_status_checks_policy": false,
         "do_not_enforce_on_create": false,
         "required_status_checks": [
           {"context": "test", "integration_id": 15368},
-          {"context": "TIM full suite", "integration_id": 15368},
           {"context": "pr-gate/head", "integration_id": 15368}
         ]
       }

@@ -32,10 +32,11 @@ Worker- und Merger-Identitäten, (3) der Gate-Workflow lief noch nie in GitHub A
 ```
 Issue ──► Runner (lokal, Worker-Identität, Patch P6) ──► Draft-PR (Branch claude/issue-N-…, Autor = Worker)
                                                               │
-   GitHub-Rulesets auf platform-main (noch nicht möglich: 403):
-     A "merge conditions", KEIN Bypass-Akteur: PR erforderlich, 0 Reviews, strikte Pflicht-Checks
-       test · TIM full suite · pr-gate/head, kein Force-Push, kein Löschen
-     B "restrict updates", Merger-App als einziger Bypass-Akteur: nur die Merger-App darf aktualisieren
+   GitHub-Rulesets auf platform-main (A aktiv, B fehlt, Stand 2027-01-01):
+     A "merge conditions", KEIN Bypass-Akteur: PR erforderlich, 0 Reviews, Pflicht-Checks
+       test · pr-gate/head, kein Force-Push, kein Löschen
+     B "restrict updates", Ausnahmen: Merger-App und Admins; der Worker darf nicht aktualisieren
+     C "automatic merges", Ausnahme: Admins; die Merger-App braucht aktuellen Branch und Prüfer-Urteil
                                                               │
  Controller-Workflow (aus platform-main, Merger-App-Token) ◄── liest nur: Autor-Login, Branch, Repo, Head-SHA,
    1. Policy (.github/auto-merge-policy.json, aus Base)           Checks/Status dieser SHA, Gate-Ergebnis
@@ -49,7 +50,7 @@ fehlendem, laufendem oder nicht erfolgreichem Check (jeder Check auf der SHA mus
 erwarteten Workflow-Datei, dem erwarteten Ereignis, derselben Head-SHA und demselben Repository stammt (gleichnamige Jobs aus anderen
 Workflows machen ihn mehrdeutig und blockieren), fehlendem oder unechtem `pr-gate/head`-Status (genau einer, `success`, Ersteller
 `github-actions[bot]`, Lauf von `pr-gate.yml` auf `pull_request_target`), Gate-Verstoß oder -Absturz, SHA-Wechsel, jedem API-Fehler,
-Rulesets, die nicht exakt der Policy entsprechen (beide Rulesets samt Bypass-Konfiguration, siehe Ruleset-Dokument), und fehlendem App-Token. Ein Draft-PR wird zuerst auf „ready“ gesetzt und erst beim
+Rulesets, die nicht exakt der Policy entsprechen (alle drei Rulesets samt Bypass-Konfiguration, siehe Ruleset-Dokument), und fehlendem App-Token. Ein Draft-PR wird zuerst auf „ready“ gesetzt und erst beim
 **nächsten** Lauf neu geprüft und gemerged.
 
 Der kombinierte Status-Endpunkt liefert den Ersteller nicht mit. Der Controller liest deshalb zusätzlich die detaillierte,
@@ -91,14 +92,14 @@ Heute ist **keine** Garantie der Schutzregel-Klasse durch GitHub erzwungen, weil
 | Der gemergte Head ist der geprüfte Head | Merge-API-Parameter `sha=`: GitHub lehnt bei verschobenem Head ab (wirkt nur im Merge-Aufruf des Controllers) | **A** |
 | Der Gate-Workflow läuft aus dem Base-Stand und hat nur `contents: read`, `statuses: write` | GitHub-Semantik von `pull_request_target` und `permissions` | **A** (Wirkung in Actions noch nie beobachtet, also zugleich **C**) |
 | Kein Weg nach `platform-main` ohne PR und grüne Pflicht-Checks, **auch nicht für die Merger-App** (Ruleset A hat keinen Bypass-Akteur) | GitHub-Ruleset „merge conditions“ | **C** (403, Ruleset fehlt) |
-| Die Konfiguration beider Rulesets samt Bypass-Akteuren entspricht der Policy | Controller liest sie zu Beginn des Laufs **und unmittelbar vor jedem einzelnen Merge erneut**; ein echter Lauf mergt genau einen PR (`--verify-rulesets` auch einzeln, lesend) | **B** |
+| Die Konfiguration aller drei Rulesets samt Bypass-Akteuren entspricht der Policy | Controller liest sie zu Beginn des Laufs **und unmittelbar vor jedem einzelnen Merge erneut**; ein echter Lauf mergt genau einen PR (`--verify-rulesets` auch einzeln, lesend) | **B** |
 | Der Branch ist aktuell (Base-Race) | Ruleset „strikt“; zusätzlich prüft der Controller zweimal | Ruleset **C**, Controller **B** |
 | Nur die Merger-Identität kann mergen, der Worker nicht | Ruleset „restrict updates“ (Regel `update`, Merger-App als einziger Bypass-Akteur, **nur dort**) | **C** |
 | Worker hat kein Recht auf Workflows, Admin, Maintain | App-Rechte; der Runner prüft `admin`/`maintain` vor jeder Aktion | App **C**, Runner **B** |
 | Worker und Merger sind getrennt vom Inhaber | zwei GitHub Apps | **C** (nicht eingerichtet, Runner nutzt noch das `gh` des Inhabers) |
 | Worker ändert weder Gate, Workflows, Policy, Controller noch bestehende Tests; keine Test-Hilfsdateien | Pfad-Gate im PR-Diff, vom Controller selbst erneut ausgeführt | **B** (ohne Ruleset für andere Schreibberechtigte nicht durchgesetzt) |
 | Checks stammen vom erwarteten Workflow, Ereignis, Head und Repository; Gate-Status stammt von `github-actions[bot]` | Controller | **B** |
-| Unbekannter Zustand, fehlender Check, SHA-Wechsel, API-Fehler, fehlende Regeln, kein App-Token blockieren | Controller, 239 Tests | **B** |
+| Unbekannter Zustand, fehlender Check, SHA-Wechsel, API-Fehler, fehlende Regeln, kein App-Token blockieren | Controller, `tests/test_auto_merge_controller.py` | **B** |
 | PR-Text, Labels und Branch-Namen begründen keine Berechtigung | Controller (Test mit gefälschten Labels und Text) | **B** |
 | Controller und Policy sind inaktiv | `enabled: false`, `dry_run: true`, keine Worker, Workflow manuell, Job nur auf `platform-main` | **B** |
 | Runner, Codex und Claude können weder die `gh`-Anmeldung des Inhabers noch einen Merger-Schlüssel lesen | getrennter macOS-Benutzer (Voraussetzung, [`AUTO_MERGE_IDENTITIES.md`](AUTO_MERGE_IDENTITIES.md) §5) und Isolationsprüfung 4a im Pilot; **noch nicht eingerichtet, nicht belegt** | **C**, bis 4a bestanden |

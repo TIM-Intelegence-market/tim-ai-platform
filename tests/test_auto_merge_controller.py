@@ -1,11 +1,14 @@
 import copy
 import json
+import re
 import subprocess
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
 from scripts import auto_merge_controller as amc
+from scripts import pr_gate
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "owner/repo"
@@ -22,10 +25,16 @@ POLICY = {
     "check_app_slugs": ["github-actions"], "allowed_conclusions": ["success"], "merge_method": "squash",
     "max_merges_per_run": 1, "require_rulesets": True, "require_app_token": True,
     "merger_app_id": 4242, "check_integration_id": 15368,
+    "reviewer_status": {"context": "tim-review/head", "creator": "tim-reviewer[bot]", "creator_id": 616, "app_id": 5151}, "max_merges_per_day": 1,
+    "merge_ledger": {"context": "tim-merge/reservation", "creator_id": 424, "commit": "f" * 40},
+    "skippable_checks": [{"name": "codeql", "workflow_path": ".github/workflows/ci.yml", "event": "pull_request"}],
+    "control_issue": {"number": 900, "owner_logins": ["tim-owner"]},
+    "merge_scope": {"modify_files": ["src/ops/a.py"], "new_test_regex": r"tests/test_[a-z0-9_]+\.py", "max_files": 3},
     "required_rulesets": [
         {"name": "platform-main merge conditions", "rules": ["deletion", "non_fast_forward", "pull_request",
                                                              "required_status_checks"], "bypass": "none"},
-        {"name": "platform-main restrict updates", "rules": ["update"], "bypass": "merger_only"}],
+        {"name": "platform-main restrict updates", "rules": ["update"], "bypass": "merger_and_admins"},
+        {"name": "platform-main automatic merges", "rules": ["required_status_checks"], "bypass": "admins_only"}],
     "expected_pull_request_parameters": {
         "required_approving_review_count": 0,
         "dismiss_stale_reviews_on_push": False,
@@ -49,7 +58,7 @@ def make_pr(number=7, **over):
           "mergeable_state": "clean", "user": {"login": "tim-worker"},
           "head": {"ref": f"claude/issue-{number}-fix", "sha": SHA, "repo": {"full_name": REPO}},
           "base": {"ref": "platform-main", "sha": BASE_SHA},
-          "title": "ignored", "body": "ignored", "labels": []}
+          "created_at": "2027-01-02T09:00:00Z", "title": "ignored", "body": "ignored", "labels": []}
     pr.update(over)
     return pr
 
@@ -77,11 +86,16 @@ def status_entry(context="pr-gate/head", state="success", creator="github-action
     return {"context": context, "state": state, "creator": {"login": creator}, "target_url": url}
 
 
+def review_entry(state="success", creator="tim-reviewer[bot]", kind="Bot", user_id=616, key="issue-9000"):
+    return {"context": "tim-review/head", "state": state, "creator": {"login": creator, "type": kind, "id": user_id},
+            "description": f"PASS {key}", "target_url": None}
+
+
 def status_of(*entries, state="success"):
-    return {"state": state, "total_count": len(entries), "statuses": list(entries)}
+    return {"sha": SHA, "state": state, "total_count": len(entries), "statuses": list(entries)}
 
 
-GOOD_STATUS = status_of(status_entry())
+GOOD_STATUS = status_of(status_entry(), review_entry())
 
 
 def good_world():
@@ -108,11 +122,22 @@ def good_world():
                                                       {"context": "pr-gate/head", "integration_id": 15368}]}}]}
     update = {"id": 12, "name": "platform-main restrict updates", "target": "branch", "source_type": "Repository",
               "enforcement": "active", "conditions": copy.deepcopy(conditions),
-              "bypass_actors": [{"actor_id": 4242, "actor_type": "Integration", "bypass_mode": "always"}],
+              "bypass_actors": [{"actor_id": 4242, "actor_type": "Integration", "bypass_mode": "always"},
+                                {"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}],
               "rules": [{"type": "update"}]}
-    listing = [{"id": ruleset["id"], "name": ruleset["name"]} for ruleset in (merge, update)]
-    effective = [{**rule, "ruleset_id": ruleset["id"]} for ruleset in (merge, update) for rule in ruleset["rules"]]
-    return listing, {11: merge, 12: update}, effective
+    automatic = {"id": 14, "name": "platform-main automatic merges", "target": "branch", "source_type": "Repository",
+                 "enforcement": "active", "conditions": copy.deepcopy(conditions),
+                 "bypass_actors": [{"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}],
+                 "rules": [{"type": "required_status_checks", "parameters": {
+                     "strict_required_status_checks_policy": True, "do_not_enforce_on_create": False,
+                     "required_status_checks": [{"context": "test", "integration_id": 15368},
+                                                {"context": "TIM full suite", "integration_id": 15368},
+                                                {"context": "pr-gate/head", "integration_id": 15368},
+                                                {"context": "tim-review/head", "integration_id": 5151}]}}]}
+    every = (merge, update, automatic)
+    listing = [{"id": ruleset["id"], "name": ruleset["name"]} for ruleset in every]
+    effective = [{**rule, "ruleset_id": ruleset["id"]} for ruleset in every for rule in ruleset["rules"]]
+    return listing, {11: merge, 12: update, 14: automatic}, effective
 
 
 GOOD_COMPARE = {"behind_by": 0, "ahead_by": 1, "merge_base_commit": {"sha": BASE_SHA}}
@@ -127,6 +152,10 @@ class FakeApi:
         self.checks = GOOD_CHECKS if checks is None else checks
         self.status = GOOD_STATUS if status is None else status
         self.fail, self.fresh, self.calls, self.pulls = fail or set(), fresh, [], 0
+        self.notes = []
+        self.control = {"id": 9000, "number": 900, "state": "open", "user": {"login": "tim-owner"},
+                        "created_at": "2027-01-01T08:00:00Z"}
+        self.events, self.closed = [], []
 
     def _maybe_fail(self, name):
         if name in self.fail:
@@ -135,6 +164,27 @@ class FakeApi:
     def open_pulls(self, base):
         self._maybe_fail("open_pulls")
         return list(self.prs.values())
+
+    def issue(self, number):
+        self._maybe_fail("issue")
+        assert number == 900
+        return copy.deepcopy(self.control)
+
+    def issue_events(self, number):
+        self._maybe_fail("issue_events")
+        return self.events
+
+    def ledger(self, spec):
+        self._maybe_fail("ledger")
+        return copy.deepcopy(self.notes)
+
+    def add_ledger(self, spec, state, note):
+        self._maybe_fail(f"add_ledger {state}")
+        self.notes.append({"state": state, "description": note, "created_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}"})
+
+    def closed_pulls_since(self, base, since):
+        self._maybe_fail("closed_pulls_since")
+        return self.closed
 
     def pull(self, number):
         self._maybe_fail("pull")
@@ -181,6 +231,7 @@ class FakeApi:
     def merge(self, number, sha, method):
         self._maybe_fail("merge")
         self.calls.append(("merge", number, sha, method))
+        return {"merged": True, "sha": "e" * 40}
 
 
 def clean_gate(pr):
@@ -330,6 +381,8 @@ def test_the_same_check_twice_from_the_expected_workflow_is_fine_but_one_failure
     {"state": "success", "total_count": 1, "statuses": "nope"},
 ])
 def test_bad_missing_or_spoofed_commit_statuses_block(status):
+    if status and isinstance(status["statuses"], list):  # the review is fine, so only the named defect can block
+        status = {**status, "total_count": status["total_count"] + 1, "statuses": [*status["statuses"], review_entry()]}
     api = FakeApi(status=status)
     if status is None:
         api.commit_status = lambda sha: None
@@ -346,7 +399,7 @@ def test_the_gate_status_must_come_from_the_gate_workflow(change):
 
 
 def test_a_clean_gate_status_from_the_gate_workflow_is_accepted():
-    assert outcome(FakeApi(status=status_of(status_entry())))[2] == [("merge", 7, SHA, "squash")]
+    assert outcome(FakeApi(status=status_of(status_entry(), review_entry())))[2] == [("merge", 7, SHA, "squash")]
 
 
 def test_gate_violations_and_gate_crashes_block():
@@ -372,7 +425,42 @@ def test_state_change_between_evaluation_and_merge_blocks():
 
 def test_merge_api_refusal_is_recorded_and_never_raises():
     code, decisions, calls = outcome(FakeApi(fail={"merge"}))
-    assert code == 0 and decisions[0]["outcome"] == "blocked" and "ApiError" in decisions[0]["reasons"][0]
+    assert code == 1 and decisions[0]["outcome"] == "unknown" and "ApiError" in decisions[0]["reasons"][0]
+
+
+@pytest.mark.parametrize("fresh", [
+    {"base": {"ref": "other", "sha": BASE_SHA}}, {"base": {"ref": "platform-main", "sha": "c" * 40}},
+    {"user": {"login": "someone"}}, {"merged": True}, {"mergeable": None},
+])
+def test_any_change_of_the_pull_request_before_the_merge_blocks(fresh):
+    code, decisions, calls = outcome(FakeApi(fresh=fresh))
+    assert calls == [] and "changed during evaluation" in decisions[0]["reasons"][0]
+
+
+@pytest.mark.parametrize("base", [None, {}, {"sha": None}, {"sha": "abc"}, {"sha": "c" * 40}])
+def test_the_merge_base_must_be_the_checked_base(base):
+    assert "merge base" in _blocked_with(FakeApi(behind={"behind_by": 0, "merge_base_commit": base}))
+
+
+@pytest.mark.parametrize("answer", [None, {}, {"merged": False}, {"merged": True}, {"merged": True, "sha": "abc"}, {"merged": "true"}, "ok"])
+def test_an_unconfirmed_merge_stops_the_run_before_the_next_candidate(answer):
+    api = FakeApi(prs=[make_pr(7), make_pr(8)])
+    api.merge = lambda number, sha, method: (api.calls.append(number), answer)[1]
+    code, decisions, calls = outcome(api)
+    assert code == 1 and calls == [7] and [d["outcome"] for d in decisions] == ["unknown"]
+
+
+def real_skipped(name="codeql", run_id=101):
+    """Shape GitHub really returns for a CI job that never runs on pull requests (seen on PR 650, 2027-01-01)."""
+    return {**run_ok(name, run_id=run_id), "conclusion": "skipped"}
+
+
+def test_only_the_named_job_of_the_expected_workflow_may_be_skipped():
+    assert outcome(FakeApi(checks=_checks(real_skipped(), drop=("codeql",))))[2] == [("merge", 7, SHA, "squash")]
+    runs = {**copy.deepcopy(GOOD_RUNS), 777: {**GOOD_RUNS[101], "path": ".github/workflows/other.yml"}}
+    for bad in (real_skipped("lint"), real_skipped("test"), real_skipped(run_id=777), {**real_skipped(), "details_url": ""},
+                {**real_skipped(), "app": {"slug": "evil"}}, {**real_skipped(), "conclusion": "failure"}):
+        assert outcome(FakeApi(checks=_checks(bad, drop=("codeql",)), runs=runs))[2] == [], bad
 
 
 @pytest.mark.parametrize("behind", [{"behind_by": 1}, {"behind_by": 40}, {}, {"behind_by": None}, {"behind_by": "0"},
@@ -450,7 +538,7 @@ def test_the_rulesets_are_read_again_right_before_the_merge():
     original = api.rulesets
     api.rulesets = lambda: (reads.append(1), original())[1]
     assert outcome(api)[2] == [("merge", 7, SHA, "squash")]
-    assert len(reads) == 2, "once at the start of the run and once right before the merge"
+    assert len(reads) == 3, "once at the start of the run before and again after the reservation"
 
 
 def test_a_ruleset_that_changes_after_the_start_of_the_run_blocks_the_merge():
@@ -476,7 +564,7 @@ def test_a_ruleset_read_error_right_before_the_merge_blocks_it():
 
     def ruleset(ruleset_id):
         state["calls"] += 1
-        if state["calls"] > 2:
+        if state["calls"] > 3:  # three rulesets at the start of the run
             raise amc.ApiError("rate limited")
         return original(ruleset_id)
 
@@ -499,6 +587,278 @@ def test_the_dry_run_also_applies_the_guard_so_would_merge_means_it_would_pass()
     api.rulesets = rulesets
     code, decisions, calls = outcome(api, policy={**POLICY, "dry_run": True})
     assert decisions[0]["outcome"] == "blocked"
+
+
+# --- independent review, off switch, daily limit ------------------------------------------------------
+
+@pytest.mark.parametrize("entries", [
+    [],
+    [review_entry(state="pending")], [review_entry(state="failure")], [review_entry(state="error")],
+    [review_entry(creator="tim-worker")], [review_entry(creator="tim-worker", kind="User")],
+    [review_entry(user_id=617)], [review_entry(user_id=None)], [review_entry(user_id="616")], [review_entry(key="event-1")],
+    [review_entry(creator="github-actions[bot]")], [review_entry(kind="User")], [review_entry(kind=None)],
+    [{**review_entry(), "creator": None}], [{**review_entry(), "context": "TIM-review/head"}],
+    [review_entry(), review_entry()],
+])
+def test_without_the_reviewer_apps_own_pass_nothing_is_merged(entries):
+    code, decisions, calls = outcome(FakeApi(status=status_of(status_entry(), *entries)))
+    assert calls == [] and decisions[0]["outcome"] == "blocked"
+    assert any("independent review" in reason for reason in decisions[0]["reasons"])
+
+
+def event(number, kind, actor, at="2027-01-01T20:00:00Z"):
+    return {"id": number, "event": kind, "actor": {"login": actor}, "created_at": at}
+
+
+def reviewed(api, key):
+    api.status = status_of(status_entry(), review_entry(key=key))
+    return api
+
+
+def test_a_review_from_before_a_stop_is_void_even_on_a_new_pull_request():
+    events = [event(1, "closed", "tim-owner"), event(2, "reopened", "tim-owner", "2027-01-02T08:00:00Z")]
+    for key, merges in (("issue-9000", 0), ("event-1", 0), ("event-2", 1)):
+        api = reviewed(FakeApi(), key)
+        api.events = events
+        assert len(outcome(api)[2]) == merges, key
+
+
+def test_two_switch_ons_in_the_same_second_are_different():
+    same = "2027-01-02T08:00:00Z"
+    api = reviewed(FakeApi(), "event-2")
+    api.events = [event(1, "closed", "tim-owner", same), event(2, "reopened", "tim-owner", same),
+                  event(3, "closed", "tim-owner", same), event(4, "reopened", "tim-owner", same)]
+    assert outcome(api)[2] == []
+    assert len(outcome(reviewed(api, "event-4"))[2]) == 1
+
+
+NOTE = f"issue-9000 pr=6 sha={SHA} run=1-{'0' * 16}"
+
+
+@pytest.mark.parametrize("notes", [
+    [{"state": "pending", "description": NOTE}],
+    [{"state": "success", "description": NOTE.replace("pr=6", "pr=5")}, {"state": "pending", "description": NOTE}],
+    [{"state": "error", "description": NOTE}], [{"state": "pending", "description": "x"}],
+    [{"state": "pending", "description": None}],
+])
+def test_an_unfinished_or_unreadable_merge_note_keeps_the_loop_stopped(notes):
+    api = FakeApi()
+    api.notes = notes
+    code, out = run_closed(api)
+    assert api.calls == [] and api.pulls == 0 and len(out) == 1
+
+
+@pytest.mark.parametrize("broken", ["lost answer", "end not recorded"])
+def test_a_merge_without_a_recorded_end_stops_later_runs_until_the_owner_switches_on_again(broken):
+    api = FakeApi(fail={"merge"} if broken == "lost answer" else {"add_ledger success"})
+    outcome(api)
+    assert [note["state"] for note in api.notes] == ["pending"]
+    api.fail, before = set(), list(api.calls)
+    api.prs = {8: make_pr(8)}
+    assert outcome(api)[2] == before  # a restart with a new pull request
+    api.events = [event(1, "closed", "tim-owner"), event(2, "reopened", "tim-owner")]
+    assert outcome(reviewed(api, "event-2"))[2] == [*before, ("merge", 8, SHA, "squash")]
+
+
+@pytest.mark.parametrize("events", [
+    [event(1, "closed", "tim-owner")],
+    [event(1, "closed", "tim-owner"), event(2, "reopened", "tim-owner")],
+])
+def test_switching_off_while_the_reservation_is_written_stops_the_merge(events):
+    api = FakeApi()
+    add = api.add_ledger
+
+    def add_and_switch(spec, state, note):
+        add(spec, state, note)
+        api.events = events
+        api.control["state"] = "open" if len(events) == 2 else "closed"
+
+    api.add_ledger = add_and_switch
+    code, decisions, calls = outcome(api)
+    assert calls == [] and decisions[0]["outcome"] == "blocked"
+    assert [note["state"] for note in api.notes] == ["pending", "failure"]  # a certain end, so nothing stays locked
+    assert amc.open_reservations(api.notes, "issue-9000") == []
+
+
+@pytest.mark.parametrize("events", [
+    [event(1, "closed", "tim-owner")], [event(1, "closed", "tim-owner"), event(2, "reopened", "tim-owner")]])
+def test_switching_off_during_the_last_check_stops_the_merge(events):
+    api = FakeApi()
+    original = api.closed_pulls_since
+
+    def closed_pulls_since(base, since):
+        if api.notes:  # the slow reads after the reservation; the switch was already read before them
+            api.events, api.control["state"] = events, "open" if len(events) == 2 else "closed"
+        return original(base, since)
+
+    api.closed_pulls_since = closed_pulls_since
+    assert outcome(api)[2] == [] and [note["state"] for note in api.notes] == ["pending", "failure"]
+
+
+@pytest.mark.parametrize("change", ["withdrawn", "unreadable"])
+def test_a_review_withdrawn_after_the_reservation_stops_the_merge(change):
+    api = FakeApi()
+    add = api.add_ledger
+
+    def add_and_change(spec, state, note):
+        add(spec, state, note)
+        api.status = status_of(status_entry(), review_entry(state="failure"))
+        if change == "unreadable":
+            api.fail = {"commit_status"}
+
+    api.add_ledger = add_and_change
+    assert outcome(api)[2] == [] and [note["state"] for note in api.notes] == ["pending", "failure"]
+
+
+def test_every_reservation_is_unique_even_when_the_same_workflow_run_is_repeated(monkeypatch):
+    monkeypatch.setenv("GITHUB_RUN_ID", "5")
+    first, second = FakeApi(), FakeApi()
+    outcome(first), outcome(second)
+    assert first.notes[0]["description"] != second.notes[0]["description"]
+    assert all(amc.LEDGER_NOTE.fullmatch(api.notes[0]["description"]) for api in (first, second))
+
+
+@pytest.mark.parametrize("age, merges", [(23, 0), (25, 1), (None, 0)])
+def test_a_merge_in_the_ledger_counts_for_the_daily_limit_before_the_pull_list_shows_it(age, merges):
+    api = FakeApi()
+    at = None if age is None else f"{datetime.now(timezone.utc) - timedelta(hours=age):%Y-%m-%dT%H:%M:%SZ}"
+    api.notes = [{"state": "success", "description": NOTE, "created_at": at}]
+    assert run_closed(api)[0] in (0, 1) and len(api.calls) == merges
+
+
+def test_a_combined_status_without_a_total_blocks():
+    status = {key: value for key, value in GOOD_STATUS.items() if key != "total_count"}
+    assert outcome(FakeApi(status=status))[2] == []
+
+
+def test_the_reservation_is_written_before_the_merge_and_must_be_exclusive():
+    api = FakeApi()
+    assert len(outcome(api)[2]) == 1 and [note["state"] for note in api.notes] == ["pending", "success"]
+    assert outcome(FakeApi(fail={"add_ledger pending"}))[2] == []
+    for extra in ([], [{"state": "pending", "description": NOTE}]):  # not stored, or a second controller was faster
+        api = FakeApi()
+        api.add_ledger = lambda spec, state, note: api.notes.extend(extra and [*extra, {"state": state, "description": note}] if state == "pending" else [])
+        assert outcome(api)[2] == []
+
+
+@pytest.mark.parametrize("created, reopened, merges", [
+    ("2027-01-01T08:00:01Z", None, 1), ("2027-01-01T08:00:00Z", None, 0), (None, None, 0),
+    ("2027-01-02T09:00:00Z", "2027-01-02T08:59:59Z", 1),
+    ("2027-01-02T09:00:00Z", "2027-01-02T10:00:00Z", 0),   # built before the stop: needs a new run
+    ("2027-01-02T09:00:00Z", None, 1),
+])
+def test_switching_on_again_does_not_revive_older_pull_requests(created, reopened, merges):
+    api = FakeApi(prs=[make_pr(created_at=created)])
+    if reopened:
+        api.events = [event(1, "closed", "tim-owner"), event(2, "reopened", "tim-owner", reopened)]
+        reviewed(api, "event-2")
+    assert len(outcome(api)[2]) == merges
+
+
+def test_off_and_on_again_during_a_run_stops_that_run():
+    api = FakeApi()
+    original = api.check_runs
+
+    def check_runs(sha):
+        api.events = [event(1, "closed", "tim-owner"), event(2, "reopened", "tim-owner")]
+        return original(sha)
+
+    api.check_runs = check_runs
+    code, decisions, calls = outcome(api)
+    assert calls == [] and "during this run" in decisions[0]["reasons"][0]
+
+
+@pytest.mark.parametrize("control, events", [
+    ({"state": "closed"}, []),
+    ({"state": None}, []),
+    ({"user": {"login": "tim-worker"}}, []), ({"user": None}, []),
+    ({"number": 901}, []), ({"pull_request": {"url": "x"}}, []),
+    ({}, [event(1, "closed", "tim-owner"), event(2, "reopened", "tim-worker")]),         # the worker switches itself on
+    ({}, [event(1, "closed", "tim-owner"), event(2, "reopened", "tim-owner"),
+          event(3, "closed", "tim-owner"), event(4, "reopened", "tim-worker")]),
+    ({}, [event(4, "reopened", "tim-worker"), event(2, "reopened", "tim-owner")]),        # order of the answer is irrelevant
+    ({}, [event(1, "closed", "tim-owner")]),                                              # history disagrees with state
+    ({}, [{**event(1, "reopened", "x"), "actor": None}]), ({}, [{"event": "reopened"}]),
+    ({}, None), ({}, ["x"]),
+    ({}, [{"id": 1}, {"id": 2}]),                                                        # event types missing
+    ({}, [event(1, "closed", "tim-owner"), {**event(2, "x", "tim-worker"), "event": None}]),
+    ({}, [event(2, "closed", "tim-owner"), event(2, "reopened", "tim-owner")]),          # duplicate id
+    ({}, [event(1, "closed", "tim-owner", "2027-01-02T00:00:00Z"), event(2, "reopened", "tim-owner")]),  # ids against times
+])
+def test_the_off_switch_stops_before_any_pull_request_is_looked_at(control, events):
+    api = FakeApi(fail={"open_pulls"})
+    api.control.update(control)
+    api.events = events
+    code, decisions, calls = outcome(api)
+    assert code == 0 and calls == [] and [d["scope"] for d in decisions] == ["loop"]
+
+
+def test_an_owner_can_switch_the_loop_back_on_and_other_events_do_not_matter():
+    api = reviewed(FakeApi(), "event-2")
+    api.events = [event(1, "closed", "tim-worker"), event(2, "reopened", "Tim-Owner"), event(3, "labeled", "tim-worker")]
+    assert outcome(api)[2] == [("merge", 7, SHA, "squash")]
+
+
+@pytest.mark.parametrize("name", ["issue", "issue_events", "closed_pulls_since", "ledger"])
+def test_an_unreadable_switch_or_history_fails_closed(name):
+    code, out = run_closed(FakeApi(fail={name}))
+    assert code == 1 and "failed closed" in out[0]
+
+
+@pytest.mark.parametrize("draft", [False, True])
+def test_switching_off_during_the_run_stops_the_next_write(draft):
+    api = FakeApi(prs=[make_pr(draft=True, mergeable_state="draft") if draft else make_pr()])
+    original = api.check_runs
+
+    def check_runs(sha):
+        api.control["state"] = "closed"
+        return original(sha)
+
+    api.check_runs = check_runs
+    code, decisions, calls = outcome(api)
+    assert calls == [] and decisions[0]["outcome"] == "blocked" and "switched off" in decisions[0]["reasons"][0]
+
+
+NOW = datetime(2027, 1, 2, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def merged_pr(hours_ago, **over):
+    stamp = (NOW - timedelta(hours=hours_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return make_pr(5, **{"state": "closed", "merged_at": stamp, "updated_at": stamp, **over})
+
+
+def run_at_now(api):
+    out = []
+    amc.run(api, clean_gate, POLICY, REPO, emit=out.append, token_kind="app", clock=lambda: NOW)
+    return out, api.calls
+
+
+@pytest.mark.parametrize("pr, merges", [
+    (merged_pr(1), 0), (merged_pr(23.9), 0), (merged_pr(24), 1), (merged_pr(40), 1),
+    (merged_pr(1, merged_at=None), 1),                                       # closed without a merge
+    (merged_pr(1, user={"login": "tim-owner"}), 1),                          # normal pull requests do not use up the day
+    (merged_pr(1, user={"login": "TIM-WORKER"}), 0),
+    (merged_pr(1, head={"ref": "codex/research-422"}), 0), (merged_pr(1, head=None), 0),  # any branch counts
+    (merged_pr(1, user=None), 0), ({"number": 5, "user": {"login": "tim-owner"}}, 0),     # unreadable: fail closed
+    (merged_pr(1, merged_at="yesterday"), 0), (merged_pr(1, merged_at=5), 0),  # unreadable: fail closed
+])
+def test_at_most_one_worker_merge_in_24_hours(pr, merges):
+    api = FakeApi()
+    api.closed = [pr]
+    assert len(run_at_now(api)[1]) == merges
+
+
+def test_a_merge_by_someone_else_during_the_run_uses_up_the_day():
+    api = FakeApi()
+    original = api.check_runs
+
+    def check_runs(sha):
+        api.closed = [merged_pr(0)]
+        return original(sha)
+
+    api.check_runs = check_runs
+    out, calls = run_at_now(api)
+    assert calls == [] and "daily limit" in out[0]
 
 
 def test_other_authors_and_other_bases_are_not_evaluated():
@@ -543,11 +903,15 @@ def mutate(api, ruleset_id, fn):
     return api
 
 
-MERGE, UPDATE = 11, 12
+MERGE, UPDATE, AUTO = 11, 12, 14
 
 
 def status_rule(api):
     return next(rule for rule in api.details[MERGE]["rules"] if rule["type"] == "required_status_checks")["parameters"]
+
+
+def auto_rule(api):
+    return api.details[AUTO]["rules"][0]["parameters"]
 
 
 def _pop_pr_params(a):
@@ -638,8 +1002,14 @@ def _pop_pr_params(a):
     ("bypass list null on the merge conditions", lambda a: mutate(a, MERGE, lambda r: r.update(bypass_actors=None))),
     ("no bypass actor on restrict updates", lambda a: mutate(a, UPDATE, lambda r: r.update(bypass_actors=[]))),
     ("bypass list missing on restrict updates", lambda a: mutate(a, UPDATE, lambda r: r.pop("bypass_actors"))),
-    ("two bypass actors on restrict updates", lambda a: mutate(a, UPDATE, lambda r: r["bypass_actors"].append(
+    ("a third bypass actor on restrict updates", lambda a: mutate(a, UPDATE, lambda r: r["bypass_actors"].append(
         {"actor_id": 9, "actor_type": "OrganizationAdmin", "bypass_mode": "always"}))),
+    ("admins missing on restrict updates", lambda a: mutate(a, UPDATE, lambda r: r["bypass_actors"].pop())),
+    ("write role instead of admins on restrict updates", lambda a: mutate(a, UPDATE, lambda r: r["bypass_actors"][1].update(
+        actor_id=4))),
+    ("merger twice on restrict updates", lambda a: mutate(a, UPDATE, lambda r: r["bypass_actors"].__setitem__(
+        1, dict(r["bypass_actors"][0])))),
+    ("malformed bypass actor", lambda a: mutate(a, UPDATE, lambda r: r["bypass_actors"].__setitem__(1, "admin"))),
     ("wrong merger app id", lambda a: mutate(a, UPDATE, lambda r: r["bypass_actors"][0].update(actor_id=7))),
     ("merger bypass only for pull requests", lambda a: mutate(a, UPDATE, lambda r: r["bypass_actors"][0].update(
         bypass_mode="pull_request"))),
@@ -683,8 +1053,25 @@ def _pop_pr_params(a):
         rule for rule in a.effective if not (rule["type"] == "deletion" and rule["ruleset_id"] == MERGE)])),
     ("effective rules come from another ruleset", lambda a: a.effective.__setitem__(slice(None), [
         {**rule, "ruleset_id": 99} for rule in a.effective])),
-    ("ruleset missing from the listing", lambda a: a.listing.__setitem__(slice(None), a.listing[:1])),
+    ("ruleset missing from the listing", lambda a: a.listing.pop(1)),
     ("ruleset twice in the listing", lambda a: a.listing.append({"id": 13, "name": "platform-main merge conditions"})),
+    ("automatic merges missing", lambda a: a.listing.pop()),
+    ("automatic merges not strict", lambda a: auto_rule(a).update(strict_required_status_checks_policy=False)),
+    ("automatic merges without the review", lambda a: auto_rule(a)["required_status_checks"].pop()),
+    ("review bound to GitHub Actions", lambda a: auto_rule(a)["required_status_checks"][3].update(integration_id=15368)),
+    ("merger bypasses automatic merges", lambda a: a.details[AUTO]["bypass_actors"].append(
+        {"actor_id": 4242, "actor_type": "Integration", "bypass_mode": "always"})),
+    ("merger instead of admins bypasses automatic merges", lambda a: a.details[AUTO].update(bypass_actors=[
+        {"actor_id": 4242, "actor_type": "Integration", "bypass_mode": "always"}])),
+    ("the review is demanded from every pull request", lambda a: status_rule(a)["required_status_checks"].append(
+        {"context": "tim-review/head", "integration_id": 5151})),
+    ("effective rule is weaker than the ruleset claims", lambda a: next(
+        rule for rule in a.effective if rule["ruleset_id"] == AUTO).update(parameters={
+            "strict_required_status_checks_policy": False, "required_status_checks": []})),
+    ("effective rule twice", lambda a: a.effective.append(dict(a.effective[0]))),
+    ("detail answer has another id", lambda a: a.details[AUTO].update(id=99)),
+    ("detail answer has another name", lambda a: a.details[AUTO].update(name="other")),
+    ("malformed rule entry", lambda a: a.details[AUTO]["rules"].append("x")),
     ("listing empty", lambda a: a.listing.clear()),
     ("details missing", lambda a: a.details.pop(MERGE)),
 ])
@@ -762,6 +1149,66 @@ def test_real_merges_need_the_merger_app_token(kind):
     assert outcome(FakeApi(), policy={**POLICY, "dry_run": True}, token_kind=kind)[1][0]["outcome"] == "would-merge"
 
 
+def test_closed_pull_requests_are_paged_until_the_window_is_covered():
+    def page(count, stamp):
+        return json.dumps([{"updated_at": stamp}] * count)
+
+    gh = Gh([page(100, "2027-01-02T11:00:00Z"), page(100, "2027-01-01T11:00:00Z"), page(1, "2026-12-01T00:00:00Z")])
+    assert len(amc.GhApi(REPO, gh).closed_pulls_since("platform-main", NOW - timedelta(hours=24))) == 200
+    assert len(gh.argv) == 2 and "state=closed" in gh.argv[0][2] and "sort=updated&direction=desc" in gh.argv[0][2]
+    with pytest.raises(amc.ApiError, match="too many pages"):
+        amc.GhApi(REPO, Gh([page(100, "2027-01-02T11:00:00Z")] * 10)).closed_pulls_since("platform-main", NOW - timedelta(hours=24))
+    with pytest.raises(amc.ApiError):
+        amc.GhApi(REPO, Gh([json.dumps({"message": "x"})])).closed_pulls_since("platform-main", NOW)
+    with pytest.raises(amc.ControllerError):
+        amc.GhApi(REPO, Gh([])).closed_pulls_since("a b", NOW)
+
+
+def test_control_issue_requests_are_validated():
+    gh = Gh([json.dumps({"number": 900}), json.dumps([])])
+    api = amc.GhApi(REPO, gh)
+    assert api.issue(900) == {"number": 900} and gh.argv[0] == ["gh", "api", "repos/owner/repo/issues/900"]
+    assert api.issue_events(900) == [] and gh.argv[1][2].startswith("repos/owner/repo/issues/900/events?")
+    short = Gh([json.dumps([{"id": 1}]), json.dumps([{"id": 2}]), json.dumps([])])
+    assert len(amc.GhApi(REPO, short).issue_events(900)) == 2  # a short page is not trusted to be the last
+
+
+def test_ledger_requests_keep_only_notes_of_the_merger_app():
+    spec = POLICY["merge_ledger"]
+    mine = {"context": spec["context"], "creator": {"id": 424}, "state": "pending", "description": NOTE}
+    page = [mine, {**mine, "creator": {"id": 7}}, {**mine, "context": "other"}]
+    gh = Gh([json.dumps(page), json.dumps([]), json.dumps({"id": 1})])
+    api = amc.GhApi(REPO, gh)
+    assert api.ledger(spec) == [mine] and f"/commits/{'f' * 40}/statuses?" in gh.argv[0][2]
+    api.add_ledger(spec, "pending", NOTE)
+    assert gh.argv[2][2:5] == ["-X", "POST", f"repos/owner/repo/statuses/{'f' * 40}"]
+    assert f"description={NOTE}" in gh.argv[2] and "state=pending" in gh.argv[2] and len(NOTE) <= 140
+    with pytest.raises(amc.ApiError):
+        amc.GhApi(REPO, Gh([json.dumps([{**mine, "creator": None}]), json.dumps([])])).ledger(spec)
+    for creator in ({}, {"id": "424"}):
+        with pytest.raises(amc.ApiError):
+            amc.GhApi(REPO, Gh([json.dumps([{**mine, "creator": creator}]), json.dumps([])])).ledger(spec)
+
+
+@pytest.mark.parametrize("change", [
+    {"context": "tim-review/head"}, {"context": "pr-gate/head"}, {"context": ""}, {"creator_id": 616}, {"creator_id": 0},
+    {"creator_id": True}, {"commit": ""}, {"commit": "abc"}, {"extra": 1},
+])
+def test_an_enabled_policy_needs_a_separate_merge_ledger(tmp_path, change):
+    path = tmp_path / "policy.json"
+    path.write_text(json.dumps(POLICY))
+    amc.load_policy(path)
+    path.write_text(json.dumps({**POLICY, "merge_ledger": {**POLICY["merge_ledger"], **change}}))
+    with pytest.raises(amc.ControllerError):
+        amc.load_policy(path)
+
+
+def test_control_issue_number_is_validated():
+    for bad in (0, "900", True):
+        with pytest.raises(amc.ControllerError):
+            amc.GhApi(REPO, Gh([])).issue(bad)
+
+
 def test_ruleset_requests_are_validated():
     gh = Gh([json.dumps([]), json.dumps({"id": 11}), json.dumps([])])
     api = amc.GhApi(REPO, gh)
@@ -785,6 +1232,7 @@ def test_the_controller_workflow_is_manual_only_and_distinguishes_the_token_kind
     assert "workflow_dispatch:" in text
     assert "\n  schedule:" not in text and "pull_request" not in text and "push:" not in text
     assert "if: github.ref == 'refs/heads/platform-main'" in text
+    assert "\n    environment: tim-merger\n" in text  # key only reachable from platform-main, not as a repository secret
     assert "TIM_MERGER_TOKEN_KIND" in text and "create-github-app-token" in text
     assert "ref: platform-main" in text and "persist-credentials: false" not in text
 
@@ -795,6 +1243,21 @@ def test_the_shipped_policy_is_inert():
     policy = amc.load_policy(ROOT / ".github" / "auto-merge-policy.json")
     assert policy["enabled"] is False and policy["dry_run"] is True and policy["worker_logins"] == []
     assert policy["require_rulesets"] is True and policy["require_app_token"] is True and policy["merger_app_id"] == 0
+    assert policy["reviewer_status"]["creator"] == "" and policy["control_issue"]["number"] == 0
+
+
+def test_the_shipped_policy_cannot_be_enabled_without_reviewer_and_control_issue(tmp_path):
+    shipped = json.loads((ROOT / ".github" / "auto-merge-policy.json").read_text(encoding="utf-8"))
+    path = tmp_path / "policy.json"
+    path.write_text(json.dumps({**shipped, "enabled": True}))
+    with pytest.raises(amc.ControllerError, match="reviewer, a merge ledger and a control issue"):
+        amc.load_policy(path)
+
+
+def test_no_required_check_of_the_shipped_policy_is_manual_only():
+    """A required check whose workflow never runs on its event can never turn green and would block every merge."""
+    for spec in amc.load_policy(ROOT / ".github" / "auto-merge-policy.json")["required_checks"]:
+        assert f"\n  {spec['event']}:" in (ROOT / spec["workflow_path"]).read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("change", [
@@ -814,13 +1277,39 @@ def test_the_shipped_policy_is_inert():
     {"required_rulesets": [{"name": "x", "rules": ["update"]}]},
     # the mandatory rules must sit in rulesets without bypass: a merger-bypass ruleset may not carry them
     {"required_rulesets": [{"name": "a", "rules": ["pull_request", "required_status_checks", "non_fast_forward",
-                                                   "deletion", "update"], "bypass": "merger_only"}]},
-    {"required_rulesets": [{"name": "a", "rules": ["update"], "bypass": "merger_only"}]},
+                                                   "deletion", "update"], "bypass": "merger_and_admins"}]},
+    {"required_rulesets": [{"name": "a", "rules": ["update"], "bypass": "merger_and_admins"}]},
     {"required_rulesets": [{"name": "a", "rules": ["pull_request", "deletion"], "bypass": "none"},
-                           {"name": "b", "rules": ["update"], "bypass": "merger_only"}]},
+                           {"name": "b", "rules": ["update"], "bypass": "merger_and_admins"}]},
     {"required_rulesets": [{"name": "a", "rules": ["pull_request", "required_status_checks", "non_fast_forward",
                                                    "deletion"], "bypass": "none"},
-                           {"name": "a", "rules": ["update"], "bypass": "merger_only"}]},
+                           {"name": "a", "rules": ["update"], "bypass": "merger_and_admins"}]},
+    {"reviewer_status": None}, {"reviewer_status": {"context": "tim-review/head"}},
+    {"reviewer_status": {"context": "", "creator": "tim-reviewer[bot]", "creator_id": 616, "app_id": 5151}},
+    {"reviewer_status": {"context": "tim-review/head", "creator": "", "creator_id": 616, "app_id": 5151}},               # enabled without a reviewer
+    {"reviewer_status": {"context": "tim-review/head", "creator": "tim-reviewer", "creator_id": 616, "app_id": 5151}},   # a user account, not an app
+    {"reviewer_status": {"context": "tim-review/head", "creator": "GitHub-Actions[bot]", "creator_id": 616, "app_id": 5151}},
+    {"reviewer_status": {"context": "pr-gate/head", "creator": "tim-reviewer[bot]", "creator_id": 616, "app_id": 5151}},
+    {"worker_logins": ["Tim-Reviewer[bot]"]},                                         # worker reviews itself
+    {"max_merges_per_day": 0}, {"max_merges_per_day": 2}, {"max_merges_per_day": True},
+    {"control_issue": None}, {"control_issue": {"number": 900}}, {"control_issue": {"number": 0, "owner_logins": ["o"]}},
+    {"control_issue": {"number": 900, "owner_logins": []}}, {"control_issue": {"number": True, "owner_logins": ["o"]}},
+    {"control_issue": {"number": 900, "owner_logins": ["TIM-worker"]}},
+    {"control_issue": {"number": 900, "owner_logins": ["tim-reviewer[bot]"]}},
+    {"merge_scope": None}, {"merge_scope": {**POLICY["merge_scope"], "modify_files": "src/a/b.py"}},
+    {"reviewer_status": {"context": "tim-review/head", "creator": "tim-reviewer[bot]", "creator_id": 616, "app_id": 0}},
+    {"reviewer_status": {"context": "tim-review/head", "creator": "tim-reviewer[bot]", "creator_id": 616, "app_id": 4242}},   # merger reviews
+    {"reviewer_status": {"context": "tim-review/head", "creator": "tim-reviewer[bot]", "creator_id": 616, "app_id": 15368}},
+    {"skippable_checks": None}, {"skippable_checks": [{"name": "codeql"}]},
+    {"skippable_checks": [{"name": "test", "workflow_path": "w", "event": "e"}]},     # a required check may never be skipped
+    {"required_rulesets": POLICY["required_rulesets"][:2]},                           # automatic merges not enforced
+    {"required_rulesets": [*POLICY["required_rulesets"][:2], {**POLICY["required_rulesets"][2], "rules": ["update"]}]},
+    {"required_rulesets": [*POLICY["required_rulesets"], {"name": "x", "rules": ["update"], "bypass": "merger_and_admins"}]},
+    {"merge_scope": {**POLICY["merge_scope"], "modify_files": ["src/"]}},
+    {"merge_scope": {**POLICY["merge_scope"], "modify_files": ["src/a/../b.py"]}},
+    {"merge_scope": {**POLICY["merge_scope"], "modify_files": ["scripts/a.py"]}},
+    {"merge_scope": {**POLICY["merge_scope"], "new_test_regex": ".*"}},
+    {"merge_scope": {**POLICY["merge_scope"], "max_files": 40}},
     {"check_app_slugs": []}, {"allowed_conclusions": []}, {"max_merges_per_run": 0},
     {"max_merges_per_run": 99}, {"max_merges_per_run": True}, {"head_branch_regex": "("}, {"base_branch": ""},
 ])
@@ -891,34 +1380,22 @@ def test_the_documented_rulesets_satisfy_the_controllers_verification():
     docs = {}
     for name in ("merge-conditions", "restrict-updates"):
         ruleset = json.loads((ROOT / "docs" / "rulesets" / f"platform-main-{name}.json").read_text(encoding="utf-8"))
-        for actor in ruleset["bypass_actors"]:
+        for actor in ruleset["bypass_actors"][:1]:
             assert actor["actor_id"] == 0  # placeholder to be replaced by the merger app id on import
             actor["actor_id"] = 4242
         docs[name] = ruleset
+    auto = json.loads((ROOT / "docs" / "rulesets" / "platform-main-automatic-merges.json").read_text(encoding="utf-8"))
+    policy["reviewer_status"] = {**policy["reviewer_status"], "app_id": 5151}
+    review = auto["rules"][0]["parameters"]["required_status_checks"][-1]
+    assert review == {"context": "tim-review/head", "integration_id": 0}  # placeholder for the reviewer app id
+    review["integration_id"] = 5151
     merge, update = docs["merge-conditions"], docs["restrict-updates"]
     assert merge["bypass_actors"] == [], "the ruleset that makes the checks mandatory must have no bypass actor"
-    assert len(update["bypass_actors"]) == 1 and update["bypass_actors"][0]["actor_type"] == "Integration"
+    assert [(actor["actor_type"], actor["actor_id"]) for actor in update["bypass_actors"]] == [
+        ("Integration", 4242), ("RepositoryRole", 5)]
     assert [rule["type"] for rule in update["rules"]] == ["update"]
-    # Enhance partial documented rulesets with complete parameters to simulate GitHub API response
-    for rule in merge.get("rules", []):
-        if rule.get("type") == "pull_request":
-            # Complete the PR parameters using policy expectations as defaults
-            # Preserve any explicit values from the documented ruleset
-            rule["parameters"] = {
-                **copy.deepcopy(policy["expected_pull_request_parameters"]),
-                **rule.get("parameters", {})
-            }
-        elif rule.get("type") == "required_status_checks":
-            # Complete the status check parameters, preserving documented contexts
-            params = rule.get("parameters", {})
-            status_checks = params.get("required_status_checks", [])
-            rule["parameters"] = {
-                **copy.deepcopy(policy["expected_status_checks_parameters"]),
-                "required_status_checks": status_checks,
-                **{k: v for k, v in params.items() if k != "required_status_checks"}
-            }
     details, listing, effective = {}, [], []
-    for number, ruleset in ((11, merge), (12, update)):
+    for number, ruleset in ((11, merge), (12, update), (14, auto)):
         details[number] = {**ruleset, "id": number, "source_type": "Repository"}
         listing.append({"id": number, "name": ruleset["name"]})
         effective += [{**rule, "ruleset_id": number} for rule in ruleset["rules"]]
@@ -932,7 +1409,7 @@ def test_incomplete_pull_request_parameters_block():
     """Incomplete PR rulesets must be rejected; missing parameters block merges."""
     policy = {**amc.load_policy(ROOT / ".github" / "auto-merge-policy.json"), "merger_app_id": 4242}
     ruleset = {
-        "id": 11, "name": "platform-main merge conditions", "target": "branch", "source_type": "Repository",
+        "id": 11, "name": "platform-main merge conditionsgo", "target": "branch", "source_type": "Repository",
         "enforcement": "active", "conditions": {"ref_name": {"include": ["refs/heads/platform-main"], "exclude": []}},
         "bypass_actors": [],
         "rules": [
@@ -948,7 +1425,7 @@ def test_incomplete_pull_request_parameters_block():
             }}
         ]
     }
-    listing = [{"id": 11, "name": "platform-main merge conditions"}, {"id": 12, "name": "platform-main restrict updates"}]
+    listing = [{"id": 11, "name": "platform-main merge conditionsgo"}, {"id": 12, "name": "platform-main restrict updates"}]
     details = {
         11: ruleset,
         12: {
@@ -971,7 +1448,7 @@ def test_incomplete_status_checks_parameters_block():
     """Incomplete status-checks parameters must be rejected."""
     policy = {**amc.load_policy(ROOT / ".github" / "auto-merge-policy.json"), "merger_app_id": 4242}
     ruleset = {
-        "id": 11, "name": "platform-main merge conditions", "target": "branch", "source_type": "Repository",
+        "id": 11, "name": "platform-main merge conditionsgo", "target": "branch", "source_type": "Repository",
         "enforcement": "active", "conditions": {"ref_name": {"include": ["refs/heads/platform-main"], "exclude": []}},
         "bypass_actors": [],
         "rules": [
@@ -987,7 +1464,7 @@ def test_incomplete_status_checks_parameters_block():
             }}
         ]
     }
-    listing = [{"id": 11, "name": "platform-main merge conditions"}, {"id": 12, "name": "platform-main restrict updates"}]
+    listing = [{"id": 11, "name": "platform-main merge conditionsgo"}, {"id": 12, "name": "platform-main restrict updates"}]
     details = {
         11: ruleset,
         12: {
@@ -1010,7 +1487,7 @@ def test_incorrect_explicit_template_values_block():
     """Explicit template values that don't match policy expectations must be rejected."""
     policy = {**amc.load_policy(ROOT / ".github" / "auto-merge-policy.json"), "merger_app_id": 4242}
     ruleset = {
-        "id": 11, "name": "platform-main merge conditions", "target": "branch", "source_type": "Repository",
+        "id": 11, "name": "platform-main merge conditionsgo", "target": "branch", "source_type": "Repository",
         "enforcement": "active", "conditions": {"ref_name": {"include": ["refs/heads/platform-main"], "exclude": []}},
         "bypass_actors": [],
         "rules": [
@@ -1029,7 +1506,7 @@ def test_incorrect_explicit_template_values_block():
             }}
         ]
     }
-    listing = [{"id": 11, "name": "platform-main merge conditions"}, {"id": 12, "name": "platform-main restrict updates"}]
+    listing = [{"id": 11, "name": "platform-main merge conditionsgo"}, {"id": 12, "name": "platform-main restrict updates"}]
     details = {
         11: ruleset,
         12: {
@@ -1120,6 +1597,8 @@ def test_commit_status_recovers_creator_from_detailed_api_and_ignores_old_histor
     gh = Gh([json.dumps(status_of(summary)), json.dumps([detailed, old])])
     result = amc.GhApi(REPO, gh).commit_status(SHA)
     assert result["statuses"] == [detailed]
+    result["statuses"].append(review_entry())
+    result["total_count"] += 1
     assert amc.status_blockers(result, GOOD_RUNS, POLICY, REPO) == []
     assert gh.argv[1][2].endswith("/statuses?per_page=100&page=1")
 
@@ -1145,6 +1624,28 @@ def test_commit_status_does_not_trust_combined_creator_or_suppress_api_errors():
     gh = Gh([json.dumps(status_of(combined)), subprocess.CalledProcessError(1, "gh", stderr="HTTP 403")])
     with pytest.raises(amc.ApiError):
         amc.GhApi(REPO, gh).commit_status(SHA)
+
+
+def test_the_shipped_policy_merges_with_nothing_but_activation_values(tmp_path):
+    shipped = json.loads((ROOT / ".github" / "auto-merge-policy.json").read_text(encoding="utf-8"))
+    policy = {**shipped, "enabled": True, "dry_run": False, "worker_logins": ["tim-worker"], "merger_app_id": 4242,
+              "reviewer_status": POLICY["reviewer_status"], "control_issue": POLICY["control_issue"],
+              "merge_ledger": {**shipped["merge_ledger"], "creator_id": 424, "commit": "f" * 40}}
+    path = tmp_path / "policy.json"
+    path.write_text(json.dumps(policy))
+    policy = amc.load_policy(path)
+    api = FakeApi()
+    for index, (number, file) in enumerate(((11, "merge-conditions"), (12, "restrict-updates"), (14, "automatic-merges"))):
+        text = (ROOT / "docs" / "rulesets" / f"platform-main-{file}.json").read_text(encoding="utf-8")
+        text = text.replace('"actor_id": 0', '"actor_id": 4242').replace('"integration_id": 0', '"integration_id": 5151')
+        api.details[number] = {**json.loads(text), "id": number, "source_type": "Repository"}
+        api.listing[index]["name"] = api.details[number]["name"]
+    api.effective = [{**rule, "ruleset_id": number} for number, item in api.details.items() for rule in item["rules"]]
+    assert outcome(api, policy=policy)[2] == [("merge", 7, SHA, "squash")]
+    for change in ({"worker_logins": []}, {"enabled": False}, {"dry_run": True}):
+        api.calls.clear()
+        api.notes.clear()
+        assert outcome(api, policy={**policy, **change})[2] == []
 
 
 def test_the_gate_workflow_reports_exactly_the_status_the_policy_requires():
@@ -1174,6 +1675,10 @@ def test_workflow_run_lookup_is_validated_and_check_runs_ask_for_the_latest():
 def test_check_runs_are_paginated_and_incomplete_lists_are_refused():
     page1 = json.dumps({"total_count": 150, "check_runs": [run_ok(f"c{i}") for i in range(100)]})
     page2 = json.dumps({"total_count": 150, "check_runs": [run_ok(f"d{i}") for i in range(50)]})
+    for broken in ({"check_runs": [run_ok("d")]}, {"total_count": 101, "check_runs": [run_ok("d")]},
+                   {"total_count": "150", "check_runs": [run_ok("d")]}, {"total_count": 150, "check_runs": [run_ok("d")] * 51}):
+        with pytest.raises(amc.ApiError):  # a shortened answer must never look complete
+            amc.GhApi(REPO, Gh([page1, json.dumps(broken), page1])).check_runs(SHA)
     assert len(amc.GhApi(REPO, Gh([page1, page2])).check_runs(SHA)) == 150
     short = json.dumps({"total_count": 150, "check_runs": [run_ok("c")]})
     with pytest.raises(amc.ApiError):
@@ -1189,6 +1694,48 @@ def test_gh_failures_and_garbage_become_api_errors():
         amc.GhApi(REPO, Gh([OSError("gh missing")])).pull(7)
     with pytest.raises(amc.ApiError):
         amc.GhApi(REPO, Gh([json.dumps({"check_runs": "nope"})])).check_runs(SHA)
+
+
+# --- automatic scope ----------------------------------------------------------------------------------
+
+def entry(status, path):
+    return pr_gate.Entry("000000" if status == "A" else "100644", "000000" if status == "D" else "100644", status, path)
+
+
+FIX, NEW_TEST = entry("M", "src/ops/a.py"), entry("A", "tests/test_fix_a.py")
+
+
+@pytest.mark.parametrize("entries, allowed", [
+    ([FIX, NEW_TEST], True),
+    ([FIX, NEW_TEST, entry("A", "tests/test_fix_b.py")], True),
+    ([FIX], False), ([NEW_TEST], False), ([], False),
+    ([pr_gate.Entry("100755", "100755", "M", "src/ops/a.py"), NEW_TEST], False),
+    ([FIX, entry("M", "tests/test_fix_a.py")], False),                         # an existing test is changed
+    ([FIX, NEW_TEST, entry("M", "tests/test_old.py")], False),
+    ([FIX, NEW_TEST, entry("D", "src/ops/a.py")], False),
+    ([entry("D", "src/ops/a.py"), NEW_TEST], False), ([entry("A", "src/ops/a.py"), NEW_TEST], False),
+    ([FIX, NEW_TEST, entry("A", "src/ops/b.py")], False), ([FIX, NEW_TEST, entry("M", "src/paper/a.py")], False),
+    ([FIX, entry("A", "tests/conftest.py")], False), ([FIX, entry("A", "tests/sub/test_x.py")], False),
+    ([FIX, NEW_TEST, entry("M", "docs/x.md")], False),
+    ([FIX, NEW_TEST, entry("A", "tests/test_b.py"), entry("A", "tests/test_c.py")], False),
+])
+def test_only_a_listed_fix_with_a_new_test_is_in_scope(entries, allowed):
+    assert (amc.scope_blockers(entries, POLICY) == []) is allowed
+
+
+def test_nothing_outside_the_list_depends_on_a_listed_file():
+    """Proof behind the list: no study, signal, recording, page or trading module imports a listed file."""
+    listed = amc.load_policy(ROOT / ".github" / "auto-merge-policy.json")["merge_scope"]["modify_files"]
+    names = {path: Path(path).stem for path in listed}
+    package = {str(Path(path).parent) for path in listed}
+    sources = [ROOT / "main.py", *(ROOT / "src").rglob("*.py"), *(ROOT / "scripts").rglob("*.py")]
+    for path, stem in names.items():
+        assert (ROOT / path).is_file()
+        folder = str(Path(path).parent).replace("/", ".")
+        pattern = re.compile(rf"{re.escape(folder)}\.{stem}\b|from\s+(?:{re.escape(folder)}|\.)\s+import\b[^\n]*\b{stem}\b"
+                             rf"|from\s+\.{stem}\b")
+        users = {str(source.relative_to(ROOT)) for source in sources if pattern.search(source.read_text(encoding="utf-8"))}
+        assert all(str(Path(user).parent) in package for user in users), (path, sorted(users))
 
 
 # --- gate integration with real git -------------------------------------------------------------------
@@ -1217,10 +1764,23 @@ def test_make_gate_runs_the_real_path_gate_on_the_fetched_head(tmp_path):
     git(origin, "update-ref", "refs/pull/7/head", head)
     git(origin, "checkout", "-q", "platform-main")
     subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True, capture_output=True)
-    gate = amc.make_gate(clone, ROOT / ".github" / "pr-gate-policy.json")
+    gate = amc.make_gate(clone, ROOT / ".github" / "pr-gate-policy.json", POLICY)
     pr = make_pr(head={"ref": "claude/issue-7-fix", "sha": head, "repo": {"full_name": REPO}}, base={"ref": "platform-main", "sha": base})
     violations = gate(pr)
     assert any("protected path" in item for item in violations)
+    assert any("outside the automatic scope" in item for item in violations)
     wrong = {**pr, "head": {**pr["head"], "sha": "d" * 40}}
     assert gate(wrong) == ["fetched head differs from the evaluated head SHA"]
     assert gate({**pr, "head": {**pr["head"], "sha": "zz"}}) == ["malformed SHA"]
+
+
+@pytest.mark.parametrize("sha", ["c" * 40, None])
+def test_commit_status_of_another_commit_is_an_error(sha):
+    with pytest.raises(amc.ApiError, match="another commit"):
+        amc.GhApi(REPO, Gh([json.dumps({**status_of(), "sha": sha})])).commit_status(SHA)
+
+
+def test_a_required_check_must_succeed_even_if_the_policy_tolerates_other_conclusions():
+    checks = [{**run_ok("test"), "conclusion": "neutral"}, run_ok("TIM full suite")]
+    policy = {**POLICY, "allowed_conclusions": ["success", "neutral"]}
+    assert outcome(FakeApi(checks=checks), policy=policy)[2] == []

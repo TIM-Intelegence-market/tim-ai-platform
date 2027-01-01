@@ -10,12 +10,11 @@
       "name": "test",
       "workflow_path": ".github/workflows/ci.yml",
       "event": "pull_request"
-    },
-    {
-      "name": "TIM full suite",
-      "workflow_path": ".github/workflows/tim-full-suite.yml",
-      "event": "pull_request"
     }
+  ],
+  "skippable_checks": [
+    {"name": "codeql", "workflow_path": ".github/workflows/ci.yml", "event": "pull_request"},
+    {"name": "report-red-main", "workflow_path": ".github/workflows/ci.yml", "event": "pull_request"}
   ],
   "check_app_slugs": [
     "github-actions"
@@ -33,13 +32,22 @@
       "event": "pull_request_target"
     }
   ],
+  "reviewer_status": {"context": "tim-review/head", "creator": "", "creator_id": 0, "app_id": 0},
+  "merge_ledger": {"context": "tim-merge/reservation", "creator_id": 0, "commit": ""},
+  "max_merges_per_day": 1,
+  "merge_scope": {
+    "modify_files": [],
+    "new_test_regex": "tests/test_[a-z0-9_]+\\.py",
+    "max_files": 3
+  },
+  "control_issue": {"number": 0, "owner_logins": ["uezeyiraydin-cell"]},
   "require_app_token": true,
   "require_rulesets": true,
   "merger_app_id": 0,
   "check_integration_id": 15368,
   "required_rulesets": [
     {
-      "name": "platform-main merge conditions",
+      "name": "platform-main merge conditionsgo",
       "rules": [
         "deletion",
         "non_fast_forward",
@@ -53,7 +61,14 @@
       "rules": [
         "update"
       ],
-      "bypass": "merger_only"
+      "bypass": "merger_and_admins"
+    },
+    {
+      "name": "platform-main automatic merges",
+      "rules": [
+        "required_status_checks"
+      ],
+      "bypass": "admins_only"
     }
   ],
   "expected_pull_request_parameters": {
@@ -64,11 +79,11 @@
     "dismissal_restriction": {"enabled": false, "allowed_actors": []},
     "require_last_push_approval": false,
     "required_review_thread_resolution": false,
-    "require_extra_approval_for_unattributed_changes": true,
+    "require_extra_approval_for_unattributed_changes": false,
     "allowed_merge_methods": ["merge", "squash", "rebase"]
   },
   "expected_status_checks_parameters": {
-    "strict_required_status_checks_policy": true,
+    "strict_required_status_checks_policy": false,
     "do_not_enforce_on_create": false
   }
 }
