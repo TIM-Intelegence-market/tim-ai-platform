@@ -23,7 +23,7 @@ from scripts import auto_merge_controller as amc
 from scripts import self_fix_loop as loop
 
 RUN = re.compile(r"[0-9a-f]{16}")
-RECORD = {"run", "branch", "state", "reserved_at", "slip", "fault", "base", "key"}
+RECORD = {"run", "branch", "state", "slip", "fault", "base", "key"}
 
 
 class Resolver(loop.Loop):
@@ -127,9 +127,9 @@ class Resolver(loop.Loop):
                 or (name != "current.json" and path.stem != record["run"]) \
                 or (name == "current.json" and not amc.SHA.fullmatch(str(record.get("head")))):
             raise loop.LoopError("the new record is incomplete")
-        amc._time(record["reserved_at"])
+        now = self.hub.now().strftime("%Y-%m-%dT%H:%M:%SZ")  # never a typed time: it would open the daily limit early
         os.link(path, path.with_suffix(f".damaged-{record['run']}"))  # the archive reads only *.json
-        self.store.replace(path, {**record, "note": note})
+        self.store.replace(path, {**record, "reserved_at": now, "note": note})
         return "replaced"
 
 

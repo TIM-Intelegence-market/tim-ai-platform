@@ -1066,7 +1066,7 @@ def test_only_an_unreadable_record_can_be_replaced_and_the_old_one_is_kept(world
     world.tick()
     good = world.store.current()
     switch_off(world)
-    raw = json.dumps({**good, "state": "publishing"}).encode()
+    raw = json.dumps({**good, "state": "publishing", "reserved_at": "2020-01-01T00:00:00Z"}).encode()
     with pytest.raises(sfl.LoopError, match="readable"):
         helper(world).replace("current.json", "n", raw)
     world.store.current_path.write_text("{")
@@ -1076,6 +1076,7 @@ def test_only_an_unreadable_record_can_be_replaced_and_the_old_one_is_kept(world
             helper(world).replace(name, "n", data)
     assert helper(world).replace("current.json", "n", raw) == "replaced"
     assert (world.state / f"current.damaged-{good['run']}").read_text() == "{"
+    assert world.store.current()["reserved_at"] == stamp(world.hub.time)  # the daily limit counts from now, whatever was typed
     world.hub.pulls[0]["state"] = "closed"
     finish(world)
     assert world.archived() == ["ended-unmerged"]
