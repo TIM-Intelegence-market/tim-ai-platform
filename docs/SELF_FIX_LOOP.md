@@ -48,7 +48,7 @@ gepusht) oder `finishing → ended-unmerged`.
 5. **Abschluss ohne Merge:** Urteil zurückziehen, auf angekündigte Merge-Läufe warten, PR schließen, zweimal im Abstand von 10 Minuten dasselbe lesen. Gemergt hat immer Vorrang. Das läuft auch bei ausgeschaltetem Schalter.
 6. **Nach dem Merge:** Erst wenn die Nachmessung „behoben“ meldet, ist der Vorgang zu Ende und der nächste Fehler darf beginnen.
 7. **Später Merge:** Vor jedem neuen Bau werden alle Merges seit dem letzten Abgleich mit dem ganzen Archiv verglichen, nach Branch und Commit. Passt nur eines
-   von beiden, sperrt das: Der Betreiber muss klären, was eingespielt wurde.
+   von beiden oder ist es ein zweiter Merge nach der Nachmessung, sperrt das: Der Betreiber muss klären, was eingespielt wurde.
 
 Nicht Lesbares ändert keinen Zustand und sperrt neue Arbeit. Ein Zeitablauf allein gibt nie etwas frei.
 

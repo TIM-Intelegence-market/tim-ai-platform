@@ -24,7 +24,7 @@ from typing import Any, Sequence
 from scripts import auto_merge_controller, pr_gate
 
 MAX_REPORT_BYTES = 50_000_000
-FIXTURES = {"capsys", "caplog", "monkeypatch", "tmp_path"}  # everything else, `request` above all, could steer pytest
+FIXTURES = {"monkeypatch", "tmp_path"}  # others lead to `request` and with it to pytest itself, `capsys` included
 
 
 class PublishError(RuntimeError):
@@ -217,6 +217,8 @@ def red_blockers(report: dict[tuple[str, str], list[str]], new_file: str, expect
     expected = re.compile(rf"failed: {re.escape(expected_error)}(:|\s|$)" + ("|failed: assert " if expected_error == "AssertionError" else ""))
     failed = [result for result in results if result != "passed"]
     blockers = []
+    if any(len(values) != 1 for values in report.values()):
+        blockers.append("a new test reports more than one result on the base")
     if not failed:
         blockers.append("the new test does not show the fault on the base")
     if not all(expected.match(result) for result in failed):

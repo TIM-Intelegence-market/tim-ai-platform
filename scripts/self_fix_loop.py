@@ -403,20 +403,20 @@ class Loop:
         """Compare every merge since the last confirmed comparison with the whole archive, however old the attempt is."""
         path = self.store.root / "checkpoint.json"
         since = amc._time(self.store._read(path).get("checked_until"))
-        known = [item for item in archive if item.get("merge") is None]
         for pull in self.hub.closed_pulls_since(base_branch, since):
             head = pull.get("head") or {}
             if "merged_at" not in pull or not head.get("ref") or not amc.SHA.fullmatch(str(head.get("sha"))):
                 raise LoopError("closed pull request is unreadable")
             if pull["merged_at"] is None:
                 continue
-            record = next((item for item in known if item["branch"] == head["ref"] or item.get("head") == head["sha"]), None)
-            if record is None:
-                continue
-            if (record["branch"], record.get("head")) != (head["ref"], head["sha"]):
-                raise LoopError(f"pull request {pull.get('number')} merged our branch with another commit or our commit from another branch")
-            record.update(state="merged", reason="merged after the attempt was closed", pull=pull.get("number"),
-                          merge=pull.get("merge_commit_sha"))
+            merge = (pull.get("number"), pull.get("merge_commit_sha"))
+            record = next((item for item in archive if item["branch"] == head["ref"] or item.get("head") == head["sha"]), None)
+            ours = record is not None and (record["branch"], record.get("head")) == (head["ref"], head["sha"])
+            if record is None or (ours and record.get("merge") and (record.get("pull"), record["merge"]) == merge):
+                continue  # not our work, or exactly the merge that was already followed up
+            if not ours or record.get("merge"):
+                raise LoopError(f"pull request {pull.get('number')} merged our branch or our commit in another way than known")
+            record.update(state="merged", reason="merged after the attempt was closed", pull=merge[0], merge=merge[1])
             self.store.reopen(record)
             return True  # the checkpoint stays, so the next call looks for more
         until = now - timedelta(hours=1)
@@ -556,7 +556,11 @@ class Loop:
             note = str(entry.get("description"))
             if not amc.LEDGER_NOTE.fullmatch(note):
                 raise LoopError("merge ledger has an unreadable entry")
-            if f" sha={record['head']} " in note and not self.run_ended(note):
+            if f" sha={record['head']} " not in note:
+                continue
+            if entry.get("state") == "success":  # the merger knows it before the pull request list shows it
+                return "finishing: a merge is recorded, waiting for the pull request"
+            if not self.run_ended(note):
                 return "finishing: a merge run is still active"
         still_open = [pull["number"] for pull in pulls if pull["state"] == "open"]
         if still_open:
@@ -578,6 +582,8 @@ class Loop:
         pulls, review = self.pulls(record, policy), self.withdrawn(record, policy)
         if review is None or any(pull["state"] != "closed" or pull["merged_at"] is not None for pull in pulls):
             return None
+        if self.hub.branch_sha(record["branch"]) not in {None, record["head"]}:
+            raise LoopError("our branch holds another commit")
         return [review, *sorted(pull["number"] for pull in pulls)]
 
     def nothing(self, record: dict[str, Any], policy: dict[str, Any]) -> list[Any] | None:

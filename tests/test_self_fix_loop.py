@@ -696,6 +696,44 @@ def test_a_late_merge_that_is_only_half_ours_blocks(world, change):
     assert world.commands.log.count("builder") == 1 and (world.state / "checkpoint.json").read_text() == before
 
 
+@pytest.mark.parametrize("change", [{"head": {"sha": "b" * 40}}, {"head": {"ref": "other"}}, {}])
+def test_a_second_merge_after_the_measurement_blocks(world, change):
+    world.commands.measured = "fixed"
+    world.tick()
+    world.hub.merge(world.hub.pulls[0])
+    assert [world.tick(), world.tick()] == ["merged", "measured"]
+    world.slip("2.json", fault=8)
+    second = world.hub.add_pull(world.hub.pulls[0]["head"]["ref"])
+    world.hub.merge(second)
+    for key, value in change.items():
+        second[key].update(value)
+    with pytest.raises(sfl.LoopError, match="pull request 51"):
+        world.tick(30)
+    assert world.commands.log.count("builder") == 1
+
+
+def test_a_merge_the_merger_recorded_is_never_closed_as_unmerged(world):
+    world.tick()
+    head = world.store.current()["head"]
+    note = f"issue-9000 pr=50 sha={head} run=5-{'0' * 16}"
+    world.hub.notes, world.hub.runs[5] = [{"state": state, "description": note} for state in ("pending", "success")], "completed"
+    world.hub.pulls[0]["state"] = "closed"  # the list does not know the merge yet
+    assert [world.tick(0.5) for _ in range(4)][1:] == ["finishing: a merge is recorded, waiting for the pull request"] * 3
+    world.hub.merge(world.hub.pulls[0])
+    assert world.tick() == "merged"
+
+
+def test_a_foreign_commit_on_our_branch_blocks_the_end(world):
+    world.hub.lost = {"push"}
+    world.tick()
+    branch = world.store.current()["branch"]
+    git(world.origin, "update-ref", f"refs/heads/{branch}", "platform-main")
+    world.tick()
+    with pytest.raises(sfl.LoopError, match="another commit"):
+        world.tick(0.5)
+    assert world.archived() == []
+
+
 def test_an_interrupted_comparison_keeps_its_starting_point(world):
     before = (world.state / "checkpoint.json").read_text()
     world.hub.down = {"closed_pulls_since"}

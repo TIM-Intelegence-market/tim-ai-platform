@@ -40,7 +40,7 @@ def test_a_plain_test_file_is_accepted():
     "@pytest.mark.parametrize('v', [1], indirect=True)\ndef test_y(v):\n    pass",
     "@pytest.mark.parametrize('v', [1], True)\ndef test_y(v):\n    pass", "@pytest.mark.parametrize('v')\ndef test_y(v):\n    pass",
     "@pytest.mark.parametrize(1, [1])\ndef test_y():\n    pass", "@pytest.mark.parametrize('request', [1])\ndef test_y(request):\n    pass",
-    "def test_y(request):\n    pass", "def testy(request):\n    pass", "def test_y(*, pytestconfig):\n    pass",
+    "def test_y(request):\n    pass", "def test_y(capsys):\n    pass", "def test_y(caplog):\n    pass", "def testy(request):\n    pass", "def test_y(*, pytestconfig):\n    pass",
     "@pytest.mark.parametrize('v', [1])\ndef test_y(v, request):\n    pass",
     "def test_y(v=open('f')):\n    pass", "def test_y(*, v=len('x')):\n    pass", "def test_y(v: print(1)):\n    pass",
     "def test_y() -> print(1):\n    pass", "def test_double():\n    pass",
@@ -53,7 +53,7 @@ def test_anything_that_runs_on_import_or_steers_pytest_is_rejected(line):
 
 
 @pytest.mark.parametrize("line", [
-    "def test_y(tmp_path, monkeypatch, capsys, caplog):\n    pass", "@pytest.mark.parametrize('a, b', [(1, 2)])\ndef test_y(a, b):\n    pass",
+    "def test_y(tmp_path, monkeypatch):\n    pass", "@pytest.mark.parametrize('a, b', [(1, 2)])\ndef test_y(a, b):\n    pass",
     "@pytest.mark.parametrize(['a'], [[1]])\n@pytest.mark.parametrize('b', [1])\ndef test_y(a, b):\n    pass", "def other(request):\n    pass",
 ])
 def test_ordinary_parameters_stay_allowed(line):
@@ -210,6 +210,13 @@ def test_the_proof_needs_the_same_tests_alone_and_in_the_suite(tmp_path):
 def test_the_expected_error_is_matched_as_a_whole_name(tmp_path, message, fine):
     red = report(tmp_path, "r.xml", ("tests.test_new", "a", ""), ("tests.test_new", "b", f'<failure message="{message}"/>'))
     assert (wpg.red_blockers(red, "tests/test_new.py", "ValueError") == []) is fine
+
+
+def test_one_name_with_two_results_is_no_proof(tmp_path):
+    cases = (("tests.test_new", "a", ""), ("tests.test_new", "b", '<failure message="ValueError"/>'))
+    assert wpg.red_blockers(report(tmp_path, "r.xml", *cases), "tests/test_new.py", "ValueError") == []
+    twice = report(tmp_path, "r.xml", *cases, ("tests.test_new", "b", ""))
+    assert wpg.red_blockers(twice, "tests/test_new.py", "ValueError")
 
 
 def test_a_red_base_or_an_already_known_new_test_cannot_be_compared(tmp_path):
