@@ -25,13 +25,15 @@ POLICY = {
     "check_app_slugs": ["github-actions"], "allowed_conclusions": ["success"], "merge_method": "squash",
     "max_merges_per_run": 1, "require_rulesets": True, "require_app_token": True,
     "merger_app_id": 4242, "check_integration_id": 15368,
-    "reviewer_status": {"context": "tim-review/head", "creator": "tim-reviewer[bot]"}, "max_merges_per_day": 1,
+    "reviewer_status": {"context": "tim-review/head", "creator": "tim-reviewer[bot]", "app_id": 5151}, "max_merges_per_day": 1,
+    "skippable_checks": [{"name": "codeql", "workflow_path": ".github/workflows/ci.yml", "event": "pull_request"}],
     "control_issue": {"number": 900, "owner_logins": ["tim-owner"]},
     "merge_scope": {"modify_files": ["src/ops/a.py"], "new_test_regex": r"tests/test_[a-z0-9_]+\.py", "max_files": 3},
     "required_rulesets": [
         {"name": "platform-main merge conditions", "rules": ["deletion", "non_fast_forward", "pull_request",
                                                              "required_status_checks"], "bypass": "none"},
-        {"name": "platform-main restrict updates", "rules": ["update"], "bypass": "merger_and_admins"}],
+        {"name": "platform-main restrict updates", "rules": ["update"], "bypass": "merger_and_admins"},
+        {"name": "platform-main automatic merges", "rules": ["required_status_checks"], "bypass": "admins_only"}],
     "expected_pull_request_parameters": {
         "required_approving_review_count": 0,
         "dismiss_stale_reviews_on_push": False,
@@ -55,7 +57,7 @@ def make_pr(number=7, **over):
           "mergeable_state": "clean", "user": {"login": "tim-worker"},
           "head": {"ref": f"claude/issue-{number}-fix", "sha": SHA, "repo": {"full_name": REPO}},
           "base": {"ref": "platform-main", "sha": BASE_SHA},
-          "title": "ignored", "body": "ignored", "labels": []}
+          "created_at": "2027-01-02T09:00:00Z", "title": "ignored", "body": "ignored", "labels": []}
     pr.update(over)
     return pr
 
@@ -121,9 +123,19 @@ def good_world():
               "bypass_actors": [{"actor_id": 4242, "actor_type": "Integration", "bypass_mode": "always"},
                                 {"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}],
               "rules": [{"type": "update"}]}
-    listing = [{"id": ruleset["id"], "name": ruleset["name"]} for ruleset in (merge, update)]
-    effective = [{**rule, "ruleset_id": ruleset["id"]} for ruleset in (merge, update) for rule in ruleset["rules"]]
-    return listing, {11: merge, 12: update}, effective
+    automatic = {"id": 14, "name": "platform-main automatic merges", "target": "branch", "source_type": "Repository",
+                 "enforcement": "active", "conditions": copy.deepcopy(conditions),
+                 "bypass_actors": [{"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}],
+                 "rules": [{"type": "required_status_checks", "parameters": {
+                     "strict_required_status_checks_policy": True, "do_not_enforce_on_create": False,
+                     "required_status_checks": [{"context": "test", "integration_id": 15368},
+                                                {"context": "TIM full suite", "integration_id": 15368},
+                                                {"context": "pr-gate/head", "integration_id": 15368},
+                                                {"context": "tim-review/head", "integration_id": 5151}]}}]}
+    every = (merge, update, automatic)
+    listing = [{"id": ruleset["id"], "name": ruleset["name"]} for ruleset in every]
+    effective = [{**rule, "ruleset_id": ruleset["id"]} for ruleset in every for rule in ruleset["rules"]]
+    return listing, {11: merge, 12: update, 14: automatic}, effective
 
 
 GOOD_COMPARE = {"behind_by": 0, "ahead_by": 1, "merge_base_commit": {"sha": BASE_SHA}}
@@ -138,7 +150,8 @@ class FakeApi:
         self.checks = GOOD_CHECKS if checks is None else checks
         self.status = GOOD_STATUS if status is None else status
         self.fail, self.fresh, self.calls, self.pulls = fail or set(), fresh, [], 0
-        self.control = {"number": 900, "state": "open", "user": {"login": "tim-owner"}}
+        self.control = {"number": 900, "state": "open", "user": {"login": "tim-owner"},
+                        "created_at": "2027-01-01T08:00:00Z"}
         self.events, self.closed = [], []
 
     def _maybe_fail(self, name):
@@ -207,6 +220,7 @@ class FakeApi:
     def merge(self, number, sha, method):
         self._maybe_fail("merge")
         self.calls.append(("merge", number, sha, method))
+        return {"merged": True}
 
 
 def clean_gate(pr):
@@ -400,7 +414,28 @@ def test_state_change_between_evaluation_and_merge_blocks():
 
 def test_merge_api_refusal_is_recorded_and_never_raises():
     code, decisions, calls = outcome(FakeApi(fail={"merge"}))
-    assert code == 0 and decisions[0]["outcome"] == "blocked" and "ApiError" in decisions[0]["reasons"][0]
+    assert code == 1 and decisions[0]["outcome"] == "unknown" and "ApiError" in decisions[0]["reasons"][0]
+
+
+@pytest.mark.parametrize("answer", [None, {}, {"merged": False}, {"merged": "true"}, "ok"])
+def test_an_unconfirmed_merge_stops_the_run_before_the_next_candidate(answer):
+    api = FakeApi(prs=[make_pr(7), make_pr(8)])
+    api.merge = lambda number, sha, method: (api.calls.append(number), answer)[1]
+    code, decisions, calls = outcome(api)
+    assert code == 1 and calls == [7] and [d["outcome"] for d in decisions] == ["unknown"]
+
+
+def real_skipped(name="codeql", run_id=101):
+    """Shape GitHub really returns for a CI job that never runs on pull requests (seen on PR 650, 2027-01-01)."""
+    return {**run_ok(name, run_id=run_id), "conclusion": "skipped"}
+
+
+def test_only_the_named_job_of_the_expected_workflow_may_be_skipped():
+    assert outcome(FakeApi(checks=_checks(real_skipped(), drop=("codeql",))))[2] == [("merge", 7, SHA, "squash")]
+    runs = {**copy.deepcopy(GOOD_RUNS), 777: {**GOOD_RUNS[101], "path": ".github/workflows/other.yml"}}
+    for bad in (real_skipped("lint"), real_skipped("test"), real_skipped(run_id=777), {**real_skipped(), "details_url": ""},
+                {**real_skipped(), "app": {"slug": "evil"}}, {**real_skipped(), "conclusion": "failure"}):
+        assert outcome(FakeApi(checks=_checks(bad, drop=("codeql",)), runs=runs))[2] == [], bad
 
 
 @pytest.mark.parametrize("behind", [{"behind_by": 1}, {"behind_by": 40}, {}, {"behind_by": None}, {"behind_by": "0"},
@@ -504,7 +539,7 @@ def test_a_ruleset_read_error_right_before_the_merge_blocks_it():
 
     def ruleset(ruleset_id):
         state["calls"] += 1
-        if state["calls"] > 2:
+        if state["calls"] > 3:  # three rulesets at the start of the run
             raise amc.ApiError("rate limited")
         return original(ruleset_id)
 
@@ -545,8 +580,34 @@ def test_without_the_reviewer_apps_own_pass_nothing_is_merged(entries):
     assert any("independent review" in reason for reason in decisions[0]["reasons"])
 
 
-def event(number, kind, actor):
-    return {"id": number, "event": kind, "actor": {"login": actor}}
+def event(number, kind, actor, at="2027-01-01T20:00:00Z"):
+    return {"id": number, "event": kind, "actor": {"login": actor}, "created_at": at}
+
+
+@pytest.mark.parametrize("created, reopened, merges", [
+    ("2027-01-01T08:00:01Z", None, 1), ("2027-01-01T08:00:00Z", None, 0), (None, None, 0),
+    ("2027-01-02T09:00:00Z", "2027-01-02T08:59:59Z", 1),
+    ("2027-01-02T09:00:00Z", "2027-01-02T10:00:00Z", 0),   # built before the stop: needs a new run
+    ("2027-01-02T09:00:00Z", None, 1),
+])
+def test_switching_on_again_does_not_revive_older_pull_requests(created, reopened, merges):
+    api = FakeApi(prs=[make_pr(created_at=created)])
+    if reopened:
+        api.events = [event(1, "closed", "tim-owner"), event(2, "reopened", "tim-owner", reopened)]
+    assert len(outcome(api)[2]) == merges
+
+
+def test_off_and_on_again_during_a_run_stops_that_run():
+    api = FakeApi()
+    original = api.check_runs
+
+    def check_runs(sha):
+        api.events = [event(1, "closed", "tim-owner"), event(2, "reopened", "tim-owner")]
+        return original(sha)
+
+    api.check_runs = check_runs
+    code, decisions, calls = outcome(api)
+    assert calls == [] and "during this run" in decisions[0]["reasons"][0]
 
 
 @pytest.mark.parametrize("control, events", [
@@ -678,11 +739,15 @@ def mutate(api, ruleset_id, fn):
     return api
 
 
-MERGE, UPDATE = 11, 12
+MERGE, UPDATE, AUTO = 11, 12, 14
 
 
 def status_rule(api):
     return next(rule for rule in api.details[MERGE]["rules"] if rule["type"] == "required_status_checks")["parameters"]
+
+
+def auto_rule(api):
+    return api.details[AUTO]["rules"][0]["parameters"]
 
 
 def _pop_pr_params(a):
@@ -824,8 +889,18 @@ def _pop_pr_params(a):
         rule for rule in a.effective if not (rule["type"] == "deletion" and rule["ruleset_id"] == MERGE)])),
     ("effective rules come from another ruleset", lambda a: a.effective.__setitem__(slice(None), [
         {**rule, "ruleset_id": 99} for rule in a.effective])),
-    ("ruleset missing from the listing", lambda a: a.listing.__setitem__(slice(None), a.listing[:1])),
+    ("ruleset missing from the listing", lambda a: a.listing.pop(1)),
     ("ruleset twice in the listing", lambda a: a.listing.append({"id": 13, "name": "platform-main merge conditions"})),
+    ("automatic merges missing", lambda a: a.listing.pop()),
+    ("automatic merges not strict", lambda a: auto_rule(a).update(strict_required_status_checks_policy=False)),
+    ("automatic merges without the review", lambda a: auto_rule(a)["required_status_checks"].pop()),
+    ("review bound to GitHub Actions", lambda a: auto_rule(a)["required_status_checks"][3].update(integration_id=15368)),
+    ("merger bypasses automatic merges", lambda a: a.details[AUTO]["bypass_actors"].append(
+        {"actor_id": 4242, "actor_type": "Integration", "bypass_mode": "always"})),
+    ("merger instead of admins bypasses automatic merges", lambda a: a.details[AUTO].update(bypass_actors=[
+        {"actor_id": 4242, "actor_type": "Integration", "bypass_mode": "always"}])),
+    ("the review is demanded from every pull request", lambda a: status_rule(a)["required_status_checks"].append(
+        {"context": "tim-review/head", "integration_id": 5151})),
     ("listing empty", lambda a: a.listing.clear()),
     ("details missing", lambda a: a.details.pop(MERGE)),
 ])
@@ -1004,18 +1079,26 @@ def test_no_required_check_of_the_shipped_policy_is_manual_only():
                                                    "deletion"], "bypass": "none"},
                            {"name": "a", "rules": ["update"], "bypass": "merger_and_admins"}]},
     {"reviewer_status": None}, {"reviewer_status": {"context": "tim-review/head"}},
-    {"reviewer_status": {"context": "", "creator": "tim-reviewer[bot]"}},
-    {"reviewer_status": {"context": "tim-review/head", "creator": ""}},               # enabled without a reviewer
-    {"reviewer_status": {"context": "tim-review/head", "creator": "tim-reviewer"}},   # a user account, not an app
-    {"reviewer_status": {"context": "tim-review/head", "creator": "GitHub-Actions[bot]"}},
-    {"reviewer_status": {"context": "pr-gate/head", "creator": "tim-reviewer[bot]"}},
+    {"reviewer_status": {"context": "", "creator": "tim-reviewer[bot]", "app_id": 5151}},
+    {"reviewer_status": {"context": "tim-review/head", "creator": "", "app_id": 5151}},               # enabled without a reviewer
+    {"reviewer_status": {"context": "tim-review/head", "creator": "tim-reviewer", "app_id": 5151}},   # a user account, not an app
+    {"reviewer_status": {"context": "tim-review/head", "creator": "GitHub-Actions[bot]", "app_id": 5151}},
+    {"reviewer_status": {"context": "pr-gate/head", "creator": "tim-reviewer[bot]", "app_id": 5151}},
     {"worker_logins": ["Tim-Reviewer[bot]"]},                                         # worker reviews itself
     {"max_merges_per_day": 0}, {"max_merges_per_day": 2}, {"max_merges_per_day": True},
     {"control_issue": None}, {"control_issue": {"number": 900}}, {"control_issue": {"number": 0, "owner_logins": ["o"]}},
     {"control_issue": {"number": 900, "owner_logins": []}}, {"control_issue": {"number": True, "owner_logins": ["o"]}},
     {"control_issue": {"number": 900, "owner_logins": ["TIM-worker"]}},
     {"control_issue": {"number": 900, "owner_logins": ["tim-reviewer[bot]"]}},
-    {"merge_scope": None}, {"merge_scope": {**POLICY["merge_scope"], "modify_files": []}},
+    {"merge_scope": None}, {"merge_scope": {**POLICY["merge_scope"], "modify_files": "src/a/b.py"}},
+    {"reviewer_status": {"context": "tim-review/head", "creator": "tim-reviewer[bot]", "app_id": 0}},
+    {"reviewer_status": {"context": "tim-review/head", "creator": "tim-reviewer[bot]", "app_id": 4242}},   # merger reviews
+    {"reviewer_status": {"context": "tim-review/head", "creator": "tim-reviewer[bot]", "app_id": 15368}},
+    {"skippable_checks": None}, {"skippable_checks": [{"name": "codeql"}]},
+    {"skippable_checks": [{"name": "test", "workflow_path": "w", "event": "e"}]},     # a required check may never be skipped
+    {"required_rulesets": POLICY["required_rulesets"][:2]},                           # automatic merges not enforced
+    {"required_rulesets": [*POLICY["required_rulesets"][:2], {**POLICY["required_rulesets"][2], "rules": ["update"]}]},
+    {"required_rulesets": [*POLICY["required_rulesets"], {"name": "x", "rules": ["update"], "bypass": "merger_and_admins"}]},
     {"merge_scope": {**POLICY["merge_scope"], "modify_files": ["src/"]}},
     {"merge_scope": {**POLICY["merge_scope"], "modify_files": ["src/a/../b.py"]}},
     {"merge_scope": {**POLICY["merge_scope"], "modify_files": ["scripts/a.py"]}},
@@ -1095,6 +1178,11 @@ def test_the_documented_rulesets_satisfy_the_controllers_verification():
             assert actor["actor_id"] == 0  # placeholder to be replaced by the merger app id on import
             actor["actor_id"] = 4242
         docs[name] = ruleset
+    auto = json.loads((ROOT / "docs" / "rulesets" / "platform-main-automatic-merges.json").read_text(encoding="utf-8"))
+    policy["reviewer_status"] = {**policy["reviewer_status"], "app_id": 5151}
+    review = auto["rules"][0]["parameters"]["required_status_checks"][-1]
+    assert review == {"context": "tim-review/head", "integration_id": 0}  # placeholder for the reviewer app id
+    review["integration_id"] = 5151
     merge, update = docs["merge-conditions"], docs["restrict-updates"]
     assert merge["bypass_actors"] == [], "the ruleset that makes the checks mandatory must have no bypass actor"
     assert [(actor["actor_type"], actor["actor_id"]) for actor in update["bypass_actors"]] == [
@@ -1119,7 +1207,7 @@ def test_the_documented_rulesets_satisfy_the_controllers_verification():
                 **{k: v for k, v in params.items() if k != "required_status_checks"}
             }
     details, listing, effective = {}, [], []
-    for number, ruleset in ((11, merge), (12, update)):
+    for number, ruleset in ((11, merge), (12, update), (14, auto)):
         details[number] = {**ruleset, "id": number, "source_type": "Repository"}
         listing.append({"id": number, "name": ruleset["name"]})
         effective += [{**rule, "ruleset_id": number} for rule in ruleset["rules"]]

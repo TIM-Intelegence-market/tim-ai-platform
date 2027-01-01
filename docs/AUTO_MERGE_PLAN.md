@@ -36,6 +36,7 @@ Issue ──► Runner (lokal, Worker-Identität, Patch P6) ──► Draft-PR (
      A "merge conditions", KEIN Bypass-Akteur: PR erforderlich, 0 Reviews, Pflicht-Checks
        test · pr-gate/head, kein Force-Push, kein Löschen
      B "restrict updates", Ausnahmen: Merger-App und Admins; der Worker darf nicht aktualisieren
+     C "automatic merges", Ausnahme: Admins; die Merger-App braucht aktuellen Branch und Prüfer-Urteil
                                                               │
  Controller-Workflow (aus platform-main, Merger-App-Token) ◄── liest nur: Autor-Login, Branch, Repo, Head-SHA,
    1. Policy (.github/auto-merge-policy.json, aus Base)           Checks/Status dieser SHA, Gate-Ergebnis

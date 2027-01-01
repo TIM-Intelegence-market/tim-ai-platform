@@ -12,6 +12,10 @@
       "event": "pull_request"
     }
   ],
+  "skippable_checks": [
+    {"name": "codeql", "workflow_path": ".github/workflows/ci.yml", "event": "pull_request"},
+    {"name": "report-red-main", "workflow_path": ".github/workflows/ci.yml", "event": "pull_request"}
+  ],
   "check_app_slugs": [
     "github-actions"
   ],
@@ -28,15 +32,10 @@
       "event": "pull_request_target"
     }
   ],
-  "reviewer_status": {"context": "tim-review/head", "creator": ""},
+  "reviewer_status": {"context": "tim-review/head", "creator": "", "app_id": 0},
   "max_merges_per_day": 1,
   "merge_scope": {
-    "modify_files": [
-      "src/obsidian_vault/auto_refresh.py",
-      "src/obsidian_vault/graph_hubs.py",
-      "src/obsidian_vault/graph_names.py",
-      "src/obsidian_vault/lint.py"
-    ],
+    "modify_files": [],
     "new_test_regex": "tests/test_[a-z0-9_]+\\.py",
     "max_files": 3
   },
@@ -62,6 +61,13 @@
         "update"
       ],
       "bypass": "merger_and_admins"
+    },
+    {
+      "name": "platform-main automatic merges",
+      "rules": [
+        "required_status_checks"
+      ],
+      "bypass": "admins_only"
     }
   ],
   "expected_pull_request_parameters": {

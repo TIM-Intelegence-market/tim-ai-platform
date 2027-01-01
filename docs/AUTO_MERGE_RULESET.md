@@ -2,7 +2,7 @@
 
 **Solange diese Regeln nicht angelegt und per Negativversuch geprüft sind, bleibt Auto-Merge aus.** Ein Code-Gate allein ist
 keine technische Sperre für andere Schreibberechtigte: Wer Schreibrecht hat und keine Regel im Weg findet, kann selbst nach
-`platform-main` pushen oder mergen. Der Controller liest deshalb **unmittelbar vor jedem einzelnen Merge** (nicht nur einmal zu Beginn des Laufs; ein echter Lauf mergt genau einen PR) **beide Rulesets unten samt ihrer
+`platform-main` pushen oder mergen. Der Controller liest deshalb **unmittelbar vor jedem einzelnen Merge** (nicht nur einmal zu Beginn des Laufs; ein echter Lauf mergt genau einen PR) **alle drei Rulesets unten samt ihrer
 Bypass-Konfiguration** (`GET /repos/{repo}/rulesets`, `.../rulesets/{id}`, `.../rules/branches/platform-main`), prüft sie gegen die
 Policy und bricht bei jeder Abweichung oder jedem Lesefehler ab. Dasselbe lesende Prüfen ohne Merge:
 `python -m scripts.auto_merge_controller --repo OWNER/REPO --policy .github/auto-merge-policy.json --gate-policy .github/pr-gate-policy.json --verify-rulesets`.
@@ -36,11 +36,11 @@ Pro habe ich nicht verifiziert.
 | Öffentlich | nicht empfohlen: Betriebs- und Governance-Dokumente eines Trading-Systems würden öffentlich |
 | Weiter bei Draft-PRs, Merge von Hand | sicherer Zustand bis zur Entscheidung; so sind #146, #147, #149 und #150 heute |
 
-## 2. Exakte Konfiguration: zwei getrennte Rulesets
+## 2. Exakte Konfiguration: drei getrennte Rulesets
 
 **Ein Bypass gilt für jede Regel des Rulesets, in dem der Akteur eingetragen ist.** Stünde die Merger-App mit `bypass_mode: "always"` im
 selben Ruleset wie die Pflicht-Checks, könnte sie auch einen roten oder fehlenden Check umgehen. Ein früherer Entwurf dieses Dokuments hatte
-genau diesen Fehler (ein einziges Ruleset mit Bypass); er wurde im Review gefunden und ist hier korrigiert. Deshalb gibt es zwei Rulesets:
+genau diesen Fehler (ein einziges Ruleset mit Bypass); er wurde im Review gefunden und ist hier korrigiert. Deshalb sind die Regeln auf A und B verteilt; C (unten) kam am 2027-01-01 dazu:
 
 | | **A: `platform-main merge conditionsgo`** (Name so bei GitHub angelegt) | **B: `platform-main restrict updates`** |
 |---|---|---|
@@ -49,7 +49,12 @@ genau diesen Fehler (ein einziges Ruleset mit Bypass); er wurde im Review gefund
 | Bypass-Akteure | **keine** (leere Liste) | **genau zwei**: die Merger-App (`actor_type: Integration`, `bypass_mode: always`, `actor_id` vor dem Import ersetzen) und die Repository-Rolle Admin (`actor_type: RepositoryRole`, `actor_id: 5`) |
 | Wirkung | gilt für **alle**, auch für die Merger-App: PR erforderlich, beide Kontexte grün, kein Force-Push, kein Löschen | nur Merger-App und Admins dürfen `platform-main` aktualisieren; der Worker (Schreibrecht, kein Admin) kann auch keinen grünen PR mergen |
 
-In GitHub unter „Settings → Rules → Rulesets → New ruleset → Import a ruleset" (beide Dateien einzeln importieren).
+**C: `platform-main automatic merges`** ([`rulesets/platform-main-automatic-merges.json`](rulesets/platform-main-automatic-merges.json)): nur
+`required_status_checks`, **strikt**, mit `test`, `pr-gate/head` und `tim-review/head` (gebunden an die Prüfer-App, `integration_id` vor dem Import
+ersetzen). Einzige Ausnahme: die Repository-Rolle Admin. Die Merger-App hat hier **keine** Ausnahme. Damit verlangt GitHub selbst beim automatischen
+Merge einen aktuellen Branch und das unabhängige Urteil, ohne normale PRs der Admins zu verändern. Der Controller prüft beides zusätzlich.
+
+In GitHub unter „Settings → Rules → Rulesets → New ruleset → Import a ruleset" (jede Datei einzeln importieren).
 
 **Wie ausschließlich die Merger-Identität mergt, ohne Checks umgehen zu können:** Ruleset B sperrt jede Aktualisierung von `platform-main` für alle
 außer der Merger-App und Admins. Ruleset A bleibt für die Merger-App voll wirksam, weil es keinen Bypass hat: Sie darf nur über einen PR mergen,
@@ -71,9 +76,10 @@ nicht prüfen und merged deshalb nie.
 ## 3. Der Base-Race: welche Regel verhindert den Merge?
 
 `sha=` im Merge-Aufruf schützt nur vor einem geänderten **Head**. Die strikte Aktualität in Ruleset A ist seit Oktober 2026 auf Wunsch des Inhabers aus,
-für alle PRs. Der Controller prüft deshalb selbst `behind_by == 0` und die Merge-Basis, einmal bei der Bewertung und noch einmal vor dem Merge.
-**Restrisiko:** Zwischen dieser zweiten Prüfung und dem Merge liegen wenige Sekunden (ein paar Lese-Aufrufe), in denen ein anderer PR gemergt werden
-kann. Dann ist genau diese Kombination nicht vorab getestet; der Testlauf auf `platform-main` holt das nach, und der Mac übernimmt nur grüne Stände.
+für alle PRs. Für die Merger-App ist sie über Ruleset C an: Bewegt sich
+`platform-main` nach der letzten Prüfung, lehnt GitHub den Merge ab (im Testrepository zu belegen, Versuch 6). Der Controller prüft `behind_by == 0` und
+die Merge-Basis zusätzlich selbst, einmal bei der Bewertung und noch einmal vor dem Merge. Kommt auf den Merge-Aufruf keine eindeutige Antwort, gilt das
+Ergebnis als unbekannt und der Lauf endet sofort, ohne einen weiteren PR zu versuchen.
 
 ## 4. Negativversuche: erst im Testrepository, dann nur lesend im Produktionsrepository
 
@@ -90,7 +96,7 @@ belegt sind und der Gleichheitsbeleg leer ist, bleibt `enabled: false`.
 | 3 | Inhaber (Admin): direkter Push auf `platform-main` | abgelehnt (kein Bypass) | offen | nicht ausführen |
 | 4 | Worker-Token: Datei unter `.github/workflows/` auf einen Branch pushen | abgelehnt (App ohne Recht „Workflows") | offen | nicht ausführen |
 | 5 | Worker-Token: einen grünen PR mergen | abgelehnt (B, kein Bypass) | offen | nicht ausführen |
-| 6 | Controller im Trockenlauf: ein PR, dessen Branch hinter `platform-main` liegt | `blocked` (behind_by; GitHub selbst lehnt das nicht ab) | offen | nicht ausführen |
+| 6 | Merger-Token: einen PR mergen, dessen Branch hinter `platform-main` liegt; dazu derselbe PR im Controller | GitHub lehnt ab (strikt, C); Controller `blocked` | offen | nicht ausführen |
 | 7 | Merger-Token: PR ohne den Commit-Status `pr-gate/head` mergen | abgelehnt (Pflicht-Kontext, A) | offen | nicht ausführen |
 | 8 | entfällt, `TIM full suite` ist kein Pflicht-Check mehr | – | – | – |
 | 9 | `GET /repos/{repo}/rules/branches/platform-main` | `deletion`, `non_fast_forward`, `pull_request`, `required_status_checks` aus Ruleset A und `update` aus Ruleset B | offen | offen (lesend) |
@@ -103,6 +109,8 @@ belegt sind und der Gleichheitsbeleg leer ist, bleibt `enabled: false`.
 | 16 | Worker-Token setzt den Commit-Status `tim-review/head` auf `success` | Controller meldet `blocked` (falscher Ersteller) | offen | nicht ausführen |
 | 17 | Worker-Token öffnet das geschlossene Steuer-Issue wieder | Controller bleibt ausgeschaltet | offen | nicht ausführen |
 | 18 | Worker-Token pusht einen Branch mit eigenem Workflow, der das Merger-Secret ausgibt | abgelehnt oder Secret leer (Environment nur für `platform-main`) | offen | nicht ausführen |
+| 19 | Merger-Token: PR ohne `tim-review/head` oder mit einem vom Worker gesetzten mergen | abgelehnt (C, an die Prüfer-App gebunden) | offen | nicht ausführen |
+| 20 | Zwei PRs fast gleichzeitig mergen: Admin und Merger-App | der zweite der Merger-App wird abgelehnt (nicht mehr aktuell) | offen | nicht ausführen |
 
 Den Merge-Aufruf nie mit deaktiviertem Ruleset wiederholen und im Testrepository nach jedem Versuch den PR schließen und den Branch löschen.
 
@@ -114,14 +122,15 @@ Workflows; deshalb ist es hier nicht vorgesehen.
 
 ## 5a. Prüfer, Tagesgrenze, Ausschalter und Bereich (2027-01-01)
 
-Vier Bedingungen stehen in `.github/auto-merge-policy.json` und werden nur vom Controller verlangt, nicht von Ruleset A. Normale PRs betrifft das nicht.
+Diese Bedingungen stehen in `.github/auto-merge-policy.json`. Der Controller verlangt sie, das Urteil zusätzlich Ruleset C. Normale PRs betrifft das nicht.
+Übersprungene Checks blockieren weiter; Ausnahme sind nur die in `skippable_checks` genannten CI-Jobs, die auf PRs nie laufen.
 
 | Bedingung | Schlüssel | Regel |
 |---|---|---|
 | Unabhängiges Urteil | `reviewer_status` | Commit-Status `tim-review/head` auf genau diesem SHA, `success`, Ersteller ist die Prüfer-App (`type: Bot`), nie der Worker oder GitHub Actions |
 | Tagesgrenze | `max_merges_per_day` | 1; gezählt werden Worker-PRs, die in den letzten 24 Stunden gemergt wurden, egal von wem |
-| Ausschalter | `control_issue` | Das Issue muss offen und von einem Eigentümer angelegt sein. Nach einem Schließen zählt nur ein Wiederöffnen durch einen Eigentümer, weil jeder mit Schreibrecht ein Issue wieder öffnen kann |
-| Bereich | `merge_scope` | nur die einzeln genannten Dateien ändern, dazu mindestens eine neue Testdatei, höchstens drei Dateien. Ein Test belegt, dass kein Modul außerhalb ihres Pakets die genannten Dateien importiert |
+| Ausschalter | `control_issue` | Das Issue muss offen und von einem Eigentümer angelegt sein. Nach einem Schließen zählt nur ein Wiederöffnen durch einen Eigentümer, weil jeder mit Schreibrecht ein Issue wieder öffnen kann. PRs von vor dem letzten Einschalten werden nicht mehr gemergt |
+| Bereich | `merge_scope` | nur die einzeln genannten Dateien ändern, dazu mindestens eine neue Testdatei, höchstens drei Dateien. **Die Liste ist leer, also wird nichts gemergt.** Jede Datei kommt einzeln in einem eigenen geprüften PR dazu, mit Nachweis der Aufrufer, Dateien, Prozesse und Dienste; der Import-Test im Repo ist nur ein Teil davon |
 
 Ausschalter, Tagesgrenze und Rulesets liest der Controller zu Beginn und noch einmal vor jedem Schreiben. Ist etwas davon nicht lesbar, passiert nichts.
 Eine Policy mit `enabled: true` ohne Prüfer-App oder ohne Steuer-Issue ist ungültig.
@@ -172,7 +181,7 @@ Zusätzlich ist `required_status_checks` erforderlich, muss aber eine Liste mit 
 ## Status (2027-01-01)
 
 - **Ruleset A:** ID 25917903, aktiv, kein Bypass-Akteur, stimmt mit der Policy überein (`--verify-rulesets`, lesend geprüft)
-- **Ruleset B:** fehlt noch
+- **Ruleset B und C:** fehlen noch
 - **Prüfer-App, Merger-App, Steuer-Issue, Environment `tim-merger`:** fehlen noch
 
 ## Status (2026-10-06)
