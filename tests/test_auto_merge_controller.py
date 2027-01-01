@@ -702,9 +702,10 @@ def test_a_review_withdrawn_after_the_reservation_stops_the_merge(change):
 
     def add_and_change(spec, state, note):
         add(spec, state, note)
-        api.status = status_of(status_entry(), review_entry(state="failure"))
-        if change == "unreadable":
+        if change == "unreadable":  # the review itself stays valid, so only the read error can stop the merge
             api.fail = {"commit_status"}
+        else:
+            api.status = status_of(status_entry(), review_entry(state="failure"))
 
     api.add_ledger = add_and_change
     assert outcome(api)[2] == [] and [note["state"] for note in api.notes] == ["pending", "failure"]
