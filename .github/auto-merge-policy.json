@@ -32,7 +32,8 @@
       "event": "pull_request_target"
     }
   ],
-  "reviewer_status": {"context": "tim-review/head", "creator": "", "app_id": 0},
+  "reviewer_status": {"context": "tim-review/head", "creator": "", "creator_id": 0, "app_id": 0},
+  "merge_ledger": {"context": "tim-merge/reservation", "creator_id": 0, "commit": ""},
   "max_merges_per_day": 1,
   "merge_scope": {
     "modify_files": [],

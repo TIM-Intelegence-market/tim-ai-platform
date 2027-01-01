@@ -4,13 +4,13 @@
 Der Runner arbeitet nur noch mit einer eigenen Worker-Identität (Patch P6 für PR #146); der Controller nur mit einer eigenen
 Merger-Identität. Keine Zugangsdaten stehen in Git, in einer PR-Beschreibung oder in Logs.
 
-## 1. Zwei getrennte Identitäten
+## 1. Arbeiter und Merger (die dritte Identität, der Prüfer, steht in 1a)
 
 | | **Worker** | **Merger** |
 |---|---|---|
 | Aufgabe | eigenen Branch `claude/issue-N-*` pushen, Draft-PR öffnen, Issue-Labels und -Kommentare setzen, PR-Branch aktualisieren | PRs nach `platform-main` mergen, die der Controller freigegeben hat |
 | Typ (empfohlen) | **GitHub App** „TIM Worker“, nur auf diesem Repository installiert. Alternative: ein separates Maschinenkonto mit fein abgestuftem Token | **GitHub App** „TIM Merger“, nur auf diesem Repository installiert |
-| Repository-Rechte der App | Contents: Read and write · Pull requests: Read and write · Issues: Read and write · Metadata: Read | Contents: Read and write · Pull requests: Read and write · Checks: Read · Commit statuses: Read · Actions: Read · **Administration: Read-only** (nur um Ruleset und Bypass-Konfiguration zu prüfen; kein Schreiben) · Metadata: Read |
+| Repository-Rechte der App | Contents: Read and write · Pull requests: Read and write · Issues: Read and write · Metadata: Read | Contents: Read and write · Pull requests: Read and write · Checks: Read · **Commit statuses: Read and write** (nur für die Merge-Reservierung, [`AUTO_MERGE_RULESET.md`](AUTO_MERGE_RULESET.md) §5a) · Actions: Read · **Administration: Read-only** (nur um Ruleset und Bypass-Konfiguration zu prüfen; kein Schreiben) · Metadata: Read |
 | **Nie** gewähren | Workflows (damit kann der Worker keine `.github/workflows/**` pushen, GitHub lehnt das selbst ab), Actions, Administration, Commit statuses, Checks, Secrets, Environments | Workflows, Administration, Secrets, Issues |
 | Ruleset-Rolle | **kein** Bypass | Bypass-Akteur (neben den Admins) des Rulesets „platform-main restrict updates“ und **in keinem anderen**; im Ruleset „platform-main merge conditions“ (Pflicht-Checks) steht kein Bypass-Akteur |
 | Erkennung | Autor-Login `tim-worker[bot]` (Eintrag `worker_logins` der Merge-Policy) | führt den Merge aus; der Controller verlangt `TIM_MERGER_TOKEN_KIND=app` |
@@ -32,6 +32,9 @@ Schlüssel lesen, schriebe er sein eigenes Urteil.
 **Merger-Schlüssel nur im Environment `tim-merger`**, beschränkt auf den Branch `platform-main`. Ein gewöhnliches Repository-Secret kann jeder Workflow auf
 jedem Branch lesen, den ein Konto mit Schreibrecht pusht. Der Arbeiter käme so an die Merger-Identität, auch wenn sein PR nie gemergt wird. Das
 Maschinenkonto `tim-issue-worker-t330` ist keine App; ob sein Token Workflow-Dateien pushen darf, ist noch zu prüfen (Versuch 18).
+
+Das Environment samt Branch-Beschränkung muss bestehen, **bevor** der Controller-Workflow je gestartet wird: GitHub legt ein fehlendes Environment
+beim ersten Lauf sonst ohne jede Beschränkung an. Der Nachweis läuft zuerst mit einem harmlosen Testwert statt des echten Schlüssels.
 
 ## 2. Was der Controller-Workflow an PR-Code abgibt: nichts
 

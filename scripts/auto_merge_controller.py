@@ -48,15 +48,16 @@ UNBYPASSABLE_RULES = {"pull_request", "required_status_checks", "non_fast_forwar
 BYPASS_KINDS = ("none", "merger_and_admins", "admins_only")
 ADMIN_ROLE_ID = 5  # GitHub's fixed id of the repository role "admin" in ruleset bypass lists
 MERGE_WINDOW = timedelta(hours=24)
+LEDGER_NOTE = re.compile(r"(?:issue|event)-[0-9]+ pr=[0-9]+ sha=[0-9a-f]{40} run=[0-9a-z]+")
 
 
 def _validate_loop_limits(policy: dict[str, Any]) -> None:
     """Independent review, daily limit and off switch. An enabled policy must have all three configured."""
     review = policy["reviewer_status"]
-    if (not isinstance(review, dict) or set(review) != {"context", "creator", "app_id"}
+    if (not isinstance(review, dict) or set(review) != {"context", "creator", "creator_id", "app_id"}
             or not isinstance(review["context"], str) or not review["context"] or not isinstance(review["creator"], str)
-            or type(review["app_id"]) is not int or review["app_id"] < 0):
-        raise ValueError("reviewer_status needs exactly context, creator and app_id")
+            or any(type(review[key]) is not int or review[key] < 0 for key in ("creator_id", "app_id"))):
+        raise ValueError("reviewer_status needs exactly context, creator, creator_id and app_id")
     if review["app_id"] and review["app_id"] in {policy["merger_app_id"], policy["check_integration_id"]}:
         raise ValueError("the reviewer app must be neither the merger app nor GitHub Actions")
     if review["context"] in {spec["context"] for spec in policy["required_statuses"]}:
@@ -75,14 +76,24 @@ def _validate_loop_limits(policy: dict[str, Any]) -> None:
         raise ValueError("control_issue needs exactly number and owner_logins")
     if {login.casefold() for login in control["owner_logins"]} & (others | {review["creator"].casefold()}):
         raise ValueError("neither the worker nor the reviewer may own the control issue")
+    ledger = policy["merge_ledger"]
+    if (not isinstance(ledger, dict) or set(ledger) != {"context", "creator_id", "commit"}
+            or not isinstance(ledger["context"], str) or not ledger["context"]
+            or ledger["context"] in {review["context"], *(spec["context"] for spec in policy["required_statuses"])}
+            or type(ledger["creator_id"]) is not int or ledger["creator_id"] < 0
+            or not isinstance(ledger["commit"], str) or not re.fullmatch(r"(?:[0-9a-f]{40})?", ledger["commit"])):
+        raise ValueError("merge_ledger needs exactly its own context, creator_id and commit")
+    if ledger["creator_id"] and ledger["creator_id"] == review["creator_id"]:
+        raise ValueError("reviewer and merger must be different identities")
     skippable = policy["skippable_checks"]
     if (not isinstance(skippable, list)
             or not all(isinstance(spec, dict) and set(spec) == {"name", "workflow_path", "event"}
                        and all(isinstance(value, str) and value for value in spec.values()) for spec in skippable)
             or {spec["name"] for spec in skippable} & {spec["name"] for spec in policy["required_checks"]}):
         raise ValueError("skippable_checks need name, workflow_path and event and must not name a required check")
-    if policy["enabled"] and not (review["creator"] and review["app_id"] and control["number"] and control["owner_logins"]):
-        raise ValueError("an enabled policy needs a reviewer creator and a control issue with an owner")
+    if policy["enabled"] and not (review["creator"] and review["creator_id"] and review["app_id"] and control["number"]
+                                  and control["owner_logins"] and ledger["creator_id"] and ledger["commit"]):
+        raise ValueError("an enabled policy needs a reviewer, a merge ledger and a control issue with an owner")
 
 
 def _validate_required_rulesets(specs: Any) -> None:
@@ -251,10 +262,11 @@ def required_run_ids(checks: Sequence[dict[str, Any]] | None, status: dict[str, 
 
 
 def status_blockers(status: dict[str, Any], runs: dict[int, dict[str, Any]], policy: dict[str, Any],
-                    repo: str) -> list[str]:
+                    repo: str, key: str | None = None) -> list[str]:
     """Required commit statuses must be exactly one per context, successful, from the expected creator and workflow."""
     entries = status.get("statuses")
-    if not isinstance(entries, list) or (status.get("total_count") or 0) > len(entries):
+    if not isinstance(entries, list) or type(status.get("total_count")) is not int \
+            or status["total_count"] != len(entries):
         return ["commit statuses are incomplete"]
     blockers: list[str] = []
     if entries and status.get("state") != "success":
@@ -275,10 +287,10 @@ def status_blockers(status: dict[str, Any], runs: dict[int, dict[str, Any]], pol
             blockers.append(f"required status {spec['context']!r} cannot be attributed to a workflow run of this repository")
         elif run.get("path") != spec["workflow_path"] or run.get("event") != spec["event"]:
             blockers.append(f"required status {spec['context']!r} comes from {run.get('path')!r} on {run.get('event')!r}")
-    return blockers + reviewer_blockers(entries, policy)
+    return blockers + reviewer_blockers(entries, policy, key)
 
 
-def reviewer_blockers(entries: Sequence[Any], policy: dict[str, Any]) -> list[str]:
+def reviewer_blockers(entries: Sequence[Any], policy: dict[str, Any], key: str | None = None) -> list[str]:
     """The independent review is a commit status on this exact SHA, set by the reviewer app and by nobody else."""
     spec = policy["reviewer_status"]
     matching = [entry for entry in entries if isinstance(entry, dict) and entry.get("context") == spec["context"]]
@@ -288,8 +300,11 @@ def reviewer_blockers(entries: Sequence[Any], policy: dict[str, Any]) -> list[st
     creator = matching[0].get("creator") or {}
     if matching[0].get("state") != "success":
         blockers.append(f"independent review {spec['context']!r} is {matching[0].get('state')!r}")
-    if not spec["creator"] or creator.get("login") != spec["creator"] or creator.get("type") != "Bot":
+    if not spec["creator"] or creator.get("login") != spec["creator"] or creator.get("type") != "Bot" \
+            or type(creator.get("id")) is not int or creator["id"] != spec["creator_id"]:
         blockers.append(f"independent review {spec['context']!r} was not created by the reviewer app")
+    if key is not None and matching[0].get("description") != review_description(key):
+        blockers.append(f"independent review {spec['context']!r} does not belong to the current switch-on")
     return blockers
 
 
@@ -308,21 +323,41 @@ def control_blockers(issue: Any, events: Any, policy: dict[str, Any]) -> list[st
         return ["switched off: the control issue is not open"]
     if _login(issue) not in owners:
         return ["control issue was not opened by an owner"]
-    switches = [item for item in events if item.get("event") in {"closed", "reopened"}]
+    if (not all(isinstance(item.get("event"), str) and item["event"] and type(item.get("id")) is int for item in events)
+            or len({item["id"] for item in events}) != len(events)):
+        return ["control issue history is unreadable"]
+    switches = sorted((item for item in events if item["event"] in {"closed", "reopened"}), key=lambda item: item["id"])
+    times = [_time(item.get("created_at")) for item in switches]
+    if times != sorted(times):
+        return ["control issue history contradicts itself"]
     if switches:
-        if not all(type(item.get("id")) is int for item in switches):
-            return ["control issue history is unreadable"]
-        last = max(switches, key=lambda item: item["id"])
+        last = switches[-1]
         actor = str((last.get("actor") or {}).get("login") or "").casefold()
         if last["event"] != "reopened" or actor not in owners:
             return ["switched off: the control issue was not reopened by an owner"]
     return []
 
 
-def enabled_since(issue: dict[str, Any], events: Sequence[dict[str, Any]]) -> datetime:
-    """When an owner last switched the loop on. Pull requests from before that belong to a run that was stopped."""
+@dataclass(frozen=True)
+class SwitchOn:
+    """The owner's last switch-on. `key` is GitHub's own id for it; builds, reviews and merges are bound to it."""
+    key: str
+    at: datetime
+
+
+def switch_on(issue: dict[str, Any], events: Sequence[dict[str, Any]]) -> SwitchOn:
     reopened = [item for item in events if item.get("event") == "reopened"]
-    return _time(max(reopened, key=lambda item: item["id"]).get("created_at") if reopened else issue.get("created_at"))
+    if reopened:
+        last = max(reopened, key=lambda item: item["id"])
+        return SwitchOn(f"event-{last['id']}", _time(last.get("created_at")))
+    if type(issue.get("id")) is not int:
+        raise ControllerError("control issue without an id")
+    return SwitchOn(f"issue-{issue['id']}", _time(issue.get("created_at")))
+
+
+def review_description(key: str) -> str:
+    """Exact text of a passing review status. It names the switch-on, so a review from before a stop is void."""
+    return f"PASS {key}"
 
 
 def _time(value: Any) -> datetime:
@@ -332,28 +367,50 @@ def _time(value: Any) -> datetime:
 
 
 def daily_limit_blockers(closed: Sequence[dict[str, Any]], policy: dict[str, Any], now: datetime) -> list[str]:
-    """Count worker pull requests merged in the last 24 hours, whoever merged them."""
-    recent = [pr for pr in closed if is_worker_pr(pr, policy) and pr.get("merged_at") is not None
-              and re.fullmatch(policy["head_branch_regex"], str((pr.get("head") or {}).get("ref") or ""))
-              and _time(pr["merged_at"]) > now - MERGE_WINDOW]
-    if len(recent) >= policy["max_merges_per_day"]:
-        return [f"daily limit reached: {len(recent)} worker pull request(s) merged in the last 24 hours"]
+    """Count worker pull requests merged in the last 24 hours, whoever merged them and whatever their branch is called."""
+    workers = {login.casefold() for login in policy["worker_logins"]}
+    recent = 0
+    for pr in closed:
+        if "merged_at" not in pr:
+            raise ControllerError("closed pull request without merged_at")
+        if pr["merged_at"] is None or _time(pr["merged_at"]) <= now - MERGE_WINDOW:
+            continue
+        if not _login(pr):
+            raise ControllerError("recently merged pull request without an author")
+        recent += _login(pr) in workers
+    if recent >= policy["max_merges_per_day"]:
+        return [f"daily limit reached: {recent} worker pull request(s) merged in the last 24 hours"]
     return []
 
 
-def loop_state(api: Any, policy: dict[str, Any], now: datetime) -> tuple[list[str], datetime | None]:
-    """Blockers from the off switch and the daily limit, and since when the loop has been switched on."""
+def open_reservations(entries: Sequence[dict[str, Any]], key: str) -> list[str]:
+    """Merges announced under this switch-on whose end was never recorded."""
+    notes: dict[str, set[str]] = {"pending": set(), "success": set()}
+    for entry in entries:
+        if entry.get("state") not in notes or not LEDGER_NOTE.fullmatch(str(entry.get("description"))):
+            raise ControllerError("merge ledger has an unreadable entry")
+        notes[entry["state"]].add(entry["description"])
+    return sorted(note for note in notes["pending"] - notes["success"] if note.split(" ")[0] == key)
+
+
+def loop_state(api: Any, policy: dict[str, Any], now: datetime) -> tuple[list[str], SwitchOn | None]:
+    """Blockers from off switch, earlier runs and daily limit, and the switch-on everything must be bound to."""
     number = policy["control_issue"]["number"]
     issue, events = api.issue(number), api.issue_events(number)
     problems = control_blockers(issue, events, policy)
     if problems:
         return problems, None
+    current = switch_on(issue, events)
+    unclear = open_reservations(api.ledger(policy["merge_ledger"]), current.key)
+    if unclear:  # a merge may have happened without an answer; only an owner's new switch-on clears this
+        return [f"unfinished merge: {note}" for note in unclear], current
     closed = api.closed_pulls_since(policy["base_branch"], now - MERGE_WINDOW)
-    return daily_limit_blockers(closed, policy, now), enabled_since(issue, events)
+    return daily_limit_blockers(closed, policy, now), current
 
 
 def check_blockers(checks: Sequence[dict[str, Any]] | None, runs: dict[int, dict[str, Any]] | None,
-                   status: dict[str, Any] | None, policy: dict[str, Any], sha: str, repo: str) -> list[str]:
+                   status: dict[str, Any] | None, policy: dict[str, Any], sha: str, repo: str,
+                   key: str | None = None) -> list[str]:
     """Checks must be complete and successful, and each required check must come from exactly the expected workflow."""
     if checks is None or runs is None:
         return ["check runs unavailable"]
@@ -376,8 +433,10 @@ def check_blockers(checks: Sequence[dict[str, Any]] | None, runs: dict[int, dict
         if not candidates:
             blockers.append(f"required check {spec['name']!r} is missing")
         for candidate in candidates:
+            if candidate.get("conclusion") != "success":
+                blockers.append(f"required check {spec['name']!r} is not successful")
             blockers += _identity_blockers(candidate, runs, spec, policy, sha, repo)
-    blockers += status_blockers(status, runs, policy, repo)
+    blockers += status_blockers(status, runs, policy, repo, key)
     return blockers
 
 
@@ -411,6 +470,10 @@ def _ruleset_blockers(spec: dict[str, Any], listing: list[dict[str, Any]], detai
     ruleset = details.get(ruleset_id) if type(ruleset_id) is int else None
     if not isinstance(ruleset, dict):
         return [f"ruleset {name!r} could not be read"]
+    if ruleset.get("id") != ruleset_id or ruleset.get("name") != name:
+        return [f"ruleset {name!r}: the answer describes another ruleset"]
+    if not isinstance(ruleset.get("rules"), list) or not all(isinstance(rule, dict) for rule in ruleset["rules"]):
+        return [f"ruleset {name!r} has malformed rules"]
     out: list[str] = []
     if ruleset.get("enforcement") != "active":
         out.append(f"ruleset {name!r} is not active (enforcement {ruleset.get('enforcement')!r})")
@@ -419,7 +482,7 @@ def _ruleset_blockers(spec: dict[str, Any], listing: list[dict[str, Any]], detai
     ref_name = (ruleset.get("conditions") or {}).get("ref_name") or {}
     if ref_name.get("include") != [f"refs/heads/{policy['base_branch']}"] or ref_name.get("exclude") != []:
         out.append(f"ruleset {name!r} must target exactly refs/heads/{policy['base_branch']} without exclusions")
-    rules = [rule for rule in ruleset.get("rules") or [] if isinstance(rule, dict)]
+    rules = ruleset["rules"]
     types = [rule.get("type") for rule in rules]
     if sorted(map(str, types)) != sorted(spec["rules"]):
         out.append(f"ruleset {name!r} has rules {sorted(map(str, types))}, expected exactly {sorted(spec['rules'])}")
@@ -443,9 +506,12 @@ def _ruleset_blockers(spec: dict[str, Any], listing: list[dict[str, Any]], detai
     if "pull_request" in by_type:
         out += _pull_request_rule_blockers(name, by_type["pull_request"].get("parameters") or {}, policy)
     for kind in spec["rules"]:
-        if not any(isinstance(rule, dict) and rule.get("type") == kind and rule.get("ruleset_id") == ruleset_id
-                   for rule in effective):
+        active = [rule for rule in effective if isinstance(rule, dict) and rule.get("type") == kind
+                  and rule.get("ruleset_id") == ruleset_id]
+        if len(active) != 1:
             out.append(f"rule {kind!r} of ruleset {name!r} is not effective on {policy['base_branch']}")
+        elif kind in by_type and active[0].get("parameters") != by_type[kind].get("parameters"):
+            out.append(f"rule {kind!r} of ruleset {name!r} is effective with other parameters")
     return out
 
 
@@ -636,13 +702,13 @@ class Decision:
 
 
 def decide(api: Any, gate: Callable[[dict[str, Any]], list[str]], policy: dict[str, Any], repo: str,
-           number: int, merge_guard: Callable[[], list[str]] | None = None, since: datetime | None = None) -> Decision:
+           number: int, merge_guard: Callable[[], list[str]] | None = None, on: SwitchOn | None = None) -> Decision:
     """Evaluate one PR and, when allowed by the policy, take exactly one step towards merging it."""
     try:
         pr = api.pull(number)
         sha = str((pr.get("head") or {}).get("sha") or "")
         reasons = pr_blockers(pr, policy, repo)
-        if since is not None and _time(pr.get("created_at")) <= since:
+        if on is not None and _time(pr.get("created_at")) <= on.at:
             reasons.append("pull request is older than the last switch-on")
         if not reasons:
             comparison = api.compare(policy["base_branch"], sha) or {}
@@ -651,11 +717,13 @@ def decide(api: Any, gate: Callable[[dict[str, Any]], list[str]], policy: dict[s
             if type(behind) is not int or behind != 0:
                 reasons.append(f"head is not up to date with {policy['base_branch']} (behind_by={behind!r}); "
                                "the checked tree would differ from the merged tree")
+            if not isinstance(merge_base, str) or not SHA.fullmatch(merge_base) or merge_base != pr["base"].get("sha"):
+                reasons.append("merge base is missing or is not the base the pull request was checked against")
         if not reasons:
             checks, status = api.check_runs(sha), api.commit_status(sha)
             ids = required_run_ids(checks, status, policy, repo)
             runs = {run_id: api.workflow_run(run_id) for run_id in ids} if len(ids) <= 20 else None
-            reasons += check_blockers(checks, runs, status, policy, sha, repo)
+            reasons += check_blockers(checks, runs, status, policy, sha, repo, on.key if on else None)
         if not reasons:
             reasons += [f"gate: {item}" for item in gate(pr)]
         if reasons:
@@ -669,8 +737,8 @@ def decide(api: Any, gate: Callable[[dict[str, Any]], list[str]], policy: dict[s
             api.mark_ready(pr["node_id"])  # the next run re-evaluates the ready PR and merges it
             return Decision(number, "marked-ready", sha)
         fresh = api.pull(number)
-        if (fresh.get("head") or {}).get("sha") != sha or fresh.get("state") != "open" \
-                or fresh.get("mergeable_state") != "clean":
+        if pr_blockers(fresh, policy, repo) or fresh["head"]["sha"] != sha or fresh.get("mergeable_state") != "clean" \
+                or fresh["base"].get("sha") != pr["base"].get("sha"):
             return Decision(number, "blocked", sha, ["pull request changed during evaluation"])
         again = api.compare(policy["base_branch"], sha) or {}
         if again.get("behind_by") != 0 or type(again.get("behind_by")) is not int \
@@ -682,13 +750,26 @@ def decide(api: Any, gate: Callable[[dict[str, Any]], list[str]], policy: dict[s
                 return Decision(number, "blocked", sha, problems)
         if policy["dry_run"]:
             return Decision(number, "would-merge", sha)
+        if on is None:
+            return Decision(number, "blocked", sha, ["no switch-on to bind the merge to"])
+        # Announce first, in a place nobody can edit: until the end is recorded, no later run merges anything.
+        note = f"{on.key} pr={number} sha={sha} run={os.environ.get('GITHUB_RUN_ID') or 'local'}"
+        api.add_ledger(policy["merge_ledger"], "pending", note)
+        if open_reservations(api.ledger(policy["merge_ledger"]), on.key) != [note]:
+            return Decision(number, "blocked", sha, ["merge reservation is not recorded or not exclusive"])
         try:  # a lost answer may hide a merge that happened: never report it as blocked and carry on
             answer = api.merge(number, sha, policy["merge_method"])
         except Exception as error:
             return Decision(number, "unknown", sha, [f"{type(error).__name__}: {error}"[:300]])
-        if not isinstance(answer, dict) or answer.get("merged") is not True:
+        if not isinstance(answer, dict) or answer.get("merged") is not True \
+                or not SHA.fullmatch(str(answer.get("sha"))):
             return Decision(number, "unknown", sha, ["GitHub did not confirm the merge"])
-        return Decision(number, "merged", sha)
+        reasons = [f"merge commit {answer['sha']}"]
+        try:
+            api.add_ledger(policy["merge_ledger"], "success", note)
+        except Exception as error:
+            reasons.append(f"end of the merge not recorded, the loop stays stopped: {type(error).__name__}")
+        return Decision(number, "merged", sha, reasons)
     except Exception as error:  # fail closed on every error, including malformed API data
         return Decision(number, "blocked", "", [f"{type(error).__name__}: {error}"[:300]])
 
@@ -708,7 +789,7 @@ def run(api: Any, gate: Callable[[dict[str, Any]], list[str]], policy: dict[str,
             if problems:
                 emit(json.dumps({"scope": "rulesets", "outcome": "blocked", "reasons": problems}))
                 return 1
-        problems, since = loop_state(api, policy, clock())
+        problems, on = loop_state(api, policy, clock())
         if problems:  # switched off or limit reached is a normal state, not a failure
             emit(json.dumps({"scope": "loop", "outcome": "blocked", "reasons": problems}))
             return 0
@@ -723,16 +804,16 @@ def run(api: Any, gate: Callable[[dict[str, Any]], list[str]], policy: dict[str,
     def guard() -> list[str]:
         rules = rulesets_blockers(*fetch_rulesets(api, policy), policy) if policy["require_rulesets"] else []
         loop, current = loop_state(api, policy, clock())
-        if not loop and current != since:
+        if not loop and current != on:
             loop = ["switched off and on again during this run"]
         return [f"rulesets: {item}" for item in rules] + [f"loop: {item}" for item in loop]
 
     merged = 0
     for pr in sorted(candidates, key=lambda item: int(item["number"])):
-        decision = decide(api, gate, policy, repo, int(pr["number"]), guard, since)
+        decision = decide(api, gate, policy, repo, int(pr["number"]), guard, on)
         emit(decision.line())
         if decision.outcome == "unknown":
-            emit("controller failed closed: the merge result is unknown; nothing else is attempted in this run.")
+            emit("controller failed closed: the merge result is unknown; the loop stays stopped until an owner switches it on again.")
             return 1
         if decision.outcome in {"merged", "would-merge"}:
             merged += 1
@@ -772,21 +853,26 @@ class GhApi:
             raise ControllerError("not a full commit SHA")
         return value
 
-    def _pages(self, path: str, key: str | None) -> list[dict[str, Any]]:
+    def _pages(self, path: str, key: str | None, until_empty: bool = False) -> list[dict[str, Any]]:
+        """All pages or an error. `until_empty` does not trust a short page to be the last one."""
         items: list[dict[str, Any]] = []
         total = None
         for page in range(1, MAX_PAGES + 1):
             data = self._gh(f"{path}{'&' if '?' in path else '?'}per_page={PAGE}&page={page}")
-            batch = data.get(key) if key else data
+            batch = (data.get(key) if isinstance(data, dict) else None) if key else data
             if not isinstance(batch, list):
                 raise ApiError("unexpected response shape")
             items += batch
-            total = data.get("total_count") if key else None
-            if len(batch) < PAGE or (total is not None and len(items) >= total):
+            if key:
+                count = data.get("total_count")
+                if type(count) is not int or (total is not None and count != total):
+                    raise ApiError("total count is missing or changed between pages")
+                total = count
+            if not batch or (total is not None and len(items) >= total) or (len(batch) < PAGE and not until_empty):
                 break
         else:
             raise ApiError("too many pages; refusing to decide on partial data")
-        if total is not None and len(items) < total:
+        if total is not None and len(items) != total:
             raise ApiError("incomplete check list")
         return items
 
@@ -806,15 +892,27 @@ class GhApi:
             if not isinstance(batch, list) or not all(isinstance(item, dict) for item in batch):
                 raise ApiError("unexpected response shape")
             items += batch
-            if len(batch) < PAGE or _time(batch[-1].get("updated_at")) < since:
+            if not batch or _time(batch[-1].get("updated_at")) < since:
                 return items
         raise ApiError("too many pages; refusing to decide on partial data")
+
+    def ledger(self, spec: dict[str, Any]) -> list[dict[str, Any]]:
+        """Every note of the merger app on the ledger commit. Commit statuses can be added but never edited or deleted."""
+        entries = self._pages(f"repos/{self.repo}/commits/{self._sha(spec['commit'])}/statuses", None, until_empty=True)
+        if not all(isinstance(entry, dict) and isinstance(entry.get("creator"), dict) for entry in entries):
+            raise ApiError("merge ledger is unreadable")
+        return [entry for entry in entries
+                if entry.get("context") == spec["context"] and entry["creator"].get("id") == spec["creator_id"]]
+
+    def add_ledger(self, spec: dict[str, Any], state: str, note: str) -> Any:
+        return self._gh("-X", "POST", f"repos/{self.repo}/statuses/{self._sha(spec['commit'])}",
+                        "-f", f"state={state}", "-f", f"context={spec['context']}", "-f", f"description={note}")
 
     def issue(self, number: int) -> dict[str, Any]:
         return self._gh(f"repos/{self.repo}/issues/{self._number(number)}")
 
     def issue_events(self, number: int) -> list[dict[str, Any]]:
-        return self._pages(f"repos/{self.repo}/issues/{self._number(number)}/events", None)
+        return self._pages(f"repos/{self.repo}/issues/{self._number(number)}/events", None, until_empty=True)
 
     def pull(self, number: int) -> dict[str, Any]:
         return self._gh(f"repos/{self.repo}/pulls/{self._number(number)}")
@@ -830,6 +928,8 @@ class GhApi:
         combined = self._gh(f"{path}/status?per_page=100")
         if not isinstance(combined, dict) or not isinstance(combined.get("statuses"), list):
             raise ApiError("unexpected combined status response")
+        if combined.get("sha") != sha:
+            raise ApiError("commit status answer is for another commit")
         entries = combined["statuses"]
         if not entries:
             return combined
@@ -903,7 +1003,8 @@ def scope_blockers(entries: Sequence[pr_gate.Entry], policy: dict[str, Any]) -> 
 
     The list may be empty; then nothing is ever merged."""
     scope = policy["merge_scope"]
-    fixes = [entry for entry in entries if entry.status == "M" and entry.path in scope["modify_files"]]
+    fixes = [entry for entry in entries if entry.status == "M" and entry.path in scope["modify_files"]
+             and entry.old_mode == entry.new_mode == pr_gate.REGULAR]
     tests = [entry for entry in entries if entry.status == "A" and re.fullmatch(scope["new_test_regex"], entry.path)]
     blockers = [f"{entry.path}: outside the automatic scope" for entry in entries
                 if entry not in fixes and entry not in tests]

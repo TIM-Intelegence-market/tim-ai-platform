@@ -1,9 +1,9 @@
 name: Auto-merge controller
 
 # INACTIVE: manual trigger only, and the policy ships with `enabled: false` and `dry_run: true`.
-# Two independent switches must change before anything can be merged (see docs/AUTO_MERGE_PLAN.md):
-#   1. a reviewed commit that adds the `schedule` trigger below, and
-#   2. a reviewed commit to .github/auto-merge-policy.json (enabled, dry_run, worker_logins).
+# A reviewed commit to .github/auto-merge-policy.json (enabled, dry_run, worker_logins, apps, control issue) is what
+# allows merges, also for a manual start. The `schedule` trigger below only makes the runs automatic.
+# Before the first run ever: create the environment `tim-merger` restricted to platform-main (docs/AUTO_MERGE_IDENTITIES.md).
 # The workflow runs from the base branch and checks out the base branch only; pull request code is
 # fetched as git objects by the gate step and is never checked out, installed or executed.
 on:

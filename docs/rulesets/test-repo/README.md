@@ -1,17 +1,18 @@
 # Testrepository für die Negativversuche der Rulesets
 
-**Die 13 Negativversuche laufen zuerst hier und nie zuerst auf `platform-main`.** Ein Versuch, der mit einem Fehler im Ruleset gelingt,
+**Die Negativversuche laufen zuerst hier und nie zuerst auf `platform-main`.** Ein Versuch, der mit einem Fehler im Ruleset gelingt,
 landet im Testrepository und nicht im Produktionsrepository. Aufbau (alles Handarbeit des Inhabers, nichts davon hat Claude getan):
 
 1. Ein **privates** Repository anlegen, zum Beispiel `tim-ai-platform-rulesets-test`, mit dem Standard-Branch `platform-main` und
    einem ersten Commit. Dieselbe Organisation (`TIM-Intelegence-market`) und derselbe Plan wie das Produktionsrepository, sonst sind die Rulesets nicht vergleichbar.
-2. Beide Apps (Worker und Merger) auf dieses Repository installieren, mit **denselben** Rechten wie im Produktionsrepository.
+2. Alle Identitäten (Worker, Prüfer-App, Merger-App) auf dieses Repository berechtigen, mit **denselben** Rechten wie im Produktionsrepository.
+   Das Environment `tim-merger`, beschränkt auf `platform-main`, zuerst mit einem harmlosen Testwert anlegen (Versuch 18).
 3. Die drei Dateien aus [`github-workflows/`](github-workflows/) nach `.github/workflows/` des Testrepositories kopieren. Sie erzeugen die
    zwei Pflicht-Kontexte (`test`, `pr-gate/head`) und `TIM full suite` (seit 2027-01-01 kein Pflicht-Kontext mehr) von `github-actions`; je eine Datei im
    PR lässt einen davon rot werden: `PROBE_RED_TEST`, `PROBE_GATE_FAIL`, `PROBE_RED_FULL`.
-4. Beide Rulesets aus [`docs/rulesets/`](..) importieren (`actor_id` der Merger-App eintragen). Name, Regeln, Parameter und Bypass-Akteure
+4. Alle drei Rulesets aus [`docs/rulesets/`](..) importieren (`actor_id` der Merger-App und `integration_id` der Prüfer-App eintragen). Name, Regeln, Parameter und Bypass-Akteure
    müssen **identisch** sein; nur das Repository unterscheidet sich.
-5. **Gleichheitsbeleg:** Aus beiden Repositories beide Rulesets normalisiert ausgeben und vergleichen; der Unterschied muss leer sein:
+5. **Gleichheitsbeleg:** Aus beiden Repositories alle drei Rulesets normalisiert ausgeben und vergleichen; der Unterschied muss leer sein:
 
    ```bash
    for repo in OWNER/tim-ai-platform OWNER/tim-ai-platform-rulesets-test; do
