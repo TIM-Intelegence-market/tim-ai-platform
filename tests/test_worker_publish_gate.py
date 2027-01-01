@@ -25,7 +25,7 @@ def test_double(value):
 
 
 def test_a_plain_test_file_is_accepted():
-    assert wpg.test_file_blockers("tests/test_x.py", GOOD) == []
+    assert wpg.test_file_blockers("tests/test_x.py", GOOD.encode()) == []
 
 
 @pytest.mark.parametrize("line", [
@@ -38,6 +38,10 @@ def test_a_plain_test_file_is_accepted():
     "@pytest.fixture(autouse=True)\ndef f():\n    pass", "@pytest.mark.skip\ndef test_y():\n    pass",
     "@pytest.mark.xfail(reason='x')\ndef test_y():\n    pass", "@pytest.mark.parametrize('v', range(3))\ndef test_y(v):\n    pass",
     "@pytest.mark.parametrize('v', [1], indirect=True)\ndef test_y(v):\n    pass",
+    "@pytest.mark.parametrize('v', [1], True)\ndef test_y(v):\n    pass", "@pytest.mark.parametrize('v')\ndef test_y(v):\n    pass",
+    "@pytest.mark.parametrize(1, [1])\ndef test_y():\n    pass", "@pytest.mark.parametrize('request', [1])\ndef test_y(request):\n    pass",
+    "def test_y(request):\n    pass", "def testy(request):\n    pass", "def test_y(*, pytestconfig):\n    pass",
+    "@pytest.mark.parametrize('v', [1])\ndef test_y(v, request):\n    pass",
     "def test_y(v=open('f')):\n    pass", "def test_y(*, v=len('x')):\n    pass", "def test_y(v: print(1)):\n    pass",
     "def test_y() -> print(1):\n    pass", "def test_double():\n    pass",
     "from src.ops.a import *", "from . import x", "from tests.test_y import z", "import tests.conftest", "import conftest",
@@ -45,12 +49,42 @@ def test_a_plain_test_file_is_accepted():
     "from src.ops import x as __test__", "def (", "\x00",
 ])
 def test_anything_that_runs_on_import_or_steers_pytest_is_rejected(line):
-    assert wpg.test_file_blockers("tests/test_x.py", f"{GOOD}\n\n{line}\n")
+    assert wpg.test_file_blockers("tests/test_x.py", f"{GOOD}\n\n{line}\n".encode())
+
+
+@pytest.mark.parametrize("line", [
+    "def test_y(tmp_path, monkeypatch, capsys, caplog):\n    pass", "@pytest.mark.parametrize('a, b', [(1, 2)])\ndef test_y(a, b):\n    pass",
+    "@pytest.mark.parametrize(['a'], [[1]])\n@pytest.mark.parametrize('b', [1])\ndef test_y(a, b):\n    pass", "def other(request):\n    pass",
+])
+def test_ordinary_parameters_stay_allowed(line):
+    assert wpg.test_file_blockers("tests/test_x.py", f"{GOOD}\n\n{line}\n".encode()) == []
+
+
+HIDDEN = b"# +AAo-import os+AAo-\n"  # a comment in UTF-8, a line of code in UTF-7
+
+
+@pytest.mark.parametrize("data", [
+    b"# coding: utf-7\n" + HIDDEN, b"#!x\n# -*- coding: utf-7 -*-\n" + HIDDEN, b"# vim: set fileencoding=utf_7 :\n" + HIDDEN,
+    b"\x0c# coding:utf-7\n" + HIDDEN, b"# coding: latin-1\n", b"# x\r# coding: utf-7\n" + HIDDEN, b"# x\ry\n", b"\xef\xbb\xbf", b"X = '\xff'\n", b"\0",
+])
+def test_python_must_read_the_same_text_as_the_check(repo, data):
+    assert wpg.test_file_blockers("tests/test_x.py", data + GOOD.encode())
+    path, base, commit, _ = repo
+    for name in FIX:
+        commit(FIX)
+        (path / name).write_bytes(data + FIX[name].encode())
+        subprocess.run(["git", "reset", "-q", "--soft", base], cwd=path, check=True)
+        assert any(item.startswith(name) for item in check(path, base, commit({})))
+
+
+def test_a_plain_utf8_coding_line_is_accepted():
+    for line in (b"# coding: utf-8\n", b"# -*- coding: utf-8 -*-\n", b"# x\n# y\n# coding: utf-7\n"):
+        assert wpg.test_file_blockers("tests/test_x.py", line + GOOD.encode()) == []
 
 
 @pytest.mark.parametrize("source", ["", "X = 1\n", "def helper():\n    pass\n"])
 def test_a_file_without_a_test_is_rejected(source):
-    assert any("no test function" in item for item in wpg.test_file_blockers("tests/test_x.py", source))
+    assert any("no test function" in item for item in wpg.test_file_blockers("tests/test_x.py", source.encode()))
 
 
 BRANCH = "claude/issue-7-a1b2"
@@ -156,6 +190,26 @@ def test_same_tests_plus_passing_new_ones_are_accepted(tmp_path):
 ])
 def test_missing_changed_failing_or_foreign_tests_are_rejected(tmp_path, head):
     assert compare(tmp_path, *head)
+
+
+def test_the_proof_needs_the_same_tests_alone_and_in_the_suite(tmp_path):
+    def proof(red, green, full):
+        named = [report(tmp_path, f"{index}.xml", *(("tests.test_new", *case) for case in cases)) for index, cases in enumerate((red, green, full))]
+        named[2].update(report(tmp_path, "old.xml", *OLD))
+        return wpg.proof_blockers(*named, "tests/test_new.py")
+
+    red, good = (("a", ""), ("b", "<failure/>")), (("a", ""), ("b", ""))
+    assert proof(red, good, good) == []
+    for green, full in ((red, good), (good[:1], good[:1]), (good, good[:1]), ((*good, ("c", "")), (*good, ("c", ""))),
+                        ((*good, ("b", "")), (*good, ("b", ""))), (good, red)):
+        assert proof(red, green, full)
+
+
+@pytest.mark.parametrize("message, fine", [
+    ("ValueError: x", True), ("ValueError", True), ("ValueErrorExtra: x", False), ("KeyError: ValueError", False), ("assert 1 == 2", False)])
+def test_the_expected_error_is_matched_as_a_whole_name(tmp_path, message, fine):
+    red = report(tmp_path, "r.xml", ("tests.test_new", "a", ""), ("tests.test_new", "b", f'<failure message="{message}"/>'))
+    assert (wpg.red_blockers(red, "tests/test_new.py", "ValueError") == []) is fine
 
 
 def test_a_red_base_or_an_already_known_new_test_cannot_be_compared(tmp_path):

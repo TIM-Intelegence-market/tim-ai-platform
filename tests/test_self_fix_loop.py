@@ -69,7 +69,7 @@ class FakeHub:
 
     def closed_pulls_since(self, base, since):
         self._call("closed_pulls_since")
-        return [pull for pull in self.pulls if pull["state"] == "closed"]
+        return copy.deepcopy([pull for pull in self.pulls if pull["state"] == "closed" and pull["updated_at"] >= stamp(since)])
 
     def push(self, repository, sha, branch):
         self._call("push")
@@ -85,7 +85,7 @@ class FakeHub:
         return copy.deepcopy([pull for pull in self.pulls if pull["head"]["ref"] == branch])
 
     def add_pull(self, branch, state="open"):
-        pull = {"number": 50 + len(self.pulls), "state": state, "merged_at": None, "merge_commit_sha": None,
+        pull = {"number": 50 + len(self.pulls), "state": state, "merged_at": None, "merge_commit_sha": None, "updated_at": stamp(self.time),
                 "head": {"ref": branch, "sha": self.branch_sha(branch)}, "base": {"ref": "platform-main"}}
         self.pulls.append(pull)
         return pull
@@ -99,10 +99,10 @@ class FakeHub:
 
     def close_pull(self, number):
         self._call("close_pull")
-        next(pull for pull in self.pulls if pull["number"] == number)["state"] = "closed"
+        next(pull for pull in self.pulls if pull["number"] == number).update(state="closed", updated_at=stamp(self.time))
 
     def merge(self, pull):
-        pull.update(state="closed", merged_at=stamp(self.time), merge_commit_sha="e" * 40)
+        pull.update(state="closed", merged_at=stamp(self.time), updated_at=stamp(self.time), merge_commit_sha="e" * 40)
 
     def commit_status(self, sha):
         entry = self.status.get(sha)
@@ -122,6 +122,8 @@ class FakeCommands:
 
     def run(self, name, arguments, data, still_on=lambda: True):
         step = " ".join([name, *arguments[:1]]) if name == "reviewer" else name
+        if not still_on():
+            raise sfl.Rejected("switched off")
         self.log.append(step)
         self.hooks.get(step, lambda: None)()
         if step in self.fail:
@@ -245,7 +247,7 @@ def test_one_fault_goes_from_slip_to_measured_and_only_then_the_next_may_start(w
     assert world.tick() == "published"
     world.commands.real_tests = False
     record = world.store.current()
-    assert world.commands.log == ["builder", "tester", "tester", "tester", "reviewer judge", "reviewer pass"]
+    assert world.commands.log == ["builder", *["tester"] * 5, "reviewer judge", "reviewer pass"]
     assert git(world.origin, "rev-parse", f"{record['head']}^") == record["base"]
     assert git(world.origin, "diff", "--name-only", record["base"], record["head"]).split() == ["src/ops/a.py", record["test"]]
     assert "Signed-off-by: TIM Worker <tim-worker@example.invalid>" in git(world.origin, "log", "-1", "--format=%B", record["head"])
@@ -283,6 +285,27 @@ def test_a_bad_build_is_discarded_and_nothing_leaves_the_machine(world, answers)
     assert "push" not in world.hub.calls and "reviewer judge" not in world.commands.log
 
 
+def test_a_test_that_only_passes_in_company_is_no_proof(world):
+    """Red alone, green in the whole suite, and the fault is still there."""
+    world.commands.real_tests = True
+    trick = ("import sys\n\n\ndef test_healthy():\n    pass\n\n\ndef test_fault():\n"
+             "    assert any(name.endswith('test_old') for name in sys.modules)\n")
+    world.commands.answers = {"fix": BUG + "# nothing\n", "test": trick}
+    assert world.tick() == "discarded" and world.store.archived()[0]["reason"] == "the new test does not prove the repair"
+
+
+def test_a_fix_that_only_keeps_old_tests_green_beside_the_new_test_is_discarded(world):
+    original = world.commands.test
+
+    def test(arguments, data):
+        answer, new = original(arguments, data), world.commands.request["test_file"].encode() in data
+        return answer if arguments or new or FIXED.encode() not in data else answer.replace(b"test_old</", b"x</").replace(
+            b'name="test_old"></testcase>', b'name="test_old"><failure message="x"/></testcase>')
+
+    world.commands.test = test
+    assert world.tick() == "discarded" and "push" not in world.hub.calls
+
+
 def test_an_existing_test_that_breaks_stops_the_fix(world):
     world.commands.real_tests = True
     world.commit({"tests/test_old.py": "from src.ops import a\n\n\ndef test_old():\n    assert a.double(1) == 3\n"})
@@ -308,6 +331,18 @@ def test_a_verdict_for_another_commit_does_not_count(world):
 def test_switching_off_during_build_or_review_publishes_nothing(world, step, change):
     world.commands.hooks[step] = lambda: change(world)
     assert world.tick() == "discarded" and "push" not in world.hub.calls
+
+
+def test_switching_off_during_the_last_look_at_the_base_pushes_nothing(world):
+    original, calls = world.loop.fetch_base, []
+    world.loop.fetch_base = lambda branch: (original(branch), calls.append(1), switch_off(world) if len(calls) == 2 else None)[0]
+    assert world.tick() == "discarded" and "push" not in world.hub.calls
+
+
+def test_switching_off_before_the_builder_starts_it_never(world):
+    original = world.store.reserve
+    world.store.reserve = lambda record: (original(record), switch_off(world))
+    assert world.tick() == "discarded" and world.commands.log == []
 
 
 def test_a_moved_base_discards_the_build(world):
@@ -337,6 +372,39 @@ def test_one_attempt_in_24_hours_and_two_per_slip(world):
     assert world.tick(23) == "idle: daily limit"
     assert world.tick(2) == "discarded"
     assert world.tick(25) == "idle: no fault slip" and world.commands.log.count("builder") == 2
+
+
+def test_the_day_counts_from_the_reservation_not_from_before_the_checks(world):
+    original = world.hub.ledger
+    world.hub.ledger = lambda spec: (setattr(world.hub, "time", world.hub.time + timedelta(minutes=5)), original(spec))[1]
+    world.commands.verdict = "FAIL"
+    world.tick()
+    assert world.store.archived()[0]["reserved_at"] == stamp(START + timedelta(minutes=5))
+
+
+def test_a_missing_or_unreadable_archive_is_not_an_empty_one(world):
+    world.commands.verdict = "FAIL"
+    world.tick()
+    (world.state / "archive").rename(world.state / "gone")
+    with pytest.raises(sfl.LoopError, match="archive"):
+        world.tick(1)
+    assert world.commands.log.count("builder") == 1
+
+
+def test_a_crash_while_reserving_leaves_no_half_record(world, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(sfl.json, "dump", lambda *_, **__: (_ for _ in ()).throw(KeyboardInterrupt()))
+        with pytest.raises(KeyboardInterrupt):
+            world.tick()
+    assert world.store.current() is None and world.tick() == "published"
+
+
+def test_a_leftover_that_is_linked_to_the_record_is_never_written_through(world):
+    world.store.reserve({"state": "reserved", "run": "a"})
+    os.link(world.store.current_path, world.state / "current.tmp")  # stopped between linking and removing
+    with pytest.raises(sfl.LoopError):
+        world.store.reserve({"state": "reserved", "run": "b"})
+    assert world.store.current()["run"] == "a"
 
 
 def test_only_one_process_works_and_a_living_push_keeps_the_lock(world):
@@ -487,6 +555,57 @@ def test_a_merge_between_the_two_last_readings_wins(world):
     assert world.tick(0.5) == "merged" and world.archived() == []
 
 
+def test_a_merge_right_before_the_clock_is_read_wins(world):
+    world.tick()
+    switch_off(world)
+    assert [world.tick(0.5) for _ in range(3)][-1] == "finishing: waiting for the second reading"
+    original = world.hub.now
+    world.hub.now = lambda: (world.hub.pulls[0]["merged_at"] or world.hub.merge(world.hub.pulls[0]), original())[1]
+    assert world.tick(0.5) == "finishing: waiting for the second reading" and world.store.current()["seen"] is None
+    assert world.tick() == "merged" and world.archived() == []
+
+
+def test_ten_minutes_must_lie_before_the_second_reading_not_within_it(world):
+    world.tick()
+    switch_off(world)
+    assert [world.tick(0.5) for _ in range(3)][-1] == "finishing: waiting for the second reading"
+    original = world.loop.closed
+    world.loop.closed = lambda *args: (original(*args), setattr(world.hub, "time", world.hub.time + timedelta(minutes=30)))[0]
+    assert world.tick() == "finishing: waiting for the second reading" and world.archived() == []
+
+
+def test_a_late_pass_right_before_the_clock_is_read_restarts_the_proof(world):
+    world.tick()
+    switch_off(world)
+    for _ in range(3):
+        world.tick(0.5)
+    head, original = world.store.current()["head"], world.hub.now
+    world.hub.now = lambda: (world.hub.set_status(head, "success", "PASS issue-9000"), original())[1]
+    assert world.tick(0.5) == "finishing: waiting for the second reading"
+    world.hub.now = original
+    assert world.tick(0.5) == "finishing: review withdrawn"
+
+
+def test_a_branch_that_appears_at_the_last_moment_is_not_called_never_pushed(world):
+    world.hub.down = {"push"}
+    world.tick()
+    world.tick()
+    world.hub.down, record, original = set(), world.store.current(), world.hub.now
+    world.hub.now = lambda: (world.hub.push(world.clone, record["head"], record["branch"]), original())[1]
+    assert world.tick(0.5) == "waiting: no branch" and world.archived() == []
+    world.hub.now = original
+    assert world.tick() == "finishing: review withdrawn"
+
+
+def test_a_merge_commit_that_github_names_later_is_read_again(world):
+    world.tick()
+    world.hub.merge(world.hub.pulls[0])
+    world.hub.pulls[0]["merge_commit_sha"] = None
+    assert [world.tick(), world.tick()] == ["merged: waiting for the merge commit"] * 2 and "measure" not in world.commands.log
+    world.hub.pulls[0]["merge_commit_sha"] = "e" * 40
+    assert world.tick() == "merged" and world.tick() == "merged: measurement pending"
+
+
 def test_a_pull_request_that_appears_late_is_closed_too(world):
     world.hub.lost = {"push"}
     world.tick()
@@ -562,6 +681,21 @@ def test_a_merge_days_after_the_end_is_found_before_the_next_build(world):
     assert world.tick() == "published"
 
 
+@pytest.mark.parametrize("change", [{"ref": "other"}, {"sha": "b" * 40}])
+def test_a_late_merge_that_is_only_half_ours_blocks(world, change):
+    world.tick()
+    switch_off(world)
+    finish(world)
+    world.hub.control["state"], world.hub.events = "open", []
+    world.hub.merge(world.hub.pulls[0])
+    world.hub.pulls[0]["head"].update(change)
+    before = (world.state / "checkpoint.json").read_text()
+    for _ in range(2):
+        with pytest.raises(sfl.LoopError, match="pull request 50"):
+            world.tick(30)
+    assert world.commands.log.count("builder") == 1 and (world.state / "checkpoint.json").read_text() == before
+
+
 def test_an_interrupted_comparison_keeps_its_starting_point(world):
     before = (world.state / "checkpoint.json").read_text()
     world.hub.down = {"closed_pulls_since"}
@@ -589,13 +723,16 @@ def test_commands_get_no_environment_and_are_stopped(monkeypatch):
     monkeypatch.setenv("GH_TOKEN", "secret")
     code = "import os, sys; sys.stdout.write(sys.stdin.read() + str('GH_TOKEN' in os.environ) + sys.argv[1])"
     assert commands(code).run("builder", ["x"], b"in") == b"inFalsex"
+    with pytest.raises(sfl.Rejected, match="switched off"):
+        commands("raise SystemExit(1)").run("builder", [], b"", lambda: False)  # not even started
     with pytest.raises(sfl.Rejected, match="error"):
         commands("raise SystemExit(1)").run("builder", [], b"")
     with pytest.raises(sfl.Rejected, match="time limit"):
         commands("import time; time.sleep(30)", 1).run("builder", [], b"")
     monkeypatch.setattr(sfl, "SWITCH_POLL_SECONDS", 0.1)
+    answers = [True, False]
     with pytest.raises(sfl.Rejected, match="switched off"):
-        commands("import time; time.sleep(30)").run("builder", [], b"", lambda: False)
+        commands("import time; time.sleep(30)").run("builder", [], b"", lambda: answers.pop(0))
     monkeypatch.setattr(sfl, "MAX_OUTPUT", 3)
     with pytest.raises(sfl.Rejected, match="too much"):
         commands("print('long')").run("builder", [], b"")
@@ -644,7 +781,7 @@ def test_the_configuration_is_strict(tmp_path):
 # --- the reviewer ------------------------------------------------------------------------------------------------------
 
 class Model:
-    def __init__(self, answer="Gut.\nVERDICT {nonce} PASS\n"):
+    def __init__(self, answer="VERDICT {nonce} PASS\n"):
         self.answer, self.statuses, self.fail = answer, [], False
 
     def __call__(self, command, **options):
@@ -702,7 +839,8 @@ def test_the_reviewer_judges_passes_and_withdraws(review, monkeypatch):
 
 @pytest.mark.parametrize("answer", [
     "VERDICT {nonce} FAIL\n", "", "VERDICT PASS\n", "VERDICT 0000000000000000 PASS\n", "VERDICT {nonce} PASS\nDoch nicht.\n",
-    "VERDICT {nonce} FAIL\nVERDICT {nonce} PASS\n", "Vielleicht VERDICT {nonce} PASS\n",
+    "VERDICT {nonce} FAIL\nVERDICT {nonce} PASS\n", "FAIL wegen X.\nVERDICT {nonce} PASS\n", "VERDICT {nonce} PASS\nVERDICT {nonce} PASS\n",
+    "Vielleicht VERDICT {nonce} PASS\n",
 ])
 def test_anything_but_one_clear_final_pass_is_a_fail(review, answer):
     reviewer, model, raw = review

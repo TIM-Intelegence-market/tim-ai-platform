@@ -97,10 +97,15 @@ class Store:
             os.fsync(stream.fileno())
         self._sync(path.parent)
 
-    def replace(self, path: Path, value: dict[str, Any]) -> None:
+    def _prepare(self, path: Path, value: dict[str, Any]) -> Path:
+        """A complete file beside the target. A leftover is removed, never overwritten: it may be linked to the record."""
         temporary = path.with_suffix(".tmp")
-        self._write(temporary, value, os.O_TRUNC)
-        os.replace(temporary, path)
+        temporary.unlink(missing_ok=True)
+        self._write(temporary, value, os.O_EXCL)
+        return temporary
+
+    def replace(self, path: Path, value: dict[str, Any]) -> None:
+        os.replace(self._prepare(path, value), path)
         self._sync(path.parent)
 
     @staticmethod
@@ -122,10 +127,15 @@ class Store:
         return record
 
     def reserve(self, record: dict[str, Any]) -> None:
+        """The record appears complete or not at all, and never over another one."""
+        temporary = self._prepare(self.current_path, record)
         try:
-            self._write(self.current_path, record, os.O_EXCL)
+            os.link(temporary, self.current_path)
         except FileExistsError as error:
             raise LoopError("another attempt is already reserved") from error
+        finally:
+            temporary.unlink()
+        self._sync(self.root)
 
     def save(self, record: dict[str, Any], **changes: Any) -> None:
         record.update(changes)
@@ -143,7 +153,11 @@ class Store:
         self.reserve(record)  # the archived copy is replaced when the record is closed again
 
     def archived(self) -> list[dict[str, Any]]:
-        return [self._read(path) for path in sorted(self.archive.glob("*.json"))]
+        try:
+            names = sorted(name for name in os.listdir(self.archive) if name.endswith(".json"))
+        except OSError as error:  # a missing archive must not look like an empty one
+            raise LoopError("archive is unreadable") from error
+        return [self._read(self.archive / name) for name in names]
 
 
 class Hub(amc.GhApi):
@@ -206,6 +220,8 @@ class Commands:
 
     def run(self, name: str, arguments: Sequence[str], data: bytes, still_on: Callable[[], bool] = lambda: True) -> bytes:
         """Standard output of one command. It is stopped at its time limit and as soon as the loop is switched off."""
+        if not still_on():
+            raise Rejected("switched off")
         with tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as target:
             source.write(data)
             source.seek(0)
@@ -361,10 +377,10 @@ class Loop:
         slip = self.next_slip(archive, policy["merge_scope"]["modify_files"])
         if slip is None:
             return "idle: no fault slip"
-        run = secrets.token_hex(8)
+        run, reserved = secrets.token_hex(8), self.hub.now()  # read again: the day counts from here, not from before the checks
         record = {"run": run, "key": key, "fault": slip["fault"], "slip": slip["digest"], "file": slip["file"], "base": base,
                   "policy": checksum, "branch": f"claude/issue-{slip['fault']}-{run}", "state": "reserved",
-                  "test": f"tests/test_selffix_{slip['fault']}_{run}.py", "reserved_at": now.strftime("%Y-%m-%dT%H:%M:%SZ")}
+                  "test": f"tests/test_selffix_{slip['fault']}_{run}.py", "reserved_at": reserved.strftime("%Y-%m-%dT%H:%M:%SZ")}
         self.store.reserve(record)
         try:
             self.build(record, slip, policy, gate_policy)
@@ -387,15 +403,22 @@ class Loop:
         """Compare every merge since the last confirmed comparison with the whole archive, however old the attempt is."""
         path = self.store.root / "checkpoint.json"
         since = amc._time(self.store._read(path).get("checked_until"))
-        known = {item["branch"]: item for item in archive if item.get("merge") is None}
+        known = [item for item in archive if item.get("merge") is None]
         for pull in self.hub.closed_pulls_since(base_branch, since):
-            if "merged_at" not in pull or not (pull.get("head") or {}).get("ref"):
+            head = pull.get("head") or {}
+            if "merged_at" not in pull or not head.get("ref") or not amc.SHA.fullmatch(str(head.get("sha"))):
                 raise LoopError("closed pull request is unreadable")
-            record = known.get(pull["head"]["ref"])
-            if record is not None and pull["merged_at"] is not None:
-                record.update(state="merged", reason="merged after the attempt was closed", merge=pull.get("merge_commit_sha"))
-                self.store.reopen(record)
-                return True  # the checkpoint stays, so the next call looks for more
+            if pull["merged_at"] is None:
+                continue
+            record = next((item for item in known if item["branch"] == head["ref"] or item.get("head") == head["sha"]), None)
+            if record is None:
+                continue
+            if (record["branch"], record.get("head")) != (head["ref"], head["sha"]):
+                raise LoopError(f"pull request {pull.get('number')} merged our branch with another commit or our commit from another branch")
+            record.update(state="merged", reason="merged after the attempt was closed", pull=pull.get("number"),
+                          merge=pull.get("merge_commit_sha"))
+            self.store.reopen(record)
+            return True  # the checkpoint stays, so the next call looks for more
         until = now - timedelta(hours=1)
         if until > since:
             self.store.replace(path, {"checked_until": until.strftime("%Y-%m-%dT%H:%M:%SZ")})
@@ -424,10 +447,14 @@ class Loop:
         if gate.commit_blockers(self.repository, record["base"], head, record["branch"], gate_policy, policy):
             raise Rejected("the change is outside the allowed scope")
         only_test = self.tree(record["base"], {record["test"]: test})
-        if gate.red_blockers(self.report(only_test, [record["test"]], on), record["test"], slip["expected_error"]):
+        red, green = self.report(only_test, [record["test"]], on), self.report(tree, [record["test"]], on)
+        if gate.red_blockers(red, record["test"], slip["expected_error"]):
             raise Rejected("the new test does not prove the fault on the base")
         before, after = self.report(f"{record['base']}^{{tree}}", [], on), self.report(tree, [], on)
-        if gate.report_blockers(before, after, [record["test"]]):
+        if gate.proof_blockers(red, green, after, record["test"]):
+            raise Rejected("the new test does not prove the repair")
+        alone = self.report(self.tree(record["base"], {record["file"]: fix}), [], on)  # the new test cannot touch this run
+        if alone != before or gate.report_blockers(before, after, [record["test"]]):
             raise Rejected("the test reports of base and fix differ in an unexpected way")
         self.require_on(policy, record)
         self.store.save(record, state="built", head=head, tree=tree)
@@ -455,9 +482,9 @@ class Loop:
     def publish(self, record: dict[str, Any], policy: dict[str, Any]) -> str:
         """From the first line on, only GitHub's answers decide how this attempt ends."""
         try:
-            self.require_on(policy, record)
             if self.fetch_base(policy["base_branch"]) != record["base"]:
                 raise Rejected("the base moved during the build")
+            self.require_on(policy, record)  # last question before the push
         except (Rejected, LoopError, amc.ControllerError) as error:
             return self.end(record, "discarded", str(error))
         self.store.save(record, state="publishing")
@@ -467,29 +494,35 @@ class Loop:
             number = self.hub.create_pull(record["branch"], policy["base_branch"], f"TIM: Fehlerzettel {record['fault']} behoben",
                                           pull_text(record))
             self.store.save(record, pull=number)
-            self.require_on(policy, record)
-            self.commands.run("reviewer", ["pass"], json.dumps({"head": record["head"], "key": record["key"]}).encode())
+            self.commands.run("reviewer", ["pass"], json.dumps({"head": record["head"], "key": record["key"]}).encode(),
+                              lambda: self.still_on(policy, record["key"]))
         except (Rejected, LoopError, amc.ControllerError, subprocess.SubprocessError, OSError) as error:
             return f"publishing interrupted: {type(error).__name__}"  # the next call clears it up
         self.store.save(record, state="published", published_at=self.hub.now().strftime("%Y-%m-%dT%H:%M:%SZ"))
         return "published"
 
     # --- after publishing ----------------------------------------------------------------------------------------
-    def follow(self, record: dict[str, Any]) -> str:
-        """Works with the loop switched off as well: reading, withdrawing and closing are always allowed."""
-        policy = self.policies(record["base"])[0]
-        if record["state"] == "merged":
-            return self.measure(record)
+    def pulls(self, record: dict[str, Any], policy: dict[str, Any]) -> list[dict[str, Any]]:
         pulls = self.hub.pulls_of(record["branch"])
         if any((pull.get("head") or {}).get("sha") != record["head"] or pull["base"]["ref"] != policy["base_branch"] for pull in pulls):
             raise LoopError("a pull request of this branch has another head or base")
+        return pulls
+
+    def follow(self, record: dict[str, Any]) -> str:
+        """Works with the loop switched off as well: reading, withdrawing and closing are always allowed."""
+        policy = self.policies(record["base"])[0]
+        if record["state"] == "merged" and record.get("merge"):
+            return self.measure(record)
+        pulls = self.pulls(record, policy)
         merged = [pull for pull in pulls if pull["merged_at"] is not None]
         if merged:
             self.store.save(record, state="merged", pull=merged[0]["number"], merge=merged[0].get("merge_commit_sha"))
-            return "merged"
+            return "merged" if record["merge"] else "merged: waiting for the merge commit"
+        if record["state"] == "merged":
+            raise LoopError("the merged pull request is missing")
         if record["state"] == "publishing" and not pulls and self.hub.branch_sha(record["branch"]) is None:
             # Our lock proves that no push of ours is still running.
-            return self.end(record, "discarded", "never pushed") if self.confirmed(record, ["no branch"]) else "waiting: no branch"
+            return self.end(record, "discarded", "never pushed") if self.confirmed(record, lambda: self.nothing(record, policy)) else "waiting: no branch"
         if record["state"] != "finishing":
             reason = self.give_up_reason(record, pulls, policy)
             if reason is None:
@@ -512,9 +545,7 @@ class Loop:
 
     def finish(self, record: dict[str, Any], pulls: list[dict[str, Any]], policy: dict[str, Any]) -> str:
         """Withdraw the review, let every announced merge run end, close, then read "not merged" twice."""
-        withdrawn = f"WITHDRAWN {record['run']}"
-        review = self.review_status(record["head"], policy)
-        if review is None or (review.get("state"), review.get("description")) != ("failure", withdrawn):
+        if self.withdrawn(record, policy) is None:
             self.store.save(record, seen=None)
             try:
                 self.commands.run("reviewer", ["withdraw"], json.dumps({"head": record["head"], "run": record["run"]}).encode())
@@ -533,9 +564,24 @@ class Loop:
             for number in still_open:
                 self.hub.close_pull(number)
             return "finishing: pull request closed"
-        if not self.confirmed(record, [review.get("id"), *sorted(pull["number"] for pull in pulls)]):
+        if not self.confirmed(record, lambda: self.closed(record, policy)):
             return "finishing: waiting for the second reading"
         return self.end(record, "ended-unmerged", record["reason"])
+
+    def withdrawn(self, record: dict[str, Any], policy: dict[str, Any]) -> Any:
+        """The id of our withdrawal while it is the newest review status."""
+        review = self.review_status(record["head"], policy) or {}
+        ours = (review.get("state"), review.get("description")) == ("failure", f"WITHDRAWN {record['run']}")
+        return review.get("id") if ours else None
+
+    def closed(self, record: dict[str, Any], policy: dict[str, Any]) -> list[Any] | None:
+        pulls, review = self.pulls(record, policy), self.withdrawn(record, policy)
+        if review is None or any(pull["state"] != "closed" or pull["merged_at"] is not None for pull in pulls):
+            return None
+        return [review, *sorted(pull["number"] for pull in pulls)]
+
+    def nothing(self, record: dict[str, Any], policy: dict[str, Any]) -> list[Any] | None:
+        return None if self.hub.branch_sha(record["branch"]) or self.pulls(record, policy) else ["no branch"]
 
     def review_status(self, head: str, policy: dict[str, Any]) -> dict[str, Any] | None:
         spec = policy["reviewer_status"]
@@ -550,13 +596,15 @@ class Loop:
             raise LoopError("a merge was announced outside of the workflow")
         return self.hub.workflow_run(int(run)).get("status") == "completed"
 
-    def confirmed(self, record: dict[str, Any], observation: list[Any]) -> bool:
-        """True when the same observation was already stored at least CONFIRM_GAP ago, measured with GitHub's clock."""
-        now, seen = self.hub.now(), record.get("seen")
-        if not seen or seen["what"] != observation:
-            self.store.save(record, seen={"what": observation, "at": now.strftime("%Y-%m-%dT%H:%M:%SZ")})
-            return False
-        return now >= amc._time(seen["at"]) + CONFIRM_GAP
+    def confirmed(self, record: dict[str, Any], observe: Callable[[], list[Any] | None]) -> bool:
+        """True when a reading that began at least CONFIRM_GAP after an equal one ended shows the same. None proves nothing."""
+        began, seen = self.hub.now(), record.get("seen")
+        what = observe()
+        if what is not None and seen and seen["what"] == what:
+            return began >= amc._time(seen["at"]) + CONFIRM_GAP
+        stamp = self.hub.now().strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.store.save(record, seen=None if what is None else {"what": what, "at": stamp})
+        return False
 
     def measure(self, record: dict[str, Any]) -> str:
         """A merged fix blocks the next fault until the operator's own check confirms that it runs and the fault is gone."""

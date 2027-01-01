@@ -36,9 +36,9 @@ FAIL bei jedem belegten oder wahrscheinlichen Fehler, insbesondere:
 - Verhalten außerhalb des Fehlers ändert sich; Prüfungen, Grenzen oder Fehlermeldungen werden schwächer.
 - Echtgeld, Papier-Trades, Handelsregeln, Studien, Aufnahmen, Daten von 2025, Löschen, Zugänge oder Netzwerk sind berührt.
 - Der neue Test prüft nicht das richtige Verhalten oder greift in andere Tests, Dateien oder Prozesse ein.
-Unsicher heißt FAIL. Nenne kurz die Gründe. Die letzte Zeile deiner Antwort lautet genau
+Unsicher heißt FAIL. Ist alles in Ordnung, besteht deine ganze Antwort nur aus dieser einen Zeile, ohne jeden weiteren Text:
 VERDICT {nonce} PASS
-oder
+Sonst nenne kurz die Gründe und ende mit
 VERDICT {nonce} FAIL
 """
 
@@ -114,9 +114,7 @@ class Reviewer:
                                  timeout=self.limit, env=environment).stdout.decode("utf-8", "replace")
         except (subprocess.SubprocessError, OSError) as error:
             raise ReviewError("the review model gave no answer") from error
-        marks = [line.strip() for line in answer.splitlines() if f"VERDICT {nonce}" in line]
-        lines = [line.strip() for line in answer.splitlines() if line.strip()]
-        return marks == [f"VERDICT {nonce} PASS"] and lines[-1] == marks[0]
+        return answer.strip() == f"VERDICT {nonce} PASS"  # any objection beside it makes it a FAIL
 
     def _status(self, head: str, state: str, text: str) -> None:
         try:

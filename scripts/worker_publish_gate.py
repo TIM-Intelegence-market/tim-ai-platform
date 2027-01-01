@@ -24,6 +24,7 @@ from typing import Any, Sequence
 from scripts import auto_merge_controller, pr_gate
 
 MAX_REPORT_BYTES = 50_000_000
+FIXTURES = {"capsys", "caplog", "monkeypatch", "tmp_path"}  # everything else, `request` above all, could steer pytest
 
 
 class PublishError(RuntimeError):
@@ -46,9 +47,16 @@ def _reserved(name: str) -> bool:
     return name.lower().startswith(("pytest", "__", "setup", "teardown"))
 
 
-def _parametrize(node: ast.expr) -> bool:
-    return (isinstance(node, ast.Call) and ast.unparse(node.func) == "pytest.mark.parametrize"
-            and all(map(_literal, node.args)) and all(item.arg == "ids" and _literal(item.value) for item in node.keywords))
+def _parametrize(node: ast.expr) -> set[str] | None:
+    """The argument names of a plain parametrize(names, values, ids=...), None for anything else."""
+    if not (isinstance(node, ast.Call) and ast.unparse(node.func) == "pytest.mark.parametrize" and len(node.args) == 2
+            and all(map(_literal, node.args)) and all(item.arg == "ids" and _literal(item.value) for item in node.keywords)):
+        return None
+    names = ast.literal_eval(node.args[0])
+    names = names.split(",") if isinstance(names, str) else names
+    if not isinstance(names, (list, tuple)) or not all(isinstance(name, str) for name in names):
+        return None
+    return {name.strip() for name in names}
 
 
 def _function_problem(node: ast.FunctionDef) -> str | None:
@@ -56,8 +64,13 @@ def _function_problem(node: ast.FunctionDef) -> str | None:
     every = [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs, arguments.vararg, arguments.kwarg]
     if _reserved(node.name):
         return "reserved function name"
-    if not all(map(_parametrize, node.decorator_list)):
-        return "only pytest.mark.parametrize with plain values may decorate a function"
+    named = [_parametrize(item) for item in node.decorator_list]
+    if None in named:
+        return "only pytest.mark.parametrize with plain names and values may decorate a function"
+    given = {name for names in named for name in names or ()}
+    if node.name.startswith("test") and ("request" in given or any(
+            item is not None and item.arg not in given | FIXTURES for item in every)):
+        return "a test may only take its own parameters and " + ", ".join(sorted(FIXTURES))
     if not all(map(_literal, [*arguments.defaults, *arguments.kw_defaults])):
         return "default values must be plain values"
     if node.returns or any(item is not None and item.annotation for item in every) or getattr(node, "type_params", None):
@@ -82,9 +95,26 @@ def _import_problem(node: ast.Import | ast.ImportFrom) -> str | None:
     return None
 
 
-def test_file_blockers(path: str, source: str) -> list[str]:
-    """A new test file may hold a docstring, imports, plain constants and functions; nothing else runs on import."""
+def encoding_blockers(path: str, data: bytes) -> list[str]:
+    """Python must read exactly the text that this check and the reviewer see: UTF-8, whatever a coding line may say."""
     try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return [f"{path}: not UTF-8"]
+    if b"\r" in data or b"\0" in data or data.startswith(b"\xef\xbb\xbf"):
+        return [f"{path}: carriage return, null byte or byte order mark"]
+    for line in data.split(b"\n")[:2]:  # the only lines in which Python looks for a coding line
+        if re.search(rb"coding[:=]", line) and not re.fullmatch(rb"# (-\*- )?coding: utf-8( -\*-)?", line):
+            return [f"{path}: coding line other than UTF-8"]
+    return []
+
+
+def test_file_blockers(path: str, data: bytes) -> list[str]:
+    """A new test file may hold a docstring, imports, plain constants and functions; nothing else runs on import."""
+    if problems := encoding_blockers(path, data):
+        return problems
+    try:
+        source = data.decode("utf-8")
         body = ast.parse(source).body
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return [f"{path}: not readable as Python"]
@@ -116,14 +146,13 @@ def commit_blockers(repository: Path, base: str, head: str, branch: str, gate_po
     if not all(auto_merge_controller.SHA.fullmatch(sha) for sha in (base, head)):
         raise PublishError("base and head must be full commit SHAs")
 
-    def git(*args: str) -> str:
+    def git(*args: str) -> bytes:
         try:
-            return subprocess.run(["git", *args], cwd=repository, check=True, capture_output=True, timeout=120,
-                                  encoding="utf-8").stdout
-        except (subprocess.SubprocessError, OSError, UnicodeDecodeError) as error:
+            return subprocess.run(["git", *args], cwd=repository, check=True, capture_output=True, timeout=120).stdout
+        except (subprocess.SubprocessError, OSError) as error:
             raise PublishError(f"git {args[0]} failed") from error
 
-    if git("rev-list", "--parents", "-n", "1", head).split() != [head, base]:
+    if git("rev-list", "--parents", "-n", "1", head).decode().split() != [head, base]:
         return ["the fix must be exactly one commit directly on the base"]
     blockers = []
     if not all(re.fullmatch(policy, branch) for policy in (gate_policy["applies_to_branch_regex"],
@@ -132,8 +161,9 @@ def commit_blockers(repository: Path, base: str, head: str, branch: str, gate_po
     entries = pr_gate.diff_entries(repository, base, head)
     blockers += pr_gate.evaluate(entries, gate_policy) + auto_merge_controller.scope_blockers(entries, merge_policy)
     for entry in entries:
-        if entry.status == "A" and entry.path.endswith(".py"):
-            blockers += test_file_blockers(entry.path, git("cat-file", "blob", entry.new_sha))
+        if entry.status in {"A", "M"} and entry.path.endswith(".py"):
+            check = test_file_blockers if entry.status == "A" else encoding_blockers
+            blockers += check(entry.path, git("cat-file", "blob", entry.new_sha))
     return blockers
 
 
@@ -184,15 +214,27 @@ def red_blockers(report: dict[tuple[str, str], list[str]], new_file: str, expect
         return ["the red run contains foreign tests"]
     results = [result for values in report.values() for result in values]
     # pytest writes a bare `assert` failure as "assert ..." and every other exception as "Type: message"
-    expected = (f"failed: {expected_error}", *(["failed: assert "] if expected_error == "AssertionError" else []))
+    expected = re.compile(rf"failed: {re.escape(expected_error)}(:|\s|$)" + ("|failed: assert " if expected_error == "AssertionError" else ""))
     failed = [result for result in results if result != "passed"]
     blockers = []
     if not failed:
         blockers.append("the new test does not show the fault on the base")
-    if not all(result.startswith(expected) for result in failed):
+    if not all(expected.match(result) for result in failed):
         blockers.append("the new test fails on the base for another reason than the fault")
     if "passed" not in results:
         blockers.append("the new test has no healthy case that already passes on the base")
+    return blockers
+
+
+def proof_blockers(red: dict[tuple[str, str], list[str]], green: dict[tuple[str, str], list[str]],
+                   full: dict[tuple[str, str], list[str]], new_file: str) -> list[str]:
+    """The very tests that showed the fault must pass once each on the fix, run alone as before and in the whole suite."""
+    module = new_file.removesuffix(".py").replace("/", ".")
+    blockers = []
+    if set(green) != set(red) or any(results != ["passed"] for results in green.values()):
+        blockers.append("the new tests do not all pass on the fix when they run alone as they did on the base")
+    if {key: results for key, results in full.items() if key[0] == module} != green:
+        blockers.append("the new tests behave differently alone and in the whole suite")
     return blockers
 
 

@@ -40,18 +40,27 @@ gepusht) oder `finishing → ended-unmerged`.
 1. **Reservieren:** Schalter an, kein offener Vorgang, kein ungeklärter Merge, kein Versuch in den letzten 24 Stunden (GitHubs Uhr). Die
    Einschaltkennung gilt ab hier und wird nie ausgetauscht.
 2. **Bauen und belegen:** Der Veröffentlicher macht aus der Antwort selbst genau einen Commit. Der neue Test muss auf dem alten Stand aus dem
-   erwarteten Grund scheitern und einen gesunden Fall enthalten. Die ganze Suite läuft vorher und nachher; alle bisherigen Tests müssen mit demselben Ergebnis laufen.
+   erwarteten Grund scheitern und einen gesunden Fall enthalten. Er läuft auf altem und neuem Stand gleich und allein;
+   genau dieselben Tests müssen danach bestehen. Die ganze Suite läuft auf dem alten Stand, mit der Behebung ohne den neuen Test und mit beidem;
+   alle bisherigen Tests müssen mit demselben Ergebnis laufen.
 3. **Prüfen:** Der Prüfer baut Basis, Commit und Regeln aus seinem eigenen Klon nach. Sein Urteil gilt nur für genau diesen Stand und diese Einschaltung.
 4. **Veröffentlichen:** Push (legt nur an, verschiebt nie), PR, Status. Jeder Schritt liest vorher den Schalter. Wird etwas unterbrochen, geht es nie weiter, sondern in den Abschluss.
 5. **Abschluss ohne Merge:** Urteil zurückziehen, auf angekündigte Merge-Läufe warten, PR schließen, zweimal im Abstand von 10 Minuten dasselbe lesen. Gemergt hat immer Vorrang. Das läuft auch bei ausgeschaltetem Schalter.
 6. **Nach dem Merge:** Erst wenn die Nachmessung „behoben“ meldet, ist der Vorgang zu Ende und der nächste Fehler darf beginnen.
-7. **Später Merge:** Vor jedem neuen Bau werden alle Merges seit dem letzten Abgleich mit dem ganzen Archiv verglichen.
+7. **Später Merge:** Vor jedem neuen Bau werden alle Merges seit dem letzten Abgleich mit dem ganzen Archiv verglichen, nach Branch und Commit. Passt nur eines
+   von beiden, sperrt das: Der Betreiber muss klären, was eingespielt wurde.
 
 Nicht Lesbares ändert keinen Zustand und sperrt neue Arbeit. Ein Zeitablauf allein gibt nie etwas frei.
 
 ## Was das nicht beweist
 
-- Der Tester führt Code des Erbauers aus. Ein bösartiger Test könnte seinen Bericht fälschen; dagegen stehen der abgeschottete Benutzer, die CI und der Prüfer.
+- Der Tester führt Code des Erbauers aus, auch beim Laden der reparierten Datei und in den Testfunktionen. Ein bösartiger Test könnte seinen Bericht fälschen; dagegen stehen der abgeschottete Benutzer, die CI und der Prüfer.
 - Der Prüfer ist ein Modell. Eine zufällige Marke verhindert, dass Text in der Änderung das Urteil vorgibt, nicht aber jeden Irrtum.
+- Der Prüfer fragt den Schalter nicht selbst ab, weil seine App dafür ein weiteres Leserecht bräuchte. Der Veröffentlicher fragt ihn direkt davor, und
+  ein `PASS` gilt an der Einspielstelle nur bei eingeschaltetem Schalter und für genau diese Einschaltung.
+- Nach einem Absturz kann ein Kommando bis zu seiner Zeitgrenze weiterlaufen. Seine Antwort liest niemand mehr, und der verworfene Versuch zählt für
+  den Tag. Es bekommt die Sperre des Veröffentlichers absichtlich nicht in die Hand.
+- Einige Sperren löst nur der Betreiber nach eigener Prüfung: unlesbarer Zustand, fremder Stand auf dem Branch, ein Merge außerhalb des Workflows.
+  Ein Hilfsbefehl dafür fehlt noch.
 - Bewegt sich `platform-main` nach der Veröffentlichung, endet der Versuch und zählt für den Tag.
 - Einrichtung am Mac, Zugänge und das Verhalten des echten GitHub sind noch nicht erprobt.
