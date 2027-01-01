@@ -45,7 +45,8 @@ gepusht) oder `finishing → ended-unmerged`.
    alle bisherigen Tests müssen mit demselben Ergebnis laufen.
 3. **Prüfen:** Der Prüfer baut Basis, Commit und Regeln aus seinem eigenen Klon nach. Sein Urteil gilt nur für genau diesen Stand und diese Einschaltung.
 4. **Veröffentlichen:** Push (legt nur an, verschiebt nie), PR, Status. Jeder Schritt liest vorher den Schalter. Wird etwas unterbrochen, geht es nie weiter, sondern in den Abschluss.
-5. **Abschluss ohne Merge:** Urteil zurückziehen, auf angekündigte Merge-Läufe warten, PR schließen, zweimal im Abstand von 10 Minuten dasselbe lesen. Gemergt hat immer Vorrang. Das läuft auch bei ausgeschaltetem Schalter.
+5. **Abschluss ohne Merge:** Urteil zurückziehen, auf angekündigte Merge-Läufe warten, PR schließen, zweimal im Abstand von 10 Minuten dasselbe lesen. Gemergt hat immer Vorrang. Jede einmal gesehene PR-Nummer wird
+   gespeichert und danach direkt gelesen, auch wenn die Suche sie nicht mehr zeigt. Das läuft auch bei ausgeschaltetem Schalter.
 6. **Nach dem Merge:** Erst wenn die Nachmessung „behoben“ meldet, ist der Vorgang zu Ende und der nächste Fehler darf beginnen.
 7. **Später Merge:** Vor jedem neuen Bau werden alle Merges seit dem letzten Abgleich mit dem ganzen Archiv verglichen, nach Branch und Commit. Passt nur eines
    von beiden oder ist es ein zweiter Merge nach der Nachmessung, sperrt das: Der Betreiber muss klären, was eingespielt wurde.

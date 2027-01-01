@@ -190,11 +190,21 @@ class Hub(amc.GhApi):
     def pulls_of(self, branch: str) -> list[dict[str, Any]]:
         owner = self.repo.split("/")[0]
         pulls = self._pages(f"repos/{self.repo}/pulls?state=all&head={owner}:{branch}", None, until_empty=True)
-        for pull in pulls:
-            if (type(pull.get("number")) is not int or pull.get("state") not in {"open", "closed"} or "merged_at" not in pull
-                    or (pull.get("head") or {}).get("ref") != branch or not (pull.get("base") or {}).get("ref")):
-                raise LoopError("pull request list is unreadable")
-        return pulls
+        return [self._checked(pull, branch) for pull in pulls]
+
+    def pull_of(self, number: int, branch: str) -> dict[str, Any]:
+        """One known pull request by its number, independent of any search."""
+        pull = self._checked(self.pull(number), branch)
+        if pull["number"] != number:
+            raise LoopError("pull request is unreadable")
+        return pull
+
+    @staticmethod
+    def _checked(pull: Any, branch: str) -> dict[str, Any]:
+        if (not isinstance(pull, dict) or type(pull.get("number")) is not int or pull.get("state") not in {"open", "closed"}
+                or "merged_at" not in pull or (pull.get("head") or {}).get("ref") != branch or not (pull.get("base") or {}).get("ref")):
+            raise LoopError("pull request is unreadable")
+        return pull
 
     def push(self, repository: Path, sha: str, branch: str) -> None:
         """Create the branch, never move one."""
@@ -416,7 +426,8 @@ class Loop:
                 continue  # not our work, or exactly the merge that was already followed up
             if not ours or record.get("merge"):
                 raise LoopError(f"pull request {pull.get('number')} merged our branch or our commit in another way than known")
-            record.update(state="merged", reason="merged after the attempt was closed", pull=merge[0], merge=merge[1])
+            record.update(state="merged", reason="merged after the attempt was closed", pull=merge[0], merge=merge[1],
+                          pulls=sorted({*record.get("pulls", []), merge[0]}))
             self.store.reopen(record)
             return True  # the checkpoint stays, so the next call looks for more
         until = now - timedelta(hours=1)
@@ -493,7 +504,7 @@ class Loop:
             self.require_on(policy, record)
             number = self.hub.create_pull(record["branch"], policy["base_branch"], f"TIM: Fehlerzettel {record['fault']} behoben",
                                           pull_text(record))
-            self.store.save(record, pull=number)
+            self.store.save(record, pull=number, pulls=[number])
             self.commands.run("reviewer", ["pass"], json.dumps({"head": record["head"], "key": record["key"]}).encode(),
                               lambda: self.still_on(policy, record["key"]))
         except (Rejected, LoopError, amc.ControllerError, subprocess.SubprocessError, OSError) as error:
@@ -503,7 +514,12 @@ class Loop:
 
     # --- after publishing ----------------------------------------------------------------------------------------
     def pulls(self, record: dict[str, Any], policy: dict[str, Any]) -> list[dict[str, Any]]:
+        """Every pull request of our branch that was ever seen. A number is kept at once; the search may forget it, we do not."""
         pulls = self.hub.pulls_of(record["branch"])
+        known, found = set(record.get("pulls", [])), {pull["number"] for pull in pulls}
+        if found - known:
+            self.store.save(record, pulls=sorted(known | found))
+        pulls += [self.hub.pull_of(number, record["branch"]) for number in sorted(known - found)]
         if any((pull.get("head") or {}).get("sha") != record["head"] or pull["base"]["ref"] != policy["base_branch"] for pull in pulls):
             raise LoopError("a pull request of this branch has another head or base")
         return pulls
@@ -520,7 +536,7 @@ class Loop:
             return "merged" if record["merge"] else "merged: waiting for the merge commit"
         if record["state"] == "merged":
             raise LoopError("the merged pull request is missing")
-        if record["state"] == "publishing" and not pulls and not record.get("pull") and self.hub.branch_sha(record["branch"]) is None:
+        if record["state"] == "publishing" and not pulls and self.hub.branch_sha(record["branch"]) is None:
             # Our lock proves that no push of ours is still running.
             return self.end(record, "discarded", "never pushed") if self.confirmed(record, lambda: self.nothing(record, policy)) else "waiting: no branch"
         if record["state"] != "finishing":
@@ -584,8 +600,6 @@ class Loop:
         pulls, review = self.pulls(record, policy), self.withdrawn(record, policy)
         if review is None or any(pull["state"] != "closed" or pull["merged_at"] is not None for pull in pulls):
             return None
-        if record.get("pull") and record["pull"] not in [pull["number"] for pull in pulls]:
-            raise LoopError("our pull request is missing")
         if self.hub.branch_sha(record["branch"]) not in {None, record["head"]}:
             raise LoopError("our branch holds another commit")
         return [review, *sorted(pull["number"] for pull in pulls)]

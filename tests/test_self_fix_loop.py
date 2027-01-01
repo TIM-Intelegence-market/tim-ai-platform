@@ -39,6 +39,7 @@ class FakeHub:
         self.control = {"id": 9000, "number": 900, "state": "open", "user": {"login": "tim-owner"}, "created_at": "2027-01-01T08:00:00Z"}
         self.events, self.runs, self.closed_extra = [], {}, []
         self.lost, self.down, self.calls = set(), set(), []
+        self.hidden = False  # the search finds no pull request for a while
 
     def _call(self, name):
         self.calls.append(name)
@@ -82,7 +83,10 @@ class FakeHub:
 
     def pulls_of(self, branch):
         self._call("pulls_of")
-        return copy.deepcopy([pull for pull in self.pulls if pull["head"]["ref"] == branch])
+        return [] if self.hidden else copy.deepcopy([pull for pull in self.pulls if pull["head"]["ref"] == branch])
+
+    def pull_of(self, number, branch):
+        return copy.deepcopy(next(pull for pull in self.pulls if pull["number"] == number))
 
     def add_pull(self, branch, state="open"):
         pull = {"number": 50 + len(self.pulls), "state": state, "merged_at": None, "merge_commit_sha": None, "updated_at": stamp(self.time),
@@ -723,6 +727,31 @@ def test_a_merge_the_merger_recorded_is_never_closed_as_unmerged(world):
     assert world.tick() == "merged"
 
 
+@pytest.mark.parametrize("branch_gone", [False, True])
+@pytest.mark.parametrize("seen", [False, True])
+@pytest.mark.parametrize("merged", [False, True])
+def test_a_pull_request_once_seen_is_never_forgotten(world, branch_gone, seen, merged):
+    """The answer to creating it is lost, or not; later the search shows nothing although it exists."""
+    world.hub.lost = {"create_pull"} if seen else set()
+    world.commands.fail = {"reviewer pass"}
+    world.tick()
+    world.commands.fail = {"reviewer withdraw"} if seen else set()
+    if seen:
+        assert world.store.current().get("pulls") is None
+        with pytest.raises(sfl.LoopError):
+            world.tick()
+    assert world.store.current()["pulls"] == [50]
+    world.hub.hidden, world.commands.fail = True, set()
+    if branch_gone:
+        git(world.origin, "update-ref", "-d", f"refs/heads/{world.store.current()['branch']}")
+    if merged:
+        world.hub.merge(world.hub.pulls[0])
+        assert world.tick(0.5) == "merged" and world.store.current()["merge"] == "e" * 40
+    else:
+        finish(world)
+        assert world.archived() == ["ended-unmerged"] and world.hub.pulls[0]["state"] == "closed"
+
+
 @pytest.mark.parametrize("known", ["pull", "ledger"])
 def test_a_published_attempt_is_never_called_never_pushed(world, known):
     """Stopped right after the PASS and merged; then GitHub shows neither branch nor pull request for a while."""
@@ -736,16 +765,14 @@ def test_a_published_attempt_is_never_called_never_pushed(world, known):
         assert record["pull"] == 50
         world.hub.merge(world.hub.pulls[0])
         git(world.origin, "update-ref", "-d", f"refs/heads/{record['branch']}")
-    hidden, world.hub.pulls = world.hub.pulls, []
+    world.hub.hidden = True
+    if known == "pull":
+        assert world.tick(0.5) == "merged"
+        return
     for _ in range(4):
-        try:
+        with pytest.raises(sfl.LoopError, match="announced"):
             world.tick(0.5)
-        except sfl.LoopError:
-            pass
     assert world.archived() == []
-    world.hub.pulls = hidden
-    if hidden:
-        assert world.tick() == "merged"
 
 
 def test_a_foreign_commit_on_our_branch_blocks_the_end(world):
@@ -818,6 +845,10 @@ def test_github_answers_are_validated():
     for change in ({"number": None}, {"state": "odd"}, {"head": {"ref": "c"}}, {"base": None}):
         with pytest.raises(sfl.LoopError):
             hub(json.dumps([{**good, **change}]), "[]").pulls_of("b")
+    assert hub(json.dumps(good)).pull_of(1, "b") == good
+    for number, answer in ((2, good), (1, {**good, "head": {"ref": "c"}}), (1, [])):
+        with pytest.raises(sfl.LoopError):
+            hub(json.dumps(answer)).pull_of(number, "b")
     with pytest.raises(sfl.LoopError):
         hub(json.dumps([{key: value for key, value in good.items() if key != "merged_at"}]), "[]").pulls_of("b")
 
