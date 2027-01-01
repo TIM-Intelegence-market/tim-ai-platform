@@ -1,11 +1,14 @@
 import copy
 import json
+import re
 import subprocess
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
 
 from scripts import auto_merge_controller as amc
+from scripts import pr_gate
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "owner/repo"
@@ -22,10 +25,13 @@ POLICY = {
     "check_app_slugs": ["github-actions"], "allowed_conclusions": ["success"], "merge_method": "squash",
     "max_merges_per_run": 1, "require_rulesets": True, "require_app_token": True,
     "merger_app_id": 4242, "check_integration_id": 15368,
+    "reviewer_status": {"context": "tim-review/head", "creator": "tim-reviewer[bot]"}, "max_merges_per_day": 1,
+    "control_issue": {"number": 900, "owner_logins": ["tim-owner"]},
+    "merge_scope": {"modify_files": ["src/ops/a.py"], "new_test_regex": r"tests/test_[a-z0-9_]+\.py", "max_files": 3},
     "required_rulesets": [
         {"name": "platform-main merge conditions", "rules": ["deletion", "non_fast_forward", "pull_request",
                                                              "required_status_checks"], "bypass": "none"},
-        {"name": "platform-main restrict updates", "rules": ["update"], "bypass": "merger_only"}],
+        {"name": "platform-main restrict updates", "rules": ["update"], "bypass": "merger_and_admins"}],
     "expected_pull_request_parameters": {
         "required_approving_review_count": 0,
         "dismiss_stale_reviews_on_push": False,
@@ -77,11 +83,15 @@ def status_entry(context="pr-gate/head", state="success", creator="github-action
     return {"context": context, "state": state, "creator": {"login": creator}, "target_url": url}
 
 
+def review_entry(state="success", creator="tim-reviewer[bot]", kind="Bot"):
+    return {"context": "tim-review/head", "state": state, "creator": {"login": creator, "type": kind}, "target_url": None}
+
+
 def status_of(*entries, state="success"):
     return {"state": state, "total_count": len(entries), "statuses": list(entries)}
 
 
-GOOD_STATUS = status_of(status_entry())
+GOOD_STATUS = status_of(status_entry(), review_entry())
 
 
 def good_world():
@@ -108,7 +118,8 @@ def good_world():
                                                       {"context": "pr-gate/head", "integration_id": 15368}]}}]}
     update = {"id": 12, "name": "platform-main restrict updates", "target": "branch", "source_type": "Repository",
               "enforcement": "active", "conditions": copy.deepcopy(conditions),
-              "bypass_actors": [{"actor_id": 4242, "actor_type": "Integration", "bypass_mode": "always"}],
+              "bypass_actors": [{"actor_id": 4242, "actor_type": "Integration", "bypass_mode": "always"},
+                                {"actor_id": 5, "actor_type": "RepositoryRole", "bypass_mode": "always"}],
               "rules": [{"type": "update"}]}
     listing = [{"id": ruleset["id"], "name": ruleset["name"]} for ruleset in (merge, update)]
     effective = [{**rule, "ruleset_id": ruleset["id"]} for ruleset in (merge, update) for rule in ruleset["rules"]]
@@ -127,6 +138,8 @@ class FakeApi:
         self.checks = GOOD_CHECKS if checks is None else checks
         self.status = GOOD_STATUS if status is None else status
         self.fail, self.fresh, self.calls, self.pulls = fail or set(), fresh, [], 0
+        self.control = {"number": 900, "state": "open", "user": {"login": "tim-owner"}}
+        self.events, self.closed = [], []
 
     def _maybe_fail(self, name):
         if name in self.fail:
@@ -135,6 +148,19 @@ class FakeApi:
     def open_pulls(self, base):
         self._maybe_fail("open_pulls")
         return list(self.prs.values())
+
+    def issue(self, number):
+        self._maybe_fail("issue")
+        assert number == 900
+        return copy.deepcopy(self.control)
+
+    def issue_events(self, number):
+        self._maybe_fail("issue_events")
+        return self.events
+
+    def closed_pulls_since(self, base, since):
+        self._maybe_fail("closed_pulls_since")
+        return self.closed
 
     def pull(self, number):
         self._maybe_fail("pull")
@@ -330,6 +356,8 @@ def test_the_same_check_twice_from_the_expected_workflow_is_fine_but_one_failure
     {"state": "success", "total_count": 1, "statuses": "nope"},
 ])
 def test_bad_missing_or_spoofed_commit_statuses_block(status):
+    if status and isinstance(status["statuses"], list):  # the review is fine, so only the named defect can block
+        status = {**status, "total_count": status["total_count"] + 1, "statuses": [*status["statuses"], review_entry()]}
     api = FakeApi(status=status)
     if status is None:
         api.commit_status = lambda sha: None
@@ -346,7 +374,7 @@ def test_the_gate_status_must_come_from_the_gate_workflow(change):
 
 
 def test_a_clean_gate_status_from_the_gate_workflow_is_accepted():
-    assert outcome(FakeApi(status=status_of(status_entry())))[2] == [("merge", 7, SHA, "squash")]
+    assert outcome(FakeApi(status=status_of(status_entry(), review_entry())))[2] == [("merge", 7, SHA, "squash")]
 
 
 def test_gate_violations_and_gate_crashes_block():
@@ -501,6 +529,113 @@ def test_the_dry_run_also_applies_the_guard_so_would_merge_means_it_would_pass()
     assert decisions[0]["outcome"] == "blocked"
 
 
+# --- independent review, off switch, daily limit ------------------------------------------------------
+
+@pytest.mark.parametrize("entries", [
+    [],
+    [review_entry(state="pending")], [review_entry(state="failure")], [review_entry(state="error")],
+    [review_entry(creator="tim-worker")], [review_entry(creator="tim-worker", kind="User")],
+    [review_entry(creator="github-actions[bot]")], [review_entry(kind="User")], [review_entry(kind=None)],
+    [{**review_entry(), "creator": None}], [{**review_entry(), "context": "TIM-review/head"}],
+    [review_entry(), review_entry()],
+])
+def test_without_the_reviewer_apps_own_pass_nothing_is_merged(entries):
+    code, decisions, calls = outcome(FakeApi(status=status_of(status_entry(), *entries)))
+    assert calls == [] and decisions[0]["outcome"] == "blocked"
+    assert any("independent review" in reason for reason in decisions[0]["reasons"])
+
+
+def event(number, kind, actor):
+    return {"id": number, "event": kind, "actor": {"login": actor}}
+
+
+@pytest.mark.parametrize("control, events", [
+    ({"state": "closed"}, []),
+    ({"state": None}, []),
+    ({"user": {"login": "tim-worker"}}, []), ({"user": None}, []),
+    ({"number": 901}, []), ({"pull_request": {"url": "x"}}, []),
+    ({}, [event(1, "closed", "tim-owner"), event(2, "reopened", "tim-worker")]),         # the worker switches itself on
+    ({}, [event(1, "closed", "tim-owner"), event(2, "reopened", "tim-owner"),
+          event(3, "closed", "tim-owner"), event(4, "reopened", "tim-worker")]),
+    ({}, [event(4, "reopened", "tim-worker"), event(2, "reopened", "tim-owner")]),        # order of the answer is irrelevant
+    ({}, [event(1, "closed", "tim-owner")]),                                              # history disagrees with state
+    ({}, [{"id": 1, "event": "reopened", "actor": None}]), ({}, [{"event": "reopened"}]),
+    ({}, None), ({}, ["x"]),
+])
+def test_the_off_switch_stops_before_any_pull_request_is_looked_at(control, events):
+    api = FakeApi(fail={"open_pulls"})
+    api.control.update(control)
+    api.events = events
+    code, decisions, calls = outcome(api)
+    assert code == 0 and calls == [] and [d["scope"] for d in decisions] == ["loop"]
+
+
+def test_an_owner_can_switch_the_loop_back_on_and_other_events_do_not_matter():
+    api = FakeApi()
+    api.events = [event(1, "closed", "tim-worker"), event(2, "reopened", "Tim-Owner"), event(3, "labeled", "tim-worker")]
+    assert outcome(api)[2] == [("merge", 7, SHA, "squash")]
+
+
+@pytest.mark.parametrize("name", ["issue", "issue_events", "closed_pulls_since"])
+def test_an_unreadable_switch_or_history_fails_closed(name):
+    code, out = run_closed(FakeApi(fail={name}))
+    assert code == 1 and "failed closed" in out[0]
+
+
+@pytest.mark.parametrize("draft", [False, True])
+def test_switching_off_during_the_run_stops_the_next_write(draft):
+    api = FakeApi(prs=[make_pr(draft=True, mergeable_state="draft") if draft else make_pr()])
+    original = api.check_runs
+
+    def check_runs(sha):
+        api.control["state"] = "closed"
+        return original(sha)
+
+    api.check_runs = check_runs
+    code, decisions, calls = outcome(api)
+    assert calls == [] and decisions[0]["outcome"] == "blocked" and "switched off" in decisions[0]["reasons"][0]
+
+
+NOW = datetime(2027, 1, 2, 12, 0, 0, tzinfo=timezone.utc)
+
+
+def merged_pr(hours_ago, **over):
+    stamp = (NOW - timedelta(hours=hours_ago)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return make_pr(5, **{"state": "closed", "merged_at": stamp, "updated_at": stamp, **over})
+
+
+def run_at_now(api):
+    out = []
+    amc.run(api, clean_gate, POLICY, REPO, emit=out.append, token_kind="app", clock=lambda: NOW)
+    return out, api.calls
+
+
+@pytest.mark.parametrize("pr, merges", [
+    (merged_pr(1), 0), (merged_pr(23.9), 0), (merged_pr(24), 1), (merged_pr(40), 1),
+    (merged_pr(1, merged_at=None), 1),                                       # closed without a merge
+    (merged_pr(1, user={"login": "tim-owner"}), 1),                          # normal pull requests do not use up the day
+    (merged_pr(1, user={"login": "TIM-WORKER"}), 0),
+    (merged_pr(1, merged_at="yesterday"), 0), (merged_pr(1, merged_at=5), 0),  # unreadable: fail closed
+])
+def test_at_most_one_worker_merge_in_24_hours(pr, merges):
+    api = FakeApi()
+    api.closed = [pr]
+    assert len(run_at_now(api)[1]) == merges
+
+
+def test_a_merge_by_someone_else_during_the_run_uses_up_the_day():
+    api = FakeApi()
+    original = api.check_runs
+
+    def check_runs(sha):
+        api.closed = [merged_pr(0)]
+        return original(sha)
+
+    api.check_runs = check_runs
+    out, calls = run_at_now(api)
+    assert calls == [] and "daily limit" in out[0]
+
+
 def test_other_authors_and_other_bases_are_not_evaluated():
     prs = [make_pr(7, user={"login": "human"}), make_pr(8, base={"ref": "main", "sha": BASE_SHA})]
     code, decisions, calls = outcome(FakeApi(prs=prs))
@@ -638,8 +773,14 @@ def _pop_pr_params(a):
     ("bypass list null on the merge conditions", lambda a: mutate(a, MERGE, lambda r: r.update(bypass_actors=None))),
     ("no bypass actor on restrict updates", lambda a: mutate(a, UPDATE, lambda r: r.update(bypass_actors=[]))),
     ("bypass list missing on restrict updates", lambda a: mutate(a, UPDATE, lambda r: r.pop("bypass_actors"))),
-    ("two bypass actors on restrict updates", lambda a: mutate(a, UPDATE, lambda r: r["bypass_actors"].append(
+    ("a third bypass actor on restrict updates", lambda a: mutate(a, UPDATE, lambda r: r["bypass_actors"].append(
         {"actor_id": 9, "actor_type": "OrganizationAdmin", "bypass_mode": "always"}))),
+    ("admins missing on restrict updates", lambda a: mutate(a, UPDATE, lambda r: r["bypass_actors"].pop())),
+    ("write role instead of admins on restrict updates", lambda a: mutate(a, UPDATE, lambda r: r["bypass_actors"][1].update(
+        actor_id=4))),
+    ("merger twice on restrict updates", lambda a: mutate(a, UPDATE, lambda r: r["bypass_actors"].__setitem__(
+        1, dict(r["bypass_actors"][0])))),
+    ("malformed bypass actor", lambda a: mutate(a, UPDATE, lambda r: r["bypass_actors"].__setitem__(1, "admin"))),
     ("wrong merger app id", lambda a: mutate(a, UPDATE, lambda r: r["bypass_actors"][0].update(actor_id=7))),
     ("merger bypass only for pull requests", lambda a: mutate(a, UPDATE, lambda r: r["bypass_actors"][0].update(
         bypass_mode="pull_request"))),
@@ -762,6 +903,31 @@ def test_real_merges_need_the_merger_app_token(kind):
     assert outcome(FakeApi(), policy={**POLICY, "dry_run": True}, token_kind=kind)[1][0]["outcome"] == "would-merge"
 
 
+def test_closed_pull_requests_are_paged_until_the_window_is_covered():
+    def page(count, stamp):
+        return json.dumps([{"updated_at": stamp}] * count)
+
+    gh = Gh([page(100, "2027-01-02T11:00:00Z"), page(100, "2027-01-01T11:00:00Z"), page(1, "2026-12-01T00:00:00Z")])
+    assert len(amc.GhApi(REPO, gh).closed_pulls_since("platform-main", NOW - timedelta(hours=24))) == 200
+    assert len(gh.argv) == 2 and "state=closed" in gh.argv[0][2] and "sort=updated&direction=desc" in gh.argv[0][2]
+    with pytest.raises(amc.ApiError, match="too many pages"):
+        amc.GhApi(REPO, Gh([page(100, "2027-01-02T11:00:00Z")] * 10)).closed_pulls_since("platform-main", NOW - timedelta(hours=24))
+    with pytest.raises(amc.ApiError):
+        amc.GhApi(REPO, Gh([json.dumps({"message": "x"})])).closed_pulls_since("platform-main", NOW)
+    with pytest.raises(amc.ControllerError):
+        amc.GhApi(REPO, Gh([])).closed_pulls_since("a b", NOW)
+
+
+def test_control_issue_requests_are_validated():
+    gh = Gh([json.dumps({"number": 900}), json.dumps([])])
+    api = amc.GhApi(REPO, gh)
+    assert api.issue(900) == {"number": 900} and gh.argv[0] == ["gh", "api", "repos/owner/repo/issues/900"]
+    assert api.issue_events(900) == [] and gh.argv[1][2].startswith("repos/owner/repo/issues/900/events?")
+    for bad in (0, "900", True):
+        with pytest.raises(amc.ControllerError):
+            amc.GhApi(REPO, Gh([])).issue(bad)
+
+
 def test_ruleset_requests_are_validated():
     gh = Gh([json.dumps([]), json.dumps({"id": 11}), json.dumps([])])
     api = amc.GhApi(REPO, gh)
@@ -785,6 +951,7 @@ def test_the_controller_workflow_is_manual_only_and_distinguishes_the_token_kind
     assert "workflow_dispatch:" in text
     assert "\n  schedule:" not in text and "pull_request" not in text and "push:" not in text
     assert "if: github.ref == 'refs/heads/platform-main'" in text
+    assert "\n    environment: tim-merger\n" in text  # key only reachable from platform-main, not as a repository secret
     assert "TIM_MERGER_TOKEN_KIND" in text and "create-github-app-token" in text
     assert "ref: platform-main" in text and "persist-credentials: false" not in text
 
@@ -795,6 +962,21 @@ def test_the_shipped_policy_is_inert():
     policy = amc.load_policy(ROOT / ".github" / "auto-merge-policy.json")
     assert policy["enabled"] is False and policy["dry_run"] is True and policy["worker_logins"] == []
     assert policy["require_rulesets"] is True and policy["require_app_token"] is True and policy["merger_app_id"] == 0
+    assert policy["reviewer_status"]["creator"] == "" and policy["control_issue"]["number"] == 0
+
+
+def test_the_shipped_policy_cannot_be_enabled_without_reviewer_and_control_issue(tmp_path):
+    shipped = json.loads((ROOT / ".github" / "auto-merge-policy.json").read_text(encoding="utf-8"))
+    path = tmp_path / "policy.json"
+    path.write_text(json.dumps({**shipped, "enabled": True}))
+    with pytest.raises(amc.ControllerError, match="reviewer creator and a control issue"):
+        amc.load_policy(path)
+
+
+def test_no_required_check_of_the_shipped_policy_is_manual_only():
+    """A required check whose workflow never runs on its event can never turn green and would block every merge."""
+    for spec in amc.load_policy(ROOT / ".github" / "auto-merge-policy.json")["required_checks"]:
+        assert f"\n  {spec['event']}:" in (ROOT / spec["workflow_path"]).read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("change", [
@@ -814,13 +996,31 @@ def test_the_shipped_policy_is_inert():
     {"required_rulesets": [{"name": "x", "rules": ["update"]}]},
     # the mandatory rules must sit in rulesets without bypass: a merger-bypass ruleset may not carry them
     {"required_rulesets": [{"name": "a", "rules": ["pull_request", "required_status_checks", "non_fast_forward",
-                                                   "deletion", "update"], "bypass": "merger_only"}]},
-    {"required_rulesets": [{"name": "a", "rules": ["update"], "bypass": "merger_only"}]},
+                                                   "deletion", "update"], "bypass": "merger_and_admins"}]},
+    {"required_rulesets": [{"name": "a", "rules": ["update"], "bypass": "merger_and_admins"}]},
     {"required_rulesets": [{"name": "a", "rules": ["pull_request", "deletion"], "bypass": "none"},
-                           {"name": "b", "rules": ["update"], "bypass": "merger_only"}]},
+                           {"name": "b", "rules": ["update"], "bypass": "merger_and_admins"}]},
     {"required_rulesets": [{"name": "a", "rules": ["pull_request", "required_status_checks", "non_fast_forward",
                                                    "deletion"], "bypass": "none"},
-                           {"name": "a", "rules": ["update"], "bypass": "merger_only"}]},
+                           {"name": "a", "rules": ["update"], "bypass": "merger_and_admins"}]},
+    {"reviewer_status": None}, {"reviewer_status": {"context": "tim-review/head"}},
+    {"reviewer_status": {"context": "", "creator": "tim-reviewer[bot]"}},
+    {"reviewer_status": {"context": "tim-review/head", "creator": ""}},               # enabled without a reviewer
+    {"reviewer_status": {"context": "tim-review/head", "creator": "tim-reviewer"}},   # a user account, not an app
+    {"reviewer_status": {"context": "tim-review/head", "creator": "GitHub-Actions[bot]"}},
+    {"reviewer_status": {"context": "pr-gate/head", "creator": "tim-reviewer[bot]"}},
+    {"worker_logins": ["Tim-Reviewer[bot]"]},                                         # worker reviews itself
+    {"max_merges_per_day": 0}, {"max_merges_per_day": 2}, {"max_merges_per_day": True},
+    {"control_issue": None}, {"control_issue": {"number": 900}}, {"control_issue": {"number": 0, "owner_logins": ["o"]}},
+    {"control_issue": {"number": 900, "owner_logins": []}}, {"control_issue": {"number": True, "owner_logins": ["o"]}},
+    {"control_issue": {"number": 900, "owner_logins": ["TIM-worker"]}},
+    {"control_issue": {"number": 900, "owner_logins": ["tim-reviewer[bot]"]}},
+    {"merge_scope": None}, {"merge_scope": {**POLICY["merge_scope"], "modify_files": []}},
+    {"merge_scope": {**POLICY["merge_scope"], "modify_files": ["src/"]}},
+    {"merge_scope": {**POLICY["merge_scope"], "modify_files": ["src/a/../b.py"]}},
+    {"merge_scope": {**POLICY["merge_scope"], "modify_files": ["scripts/a.py"]}},
+    {"merge_scope": {**POLICY["merge_scope"], "new_test_regex": ".*"}},
+    {"merge_scope": {**POLICY["merge_scope"], "max_files": 40}},
     {"check_app_slugs": []}, {"allowed_conclusions": []}, {"max_merges_per_run": 0},
     {"max_merges_per_run": 99}, {"max_merges_per_run": True}, {"head_branch_regex": "("}, {"base_branch": ""},
 ])
@@ -891,13 +1091,14 @@ def test_the_documented_rulesets_satisfy_the_controllers_verification():
     docs = {}
     for name in ("merge-conditions", "restrict-updates"):
         ruleset = json.loads((ROOT / "docs" / "rulesets" / f"platform-main-{name}.json").read_text(encoding="utf-8"))
-        for actor in ruleset["bypass_actors"]:
+        for actor in ruleset["bypass_actors"][:1]:
             assert actor["actor_id"] == 0  # placeholder to be replaced by the merger app id on import
             actor["actor_id"] = 4242
         docs[name] = ruleset
     merge, update = docs["merge-conditions"], docs["restrict-updates"]
     assert merge["bypass_actors"] == [], "the ruleset that makes the checks mandatory must have no bypass actor"
-    assert len(update["bypass_actors"]) == 1 and update["bypass_actors"][0]["actor_type"] == "Integration"
+    assert [(actor["actor_type"], actor["actor_id"]) for actor in update["bypass_actors"]] == [
+        ("Integration", 4242), ("RepositoryRole", 5)]
     assert [rule["type"] for rule in update["rules"]] == ["update"]
     # Enhance partial documented rulesets with complete parameters to simulate GitHub API response
     for rule in merge.get("rules", []):
@@ -932,7 +1133,7 @@ def test_incomplete_pull_request_parameters_block():
     """Incomplete PR rulesets must be rejected; missing parameters block merges."""
     policy = {**amc.load_policy(ROOT / ".github" / "auto-merge-policy.json"), "merger_app_id": 4242}
     ruleset = {
-        "id": 11, "name": "platform-main merge conditions", "target": "branch", "source_type": "Repository",
+        "id": 11, "name": "platform-main merge conditionsgo", "target": "branch", "source_type": "Repository",
         "enforcement": "active", "conditions": {"ref_name": {"include": ["refs/heads/platform-main"], "exclude": []}},
         "bypass_actors": [],
         "rules": [
@@ -948,7 +1149,7 @@ def test_incomplete_pull_request_parameters_block():
             }}
         ]
     }
-    listing = [{"id": 11, "name": "platform-main merge conditions"}, {"id": 12, "name": "platform-main restrict updates"}]
+    listing = [{"id": 11, "name": "platform-main merge conditionsgo"}, {"id": 12, "name": "platform-main restrict updates"}]
     details = {
         11: ruleset,
         12: {
@@ -971,7 +1172,7 @@ def test_incomplete_status_checks_parameters_block():
     """Incomplete status-checks parameters must be rejected."""
     policy = {**amc.load_policy(ROOT / ".github" / "auto-merge-policy.json"), "merger_app_id": 4242}
     ruleset = {
-        "id": 11, "name": "platform-main merge conditions", "target": "branch", "source_type": "Repository",
+        "id": 11, "name": "platform-main merge conditionsgo", "target": "branch", "source_type": "Repository",
         "enforcement": "active", "conditions": {"ref_name": {"include": ["refs/heads/platform-main"], "exclude": []}},
         "bypass_actors": [],
         "rules": [
@@ -987,7 +1188,7 @@ def test_incomplete_status_checks_parameters_block():
             }}
         ]
     }
-    listing = [{"id": 11, "name": "platform-main merge conditions"}, {"id": 12, "name": "platform-main restrict updates"}]
+    listing = [{"id": 11, "name": "platform-main merge conditionsgo"}, {"id": 12, "name": "platform-main restrict updates"}]
     details = {
         11: ruleset,
         12: {
@@ -1010,7 +1211,7 @@ def test_incorrect_explicit_template_values_block():
     """Explicit template values that don't match policy expectations must be rejected."""
     policy = {**amc.load_policy(ROOT / ".github" / "auto-merge-policy.json"), "merger_app_id": 4242}
     ruleset = {
-        "id": 11, "name": "platform-main merge conditions", "target": "branch", "source_type": "Repository",
+        "id": 11, "name": "platform-main merge conditionsgo", "target": "branch", "source_type": "Repository",
         "enforcement": "active", "conditions": {"ref_name": {"include": ["refs/heads/platform-main"], "exclude": []}},
         "bypass_actors": [],
         "rules": [
@@ -1029,7 +1230,7 @@ def test_incorrect_explicit_template_values_block():
             }}
         ]
     }
-    listing = [{"id": 11, "name": "platform-main merge conditions"}, {"id": 12, "name": "platform-main restrict updates"}]
+    listing = [{"id": 11, "name": "platform-main merge conditionsgo"}, {"id": 12, "name": "platform-main restrict updates"}]
     details = {
         11: ruleset,
         12: {
@@ -1120,6 +1321,7 @@ def test_commit_status_recovers_creator_from_detailed_api_and_ignores_old_histor
     gh = Gh([json.dumps(status_of(summary)), json.dumps([detailed, old])])
     result = amc.GhApi(REPO, gh).commit_status(SHA)
     assert result["statuses"] == [detailed]
+    result["statuses"].append(review_entry())
     assert amc.status_blockers(result, GOOD_RUNS, POLICY, REPO) == []
     assert gh.argv[1][2].endswith("/statuses?per_page=100&page=1")
 
@@ -1191,6 +1393,47 @@ def test_gh_failures_and_garbage_become_api_errors():
         amc.GhApi(REPO, Gh([json.dumps({"check_runs": "nope"})])).check_runs(SHA)
 
 
+# --- automatic scope ----------------------------------------------------------------------------------
+
+def entry(status, path):
+    return pr_gate.Entry("000000" if status == "A" else "100644", "000000" if status == "D" else "100644", status, path)
+
+
+FIX, NEW_TEST = entry("M", "src/ops/a.py"), entry("A", "tests/test_fix_a.py")
+
+
+@pytest.mark.parametrize("entries, allowed", [
+    ([FIX, NEW_TEST], True),
+    ([FIX, NEW_TEST, entry("A", "tests/test_fix_b.py")], True),
+    ([FIX], False), ([NEW_TEST], False), ([], False),
+    ([FIX, entry("M", "tests/test_fix_a.py")], False),                         # an existing test is changed
+    ([FIX, NEW_TEST, entry("M", "tests/test_old.py")], False),
+    ([FIX, NEW_TEST, entry("D", "src/ops/a.py")], False),
+    ([entry("D", "src/ops/a.py"), NEW_TEST], False), ([entry("A", "src/ops/a.py"), NEW_TEST], False),
+    ([FIX, NEW_TEST, entry("A", "src/ops/b.py")], False), ([FIX, NEW_TEST, entry("M", "src/paper/a.py")], False),
+    ([FIX, entry("A", "tests/conftest.py")], False), ([FIX, entry("A", "tests/sub/test_x.py")], False),
+    ([FIX, NEW_TEST, entry("M", "docs/x.md")], False),
+    ([FIX, NEW_TEST, entry("A", "tests/test_b.py"), entry("A", "tests/test_c.py")], False),
+])
+def test_only_a_listed_fix_with_a_new_test_is_in_scope(entries, allowed):
+    assert (amc.scope_blockers(entries, POLICY) == []) is allowed
+
+
+def test_nothing_outside_the_list_depends_on_a_listed_file():
+    """Proof behind the list: no study, signal, recording, page or trading module imports a listed file."""
+    listed = amc.load_policy(ROOT / ".github" / "auto-merge-policy.json")["merge_scope"]["modify_files"]
+    names = {path: Path(path).stem for path in listed}
+    package = {str(Path(path).parent) for path in listed}
+    sources = [ROOT / "main.py", *(ROOT / "src").rglob("*.py"), *(ROOT / "scripts").rglob("*.py")]
+    for path, stem in names.items():
+        assert (ROOT / path).is_file()
+        folder = str(Path(path).parent).replace("/", ".")
+        pattern = re.compile(rf"{re.escape(folder)}\.{stem}\b|from\s+(?:{re.escape(folder)}|\.)\s+import\b[^\n]*\b{stem}\b"
+                             rf"|from\s+\.{stem}\b")
+        users = {str(source.relative_to(ROOT)) for source in sources if pattern.search(source.read_text(encoding="utf-8"))}
+        assert all(str(Path(user).parent) in package for user in users), (path, sorted(users))
+
+
 # --- gate integration with real git -------------------------------------------------------------------
 
 def git(cwd, *args):
@@ -1217,10 +1460,11 @@ def test_make_gate_runs_the_real_path_gate_on_the_fetched_head(tmp_path):
     git(origin, "update-ref", "refs/pull/7/head", head)
     git(origin, "checkout", "-q", "platform-main")
     subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True, capture_output=True)
-    gate = amc.make_gate(clone, ROOT / ".github" / "pr-gate-policy.json")
+    gate = amc.make_gate(clone, ROOT / ".github" / "pr-gate-policy.json", POLICY)
     pr = make_pr(head={"ref": "claude/issue-7-fix", "sha": head, "repo": {"full_name": REPO}}, base={"ref": "platform-main", "sha": base})
     violations = gate(pr)
     assert any("protected path" in item for item in violations)
+    assert any("outside the automatic scope" in item for item in violations)
     wrong = {**pr, "head": {**pr["head"], "sha": "d" * 40}}
     assert gate(wrong) == ["fetched head differs from the evaluated head SHA"]
     assert gate({**pr, "head": {**pr["head"], "sha": "zz"}}) == ["malformed SHA"]

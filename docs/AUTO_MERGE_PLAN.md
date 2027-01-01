@@ -32,10 +32,10 @@ Worker- und Merger-Identitäten, (3) der Gate-Workflow lief noch nie in GitHub A
 ```
 Issue ──► Runner (lokal, Worker-Identität, Patch P6) ──► Draft-PR (Branch claude/issue-N-…, Autor = Worker)
                                                               │
-   GitHub-Rulesets auf platform-main (noch nicht möglich: 403):
-     A "merge conditions", KEIN Bypass-Akteur: PR erforderlich, 0 Reviews, strikte Pflicht-Checks
-       test · TIM full suite · pr-gate/head, kein Force-Push, kein Löschen
-     B "restrict updates", Merger-App als einziger Bypass-Akteur: nur die Merger-App darf aktualisieren
+   GitHub-Rulesets auf platform-main (A aktiv, B fehlt, Stand 2027-01-01):
+     A "merge conditions", KEIN Bypass-Akteur: PR erforderlich, 0 Reviews, Pflicht-Checks
+       test · pr-gate/head, kein Force-Push, kein Löschen
+     B "restrict updates", Ausnahmen: Merger-App und Admins; der Worker darf nicht aktualisieren
                                                               │
  Controller-Workflow (aus platform-main, Merger-App-Token) ◄── liest nur: Autor-Login, Branch, Repo, Head-SHA,
    1. Policy (.github/auto-merge-policy.json, aus Base)           Checks/Status dieser SHA, Gate-Ergebnis

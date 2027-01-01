@@ -29,6 +29,9 @@ jobs:
     # workflow_dispatch runs the workflow file of whichever branch it is dispatched on; only the
     # protected base branch may run this job, never a branch a worker can push.
     if: github.ref == 'refs/heads/platform-main'
+    # The merger key must live in this environment, restricted to platform-main. A plain repository secret can be
+    # read by a workflow on any branch a write account pushes, which would hand the worker the merger identity.
+    environment: tim-merger
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v4 (2024-09-26)
         with:
