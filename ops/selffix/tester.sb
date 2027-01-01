@@ -15,10 +15,13 @@
   (subpath "/Library/PostgreSQL/18")
   (subpath (param "WORK")))
 (allow file-write* (subpath (param "WORK")) (literal "/dev/null"))
+(deny file-write-flags)  ; an immutable file would survive the clean-up
 (allow ipc-posix* ipc-sysv*)
 (allow file-ioctl (literal "/dev/null"))
 (allow pseudo-tty)
+(allow file-read-data (literal "/dev"))
 (allow file-read* file-write* file-ioctl (literal "/dev/ptmx") (regex #"^/dev/ttys[0-9]+$"))
 (allow network-bind network-inbound (local ip "localhost:*"))
 (allow network-outbound (remote ip "localhost:*"))
+(deny network-outbound (remote ip "localhost:5432") (remote ip "localhost:5433") (remote ip "localhost:5434"))
 (allow network-bind network-outbound (subpath (param "WORK")))

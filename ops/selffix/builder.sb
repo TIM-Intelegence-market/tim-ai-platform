@@ -14,4 +14,5 @@
   (subpath "/private/var/db/dyld") (subpath "/Library/TIM-selffix") (subpath "/Library/Developer/CommandLineTools")
   (subpath (param "WORK")))
 (allow file-write* (subpath (param "WORK")) (literal "/dev/null"))
+(deny file-write-flags)  ; an immutable file would survive the clean-up
 (allow network-outbound (remote ip "localhost:18613"))

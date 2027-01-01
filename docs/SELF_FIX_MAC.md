@@ -34,7 +34,16 @@ Die Regeln gelten nur für die vier Nummern. Ist pf aus, schaltet `launch.py` es
 `install.py check` wiederholt die Versuche; nach jedem macOS-Update ist das nötig, vorher startet nichts.
 `install.py remove` entfernt alles und hebt nur das Protokoll der Vorgänge auf. Es löscht nur Benutzer und Gruppen mit dem Vermerk „TIM Selbst-Beheben“.
 
-Gestartet wird aus einer Kopie, die root gehört, und nur mit der geprüften Prüfsumme (sonst könnte jemand die Datei zwischen Prüfung und Passwort tauschen).
+Gestartet wird aus einer Kopie, die root gehört, und nur mit der geprüften Prüfsumme, sonst könnte jemand die Datei zwischen Prüfung und Passwort tauschen.
+`PAKET` ist `git archive --format=tar COMMIT ops/selffix scripts`, `SUMME` dessen SHA-256 zum geprüften Commit. Als root:
+
+```sh
+d=$(/usr/bin/mktemp -d /private/var/root/tim-selffix.XXXXXX) && /bin/cp PAKET "$d/p.tar" \
+  && echo "SUMME  $d/p.tar" | /usr/bin/shasum -a 256 -c - && /usr/bin/tar -xf "$d/p.tar" -C "$d" \
+  && /Library/Developer/CommandLineTools/usr/bin/python3 -I "$d/ops/selffix/install.py" install --operator NAME
+```
+
+`check` und `remove` laufen später aus `/Library/TIM-selffix/setup/install.py`.
 
 ## Ausbruchsversuche (`ops/selffix/probe.py`)
 

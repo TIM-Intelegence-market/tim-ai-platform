@@ -162,6 +162,7 @@ def own_files(operator_uid: int) -> None:
     for name in ("tim.py", "proxy.py", "tester.py", "builder.py", "probe.py"):
         put(BASE / "bin" / name, (HERE / name).read_bytes())
     os.symlink("../gh/bin/gh", BASE / "bin/gh")
+    shutil.copytree(HERE, BASE / "setup", ignore=shutil.ignore_patterns("__pycache__"))  # for `check` and `remove` later on
     for name in ("pf.rules", "builder.sb", "tester.sb", "opencode.json"):
         put(BASE / "etc" / name, (HERE / name).read_bytes())
     for name in PROGRAMS:
@@ -227,7 +228,7 @@ def homes(operator_uid: int) -> None:
     for role, names in (("publisher", ("state",)), ("reviewer", ("state", "state/verdicts", "state/withdrawn"))):
         for name in names:
             folder(DATA / role / name, 0o700, ROLES[role])
-        run("/usr/bin/git", "init", "-q", "--bare", DATA / role / "repo", user=ROLES[role], group=ROLES[role], extra_groups=[ROLES[role]], cwd="/")
+        run("/Library/Developer/CommandLineTools/usr/bin/git", "init", "-q", "--bare", DATA / role / "repo", user=ROLES[role], group=ROLES[role], extra_groups=[ROLES[role]], cwd="/")
     inbox = DATA / "inbox"
     folder(inbox, 0o755)
     os.chown(inbox, operator_uid, 0)
