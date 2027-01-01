@@ -138,24 +138,32 @@ def commit_blockers(repository: Path, base: str, head: str, branch: str, gate_po
 
 
 def read_report(path: Path) -> dict[tuple[str, str], list[str]]:
-    """Every test of a JUnit report with its results: passed, failed or skipped with the reason."""
     try:
         if path.stat().st_size > MAX_REPORT_BYTES:
             raise PublishError("test report is too large")
-        data = path.read_bytes()
+        return parse_report(path.read_bytes())
+    except OSError as error:
+        raise PublishError("test report is unreadable") from error
+
+
+def parse_report(data: bytes) -> dict[tuple[str, str], list[str]]:
+    """Every test of a JUnit report with its results: passed, error, failed or skipped with the reason."""
+    try:
         if b"<!" in data.replace(b"<![CDATA[", b""):
             raise PublishError("test report contains a document type")
         root = ElementTree.fromstring(data)
-    except (OSError, ElementTree.ParseError) as error:
+    except ElementTree.ParseError as error:
         raise PublishError("test report is unreadable") from error
     results: dict[tuple[str, str], list[str]] = defaultdict(list)
     for case in root.iter("testcase"):
         name, module = case.get("name"), case.get("classname")
         if not name or module is None:
             raise PublishError("test report has a test without a name")
-        skipped = case.find("skipped")
-        if case.find("failure") is not None or case.find("error") is not None:
-            results[module, name].append("failed")
+        skipped, failure = case.find("skipped"), case.find("failure")
+        if case.find("error") is not None:
+            results[module, name].append("error")
+        elif failure is not None:
+            results[module, name].append(f"failed: {failure.get('message')}")
         elif skipped is not None:
             results[module, name].append(f"skipped: {skipped.get('type')}: {skipped.get('message')}")
         else:
@@ -165,23 +173,46 @@ def read_report(path: Path) -> dict[tuple[str, str], list[str]]:
     return {key: sorted(value) for key, value in results.items()}
 
 
+def _broken(results: list[str]) -> bool:
+    return any(result.startswith(("failed", "error")) for result in results)
+
+
+def red_blockers(report: dict[tuple[str, str], list[str]], new_file: str, expected_error: str) -> list[str]:
+    """The new tests on the unfixed base: one fails for the expected reason, one healthy case passes, nothing else breaks."""
+    module = new_file.removesuffix(".py").replace("/", ".")
+    if any(key[0] != module for key in report):
+        return ["the red run contains foreign tests"]
+    results = [result for values in report.values() for result in values]
+    # pytest writes a bare `assert` failure as "assert ..." and every other exception as "Type: message"
+    expected = (f"failed: {expected_error}", *(["failed: assert "] if expected_error == "AssertionError" else []))
+    failed = [result for result in results if result != "passed"]
+    blockers = []
+    if not failed:
+        blockers.append("the new test does not show the fault on the base")
+    if not all(result.startswith(expected) for result in failed):
+        blockers.append("the new test fails on the base for another reason than the fault")
+    if "passed" not in results:
+        blockers.append("the new test has no healthy case that already passes on the base")
+    return blockers
+
+
 def report_blockers(base: dict[tuple[str, str], list[str]], head: dict[tuple[str, str], list[str]],
                     new_files: Sequence[str]) -> list[str]:
     """Existing tests must all still run with the same result; the only additions are passing tests of the new files."""
     modules = {path.removesuffix(".py").replace("/", ".") for path in new_files}
-    blockers = [f"{module}::{name}: failed" for (module, name), results in head.items() if "failed" in results]
-    if any("failed" in results for results in base.values()):
+    blockers = [f"{module}::{name}: failed" for (module, name), results in head.items() if _broken(results)]
+    if any(map(_broken, base.values())):
         blockers.append("the base itself has failing tests, so nothing can be compared")
     for (module, name), results in base.items():
         if (module, name) not in head:
             blockers.append(f"{module}::{name}: no longer runs")
-        elif head[module, name] != results and "failed" not in head[module, name]:
+        elif head[module, name] != results and not _broken(head[module, name]):
             blockers.append(f"{module}::{name}: different result than on the base")
     added = {key: results for key, results in head.items() if key not in base}
     for (module, name), results in added.items():
         if module not in modules:
             blockers.append(f"{module}::{name}: appears outside the new test files")
-        elif results != ["passed"] and "failed" not in results:
+        elif results != ["passed"] and not _broken(results):
             blockers.append(f"{module}::{name}: new test did not pass exactly once")
     for module in sorted(modules - {module for module, _ in added}):
         blockers.append(f"{module}: no new test ran")

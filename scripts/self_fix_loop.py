@@ -1,0 +1,632 @@
+"""Lets TIM repair one small fault at a time: build, prove, review, publish, follow up. No model runs in this process.
+
+This is the publisher of docs/SELF_FIX_LOOP.md. It owns the only durable state and the only GitHub token of the worker
+side. Builder, tester, reviewer and measurement are separate commands under separate users; they get everything on standard
+input and answer on standard output, so they share no writable file with this process.
+
+One call of `tick` does at most one thing: finish what is open, or start one new fault. Rules that hold everywhere:
+- The switch-on key is read once at the start. Every later step stops when the loop is off or was switched on again.
+- A reservation exists before any work and only evidence from GitHub ends it once publishing has begun, never a timeout.
+- Anything unreadable leaves the state untouched and blocks new work.
+
+Inactive by default: without `enabled: true` in the merge policy of the base branch nothing is started.
+"""
+from __future__ import annotations
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+from typing import Any, Callable, Iterator, Sequence
+
+from scripts import auto_merge_controller as amc
+from scripts import pr_gate
+from scripts import worker_publish_gate as gate
+
+POLICY, GATE_POLICY = ".github/auto-merge-policy.json", ".github/pr-gate-policy.json"
+CONFIRM_GAP = timedelta(minutes=10)  # two equal readings of GitHub, this far apart, count as proof of "not there"
+PUBLISHED_LIMIT = timedelta(hours=6)  # afterwards the attempt is given up, which still needs the full proof
+MAX_OUTPUT = 60_000_000
+MAX_SOURCE = 400_000
+MAX_ATTEMPTS = 2  # per fault slip
+SWITCH_POLL_SECONDS = 60
+OPEN_STATES = {"reserved", "built", "reviewed", "publishing", "published", "finishing", "merged"}
+END_STATES = {"discarded", "ended-unmerged", "measured"}
+ERROR_NAME = re.compile(r"[A-Z][A-Za-z]{2,40}")
+AUTHOR = re.compile(r"[A-Za-z0-9 .-]+ <[A-Za-z0-9+._-]+@[A-Za-z0-9.-]+>")
+
+
+class LoopError(RuntimeError):
+    """Nothing may be concluded; the state stays as it is."""
+
+
+class Rejected(RuntimeError):
+    """This attempt failed before anything was published. The text is one of our own fixed reasons."""
+
+
+def _digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+class Store:
+    """One open record, an archive nobody deletes from, and the lock that makes this process the only writer."""
+
+    def __init__(self, root: Path) -> None:
+        self.root, self.current_path, self.archive = root, root / "current.json", root / "archive"
+        self.lock_fd = -1
+
+    @contextmanager
+    def lock(self) -> Iterator[bool]:
+        """False when another run, or a push it started, is still alive."""
+        self.lock_fd = os.open(self.root / "lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        try:
+            try:
+                fcntl.flock(self.lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield False
+                return
+            yield True
+        finally:
+            os.close(self.lock_fd)  # no explicit unlock: a child that inherited the descriptor keeps the lock
+            self.lock_fd = -1
+
+    def _sync(self, directory: Path) -> None:
+        handle = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(handle)
+        finally:
+            os.close(handle)
+
+    def _write(self, path: Path, value: dict[str, Any], flags: int) -> None:
+        handle = os.open(path, os.O_WRONLY | os.O_CREAT | flags, 0o600)
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, indent=1, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        self._sync(path.parent)
+
+    def replace(self, path: Path, value: dict[str, Any]) -> None:
+        temporary = path.with_suffix(".tmp")
+        self._write(temporary, value, os.O_TRUNC)
+        os.replace(temporary, path)
+        self._sync(path.parent)
+
+    @staticmethod
+    def _read(path: Path) -> dict[str, Any]:
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise LoopError(f"state file {path.name} is unreadable") from error
+        if not isinstance(value, dict):
+            raise LoopError(f"state file {path.name} is unreadable")
+        return value
+
+    def current(self) -> dict[str, Any] | None:
+        if not self.current_path.exists():
+            return None
+        record = self._read(self.current_path)
+        if record.get("state") not in OPEN_STATES | END_STATES:
+            raise LoopError("open record has an unknown state")
+        return record
+
+    def reserve(self, record: dict[str, Any]) -> None:
+        try:
+            self._write(self.current_path, record, os.O_EXCL)
+        except FileExistsError as error:
+            raise LoopError("another attempt is already reserved") from error
+
+    def save(self, record: dict[str, Any], **changes: Any) -> None:
+        record.update(changes)
+        self.replace(self.current_path, record)
+
+    def close(self, record: dict[str, Any]) -> None:
+        """Move a finished record to the archive. The current file is renamed, so no moment exists without the record."""
+        os.replace(self.current_path, self.archive / f"{record['run']}.json")
+        self._sync(self.archive)
+        self._sync(self.root)
+
+    def reopen(self, record: dict[str, Any]) -> None:
+        if self.current_path.exists():
+            raise LoopError("another attempt is open")
+        self.reserve(record)  # the archived copy is replaced when the record is closed again
+
+    def archived(self) -> list[dict[str, Any]]:
+        return [self._read(path) for path in sorted(self.archive.glob("*.json"))]
+
+
+class Hub(amc.GhApi):
+    """The worker's view of GitHub. Every argument is a validated number, SHA or a branch name made by this module."""
+
+    def __init__(self, repo: str, runner: Callable[..., Any] = subprocess.run) -> None:
+        super().__init__(repo, self._run)
+        self.raw_runner = runner
+        self.keep_open: Callable[[], int] = lambda: -1
+
+    def _run(self, command: Sequence[str], **options: Any) -> Any:
+        """Every child keeps our lock open: after a crash no later run starts while a push or request is still on its way."""
+        fd = self.keep_open()
+        return self.raw_runner(command, pass_fds=[fd] if fd >= 0 else [], **options)
+
+    def now(self) -> datetime:
+        """GitHub's clock. The clock of this machine decides nothing."""
+        try:
+            answer = self.runner(["gh", "api", "-i", "rate_limit"], check=True, text=True, capture_output=True, timeout=90).stdout
+            line = next(line for line in answer.splitlines() if line.lower().startswith("date:"))
+            return parsedate_to_datetime(line.split(":", 1)[1].strip()).astimezone(timezone.utc)
+        except (subprocess.SubprocessError, OSError, StopIteration, ValueError, TypeError) as error:
+            raise LoopError("GitHub's time is unavailable") from error
+
+    def branch_sha(self, branch: str) -> str | None:
+        refs = self._pages(f"repos/{self.repo}/git/matching-refs/heads/{branch}", None)
+        found = [ref["object"]["sha"] for ref in refs if ref.get("ref") == f"refs/heads/{branch}"]
+        return self._sha(found[0]) if found else None
+
+    def pulls_of(self, branch: str) -> list[dict[str, Any]]:
+        owner = self.repo.split("/")[0]
+        pulls = self._pages(f"repos/{self.repo}/pulls?state=all&head={owner}:{branch}", None, until_empty=True)
+        for pull in pulls:
+            if (type(pull.get("number")) is not int or pull.get("state") not in {"open", "closed"} or "merged_at" not in pull
+                    or (pull.get("head") or {}).get("ref") != branch or not (pull.get("base") or {}).get("ref")):
+                raise LoopError("pull request list is unreadable")
+        return pulls
+
+    def push(self, repository: Path, sha: str, branch: str) -> None:
+        """Create the branch, never move one."""
+        self.runner(["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential", "-c", "core.hooksPath=/dev/null",
+                     "push", f"--force-with-lease=refs/heads/{branch}:", f"https://github.com/{self.repo}.git",
+                     f"{self._sha(sha)}:refs/heads/{branch}"],
+                    cwd=repository, check=True, capture_output=True, timeout=300)
+
+    def create_pull(self, branch: str, base: str, title: str, body: str) -> int:
+        answer = self._gh("-X", "POST", f"repos/{self.repo}/pulls", "-f", f"title={title}", "-f", f"head={branch}",
+                          "-f", f"base={base}", "-f", f"body={body}")
+        return self._number((answer or {}).get("number"))
+
+    def close_pull(self, number: int) -> None:
+        self._gh("-X", "PATCH", f"repos/{self.repo}/pulls/{self._number(number)}", "-f", "state=closed")
+
+
+class Commands:
+    """Runs the builder, tester, reviewer and measurement commands of the configuration without any of our environment."""
+
+    def __init__(self, commands: dict[str, list[str]], limits: dict[str, int]) -> None:
+        self.commands, self.limits = commands, limits
+
+    def run(self, name: str, arguments: Sequence[str], data: bytes, still_on: Callable[[], bool] = lambda: True) -> bytes:
+        """Standard output of one command. It is stopped at its time limit and as soon as the loop is switched off."""
+        with tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as target:
+            source.write(data)
+            source.seek(0)
+            process = subprocess.Popen([*self.commands[name], *arguments], stdin=source, stdout=target,
+                                       stderr=subprocess.DEVNULL, start_new_session=True, cwd="/",
+                                       env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8"})
+            deadline, reason = time.monotonic() + self.limits[name], None
+            try:
+                while reason is None:
+                    try:
+                        process.wait(timeout=max(0.1, min(SWITCH_POLL_SECONDS, deadline - time.monotonic())))
+                        break
+                    except subprocess.TimeoutExpired:
+                        if time.monotonic() >= deadline:
+                            reason = f"{name} exceeded its time limit"
+                        elif os.fstat(target.fileno()).st_size > MAX_OUTPUT:
+                            reason = f"{name} wrote too much"
+                        elif not still_on():
+                            reason = "switched off"
+            finally:
+                for number in (signal.SIGTERM, signal.SIGKILL):
+                    if process.poll() is None:
+                        try:
+                            os.killpg(process.pid, number)
+                            process.wait(timeout=10)
+                        except (PermissionError, ProcessLookupError, subprocess.TimeoutExpired):
+                            pass  # started through sudo: its own time limit ends it, and its answer is never read
+            if reason or process.returncode:
+                raise Rejected(reason or f"{name} ended with an error")
+            if os.fstat(target.fileno()).st_size > MAX_OUTPUT:
+                raise Rejected(f"{name} wrote too much")
+            target.seek(0)
+            return target.read()
+
+
+def read_slip(path: Path, owner_uid: int, listed: Sequence[str]) -> dict[str, Any]:
+    """A fault slip: which listed file is wrong and how the fault shows. Only the operator may have written it."""
+    try:
+        handle = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(handle, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if info.st_uid != owner_uid or info.st_mode & 0o022 or info.st_size > 20_000:
+                raise LoopError("fault slip has the wrong owner, mode or size")
+            raw = stream.read()
+        slip = json.loads(raw)
+    except (OSError, ValueError) as error:
+        raise LoopError("fault slip is unreadable") from error
+    if not isinstance(slip, dict) or set(slip) != {"schema", "fault", "file", "description", "expected_error"} \
+            or slip["schema"] != "TIM_FAULT_V1" or type(slip["fault"]) is not int or slip["fault"] <= 0 \
+            or not isinstance(slip["description"], str) or not slip["description"].strip() \
+            or not isinstance(slip["expected_error"], str) or not ERROR_NAME.fullmatch(slip["expected_error"]):
+        raise LoopError("fault slip is malformed")
+    if slip["file"] not in listed:
+        raise LoopError("fault slip names a file outside the automatic scope")
+    return {**slip, "digest": _digest(raw)}
+
+
+class Loop:
+    def __init__(self, config: dict[str, Any], store: Store, hub: Any, commands: Any) -> None:
+        self.config, self.store, self.hub, self.commands = config, store, hub, commands
+        self.repository = Path(config["repository"])
+
+    # --- git, without a work tree and without hooks ---------------------------------------------------------------
+    def git(self, *args: str, data: bytes | None = None, env: dict[str, str] | None = None) -> bytes:
+        try:
+            return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *args], cwd=self.repository, check=True, input=data,
+                                  capture_output=True, timeout=300, env={**os.environ, **(env or {})}).stdout
+        except (subprocess.SubprocessError, OSError) as error:
+            raise LoopError(f"git {args[0]} failed") from error
+
+    def fetch_base(self, branch: str) -> str:
+        self.git("fetch", "--no-tags", f"https://github.com/{self.hub.repo}.git", f"refs/heads/{branch}")
+        return self.git("rev-parse", "FETCH_HEAD").decode().strip()
+
+    def policies(self, base: str) -> tuple[dict[str, Any], dict[str, Any], str]:
+        """Both policies as they stand on the base, and one checksum over them."""
+        raw = [self.git("show", f"{base}:{path}") for path in (POLICY, GATE_POLICY)]
+        with tempfile.TemporaryDirectory() as folder:
+            paths = [Path(folder) / name for name in ("merge.json", "gate.json")]
+            for path, data in zip(paths, raw):
+                path.write_bytes(data)
+            return amc.load_policy(paths[0]), pr_gate.load_policy(paths[1]), _digest(b"\0".join(raw))
+
+    def tree(self, base: str, files: dict[str, bytes]) -> str:
+        with tempfile.TemporaryDirectory() as folder:
+            env = {"GIT_INDEX_FILE": str(Path(folder) / "index")}
+            self.git("read-tree", base, env=env)
+            for path, data in files.items():
+                blob = self.git("hash-object", "-w", "--stdin", data=data).decode().strip()
+                self.git("update-index", "--add", "--cacheinfo", f"100644,{blob},{path}", env=env)
+            return self.git("write-tree", env=env).decode().strip()
+
+    def commit(self, tree: str, base: str, fault: int) -> str:
+        name, mail = self.config["author"][:-1].split(" <")
+        env = {f"GIT_{role}_{key}": value for role in ("AUTHOR", "COMMITTER") for key, value in (("NAME", name), ("EMAIL", mail))}
+        message = f"TIM: Fehlerzettel {fault} behoben\n\nSigned-off-by: {self.config['author']}\n"
+        return self.git("commit-tree", tree, "-p", base, "-F", "-", data=message.encode(), env=env).decode().strip()
+
+    # --- switch ----------------------------------------------------------------------------------------------------
+    def switch(self, policy: dict[str, Any]) -> tuple[list[str], str]:
+        number = policy["control_issue"]["number"]
+        issue, events = self.hub.issue(number), self.hub.issue_events(number)
+        problems = amc.control_blockers(issue, events, policy)
+        return problems, "" if problems else amc.switch_on(issue, events).key
+
+    def still_on(self, policy: dict[str, Any], key: str) -> bool:
+        return self.switch(policy) == ([], key)
+
+    def require_on(self, policy: dict[str, Any], record: dict[str, Any]) -> None:
+        if not self.still_on(policy, record["key"]):
+            raise Rejected("switched off")
+
+    # --- one call --------------------------------------------------------------------------------------------------
+    def tick(self) -> str:
+        with self.store.lock() as mine:
+            if not mine:
+                return "busy"
+            self.hub.keep_open = lambda: self.store.lock_fd
+            record = self.store.current()
+            if record is None:
+                return self.start()
+            if record["state"] in END_STATES:  # stopped between the last save and the archive
+                self.store.close(record)
+                return record["state"]
+            if record["state"] in {"reserved", "built", "reviewed"}:
+                return self.end(record, "discarded", "interrupted before publishing")
+            return self.follow(record)
+
+    def end(self, record: dict[str, Any], state: str, reason: str) -> str:
+        self.store.save(record, state=state, reason=reason)
+        self.store.close(record)
+        return state
+
+    def start(self) -> str:
+        now = self.hub.now()
+        base_branch = self.config["base_branch"]
+        base = self.fetch_base(base_branch)
+        policy, gate_policy, checksum = self.policies(base)
+        if policy["base_branch"] != base_branch:
+            raise LoopError("configuration and policy name different base branches")
+        if not policy["enabled"]:
+            return "idle: disabled by policy"
+        problems, key = self.switch(policy)
+        if problems:
+            return "idle: switched off"
+        archive = self.store.archived()
+        if self.late_merge(archive, base_branch, now):
+            return "late merge found"
+        if amc.open_reservations(self.hub.ledger(policy["merge_ledger"]), key):
+            return "idle: unfinished merge"
+        if any(amc._time(item.get("reserved_at")) > now - amc.MERGE_WINDOW for item in archive):
+            return "idle: daily limit"
+        slip = self.next_slip(archive, policy["merge_scope"]["modify_files"])
+        if slip is None:
+            return "idle: no fault slip"
+        run = secrets.token_hex(8)
+        record = {"run": run, "key": key, "fault": slip["fault"], "slip": slip["digest"], "file": slip["file"], "base": base,
+                  "policy": checksum, "branch": f"claude/issue-{slip['fault']}-{run}", "state": "reserved",
+                  "test": f"tests/test_selffix_{slip['fault']}_{run}.py", "reserved_at": now.strftime("%Y-%m-%dT%H:%M:%SZ")}
+        self.store.reserve(record)
+        try:
+            self.build(record, slip, policy, gate_policy)
+            self.review(record, policy)
+        except Rejected as error:
+            return self.end(record, "discarded", str(error))
+        except (LoopError, gate.PublishError, pr_gate.GateError, amc.ControllerError) as error:
+            return self.end(record, "discarded", f"{type(error).__name__} before publishing")
+        return self.publish(record, policy)
+
+    def next_slip(self, archive: list[dict[str, Any]], listed: Sequence[str]) -> dict[str, Any] | None:
+        for path in sorted(Path(self.config["inbox"]).glob("*.json")):
+            slip = read_slip(path, self.config["operator_uid"], listed)
+            tries = [item for item in archive if item.get("slip") == slip["digest"]]
+            if len(tries) < MAX_ATTEMPTS and not any(item["state"] == "measured" for item in tries):
+                return slip
+        return None
+
+    def late_merge(self, archive: list[dict[str, Any]], base_branch: str, now: datetime) -> bool:
+        """Compare every merge since the last confirmed comparison with the whole archive, however old the attempt is."""
+        path = self.store.root / "checkpoint.json"
+        since = amc._time(self.store._read(path).get("checked_until"))
+        known = {item["branch"]: item for item in archive if item.get("merge") is None}
+        for pull in self.hub.closed_pulls_since(base_branch, since):
+            if "merged_at" not in pull or not (pull.get("head") or {}).get("ref"):
+                raise LoopError("closed pull request is unreadable")
+            record = known.get(pull["head"]["ref"])
+            if record is not None and pull["merged_at"] is not None:
+                record.update(state="merged", reason="merged after the attempt was closed", merge=pull.get("merge_commit_sha"))
+                self.store.reopen(record)
+                return True  # the checkpoint stays, so the next call looks for more
+        until = now - timedelta(hours=1)
+        if until > since:
+            self.store.replace(path, {"checked_until": until.strftime("%Y-%m-%dT%H:%M:%SZ")})
+        return False
+
+    # --- before publishing ----------------------------------------------------------------------------------------
+    def report(self, tree: str, scope: Sequence[str], on: Callable[[], bool]) -> dict[tuple[str, str], list[str]]:
+        return gate.parse_report(self.commands.run("tester", scope, self.git("archive", "--format=tar", tree), on))
+
+    def build(self, record: dict[str, Any], slip: dict[str, Any], policy: dict[str, Any], gate_policy: dict[str, Any]) -> None:
+        def on() -> bool:
+            return self.still_on(policy, record["key"])
+
+        source = self.git("show", f"{record['base']}:{record['file']}")
+        request = {"description": slip["description"], "expected_error": slip["expected_error"], "file": record["file"],
+                   "base": record["base"], "source": source.decode("utf-8"), "test_file": record["test"]}
+        try:
+            answer = json.loads(self.commands.run("builder", [], json.dumps(request).encode(), on))
+            fix, test = answer["fix"].encode(), answer["test"].encode()
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
+            raise Rejected("the builder gave no usable answer") from error
+        if not 0 < len(fix) <= MAX_SOURCE or not 0 < len(test) <= MAX_SOURCE or fix == source:
+            raise Rejected("the builder gave no usable answer")
+        tree = self.tree(record["base"], {record["file"]: fix, record["test"]: test})
+        head = self.commit(tree, record["base"], record["fault"])
+        if gate.commit_blockers(self.repository, record["base"], head, record["branch"], gate_policy, policy):
+            raise Rejected("the change is outside the allowed scope")
+        only_test = self.tree(record["base"], {record["test"]: test})
+        if gate.red_blockers(self.report(only_test, [record["test"]], on), record["test"], slip["expected_error"]):
+            raise Rejected("the new test does not prove the fault on the base")
+        before, after = self.report(f"{record['base']}^{{tree}}", [], on), self.report(tree, [], on)
+        if gate.report_blockers(before, after, [record["test"]]):
+            raise Rejected("the test reports of base and fix differ in an unexpected way")
+        self.require_on(policy, record)
+        self.store.save(record, state="built", head=head, tree=tree)
+
+    def review(self, record: dict[str, Any], policy: dict[str, Any]) -> None:
+        """An independent verdict, bound to exactly this commit, base, tree, policy, attempt and switch-on."""
+        bound = {name: record[name] for name in ("run", "key", "base", "head", "tree", "policy")}
+        ref = f"refs/selffix/{record['run']}"
+        self.git("update-ref", ref, record["head"])
+        with tempfile.TemporaryDirectory() as folder:
+            bundle = Path(folder) / "fix.bundle"
+            self.git("bundle", "create", str(bundle), ref, f"^{record['base']}")
+            header = json.dumps(bound, sort_keys=True).encode()
+            raw = self.commands.run("reviewer", ["judge"], header + b"\n" + bundle.read_bytes(),
+                                    lambda: self.still_on(policy, record["key"]))
+        try:
+            verdict = json.loads(raw)
+        except ValueError as error:
+            raise Rejected("the review gave no usable answer") from error
+        if verdict != {**bound, "schema": "TIM_VERDICT_V1", "verdict": "PASS"}:
+            raise Rejected("the independent review did not pass")
+        self.store.save(record, state="reviewed", verdict=_digest(raw))
+
+    # --- publishing -----------------------------------------------------------------------------------------------
+    def publish(self, record: dict[str, Any], policy: dict[str, Any]) -> str:
+        """From the first line on, only GitHub's answers decide how this attempt ends."""
+        try:
+            self.require_on(policy, record)
+            if self.fetch_base(policy["base_branch"]) != record["base"]:
+                raise Rejected("the base moved during the build")
+        except (Rejected, LoopError, amc.ControllerError) as error:
+            return self.end(record, "discarded", str(error))
+        self.store.save(record, state="publishing")
+        try:
+            self.hub.push(self.repository, record["head"], record["branch"])
+            self.require_on(policy, record)
+            number = self.hub.create_pull(record["branch"], policy["base_branch"], f"TIM: Fehlerzettel {record['fault']} behoben",
+                                          pull_text(record))
+            self.store.save(record, pull=number)
+            self.require_on(policy, record)
+            self.commands.run("reviewer", ["pass"], json.dumps({"head": record["head"], "key": record["key"]}).encode())
+        except (Rejected, LoopError, amc.ControllerError, subprocess.SubprocessError, OSError) as error:
+            return f"publishing interrupted: {type(error).__name__}"  # the next call clears it up
+        self.store.save(record, state="published", published_at=self.hub.now().strftime("%Y-%m-%dT%H:%M:%SZ"))
+        return "published"
+
+    # --- after publishing ----------------------------------------------------------------------------------------
+    def follow(self, record: dict[str, Any]) -> str:
+        """Works with the loop switched off as well: reading, withdrawing and closing are always allowed."""
+        policy = self.policies(record["base"])[0]
+        if record["state"] == "merged":
+            return self.measure(record)
+        pulls = self.hub.pulls_of(record["branch"])
+        if any((pull.get("head") or {}).get("sha") != record["head"] or pull["base"]["ref"] != policy["base_branch"] for pull in pulls):
+            raise LoopError("a pull request of this branch has another head or base")
+        merged = [pull for pull in pulls if pull["merged_at"] is not None]
+        if merged:
+            self.store.save(record, state="merged", pull=merged[0]["number"], merge=merged[0].get("merge_commit_sha"))
+            return "merged"
+        if record["state"] == "publishing" and not pulls and self.hub.branch_sha(record["branch"]) is None:
+            # Our lock proves that no push of ours is still running.
+            return self.end(record, "discarded", "never pushed") if self.confirmed(record, ["no branch"]) else "waiting: no branch"
+        if record["state"] != "finishing":
+            reason = self.give_up_reason(record, pulls, policy)
+            if reason is None:
+                return "waiting: open pull request"
+            self.store.save(record, state="finishing", reason=reason, seen=None)  # from here on there is only one way
+        return self.finish(record, pulls, policy)
+
+    def give_up_reason(self, record: dict[str, Any], pulls: list[dict[str, Any]], policy: dict[str, Any]) -> str | None:
+        if record["state"] == "publishing":
+            return "publishing was interrupted"
+        if [pull["state"] for pull in pulls] != ["open"]:
+            return "the pull request is not open"
+        if not self.still_on(policy, record["key"]):
+            return "switched off"
+        if self.fetch_base(policy["base_branch"]) != record["base"]:
+            return "the base moved"
+        if self.hub.now() > amc._time(record["published_at"]) + PUBLISHED_LIMIT:
+            return "not merged in time"
+        return None
+
+    def finish(self, record: dict[str, Any], pulls: list[dict[str, Any]], policy: dict[str, Any]) -> str:
+        """Withdraw the review, let every announced merge run end, close, then read "not merged" twice."""
+        withdrawn = f"WITHDRAWN {record['run']}"
+        review = self.review_status(record["head"], policy)
+        if review is None or (review.get("state"), review.get("description")) != ("failure", withdrawn):
+            self.store.save(record, seen=None)
+            try:
+                self.commands.run("reviewer", ["withdraw"], json.dumps({"head": record["head"], "run": record["run"]}).encode())
+            except Rejected as error:
+                raise LoopError("the review could not be withdrawn") from error
+            return "finishing: review withdrawn"
+        for entry in self.hub.ledger(policy["merge_ledger"]):
+            note = str(entry.get("description"))
+            if not amc.LEDGER_NOTE.fullmatch(note):
+                raise LoopError("merge ledger has an unreadable entry")
+            if f" sha={record['head']} " in note and not self.run_ended(note):
+                return "finishing: a merge run is still active"
+        still_open = [pull["number"] for pull in pulls if pull["state"] == "open"]
+        if still_open:
+            self.store.save(record, seen=None)
+            for number in still_open:
+                self.hub.close_pull(number)
+            return "finishing: pull request closed"
+        if not self.confirmed(record, [review.get("id"), *sorted(pull["number"] for pull in pulls)]):
+            return "finishing: waiting for the second reading"
+        return self.end(record, "ended-unmerged", record["reason"])
+
+    def review_status(self, head: str, policy: dict[str, Any]) -> dict[str, Any] | None:
+        spec = policy["reviewer_status"]
+        entries = [entry for entry in self.hub.commit_status(head)["statuses"] if entry.get("context") == spec["context"]]
+        if entries and entries[0]["creator"].get("id") != spec["creator_id"]:
+            return None  # somebody else wrote over it; withdrawing once more puts ours on top
+        return entries[0] if entries else None
+
+    def run_ended(self, note: str) -> bool:
+        run = note.split("run=")[1].split("-")[0]
+        if not run.isdecimal():
+            raise LoopError("a merge was announced outside of the workflow")
+        return self.hub.workflow_run(int(run)).get("status") == "completed"
+
+    def confirmed(self, record: dict[str, Any], observation: list[Any]) -> bool:
+        """True when the same observation was already stored at least CONFIRM_GAP ago, measured with GitHub's clock."""
+        now, seen = self.hub.now(), record.get("seen")
+        if not seen or seen["what"] != observation:
+            self.store.save(record, seen={"what": observation, "at": now.strftime("%Y-%m-%dT%H:%M:%SZ")})
+            return False
+        return now >= amc._time(seen["at"]) + CONFIRM_GAP
+
+    def measure(self, record: dict[str, Any]) -> str:
+        """A merged fix blocks the next fault until the operator's own check confirms that it runs and the fault is gone."""
+        if not amc.SHA.fullmatch(str(record.get("merge"))):
+            raise LoopError("merge commit is unknown")
+        try:
+            answer = json.loads(self.commands.run("measure", [], json.dumps(
+                {name: record[name] for name in ("fault", "file", "merge", "run")}).encode()))
+        except (Rejected, ValueError) as error:
+            raise LoopError("the fix could not be measured") from error
+        if answer == {"run": record["run"], "result": "fixed"}:
+            return self.end(record, "measured", "fixed")
+        return "merged: measurement pending"
+
+
+def pull_text(record: dict[str, Any]) -> str:
+    """Fixed text only. Nothing a model wrote and nothing from the fault slip's description goes to GitHub here."""
+    return (f"Automatische Behebung zu Fehlerzettel {record['fault']}.\n\n"
+            f"- Geänderte Datei: `{record['file']}`\n- Neuer Test: `{record['test']}`\n"
+            "- Vor dem Veröffentlichen belegt: Der neue Test zeigt den Fehler auf dem alten Stand, alle bisherigen Tests laufen "
+            "unverändert, eine unabhängige Prüfung hat genau diesen Stand angenommen.\n"
+            "- Eingespielt wird nur durch die getrennte Einspielstelle (docs/AUTO_MERGE_PLAN.md).\n")
+
+
+def load_config(path: Path) -> dict[str, Any]:
+    """The file belongs to the administrator; whoever could change it could replace every command."""
+    try:
+        info = path.stat()
+        config = json.loads(path.read_text(encoding="utf-8"))
+        if info.st_mode & 0o022 or info.st_uid not in {0, os.getuid()}:
+            raise ValueError("wrong owner or mode")
+        if set(config) != {"repo", "base_branch", "repository", "state", "inbox", "operator_uid", "author", "commands", "limits"}:
+            raise ValueError("wrong keys")
+        if type(config["operator_uid"]) is not int or not AUTHOR.fullmatch(config["author"]):
+            raise ValueError("operator_uid or author")
+        if not all(Path(config[key]).is_absolute() for key in ("repository", "state", "inbox")):
+            raise ValueError("paths must be absolute")
+        names = {"builder", "tester", "reviewer", "measure"}
+        if set(config["commands"]) != names or set(config["limits"]) != names:
+            raise ValueError("commands and limits need exactly builder, tester, reviewer and measure")
+        for name in names:
+            command, limit = config["commands"][name], config["limits"][name]
+            if (not isinstance(command, list) or not command or not all(isinstance(item, str) for item in command)
+                    or not Path(command[0]).is_absolute() or type(limit) is not int or not 0 < limit <= 7200):
+                raise ValueError(name)
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        raise LoopError(f"configuration unreadable or invalid: {error}") from error
+    return config
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    parser.add_argument("command", choices=("init", "tick"))
+    parser.add_argument("--config", type=Path, required=True)
+    args = parser.parse_args(argv)
+    try:
+        config = load_config(args.config)
+        store, hub = Store(Path(config["state"])), Hub(config["repo"])
+        if args.command == "init":
+            store.archive.mkdir(mode=0o700)
+            store._write(store.root / "checkpoint.json", {"checked_until": hub.now().strftime("%Y-%m-%dT%H:%M:%SZ")}, os.O_EXCL)
+            result = "ready"
+        else:
+            result = Loop(config, store, hub, Commands(config["commands"], config["limits"])).tick()
+    except Exception as error:  # fail closed: the state stays as it is and blocks new work
+        print(json.dumps({"ok": False, "result": "blocked", "reason": f"{type(error).__name__}: {error}"[:300]}))
+        return 1
+    print(json.dumps({"ok": True, "result": result}))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
