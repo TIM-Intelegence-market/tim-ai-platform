@@ -696,7 +696,7 @@ def test_a_late_merge_that_is_only_half_ours_blocks(world, change):
     assert world.commands.log.count("builder") == 1 and (world.state / "checkpoint.json").read_text() == before
 
 
-@pytest.mark.parametrize("change", [{"head": {"sha": "b" * 40}}, {"head": {"ref": "other"}}, {}])
+@pytest.mark.parametrize("change", [{"head": {"sha": "b" * 40}}, {"head": {"ref": "other"}}, {}, {"number": 50, "merge_commit_sha": "d" * 40}])
 def test_a_second_merge_after_the_measurement_blocks(world, change):
     world.commands.measured = "fixed"
     world.tick()
@@ -706,8 +706,8 @@ def test_a_second_merge_after_the_measurement_blocks(world, change):
     second = world.hub.add_pull(world.hub.pulls[0]["head"]["ref"])
     world.hub.merge(second)
     for key, value in change.items():
-        second[key].update(value)
-    with pytest.raises(sfl.LoopError, match="pull request 51"):
+        second.update({key: {**second[key], **value} if key == "head" else value})
+    with pytest.raises(sfl.LoopError, match="pull request 5[01]"):
         world.tick(30)
     assert world.commands.log.count("builder") == 1
 
@@ -721,6 +721,31 @@ def test_a_merge_the_merger_recorded_is_never_closed_as_unmerged(world):
     assert [world.tick(0.5) for _ in range(4)][1:] == ["finishing: a merge is recorded, waiting for the pull request"] * 3
     world.hub.merge(world.hub.pulls[0])
     assert world.tick() == "merged"
+
+
+@pytest.mark.parametrize("known", ["pull", "ledger"])
+def test_a_published_attempt_is_never_called_never_pushed(world, known):
+    """Stopped right after the PASS and merged; then GitHub shows neither branch nor pull request for a while."""
+    world.hub.down = {"push"} if known == "ledger" else set()
+    world.commands.fail = {"reviewer pass"}
+    world.tick()
+    record, world.hub.down = world.store.current(), set()
+    if known == "ledger":
+        world.hub.notes = [{"state": "success", "description": f"issue-9000 pr=50 sha={record['head']} run=5-{'0' * 16}"}]
+    else:
+        assert record["pull"] == 50
+        world.hub.merge(world.hub.pulls[0])
+        git(world.origin, "update-ref", "-d", f"refs/heads/{record['branch']}")
+    hidden, world.hub.pulls = world.hub.pulls, []
+    for _ in range(4):
+        try:
+            world.tick(0.5)
+        except sfl.LoopError:
+            pass
+    assert world.archived() == []
+    world.hub.pulls = hidden
+    if hidden:
+        assert world.tick() == "merged"
 
 
 def test_a_foreign_commit_on_our_branch_blocks_the_end(world):

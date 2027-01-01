@@ -520,7 +520,7 @@ class Loop:
             return "merged" if record["merge"] else "merged: waiting for the merge commit"
         if record["state"] == "merged":
             raise LoopError("the merged pull request is missing")
-        if record["state"] == "publishing" and not pulls and self.hub.branch_sha(record["branch"]) is None:
+        if record["state"] == "publishing" and not pulls and not record.get("pull") and self.hub.branch_sha(record["branch"]) is None:
             # Our lock proves that no push of ours is still running.
             return self.end(record, "discarded", "never pushed") if self.confirmed(record, lambda: self.nothing(record, policy)) else "waiting: no branch"
         if record["state"] != "finishing":
@@ -552,15 +552,10 @@ class Loop:
             except Rejected as error:
                 raise LoopError("the review could not be withdrawn") from error
             return "finishing: review withdrawn"
-        for entry in self.hub.ledger(policy["merge_ledger"]):
-            note = str(entry.get("description"))
-            if not amc.LEDGER_NOTE.fullmatch(note):
-                raise LoopError("merge ledger has an unreadable entry")
-            if f" sha={record['head']} " not in note:
-                continue
+        for entry in self.announced(record, policy):
             if entry.get("state") == "success":  # the merger knows it before the pull request list shows it
                 return "finishing: a merge is recorded, waiting for the pull request"
-            if not self.run_ended(note):
+            if not self.run_ended(entry["description"]):
                 return "finishing: a merge run is still active"
         still_open = [pull["number"] for pull in pulls if pull["state"] == "open"]
         if still_open:
@@ -572,6 +567,13 @@ class Loop:
             return "finishing: waiting for the second reading"
         return self.end(record, "ended-unmerged", record["reason"])
 
+    def announced(self, record: dict[str, Any], policy: dict[str, Any]) -> list[dict[str, Any]]:
+        """What the merger wrote down about our commit."""
+        entries = self.hub.ledger(policy["merge_ledger"])
+        if not all(amc.LEDGER_NOTE.fullmatch(str(entry.get("description"))) for entry in entries):
+            raise LoopError("merge ledger has an unreadable entry")
+        return [entry for entry in entries if f" sha={record['head']} " in entry["description"]]
+
     def withdrawn(self, record: dict[str, Any], policy: dict[str, Any]) -> Any:
         """The id of our withdrawal while it is the newest review status."""
         review = self.review_status(record["head"], policy) or {}
@@ -582,11 +584,15 @@ class Loop:
         pulls, review = self.pulls(record, policy), self.withdrawn(record, policy)
         if review is None or any(pull["state"] != "closed" or pull["merged_at"] is not None for pull in pulls):
             return None
+        if record.get("pull") and record["pull"] not in [pull["number"] for pull in pulls]:
+            raise LoopError("our pull request is missing")
         if self.hub.branch_sha(record["branch"]) not in {None, record["head"]}:
             raise LoopError("our branch holds another commit")
         return [review, *sorted(pull["number"] for pull in pulls)]
 
     def nothing(self, record: dict[str, Any], policy: dict[str, Any]) -> list[Any] | None:
+        if self.announced(record, policy):
+            raise LoopError("a merge was announced for a commit that seems never pushed")
         return None if self.hub.branch_sha(record["branch"]) or self.pulls(record, policy) else ["no branch"]
 
     def review_status(self, head: str, policy: dict[str, Any]) -> dict[str, Any] | None:
