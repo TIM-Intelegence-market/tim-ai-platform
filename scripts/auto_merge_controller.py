@@ -48,7 +48,7 @@ UNBYPASSABLE_RULES = {"pull_request", "required_status_checks", "non_fast_forwar
 BYPASS_KINDS = ("none", "merger_and_admins", "admins_only")
 ADMIN_ROLE_ID = 5  # GitHub's fixed id of the repository role "admin" in ruleset bypass lists
 MERGE_WINDOW = timedelta(hours=24)
-LEDGER_NOTE = re.compile(r"(?:issue|event)-[0-9]+ pr=[0-9]+ sha=[0-9a-f]{40} run=[0-9a-z]+")
+LEDGER_NOTE = re.compile(r"(?:issue|event)-[0-9]+ pr=[0-9]+ sha=[0-9a-f]{40} run=[0-9a-z]+-[0-9a-f]{16}")
 
 
 def _validate_loop_limits(policy: dict[str, Any]) -> None:
@@ -384,16 +384,16 @@ def daily_limit_blockers(closed: Sequence[dict[str, Any]], policy: dict[str, Any
 
 
 def open_reservations(entries: Sequence[dict[str, Any]], key: str) -> list[str]:
-    """Merges announced under this switch-on whose end was never recorded."""
-    notes: dict[str, set[str]] = {"pending": set(), "success": set()}
+    """Merges announced under this switch-on without a recorded end (success: merged, failure: never sent)."""
+    notes: dict[str, set[str]] = {"pending": set(), "success": set(), "failure": set()}
     for entry in entries:
         if entry.get("state") not in notes or not LEDGER_NOTE.fullmatch(str(entry.get("description"))):
             raise ControllerError("merge ledger has an unreadable entry")
         notes[entry["state"]].add(entry["description"])
-    return sorted(note for note in notes["pending"] - notes["success"] if note.split(" ")[0] == key)
+    return sorted(note for note in notes["pending"] - notes["success"] - notes["failure"] if note.split(" ")[0] == key)
 
 
-def loop_state(api: Any, policy: dict[str, Any], now: datetime) -> tuple[list[str], SwitchOn | None]:
+def loop_state(api: Any, policy: dict[str, Any], now: datetime, own: str | None = None) -> tuple[list[str], SwitchOn | None]:
     """Blockers from off switch, earlier runs and daily limit, and the switch-on everything must be bound to."""
     number = policy["control_issue"]["number"]
     issue, events = api.issue(number), api.issue_events(number)
@@ -401,9 +401,17 @@ def loop_state(api: Any, policy: dict[str, Any], now: datetime) -> tuple[list[st
     if problems:
         return problems, None
     current = switch_on(issue, events)
-    unclear = open_reservations(api.ledger(policy["merge_ledger"]), current.key)
+    entries = api.ledger(policy["merge_ledger"])
+    unclear = open_reservations(entries, current.key)
+    if own is not None and own not in unclear:
+        return ["own merge reservation is not recorded or belongs to another switch-on"], current
+    unclear = [note for note in unclear if note != own]
     if unclear:  # a merge may have happened without an answer; only an owner's new switch-on clears this
         return [f"unfinished merge: {note}" for note in unclear], current
+    # The ledger knows a merge before GitHub's pull request list may show it.
+    if sum(entry["state"] == "success" and _time(entry.get("created_at")) > now - MERGE_WINDOW
+           for entry in entries) >= policy["max_merges_per_day"]:
+        return ["daily limit reached: the merge ledger records a merge in the last 24 hours"], current
     closed = api.closed_pulls_since(policy["base_branch"], now - MERGE_WINDOW)
     return daily_limit_blockers(closed, policy, now), current
 
@@ -702,7 +710,7 @@ class Decision:
 
 
 def decide(api: Any, gate: Callable[[dict[str, Any]], list[str]], policy: dict[str, Any], repo: str,
-           number: int, merge_guard: Callable[[], list[str]] | None = None, on: SwitchOn | None = None) -> Decision:
+           number: int, merge_guard: Callable[..., list[str]] | None = None, on: SwitchOn | None = None) -> Decision:
     """Evaluate one PR and, when allowed by the policy, take exactly one step towards merging it."""
     try:
         pr = api.pull(number)
@@ -753,10 +761,14 @@ def decide(api: Any, gate: Callable[[dict[str, Any]], list[str]], policy: dict[s
         if on is None:
             return Decision(number, "blocked", sha, ["no switch-on to bind the merge to"])
         # Announce first, in a place nobody can edit: until the end is recorded, no later run merges anything.
-        note = f"{on.key} pr={number} sha={sha} run={os.environ.get('GITHUB_RUN_ID') or 'local'}"
+        note = f"{on.key} pr={number} sha={sha} run={os.environ.get('GITHUB_RUN_ID') or 'local'}-{os.urandom(8).hex()}"
         api.add_ledger(policy["merge_ledger"], "pending", note)
-        if open_reservations(api.ledger(policy["merge_ledger"]), on.key) != [note]:
-            return Decision(number, "blocked", sha, ["merge reservation is not recorded or not exclusive"])
+        # Read everything again after the reservation: an off switch in between still stops this merge, and a second
+        # controller sees this reservation or is seen here.
+        problems = merge_guard(note) if merge_guard is not None else ["no merge guard"]
+        if problems:
+            api.add_ledger(policy["merge_ledger"], "failure", note)  # nothing was sent, so this end is certain
+            return Decision(number, "blocked", sha, problems)
         try:  # a lost answer may hide a merge that happened: never report it as blocked and carry on
             answer = api.merge(number, sha, policy["merge_method"])
         except Exception as error:
@@ -801,9 +813,9 @@ def run(api: Any, gate: Callable[[dict[str, Any]], list[str]], policy: dict[str,
     except ControllerError as error:
         emit(f"controller failed closed: {error}")
         return 1
-    def guard() -> list[str]:
+    def guard(own: str | None = None) -> list[str]:
         rules = rulesets_blockers(*fetch_rulesets(api, policy), policy) if policy["require_rulesets"] else []
-        loop, current = loop_state(api, policy, clock())
+        loop, current = loop_state(api, policy, clock(), own)
         if not loop and current != on:
             loop = ["switched off and on again during this run"]
         return [f"rulesets: {item}" for item in rules] + [f"loop: {item}" for item in loop]
@@ -899,7 +911,8 @@ class GhApi:
     def ledger(self, spec: dict[str, Any]) -> list[dict[str, Any]]:
         """Every note of the merger app on the ledger commit. Commit statuses can be added but never edited or deleted."""
         entries = self._pages(f"repos/{self.repo}/commits/{self._sha(spec['commit'])}/statuses", None, until_empty=True)
-        if not all(isinstance(entry, dict) and isinstance(entry.get("creator"), dict) for entry in entries):
+        if not all(isinstance(entry, dict) and isinstance(entry.get("creator"), dict)
+                   and type(entry["creator"].get("id")) is int for entry in entries):
             raise ApiError("merge ledger is unreadable")
         return [entry for entry in entries
                 if entry.get("context") == spec["context"] and entry["creator"].get("id") == spec["creator_id"]]

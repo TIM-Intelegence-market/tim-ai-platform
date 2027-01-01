@@ -180,7 +180,7 @@ class FakeApi:
 
     def add_ledger(self, spec, state, note):
         self._maybe_fail(f"add_ledger {state}")
-        self.notes.append({"state": state, "description": note})
+        self.notes.append({"state": state, "description": note, "created_at": f"{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}"})
 
     def closed_pulls_since(self, base, since):
         self._maybe_fail("closed_pulls_since")
@@ -538,7 +538,7 @@ def test_the_rulesets_are_read_again_right_before_the_merge():
     original = api.rulesets
     api.rulesets = lambda: (reads.append(1), original())[1]
     assert outcome(api)[2] == [("merge", 7, SHA, "squash")]
-    assert len(reads) == 2, "once at the start of the run and once right before the merge"
+    assert len(reads) == 3, "once at the start of the run before and again after the reservation"
 
 
 def test_a_ruleset_that_changes_after_the_start_of_the_run_blocks_the_merge():
@@ -632,13 +632,13 @@ def test_two_switch_ons_in_the_same_second_are_different():
     assert len(outcome(reviewed(api, "event-4"))[2]) == 1
 
 
-NOTE = f"issue-9000 pr=6 sha={SHA} run=1"
+NOTE = f"issue-9000 pr=6 sha={SHA} run=1-{'0' * 16}"
 
 
 @pytest.mark.parametrize("notes", [
     [{"state": "pending", "description": NOTE}],
     [{"state": "success", "description": NOTE.replace("pr=6", "pr=5")}, {"state": "pending", "description": NOTE}],
-    [{"state": "failure", "description": NOTE}], [{"state": "pending", "description": "x"}],
+    [{"state": "error", "description": NOTE}], [{"state": "pending", "description": "x"}],
     [{"state": "pending", "description": None}],
 ])
 def test_an_unfinished_or_unreadable_merge_note_keeps_the_loop_stopped(notes):
@@ -660,13 +660,46 @@ def test_a_merge_without_a_recorded_end_stops_later_runs_until_the_owner_switche
     assert outcome(reviewed(api, "event-2"))[2] == [*before, ("merge", 8, SHA, "squash")]
 
 
+@pytest.mark.parametrize("events", [
+    [event(1, "closed", "tim-owner")],
+    [event(1, "closed", "tim-owner"), event(2, "reopened", "tim-owner")],
+])
+def test_switching_off_while_the_reservation_is_written_stops_the_merge(events):
+    api = FakeApi()
+    add = api.add_ledger
+
+    def add_and_switch(spec, state, note):
+        add(spec, state, note)
+        api.events = events
+        api.control["state"] = "open" if len(events) == 2 else "closed"
+
+    api.add_ledger = add_and_switch
+    code, decisions, calls = outcome(api)
+    assert calls == [] and decisions[0]["outcome"] == "blocked"
+    assert [note["state"] for note in api.notes] == ["pending", "failure"]  # a certain end, so nothing stays locked
+    assert amc.open_reservations(api.notes, "issue-9000") == []
+
+
+@pytest.mark.parametrize("age, merges", [(23, 0), (25, 1), (None, 0)])
+def test_a_merge_in_the_ledger_counts_for_the_daily_limit_before_the_pull_list_shows_it(age, merges):
+    api = FakeApi()
+    at = None if age is None else f"{datetime.now(timezone.utc) - timedelta(hours=age):%Y-%m-%dT%H:%M:%SZ}"
+    api.notes = [{"state": "success", "description": NOTE, "created_at": at}]
+    assert run_closed(api)[0] in (0, 1) and len(api.calls) == merges
+
+
+def test_a_combined_status_without_a_total_blocks():
+    status = {key: value for key, value in GOOD_STATUS.items() if key != "total_count"}
+    assert outcome(FakeApi(status=status))[2] == []
+
+
 def test_the_reservation_is_written_before_the_merge_and_must_be_exclusive():
     api = FakeApi()
     assert len(outcome(api)[2]) == 1 and [note["state"] for note in api.notes] == ["pending", "success"]
     assert outcome(FakeApi(fail={"add_ledger pending"}))[2] == []
     for extra in ([], [{"state": "pending", "description": NOTE}]):  # not stored, or a second controller was faster
         api = FakeApi()
-        api.add_ledger = lambda spec, state, note: api.notes.extend(extra and [*extra, {"state": state, "description": note}])
+        api.add_ledger = lambda spec, state, note: api.notes.extend(extra and [*extra, {"state": state, "description": note}] if state == "pending" else [])
         assert outcome(api)[2] == []
 
 
@@ -1114,6 +1147,9 @@ def test_ledger_requests_keep_only_notes_of_the_merger_app():
     assert f"description={NOTE}" in gh.argv[2] and "state=pending" in gh.argv[2] and len(NOTE) <= 140
     with pytest.raises(amc.ApiError):
         amc.GhApi(REPO, Gh([json.dumps([{**mine, "creator": None}]), json.dumps([])])).ledger(spec)
+    for creator in ({}, {"id": "424"}):
+        with pytest.raises(amc.ApiError):
+            amc.GhApi(REPO, Gh([json.dumps([{**mine, "creator": creator}]), json.dumps([])])).ledger(spec)
 
 
 @pytest.mark.parametrize("change", [
