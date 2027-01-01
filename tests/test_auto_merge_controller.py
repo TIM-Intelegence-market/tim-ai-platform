@@ -680,6 +680,44 @@ def test_switching_off_while_the_reservation_is_written_stops_the_merge(events):
     assert amc.open_reservations(api.notes, "issue-9000") == []
 
 
+@pytest.mark.parametrize("events", [
+    [event(1, "closed", "tim-owner")], [event(1, "closed", "tim-owner"), event(2, "reopened", "tim-owner")]])
+def test_switching_off_during_the_last_check_stops_the_merge(events):
+    api = FakeApi()
+    original = api.closed_pulls_since
+
+    def closed_pulls_since(base, since):
+        if api.notes:  # the slow reads after the reservation; the switch was already read before them
+            api.events, api.control["state"] = events, "open" if len(events) == 2 else "closed"
+        return original(base, since)
+
+    api.closed_pulls_since = closed_pulls_since
+    assert outcome(api)[2] == [] and [note["state"] for note in api.notes] == ["pending", "failure"]
+
+
+@pytest.mark.parametrize("change", ["withdrawn", "unreadable"])
+def test_a_review_withdrawn_after_the_reservation_stops_the_merge(change):
+    api = FakeApi()
+    add = api.add_ledger
+
+    def add_and_change(spec, state, note):
+        add(spec, state, note)
+        api.status = status_of(status_entry(), review_entry(state="failure"))
+        if change == "unreadable":
+            api.fail = {"commit_status"}
+
+    api.add_ledger = add_and_change
+    assert outcome(api)[2] == [] and [note["state"] for note in api.notes] == ["pending", "failure"]
+
+
+def test_every_reservation_is_unique_even_when_the_same_workflow_run_is_repeated(monkeypatch):
+    monkeypatch.setenv("GITHUB_RUN_ID", "5")
+    first, second = FakeApi(), FakeApi()
+    outcome(first), outcome(second)
+    assert first.notes[0]["description"] != second.notes[0]["description"]
+    assert all(amc.LEDGER_NOTE.fullmatch(api.notes[0]["description"]) for api in (first, second))
+
+
 @pytest.mark.parametrize("age, merges", [(23, 0), (25, 1), (None, 0)])
 def test_a_merge_in_the_ledger_counts_for_the_daily_limit_before_the_pull_list_shows_it(age, merges):
     api = FakeApi()

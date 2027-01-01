@@ -765,7 +765,11 @@ def decide(api: Any, gate: Callable[[dict[str, Any]], list[str]], policy: dict[s
         api.add_ledger(policy["merge_ledger"], "pending", note)
         # Read everything again after the reservation: an off switch in between still stops this merge, and a second
         # controller sees this reservation or is seen here.
-        problems = merge_guard(note) if merge_guard is not None else ["no merge guard"]
+        try:
+            problems = reviewer_blockers(api.commit_status(sha)["statuses"], policy, on.key)
+            problems += merge_guard(note) if merge_guard is not None else ["no merge guard"]
+        except Exception as error:
+            problems = [f"{type(error).__name__}: {error}"[:300]]
         if problems:
             api.add_ledger(policy["merge_ledger"], "failure", note)  # nothing was sent, so this end is certain
             return Decision(number, "blocked", sha, problems)
@@ -818,6 +822,12 @@ def run(api: Any, gate: Callable[[dict[str, Any]], list[str]], policy: dict[str,
         loop, current = loop_state(api, policy, clock(), own)
         if not loop and current != on:
             loop = ["switched off and on again during this run"]
+        # The off switch is read once more as the very last request, so nothing slower sits between it and the merge.
+        number = policy["control_issue"]["number"]
+        issue, events = api.issue(number), api.issue_events(number)
+        last = control_blockers(issue, events, policy)
+        if last or switch_on(issue, events) != on:
+            loop += last or ["switched off and on again during this run"]
         return [f"rulesets: {item}" for item in rules] + [f"loop: {item}" for item in loop]
 
     merged = 0
