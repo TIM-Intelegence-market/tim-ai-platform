@@ -27,6 +27,7 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -344,8 +345,8 @@ def install(operator: str) -> None:
     operator_uid = require_empty_place(operator)
     for number in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, interrupted)
-    begin()
     try:
+        begin()
         for path, mode in ((BASE, 0o755), (CONTROL, 0o700), (launch.SECRETS, 0o700), (DATA / "work", 0o711)):
             folder(path, mode)
         for text, step in (("Netzregeln", lambda: launch.guard_network(HERE / "pf.rules")),  # first: cheap, and nobody could try it before
@@ -671,6 +672,15 @@ def take_jobs_back(made: "dict[str, Any]") -> None:
     note(more={"jobs": {}})
 
 
+def require_own_folders() -> None:
+    """A link, or a folder somebody else may write to, could make us follow a record that is not ours."""
+    for path, kind in ((DATA, stat.S_ISDIR), (JOURNAL, stat.S_ISREG), (BASE, stat.S_ISDIR)):
+        if path != BASE or os.path.lexists(BASE):
+            info = path.lstat()
+            if not kind(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+                raise Failed(f"{path} is not as we made it, nothing was touched")
+
+
 def remove() -> None:
     """Works on a half-finished installation too, and can be repeated until it succeeds. Once begun it can only be finished.
 
@@ -684,6 +694,7 @@ def remove() -> None:
             raise Failed(f"no record of an installation of ours, nothing was touched: {leftovers()}")
         say("Es ist nichts eingerichtet.")
         return
+    require_own_folders()
     note(more={"removing": True})  # from here on no launcher starts anything, one that is already waiting included
     made = journal()
     if str(launch.SUDOERS) in made["paths"]:

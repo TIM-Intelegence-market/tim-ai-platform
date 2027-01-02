@@ -65,6 +65,7 @@ class Store:
 
     def __init__(self, root: Path) -> None:
         self.root, self.current_path, self.archive = root, root / "current.json", root / "archive"
+        self.merges_path = root / "merges.json"
         self.lock_fd = -1
 
     @contextmanager
@@ -118,6 +119,13 @@ class Store:
             raise LoopError(f"state file {path.name} is unreadable")
         return value
 
+    def merges(self) -> dict[str, Any]:
+        """Every merge into the base branch that was ever seen: number, then branch and commit."""
+        value = self._read(self.merges_path)
+        if not all(re.fullmatch(r"[0-9]+", number) and isinstance(entry, list) and len(entry) == 2 for number, entry in value.items()):
+            raise LoopError("state file merges.json is unreadable")
+        return value
+
     def current(self) -> dict[str, Any] | None:
         if not self.current_path.exists():
             return None
@@ -167,11 +175,18 @@ class Hub(amc.GhApi):
         super().__init__(repo, self._run)
         self.raw_runner = runner
         self.keep_open: Callable[[], int] = lambda: -1
+        self.saw: Callable[[list[Any]], None] = lambda answers: None
 
     def _run(self, command: Sequence[str], **options: Any) -> Any:
         """Every child keeps our lock open: after a crash no later run starts while a push or request is still on its way."""
         fd = self.keep_open()
         return self.raw_runner(command, pass_fds=[fd] if fd >= 0 else [], **options)
+
+    def _gh(self, *args: str) -> Any:
+        """Every answer goes to `saw` page by page, before anybody checks it, asks on or concludes anything."""
+        answer = super()._gh(*args)
+        self.saw(answer if isinstance(answer, list) else [answer])
+        return answer
 
     def now(self) -> datetime:
         """GitHub's clock. The clock of this machine decides nothing."""
@@ -297,7 +312,25 @@ def read_slip(path: Path, owner_uid: int, listed: Sequence[str]) -> dict[str, An
 class Loop:
     def __init__(self, config: dict[str, Any], store: Store, hub: Any, commands: Any) -> None:
         self.config, self.store, self.hub, self.commands = config, store, hub, commands
+        if hub is not None:
+            hub.saw = self.saw
         self.repository = Path(config["repository"])
+
+    def saw(self, pulls: list[Any]) -> None:
+        """Keeps number, branch and commit of every merge into our base branch, ours or not. Nothing is ever taken out again."""
+        known = self.store.merges()
+        new = {str(pull["number"]): [(pull.get("head") or {}).get("ref"), (pull.get("head") or {}).get("sha")] for pull in pulls
+               if isinstance(pull, dict) and type(pull.get("number")) is int and pull.get("merged_at")
+               and (pull.get("base") or {}).get("ref") == self.config["base_branch"]}
+        new = {number: entry for number, entry in new.items() if None in known.get(number, [None])}
+        if new:
+            self.store.replace(self.store.merges_path, {**known, **new})
+
+    def unsettled(self, record: dict[str, Any]) -> list[int]:
+        """Merges of this attempt that nobody has measured or accepted yet."""
+        settled = {merge[0] for merge in record.get("accepted", [])} | ({record.get("pull")} if record["state"] == "measured" else set())
+        ours = {int(number) for number, (branch, sha) in self.store.merges().items() if branch == record["branch"] or (sha and sha == record.get("head"))}
+        return sorted(ours - settled)
 
     # --- git, without a work tree and without hooks ---------------------------------------------------------------
     def git(self, *args: str, data: bytes | None = None, env: dict[str, str] | None = None) -> bytes:
@@ -418,9 +451,6 @@ class Loop:
         """Compare every merge since the last confirmed comparison with the whole archive, however old the attempt is."""
         path = self.store.root / "checkpoint.json"
         since = amc._time(self.store._read(path).get("checked_until"))
-        for item in archive:  # seen by the operator's helper, but not yet decided; independent of any time window
-            for number in set(item.get("unsettled", [])) - {merge[0] for merge in item.get("accepted", [])}:
-                raise LoopError(f"pull request {number} merged our branch too and waits for the operator")
         for pull in self.hub.closed_pulls_since(base_branch, since):
             head = pull.get("head") or {}
             if "merged_at" not in pull or not head.get("ref") or not amc.SHA.fullmatch(str(head.get("sha"))):
@@ -440,6 +470,9 @@ class Loop:
                           pulls=sorted({*record.get("pulls", []), merge[0]}))
             self.store.reopen(record)
             return True  # the checkpoint stays, so the next call looks for more
+        for item in archive:  # seen at any time by anybody, even if GitHub does not show it now
+            for number in self.unsettled(item):
+                raise LoopError(f"pull request {number} merged our branch too and waits for the operator")
         until = now - timedelta(hours=1)
         if until > since:
             self.store.replace(path, {"checked_until": until.strftime("%Y-%m-%dT%H:%M:%SZ")})
@@ -527,21 +560,12 @@ class Loop:
         """Every pull request of our branch that was ever seen. A number is kept at once; the search may forget it, we do not."""
         pulls = self.hub.pulls_of(record["branch"])
         known, found = set(record.get("pulls", [])), {pull["number"] for pull in pulls}
-        self.keep_seen(record, pulls)
-        for number in sorted(known - found):
-            pulls.append(self.hub.pull_of(number, record["branch"]))
-            self.keep_seen(record, pulls[-1:])
+        if found - known:
+            self.store.save(record, pulls=sorted(known | found))
+        pulls += [self.hub.pull_of(number, record["branch"]) for number in sorted(known - found)]
         if any((pull.get("head") or {}).get("sha") != record["head"] or pull["base"]["ref"] != policy["base_branch"] for pull in pulls):
             raise LoopError("a pull request of this branch has another head or base")
         return pulls
-
-    def keep_seen(self, record: dict[str, Any], pulls: list[dict[str, Any]]) -> None:
-        """Before any further question: a later answer may be missing or different. A merge blocks the next fault until it is settled."""
-        numbers = {*record.get("pulls", []), *(pull["number"] for pull in pulls)}
-        merged = {pull["number"] for pull in pulls if pull["merged_at"] is not None and pull["base"]["ref"] == self.config["base_branch"]}
-        merged = {*record.get("unsettled", []), *merged} - ({record.get("pull")} if record["state"] == "merged" else set())
-        if numbers != set(record.get("pulls", [])) or merged != set(record.get("unsettled", [])):
-            self.store.save(record, pulls=sorted(numbers), unsettled=sorted(merged))
 
     def follow(self, record: dict[str, Any]) -> str:
         """Works with the loop switched off as well: reading, withdrawing and closing are always allowed."""
@@ -550,10 +574,9 @@ class Loop:
             return self.measure(record)
         pulls = self.pulls(record, policy)
         merged = [pull for pull in pulls if pull["merged_at"] is not None]
-        if merged:  # a merge once seen stays in the record, whatever GitHub answers later
+        if merged:  # the first one that was seen stays the one to measure; a further one waits in unsettled()
             first = (record.get("pull") if record["state"] == "merged" else None) or merged[0]["number"]
-            self.store.save(record, state="merged", pull=first, merge=next((pull.get("merge_commit_sha") for pull in merged if pull["number"] == first), None),
-                            unsettled=sorted({*record.get("unsettled", []), *(pull["number"] for pull in merged)} - {first}))
+            self.store.save(record, state="merged", pull=first, merge=next((pull.get("merge_commit_sha") for pull in merged if pull["number"] == first), None))
             return "merged" if record["merge"] else "merged: waiting for the merge commit"
         if record["state"] == "merged":
             raise LoopError("the merged pull request is missing")
@@ -712,6 +735,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         store, hub = Store(Path(config["state"])), Hub(config["repo"])
         if args.command == "init":
             store.archive.mkdir(mode=0o700)
+            store._write(store.merges_path, {}, os.O_EXCL)
             store._write(store.root / "checkpoint.json", {"checked_until": hub.now().strftime("%Y-%m-%dT%H:%M:%SZ")}, os.O_EXCL)
             result = "ready"
         else:

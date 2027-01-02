@@ -44,7 +44,7 @@ MIN_FREE, MAX_LOAD = 15_000_000_000, 15.0
 NEW_TEST = re.compile(r"tests/test_selffix_[0-9]{1,9}_[0-9a-f]{16}\.py")
 NOTE = r"[A-Za-z0-9ÄÖÜäöüß][A-Za-z0-9ÄÖÜäöüß .,:#/_()-]{0,199}"  # never an option
 RESOLVE = re.compile(rf"show|(close|measured)\n[0-9a-f]{{16}}\n{NOTE}|accept\n[0-9a-f]{{16}}\n[0-9]{{1,9}}\n{NOTE}"
-                     rf"|replace\n(current\.json|checkpoint\.json|archive/[0-9a-f]{{16}}\.json)\n{NOTE}")
+                     rf"|replace\n(current\.json|checkpoint\.json|merges\.json|archive/[0-9a-f]{{16}}\.json)\n{NOTE}")
 PFCTL = "/sbin/pfctl"
 STOPPED: list[int] = []  # signals received; a flag and no exception, so that no clean-up can be cut in half
 

@@ -547,6 +547,20 @@ def test_without_a_record_a_folder_in_our_place_is_not_ours(install, mac, tmp_pa
     assert mac.data.exists() and [path.name for path in other.iterdir()] == ([name] if name else [])
 
 
+def test_a_link_to_a_folder_with_an_old_record_is_not_followed(install, mac, tmp_path):
+    other = tmp_path / "other"
+    mac.data.rename(other)
+    mac.data.symlink_to(other)
+    with pytest.raises(install.Failed, match="not as we made it"):
+        install.remove()
+    mac.data.unlink()
+    other.rename(mac.data)
+    install.JOURNAL.chmod(0o666)
+    with pytest.raises(install.Failed, match="not as we made it"):
+        install.remove()
+    assert deleted(mac) == set() and install.launch.SUDOERS.exists() and (mac.data / "control").exists()
+
+
 def test_our_folder_appears_only_together_with_its_record(install, mac, tmp_path, monkeypatch):
     install.remove()
     monkeypatch.setattr(install.os, "rename", lambda *a: (_ for _ in ()).throw(OSError("full")))
@@ -554,6 +568,24 @@ def test_our_folder_appears_only_together_with_its_record(install, mac, tmp_path
         install.begin()
     assert not mac.data.exists() and not list(tmp_path.glob("tim-selffix-neu-*"))
     monkeypatch.undo()
+
+
+def test_a_stop_right_after_the_first_folder_is_taken_back(install, mac, monkeypatch):
+    install.remove()
+    rename, calls = install.os.rename, []
+
+    def stopped(old, new):
+        rename(old, new)
+        calls.append(new)
+        if len(calls) == 1:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(install.os, "rename", stopped)
+    monkeypatch.setattr(install, "require_empty_place", lambda operator: 501)
+    monkeypatch.setattr(install.signal, "signal", lambda *a: None)
+    with pytest.raises(KeyboardInterrupt):
+        install.install("x")
+    assert calls[0] == mac.data and not mac.data.exists()
 
 
 def test_a_fresh_record_names_both_folders(install, monkeypatch, tmp_path):

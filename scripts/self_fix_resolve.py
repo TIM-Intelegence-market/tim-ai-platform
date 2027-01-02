@@ -9,7 +9,8 @@ closed while one of its pull requests is open, and a merge is never turned into 
 - `accept RUN PULL NOTE`: a merge of an archived attempt that came about in another way than known. The first merge of an attempt
   opens it again and then needs `measured`; only a further one is settled by this command alone.
 - `replace FILE NOTE`: put a record from standard input in the place of an unreadable one, which is kept beside it. For
-  checkpoint.json the input is ignored: the comparison simply starts again before the oldest attempt.
+  checkpoint.json the input is ignored: the comparison simply starts again before the oldest attempt. The same for
+  merges.json, which keeps what can still be read and then asks for a new checkpoint.json.
 """
 from __future__ import annotations
 
@@ -43,16 +44,12 @@ class Resolver(loop.Loop):
             raise loop.LoopError("this attempt is not the open one")
         return record
 
-    def readings(self, record: dict[str, Any], keep: bool = False) -> list[dict[str, Any]]:
-        """All pull requests of the branch, whatever commit they hold now. `keep` writes into the open record what was seen."""
+    def readings(self, record: dict[str, Any]) -> list[dict[str, Any]]:
+        """All pull requests of the branch, whatever commit they hold now."""
         pulls = {pull["number"]: pull for pull in self.hub.pulls_of(record["branch"])}
-        missing = [number for number in record.get("pulls", []) if number not in pulls]
-        if keep:
-            self.keep_seen(record, list(pulls.values()))
-        for number in missing:
-            pulls[number] = self.hub.pull_of(number, record["branch"])
-            if keep:
-                self.keep_seen(record, [pulls[number]])
+        for number in record.get("pulls", []):
+            if number not in pulls:
+                pulls[number] = self.hub.pull_of(number, record["branch"])
         return [pulls[number] for number in sorted(pulls)]
 
     def show(self) -> str:
@@ -66,17 +63,16 @@ class Resolver(loop.Loop):
         policy, record = self.require_off(), self.open_record(run)
         if record["state"] not in {"publishing", "published", "finishing"}:
             raise loop.LoopError("this state needs no help or another command")
-        pulls = self.readings(record, keep=True)
+        pulls = self.readings(record)
         if any(pull["state"] != "closed" for pull in pulls):
             raise loop.LoopError("a pull request of this branch is still open; close it first")
         # into our base branch first; only such a merge runs anywhere and can be measured
         merged = sorted((pull for pull in pulls if pull["merged_at"] is not None), key=lambda pull: pull["base"]["ref"] != self.config["base_branch"])
         if merged:
             merge = self.merge_of_attempt(record, merged[0]["number"])
-            others = sorted({*record.get("unsettled", [])} - {merge[0]})
             self.store.save(record, state="merged", pull=merge[0], merge=merge[1], note=note, pulls=[pull["number"] for pull in pulls],
-                            accepted=[merge], unsettled=others)
-            further = "".join(f"; #{number} was merged too and needs its own check and `accept` afterwards" for number in others)
+                            accepted=[merge])
+            further = "".join(f"; #{number} was merged too and needs its own check and `accept` afterwards" for number in self.unsettled(record))
             return f"it was merged as #{merge[0]}: check the fix, then use `measured`{further}"
         self.store.save(record, state="finishing", reason=record.get("reason") or "closed by the operator",
                         pulls=[pull["number"] for pull in pulls])
@@ -112,7 +108,7 @@ class Resolver(loop.Loop):
         return self.merge_of(pull)
 
     def unmerged(self, record: dict[str, Any], policy: dict[str, Any]) -> list[Any] | None:
-        pulls, review = self.readings(record, keep=True), self.withdrawn(record, policy)
+        pulls, review = self.readings(record), self.withdrawn(record, policy)
         if review is None or any(pull["state"] != "closed" or pull["merged_at"] is not None for pull in pulls):
             return None
         return [review, self.hub.branch_sha(record["branch"]), *(pull["number"] for pull in pulls)]
@@ -156,7 +152,7 @@ class Resolver(loop.Loop):
             return "the run has another name"
         if not sha("head") and (state not in {"reserved", "discarded"} or "head" in record):
             return "the commit of the attempt is missing"
-        if any(not isinstance(record.get(key, []), list) or any(type(item) is not int for item in record.get(key, [])) for key in ("pulls", "unsettled")):
+        if not isinstance(record.get("pulls", []), list) or any(type(item) is not int for item in record.get("pulls", [])):
             return "the pull requests are unreadable"
         if not isinstance(record.get("accepted", []), list) or any(
                 not isinstance(item, list) or len(item) != 2 or type(item[0]) is not int or not amc.SHA.fullmatch(str(item[1]))
@@ -178,7 +174,9 @@ class Resolver(loop.Loop):
 
     def usable(self, name: str, path: Path) -> bool:
         try:
-            value = self.store._read(path)
+            value = self.store.merges() if name == "merges.json" else self.store._read(path)
+            if name == "merges.json":
+                return True
             if name == "checkpoint.json":
                 amc._time(value.get("checked_until"))
                 return True
@@ -208,23 +206,11 @@ class Resolver(loop.Loop):
         raise loop.LoopError("too many damaged copies")
 
     @staticmethod
-    def numbers_in(text: str) -> tuple[set[int], set[int]]:
-        """Pull requests an old record still names, readable or not: all of them, and those known as merged."""
-        def lists(key: str) -> str:
-            return " ".join(re.findall(rf'"{key}"\s*:\s*(\[[^"\]]*|[0-9]+)', text))
-
-        merged = {int(number) for number in re.findall(r"[0-9]+", lists("unsettled"))}
-        if re.search(r'"state"\s*:\s*"(merged|measured)"|"merge"\s*:\s*"', text):
-            merged |= {int(number) for number in re.findall(r"[0-9]+", lists("pull"))}
-        merged |= {int(number) for number in re.findall(r'\[\s*([0-9]{1,9})\s*,\s*"[0-9a-f]{40}"', text)}  # as in "accepted"
-        return merged | {int(number) for number in re.findall(r"[0-9]+", lists("pulls") + " " + lists("pull"))}, merged
-
-    def keep_known(self, record: dict[str, Any], *texts: str) -> None:
-        """What an old record knew goes into the new one: each number is then asked for by itself, and a merge waits for the operator."""
-        for known, merged in map(self.numbers_in, texts):
-            settled = {item[0] for item in record.get("accepted", [])} | ({record["pull"]} if record["state"] == "measured" else set())
-            record["pulls"] = sorted({*record.get("pulls", []), *known})
-            record["unsettled"] = sorted({*record.get("unsettled", []), *merged} - settled)
+    def keep_known(record: dict[str, Any], *texts: str) -> None:
+        """Pull requests an old record still names, readable or not, go into the new one, so that each is asked for by itself."""
+        for text in texts:
+            named = " ".join(re.findall(r'"pulls?"\s*:\s*(\[[^"\]]*|[0-9]+)', text))
+            record["pulls"] = sorted({*record.get("pulls", []), *map(int, re.findall(r"[0-9]+", named))})
 
     def require_github_agrees(self, record: dict[str, Any]) -> None:
         """An archived attempt may only claim what GitHub shows: every merge of its branch is named, and every named one is real."""
@@ -265,12 +251,18 @@ class Resolver(loop.Loop):
     def replace(self, name: str, note: str, raw: bytes) -> str:
         self.require_off()
         path = self.store.root / name
-        if name not in {"current.json", "checkpoint.json"} and not re.fullmatch(r"archive/[0-9a-f]{16}\.json", name):
+        if name not in {"current.json", "checkpoint.json", "merges.json"} and not re.fullmatch(r"archive/[0-9a-f]{16}\.json", name):
             raise loop.LoopError("unknown file")
         if not path.exists():
             raise loop.LoopError("this file does not exist")
         if self.usable(name, path):
             raise loop.LoopError("this file is readable and stays")
+        if name == "merges.json":
+            entries = re.findall(r'"([0-9]{1,9})"\s*:\s*\[\s*"([^"\\]*)"\s*,\s*"([0-9a-f]{40})"\s*\]', path.read_text(encoding="utf-8", errors="replace"))
+            self.keep(path, "merges")
+            self.store.replace(self.store.root / "checkpoint.json", {})  # first: what cannot be read any more must be looked for again
+            self.store.replace(path, {number: [branch, sha] for number, branch, sha in entries})
+            return f"{len(entries)} merges could still be read; now replace checkpoint.json, then all since the oldest attempt are compared again"
         if name == "checkpoint.json":
             self.keep(path, "checkpoint")
             known = [*self.store.archived(), *(record for record in [self.store.current()] if record)]
@@ -291,7 +283,8 @@ class Resolver(loop.Loop):
         known = path.read_text(encoding="utf-8", errors="replace")
         if name == "current.json":
             record["accepted"] = []  # what was accepted or merged before is only a claim now; GitHub is asked again
-            record.pop("merge", None)
+            for claim in ("merge", "seen"):
+                record.pop(claim, None)
             self.keep_known(record, known, self.require_same_attempt(record))
         else:
             self.keep_known(record, known)
