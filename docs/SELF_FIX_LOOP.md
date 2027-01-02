@@ -54,8 +54,10 @@ gepusht) oder `finishing → ended-unmerged`.
    abbricht oder nur `show` lief. Gehört einer zu einem Versuch im Archiv und ist weder nachgemessen noch angenommen, sperrt er den nächsten Fehler.
    Namen von Branch und Commit kommen dort nur dazu; fehlt einer, wird einmal nachgefragt und sonst gesperrt.
 
-Nicht Lesbares ändert keinen Zustand und sperrt neue Arbeit; ein beschädigtes `merges.json` hält auch das Abschließen an, bis der Betreiber es ersetzt. Dabei rät
-niemand, was zusammengehört: Die neue Liste schreibt der Betreiber, und jede noch lesbare Nummer und jeder Name unserer Versuche muss darin stehen. Ein Zeitablauf allein gibt nie etwas frei.
+Nicht Lesbares ändert keinen Zustand und sperrt neue Arbeit. Ein Zeitablauf allein gibt nie etwas frei.
+Jede Zustandsdatei trägt eine Prüfsumme; auch ein Schaden, der noch gültiges JSON ergibt, gilt als nicht lesbar.
+`merges.json` gibt es zweimal (`merges-copy.json`). Ist eine der beiden beschädigt, hält alles an, bis der Betreiber sie mit `replace merges.json` aus der
+anderen herstellt; aus der beschädigten wird nie etwas gelesen. Sind beide beschädigt, bleibt es gesperrt, und nur eine neue Einrichtung hilft.
 
 ## Was das nicht beweist
 

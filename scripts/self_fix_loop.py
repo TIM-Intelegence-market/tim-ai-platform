@@ -60,12 +60,16 @@ def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def is_sha(value: Any) -> bool:
+    return isinstance(value, str) and bool(amc.SHA.fullmatch(value))
+
+
 class Store:
     """One open record, an archive nobody deletes from, and the lock that makes this process the only writer."""
 
     def __init__(self, root: Path) -> None:
         self.root, self.current_path, self.archive = root, root / "current.json", root / "archive"
-        self.merges_path = root / "merges.json"
+        self.merges_paths = (root / "merges-copy.json", root / "merges.json")  # two equal ones, so that one can be damaged and nothing is lost
         self.lock_fd = -1
 
     @contextmanager
@@ -90,10 +94,15 @@ class Store:
         finally:
             os.close(handle)
 
+    @staticmethod
+    def _sum(value: dict[str, Any]) -> str:
+        return _digest(json.dumps(value, sort_keys=True).encode())
+
     def _write(self, path: Path, value: dict[str, Any], flags: int) -> None:
+        value = {key: item for key, item in value.items() if key != "sum"}  # a record the operator copied may still carry its old one
         handle = os.open(path, os.O_WRONLY | os.O_CREAT | flags, 0o600)
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
-            json.dump(value, stream, indent=1, sort_keys=True)
+            json.dump({**value, "sum": self._sum(value)}, stream, indent=1, sort_keys=True)
             stream.flush()
             os.fsync(stream.fileno())
         self._sync(path.parent)
@@ -109,28 +118,41 @@ class Store:
         os.replace(self._prepare(path, value), path)
         self._sync(path.parent)
 
-    @staticmethod
-    def _read(path: Path) -> dict[str, Any]:
+    @classmethod
+    def _read(cls, path: Path) -> dict[str, Any]:
+        """Exactly what was written. The checksum also finds damage that is still valid JSON, such as a changed number or a key that is there twice."""
         try:
             value = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as error:
             raise LoopError(f"state file {path.name} is unreadable") from error
-        if not isinstance(value, dict):
+        if not isinstance(value, dict) or value.pop("sum", None) != cls._sum(value):
             raise LoopError(f"state file {path.name} is unreadable")
         return value
 
     def merges(self) -> dict[str, Any]:
-        """Every merge into the base branch that was ever seen: number, then "branch NAME" and "commit SHA"."""
-        value = self._read(self.merges_path)
-        if not self.are_merges(value):
-            raise LoopError("state file merges.json is unreadable")
-        return value
+        """Every merge into the base branch that was ever seen: number, then "branch NAME" and "commit SHA". Both copies must be whole.
 
-    @staticmethod
-    def are_merges(value: Any) -> bool:
-        return isinstance(value, dict) and all(
-            re.fullmatch(r"[1-9][0-9]{0,8}", number) and isinstance(names, list)
-            and all(isinstance(name, str) and re.fullmatch(r"(?s:branch .+)|commit [0-9a-f]{40}", name) for name in names) for number, names in value.items())
+        They differ only when a call was stopped between the two; the first one written is complete then, and the other one is brought up to it."""
+        first, second = (self._read(path) for path in self.merges_paths)
+        if first != second:
+            self.keep_merges(first)
+        return first
+
+    def keep_merges(self, value: dict[str, Any]) -> None:
+        for path in self.merges_paths:
+            self.replace(path, value)
+
+    def damaged_merges(self) -> tuple[Path, dict[str, Any]]:
+        """The damaged copy and what the whole one says. Nothing is ever read out of a damaged one."""
+        for path, other in (self.merges_paths, self.merges_paths[::-1]):
+            try:
+                self._read(path)
+            except LoopError:
+                try:
+                    return path, self._read(other)
+                except LoopError as error:
+                    raise LoopError("both copies of the seen merges are damaged; only a new installation helps") from error
+        raise LoopError("no copy of the seen merges is damaged")
 
     def current(self) -> dict[str, Any] | None:
         if not self.current_path.exists():
@@ -334,11 +356,11 @@ class Loop:
         """Every branch and commit this merge was ever shown with. Names are only added, so a later answer cannot undo an earlier one."""
         known = self.store.merges()
         before = known.get(str(number))
-        commit = commit if isinstance(commit, str) and amc.SHA.fullmatch(commit) else None  # anything else is no answer, and require_names asks again
+        commit = commit if is_sha(commit) else None  # anything else is no answer, and require_names asks again
         branch = branch if isinstance(branch, str) else None
         after = sorted({*(before or []), *(f"{kind} {name}" for kind, name in (("branch", branch), ("commit", commit)) if name)})
         if after != before:
-            self.store.replace(self.store.merges_path, {**known, str(number): after})
+            self.store.keep_merges({**known, str(number): after})
 
     def unsettled(self, record: dict[str, Any]) -> list[int]:
         """Merges of this attempt that nobody has measured or accepted yet. One matching name is enough."""
@@ -477,7 +499,7 @@ class Loop:
         since = amc._time(self.store._read(path).get("checked_until"))
         for pull in self.hub.closed_pulls_since(base_branch, since):
             head = pull.get("head") or {}
-            if "merged_at" not in pull or not head.get("ref") or not amc.SHA.fullmatch(str(head.get("sha"))):
+            if "merged_at" not in pull or not head.get("ref") or not is_sha(head.get("sha")):
                 raise LoopError("closed pull request is unreadable")
             if pull["merged_at"] is None:
                 continue
@@ -703,7 +725,7 @@ class Loop:
 
     def measure(self, record: dict[str, Any]) -> str:
         """A merged fix blocks the next fault until the operator's own check confirms that it runs and the fault is gone."""
-        if not amc.SHA.fullmatch(str(record.get("merge"))):
+        if not is_sha(record.get("merge")):
             raise LoopError("merge commit is unknown")
         try:
             answer = json.loads(self.commands.run("measure", [], json.dumps(
@@ -760,7 +782,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         store, hub = Store(Path(config["state"])), Hub(config["repo"])
         if args.command == "init":
             store.archive.mkdir(mode=0o700)
-            store._write(store.merges_path, {}, os.O_EXCL)
+            for path in store.merges_paths:
+                store._write(path, {}, os.O_EXCL)
             store._write(store.root / "checkpoint.json", {"checked_until": hub.now().strftime("%Y-%m-%dT%H:%M:%SZ")}, os.O_EXCL)
             result = "ready"
         else:

@@ -619,6 +619,8 @@ def test_install_check_and_remove_exclude_each_other(install, tmp_path, monkeypa
         with pytest.raises(install.Failed, match="already running"):
             with install.alone():
                 pass
+        assert len(install.HELD) == 1
+    assert not install.HELD
     with install.alone():
         assert not list(tmp_path.iterdir())
     with install.alone():

@@ -9,8 +9,8 @@ closed while one of its pull requests is open, and a merge is never turned into 
 - `accept RUN PULL NOTE`: a merge of an archived attempt that came about in another way than known. The first merge of an attempt
   opens it again and then needs `measured`; only a further one is settled by this command alone.
 - `replace FILE NOTE`: put a record from standard input in the place of an unreadable one, which is kept beside it. For
-  checkpoint.json the input is ignored: the comparison simply starts again before the oldest attempt. For merges.json the new
-  list must name everything the damaged one still shows; checkpoint.json has to be replaced after it.
+  checkpoint.json the input is ignored: the comparison simply starts again before the oldest attempt. merges.json (or its
+  copy) is restored from the one that is whole, again without input; checkpoint.json has to be replaced after it.
 """
 from __future__ import annotations
 
@@ -95,7 +95,7 @@ class Resolver(loop.Loop):
     @staticmethod
     def merge_of(pull: dict[str, Any]) -> list[Any]:
         """Number and merge commit, the pair self_fix_loop.py compares."""
-        if not pull.get("merged_at") or not amc.SHA.fullmatch(str(pull.get("merge_commit_sha"))):
+        if not pull.get("merged_at") or not loop.is_sha(pull.get("merge_commit_sha")):
             raise loop.LoopError("merge commit is unknown")
         return [pull["number"], pull["merge_commit_sha"]]
 
@@ -103,7 +103,7 @@ class Resolver(loop.Loop):
         """The same, and only when this pull request carried the branch or the commit of this attempt into the base branch."""
         pull = self.hub.pull(number)
         head = pull.get("head") or {}
-        same_commit = bool(amc.SHA.fullmatch(str(head.get("sha")))) and head.get("sha") == record.get("head")
+        same_commit = loop.is_sha(head.get("sha")) and head.get("sha") == record.get("head")
         if (pull.get("number") != number or not pull.get("merged_at") or (pull.get("base") or {}).get("ref") != self.config["base_branch"]
                 or (head.get("ref") != record["branch"] and not same_commit)):
             raise loop.LoopError("this pull request is not a merge of this attempt")
@@ -118,7 +118,7 @@ class Resolver(loop.Loop):
     def measured(self, run: str, note: str) -> str:
         self.require_off()
         record = self.open_record(run)
-        if record["state"] != "merged" or not amc.SHA.fullmatch(str(record.get("merge"))):
+        if record["state"] != "merged" or not loop.is_sha(record.get("merge")):
             raise loop.LoopError("this attempt is not merged")
         self.store.save(record, note=note)
         return self.end(record, "measured", "checked by the operator")
@@ -145,7 +145,7 @@ class Resolver(loop.Loop):
         """What the loop would stumble over in this record. The same question for a file that is there and for its replacement."""
         if not isinstance(record, dict) or not RECORD <= set(record) or not isinstance(record["state"], str) or not RUN.fullmatch(str(record["run"])):
             return "fields are missing"
-        state, sha = record["state"], lambda key: bool(amc.SHA.fullmatch(str(record.get(key))))
+        state, sha = record["state"], lambda key: loop.is_sha(record.get(key))
         if state not in (loop.END_STATES | loop.OPEN_STATES if name == "current.json" else loop.END_STATES):
             return "unknown state"
         if type(record["fault"]) is not int or record["branch"] != f"claude/issue-{record['fault']}-{record['run']}" or not sha("base"):
@@ -157,7 +157,7 @@ class Resolver(loop.Loop):
         if not isinstance(record.get("pulls", []), list) or any(type(item) is not int for item in record.get("pulls", [])):
             return "the pull requests are unreadable"
         if not isinstance(record.get("accepted", []), list) or any(
-                not isinstance(item, list) or len(item) != 2 or type(item[0]) is not int or not amc.SHA.fullmatch(str(item[1]))
+                not isinstance(item, list) or len(item) != 2 or type(item[0]) is not int or not loop.is_sha(item[1])
                 for item in record.get("accepted", [])):
             return "the accepted merges are unreadable"
         if state == "merged" and (type(record.get("pull")) is not int or not (record.get("merge") is None or sha("merge"))):
@@ -176,9 +176,10 @@ class Resolver(loop.Loop):
 
     def usable(self, name: str, path: Path) -> bool:
         try:
-            value = self.store.merges() if name == "merges.json" else self.store._read(path)
             if name == "merges.json":
+                self.store.merges()
                 return True
+            value = self.store._read(path)
             if name == "checkpoint.json":
                 amc._time(value.get("checked_until"))
                 return True
@@ -188,7 +189,7 @@ class Resolver(loop.Loop):
 
     def began(self, record: dict[str, Any]) -> datetime:
         """No merge of an attempt is older than the commit it started from."""
-        if not amc.SHA.fullmatch(str(record.get("base"))):
+        if not loop.is_sha(record.get("base")):
             raise loop.LoopError("the base commit is missing")
         return datetime.fromtimestamp(int(self.git("show", "-s", "--format=%ct", record["base"])), timezone.utc)
 
@@ -217,25 +218,6 @@ class Resolver(loop.Loop):
                 raise loop.LoopError("the damaged record speaks of a merge without a readable number; name it as pull in the new record")
             merged |= set(map(int, named))
         return merged
-
-    @staticmethod
-    def require_all_named(text: str, merges: Any) -> None:
-        """Nobody guesses what belongs together in a damaged list: the operator writes it anew, and everything still readable must be in it.
-
-        A number that was none (a torn one, say) is written down with any branch and commit that is not ours."""
-        if not loop.Store.are_merges(merges):
-            raise loop.LoopError('the new list is not of the form {"51": ["branch NAME", "commit SHA"]}')
-        names = {name for entry in merges.values() for name in entry}
-        # only the names of the new list, whole and where a key cannot stand, explain digits; all others count, whatever is broken around them
-        outside = text
-        for name in names:
-            outside = re.sub(re.escape(json.dumps(name)) + r"(?=\s*[^\s:])", " ", outside)
-        digits = re.findall(r"[0-9]{1,9}", outside)
-        missing = {str(int(number)) for number in digits if int(number)} - set(merges)
-        missing |= {f"commit {sha}" for sha in re.findall(r"(?<!branch )(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])", text)} - names
-        missing |= {f"branch {branch}" for branch in re.findall(r"claude/issue-[0-9]+-[0-9a-f]{16}(?![\w/.-])", text)} - names
-        if missing:
-            raise loop.LoopError(f"the new list lacks what the damaged one still shows: {sorted(missing)}")
 
     @staticmethod
     def keep_known(record: dict[str, Any], *texts: str) -> None:
@@ -285,17 +267,17 @@ class Resolver(loop.Loop):
         path = self.store.root / name
         if name not in {"current.json", "checkpoint.json", "merges.json"} and not re.fullmatch(r"archive/[0-9a-f]{16}\.json", name):
             raise loop.LoopError("unknown file")
-        if not path.exists():
+        if not path.exists() and name != "merges.json":
             raise loop.LoopError("this file does not exist")
         if self.usable(name, path):
             raise loop.LoopError("this file is readable and stays")
         if name == "merges.json":
-            merges = json.loads(raw) if len(raw) <= MAX_RECORD else None
-            self.require_all_named(path.read_text(encoding="utf-8", errors="replace"), merges)
-            self.keep(path, "merges")
-            self.store.replace(self.store.root / "checkpoint.json", {})  # first: what cannot be read any more must be looked for again
-            self.store.replace(path, merges)
-            return "replaced; now replace checkpoint.json, then all since the oldest attempt are compared again"
+            damaged, merges = self.store.damaged_merges()
+            if damaged.exists():
+                self.keep(damaged, "merges")
+            self.store.replace(self.store.root / "checkpoint.json", {})  # first: then everything since the oldest attempt is compared once more
+            self.store.keep_merges(merges)
+            return "restored from the other copy; now replace checkpoint.json, then all since the oldest attempt are compared again"
         if name == "checkpoint.json":
             self.keep(path, "checkpoint")
             known = [*self.store.archived(), *(record for record in [self.store.current()] if record)]

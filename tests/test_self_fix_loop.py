@@ -211,8 +211,8 @@ def world(tmp_path):
     git(clone, "config", f"url.{origin}.insteadOf", f"https://github.com/{REPO}.git")
     inbox.mkdir()
     (state / "archive").mkdir(parents=True)
-    (state / "checkpoint.json").write_text(json.dumps({"checked_until": "2027-01-09T00:00:00Z"}))
-    (state / "merges.json").write_text("{}")
+    sfl.Store(state).replace(state / "checkpoint.json", {"checked_until": "2027-01-09T00:00:00Z"})
+    sfl.Store(state).keep_merges({})
     config = {"repo": REPO, "base_branch": "platform-main", "repository": str(clone), "state": str(state), "inbox": str(inbox),
               "operator_uid": os.getuid(), "author": "TIM Worker <tim-worker@example.invalid>"}
 
@@ -1153,8 +1153,8 @@ def test_a_replaced_archive_record_cannot_hide_a_merge(world):
     world.hub.merge(stranger)
     stranger["merge_commit_sha"] = "9" * 40
     world.store.replace(world.state / "checkpoint.json", {"checked_until": later})
-    for text in (json.dumps({**good, "merge": None}), "{}"):  # valid JSON, but not what the loop needs
-        path.write_text(text)
+    for wrong in ({**good, "merge": None}, {}):  # whole, but not what the loop needs
+        world.store.replace(path, wrong)
         assert not helper(world).usable(name, path)
     without = {key: value for key, value in good.items() if key not in {"merge", "pull"}}
     for bad in ({**without, "state": "ended-unmerged"}, {**without, "state": "measured"}, {**good, "merge": "f" * 40}, {**good, "state": "ended-unmerged"},
@@ -1410,10 +1410,9 @@ def test_a_merge_shown_with_one_name_still_blocks_after_a_repair_and_after_anoth
     shown = {"number": 50, "merged_at": "x", "base": {"ref": "platform-main"}}
     loop.saw([{**shown, "head": {"ref": branch, "sha": None} if known == "branch" else {"ref": None, "sha": head}}])
     path = world.state / "merges.json"
-    good = path.read_bytes()
-    path.write_bytes(good.rstrip()[:-1])
+    path.write_bytes(path.read_bytes().rstrip()[:-1])
     switch_off(world)
-    loop.replace("merges.json", "n", good)
+    loop.replace("merges.json", "n", b"")
     loop.replace("checkpoint.json", "n", b"")
     switch_off_and_on(world)
     hide(world)
@@ -1446,24 +1445,69 @@ def test_a_damaged_record_that_speaks_of_a_merge_needs_its_number(world):
     assert helper(world).unsettled(world.store.current()) == [50]
 
 
-@pytest.mark.parametrize("old, new", [
-    (']', ''), ('"51"', '"51'), ('"51"', '51"'), ('"51"', '"51."'), ('"51"', '"x51y"'), ('"51"', '"branch x51"'), ('"51"', '"branch 51!x"'),
-    ('"51"', '"commit 51x"'), ('"51"', '"branch other"51'), ('"51"', None), ('"51"', "branch ")])
-def test_no_number_of_a_damaged_list_can_be_left_out(world, old, new):
-    entry = ["branch claude/issue-7-" + "a" * 16, "commit " + "b" * 40]
-    text = json.dumps({"50": entry, "51": entry}, indent=1)
-    (world.state / "merges.json").write_text(text.split(old)[0] + f'"{new or ""}51' if new in (None, "branch ") else text.replace(old, new, 1))
-    switch_off(world)
-    with pytest.raises(sfl.LoopError, match=r"still shows: \['51'\]"):
-        helper(world).replace("merges.json", "n", json.dumps({"50": entry}).encode())
-
-
-def test_branches_that_look_like_numbers_or_commits_are_asked_for_as_branches(world):
-    good = {"50": ["branch " + "a" * 40, "commit " + "b" * 40], "51": ["branch 123", "commit " + "c" * 40]}
-    (world.state / "merges.json").write_text(json.dumps(good, indent=1)[:-1])
-    switch_off(world)
-    helper(world).replace("merges.json", "n", json.dumps(good).encode())
+@pytest.mark.parametrize("name", ["merges.json", "merges-copy.json"])
+@pytest.mark.parametrize("damage", [lambda text: text[:-5], lambda text: text.replace('"52"', '"51"'), lambda text: text.replace('"51"', '"53"'),
+                                    lambda text: text.replace("other", "others"), lambda text: "{}", None])
+def test_whatever_happens_to_one_copy_of_the_merges_nothing_is_lost(world, name, damage):
+    ours, theirs = ["branch claude/issue-7-" + "a" * 16, "commit " + "b" * 40], ["branch other", "commit " + "c" * 40]
+    good = {"50": ours, "51": ours, "52": theirs}
+    world.store.keep_merges(good)
     assert world.store.merges() == good
+    path = world.state / name
+    path.write_text(damage(path.read_text())) if damage else path.unlink()
+    with pytest.raises(sfl.LoopError, match="is unreadable"):
+        world.store.merges()
+    switch_off(world)
+    assert "restored" in helper(world).replace("merges.json", "n", b"")
+    assert len(list(world.state.glob("*.damaged-merges"))) == (1 if damage else 0)
+    assert world.store.merges() == good and not helper(world).usable("checkpoint.json", world.state / "checkpoint.json")
+
+
+def test_two_damaged_copies_of_the_merges_block_for_good(world):
+    for path in world.store.merges_paths:
+        path.write_text("{}")
+    switch_off(world)
+    with pytest.raises(sfl.LoopError, match="new installation"):
+        helper(world).replace("merges.json", "n", b"{}")
+    assert helper(world).usable("checkpoint.json", world.state / "checkpoint.json")
+    with pytest.raises(sfl.LoopError, match="is unreadable"):
+        world.store.merges()
+
+
+def test_a_stop_between_the_two_copies_loses_nothing(world, monkeypatch):
+    new = {"51": ["branch x", "commit " + "a" * 40]}
+    with monkeypatch.context() as patch:
+        real = world.store.replace
+
+        def stopped(path, value):
+            if path.name == "merges.json":
+                raise KeyboardInterrupt
+            real(path, value)
+
+        patch.setattr(world.store, "replace", stopped)
+        with pytest.raises(KeyboardInterrupt):
+            world.store.keep_merges(new)
+    assert world.store._read(world.state / "merges.json") == {}
+    assert world.store.merges() == new == world.store._read(world.state / "merges.json")
+
+
+def test_a_record_written_with_its_old_checksum_gets_a_new_one(world):
+    path = world.state / "checkpoint.json"
+    world.store.replace(path, {**json.loads(path.read_text()), "checked_until": "2027-01-08T00:00:00Z"})
+    assert world.store._read(path) == {"checked_until": "2027-01-08T00:00:00Z"}
+
+
+@pytest.mark.parametrize("change", [('"measured"', '"discarded"'), ('"pull": 50', '"pull": 5'), ('"sum"', '"sun"')])
+def test_damage_that_is_still_valid_json_is_found(world, change):
+    world.tick()
+    world.hub.merge(world.hub.pulls[0])
+    world.commands.measured = "fixed"
+    world.tick(), world.tick()
+    path = world.store.archive / f"{world.store.archived()[0]['run']}.json"
+    assert change[0] in path.read_text()
+    path.write_text(path.read_text().replace(*change))
+    with pytest.raises(sfl.LoopError, match="is unreadable"):
+        world.store.archived()
 
 
 def test_a_torn_commit_is_no_answer(world):
@@ -1502,10 +1546,7 @@ def test_a_damaged_list_of_merges_blocks_and_keeps_what_can_be_read(world):
     with pytest.raises(sfl.LoopError, match="merges.json"):
         world.tick(30)
     switch_off(world)
-    for wrong in ({}, [], {"50": [1]}, {"50": ["x"]}, {"50": before["50"][:1]}, {"5": before["50"]}):
-        with pytest.raises(sfl.LoopError, match="new list"):
-            helper(world).replace("merges.json", "n", json.dumps(wrong).encode())
-    assert "replaced" in helper(world).replace("merges.json", "n", json.dumps(before).encode()) and world.store.merges() == before
+    assert "restored" in helper(world).replace("merges.json", "n", b"") and world.store.merges() == before
     with pytest.raises(sfl.LoopError, match="readable"):
         helper(world).replace("merges.json", "n", b"")
     helper(world).replace("checkpoint.json", "n", b"")

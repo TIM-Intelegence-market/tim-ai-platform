@@ -755,9 +755,11 @@ def alone() -> Iterator[None]:
         except BlockingIOError as error:
             raise Failed("install, check or remove is already running") from error
         HELD.append(place)
-        yield
+        try:
+            yield
+        finally:
+            HELD.remove(place)
     finally:
-        HELD.clear()
         os.close(place)
 
 
