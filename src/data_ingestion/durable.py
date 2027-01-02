@@ -1595,6 +1595,28 @@ class DurableIngestionStore:
             )
         return [dict(row) for row in rows]
 
+    async def _normal_if_no_gap_open(self, connection: Any, symbol: str) -> None:
+        """Set the cursor to NORMAL once no gap is open; call it after the resolving transaction has committed.
+
+        In its own transaction the last of several concurrent resolvers sees every other one's result, and no gap
+        row stays locked while waiting for the cursor. The cursor is locked only when the first count finds nothing;
+        the second count sees a gap that ingestion recorded while holding that lock.
+        """
+        count_open = "SELECT count(*) FROM ingestion_gap_incidents WHERE symbol=$1 AND status IN ('OPEN','CATCHING_UP')"
+        async with connection.transaction():
+            if await connection.fetchval(count_open, symbol):
+                return
+            cursor = await self._cursor_row(connection, symbol, lock=True)
+            if cursor and await connection.fetchval(count_open, symbol) == 0:
+                await self._write_cursor(
+                    connection,
+                    symbol=symbol,
+                    trade_id=cursor["last_aggregate_trade_id"],
+                    event_time=cursor["last_event_time"],
+                    persisted_at=cursor["last_persisted_at"],
+                    recovery_state="NORMAL",
+                )
+
     async def resolve_gaps_through(self, symbol: str, aggregate_trade_id: int) -> int:
         # Bounded oldest-first verification: the gap table can hold far more
         # candidates than fit into one command timeout. Verify at most
@@ -1617,23 +1639,7 @@ class DurableIngestionStore:
                     aggregate_trade_id,
                     self.resolve_verify_limit,
                 )
-                # Lock first, count second: ingestion holds this lock while it records a gap, so the count sees it.
-                cursor = await self._cursor_row(connection, symbol, lock=True)
-                remaining = int(
-                    await connection.fetchval(
-                        "SELECT count(*) FROM ingestion_gap_incidents WHERE symbol=$1 AND status IN ('OPEN','CATCHING_UP')",
-                        symbol,
-                    )
-                )
-                if cursor and remaining == 0:
-                    await self._write_cursor(
-                        connection,
-                        symbol=symbol,
-                        trade_id=cursor["last_aggregate_trade_id"],
-                        event_time=cursor["last_event_time"],
-                        persisted_at=cursor["last_persisted_at"],
-                        recovery_state="NORMAL",
-                    )
+            await self._normal_if_no_gap_open(connection, symbol)
         return len(rows)
 
     async def first_missing_trade_id(self, symbol: str, from_id: int, to_id: int) -> int:
@@ -1691,19 +1697,7 @@ class DurableIngestionStore:
                 if row is None:
                     return False
                 symbol = str(row["symbol"])
-                count_open = "SELECT count(*) FROM ingestion_gap_incidents WHERE symbol=$1 AND status IN ('OPEN','CATCHING_UP')"
-                if await connection.fetchval(count_open, symbol) == 0:
-                    cursor = await self._cursor_row(connection, symbol, lock=True)
-                    # Count again under the lock: ingestion holds it while it records a gap, the first count may miss that one.
-                    if cursor and await connection.fetchval(count_open, symbol) == 0:
-                        await self._write_cursor(
-                            connection,
-                            symbol=symbol,
-                            trade_id=cursor["last_aggregate_trade_id"],
-                            event_time=cursor["last_event_time"],
-                            persisted_at=cursor["last_persisted_at"],
-                            recovery_state="NORMAL",
-                        )
+            await self._normal_if_no_gap_open(connection, symbol)
         return True
 
     async def set_recovery_state(self, symbol: str, recovery_state: str) -> None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -448,6 +449,22 @@ async def test_a_restart_looks_past_deferred_trades_for_the_last_finished_one(ru
     await runtime.restore_persisted_state(reset=True)
     await runtime.run_worker_once()
     assert await _candle(runtime, "1m") == await _candle(runtime, "5m") == (100.0, 101.0, 100.0, 101.0, 3.0, 2)
+
+
+@pytest.mark.asyncio
+async def test_two_concurrent_gap_resolvers_leave_the_cursor_normal(database) -> None:
+    """Each resolver used to see the other's gap as still open, so neither wrote NORMAL (about 9 of 10 runs)."""
+    store = DurableIngestionStore(database)
+    for run in range(10):
+        symbol = f"RESOLVERS{run}"
+        for trade_id in range(100, 106):
+            await store.ingest_trade(trade(symbol, trade_id))
+        for first in (101, 103):
+            await store.record_gap(symbol=symbol, missing_from_id=first, missing_to_id=first + 1, reason="TRADE_ID_GAP")
+        await store.set_recovery_state(symbol, "GAP_DETECTED")
+        gaps = [gap["gap_id"] for gap in await store.open_gaps(symbol)]
+        assert await asyncio.gather(*(store.resolve_gap(gap) for gap in gaps)) == [True, True]
+        assert (await store.get_cursor(symbol)).recovery_state == "NORMAL", run
 
 
 @pytest.mark.asyncio
