@@ -453,9 +453,9 @@ async def test_a_restart_looks_past_deferred_trades_for_the_last_finished_one(ru
 
 @pytest.mark.asyncio
 async def test_two_concurrent_gap_resolvers_leave_the_cursor_normal(database) -> None:
-    """Each resolver used to see the other's gap as still open, so neither wrote NORMAL (about 9 of 10 runs)."""
+    """Each resolver used to see the other's gap as still open, so at times neither wrote NORMAL; hence many runs."""
     store = DurableIngestionStore(database)
-    for run in range(10):
+    for run in range(40):
         symbol = f"RESOLVERS{run}"
         for trade_id in range(100, 106):
             await store.ingest_trade(trade(symbol, trade_id))
