@@ -42,6 +42,7 @@ from src.data_ingestion.durable import DurableIngestionStore
 log = logging.getLogger(__name__)
 UTC = timezone.utc
 STATUS_PATH = Path("data/operational/gap_filler.json")
+OPEN_GAPS_LIMIT = 1_000  # upper bound of DurableIngestionStore.open_gaps
 
 
 @dataclass
@@ -59,7 +60,7 @@ class GapFillerStatus:
     persisted_total: int = 0
     candles_rebuilt_total: int = 0
     last_error: str | None = None
-    waiting_gaps: int = 0  # in backoff or being caught up inline right now
+    waiting_gaps: int = 0  # in backoff, held by a Binance rate-limit pause or being caught up inline right now
     too_large_gaps: int = 0  # above max_gap_trades: left for a reviewed offline backfill
     candle_error: str | None = None  # last failed candle rebuild; gap filling goes on regardless
     rebuild_from_trade_id: int | None = None  # candles are rebuilt from here; moves up once the minutes below are done
@@ -152,6 +153,7 @@ class GapFiller:
         self.clock = clock
         self.status = GapFillerStatus(symbol=self.symbol)
         self._backoff: dict[str, _Backoff] = {}
+        self._source_paused_until: float | None = None  # Binance sent 429/418: no request for any gap before this
         self._restore_progress()
 
     def _restore_progress(self) -> None:
@@ -192,13 +194,15 @@ class GapFiller:
     async def run_once(self) -> RoundReport:
         report = RoundReport()
         now = datetime.now(UTC)
-        gaps = await self.store.open_gaps(self.symbol, limit=self.max_gaps_per_round, newest_first=True)
+        # Filter before the per-round cut: otherwise waiting gaps hide every older one, and the counts stop at the cut.
+        gaps = await self.store.open_gaps(self.symbol, limit=OPEN_GAPS_LIMIT, newest_first=True)
         self.status.open_gaps = len(gaps)
         self.status.missing_trades = sum(_gap_size(gap) or 0 for gap in gaps)
-        eligible = [gap for gap in gaps if self._eligible(gap, now)]
+        paused = self._source_paused_until is not None and self.clock() < self._source_paused_until
+        eligible = [] if paused else [gap for gap in gaps if self._eligible(gap, now)]
         self.status.too_large_gaps = sum((_gap_size(gap) or 0) > self.max_gap_trades for gap in gaps)
         self.status.waiting_gaps = len(gaps) - len(eligible) - self.status.too_large_gaps
-        for gap in eligible:
+        for gap in eligible[:self.max_gaps_per_round]:
             gap_id = str(gap["gap_id"])
             result: CatchUpResult = await self.coordinator.recover_open_gap(gap)
             report.examined += 1
@@ -208,6 +212,10 @@ class GapFiller:
                                    "reason": result.reason})
             if result.persisted or result.duplicates or result.status == "COMPLETE":
                 self._note_filled(gap)
+                # On disk at once: a closed gap never comes back from the ledger, so a stop before the end of
+                # the round would lose the rebuild start and leave its candles missing.
+                self.status.checked_at_utc = now.isoformat()
+                self._publish()
             if result.status == "COMPLETE":
                 report.resolved += 1
                 self._backoff.pop(gap_id, None)
@@ -219,6 +227,9 @@ class GapFiller:
             else:
                 self._fail(gap_id)
                 self.status.last_error = (result.reason or "no progress")[:300]
+            if result.retry_after_seconds is not None:
+                self._source_paused_until = self.clock() + result.retry_after_seconds
+                break
         if report.persisted or report.resolved:
             self.status.last_progress_at_utc = now.isoformat()
         await self._rebuild_candles(report)
@@ -230,7 +241,7 @@ class GapFiller:
         self.status.state = "FILLING" if report.work_left else ("BACKING_OFF" if self.status.waiting_gaps else "IDLE")
         if report.resolved:
             # Ledger counts after the round, so the Control Center shows the result.
-            remaining = await self.store.open_gaps(self.symbol, limit=self.max_gaps_per_round)
+            remaining = await self.store.open_gaps(self.symbol, limit=OPEN_GAPS_LIMIT)
             self.status.open_gaps = len(remaining)
             self.status.missing_trades = sum(_gap_size(gap) or 0 for gap in remaining)
         self._publish()

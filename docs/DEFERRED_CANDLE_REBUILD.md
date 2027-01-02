@@ -78,7 +78,9 @@ Rohtrades, die ohne Outbox-Eintrag nach `agg_trades` gelangen (promotete Offline
 ```
 
 Geplant werden abgeschlossene Minuten im Fenster mit Rohtrades, aber ohne geschlossene 1m-Kerze
-(fehlend oder `closed=false`). Sperren wie oben, zusätzlich `DEFERRED_WORK_IN_MINUTE`: eine Minute
+(fehlend oder `closed=false`). Liegt `--from` oder `--to` mitten in einer Minute, zählt die ganze Minute mit,
+auch wenn im angeschnittenen Teil selbst kein Trade liegt.
+Sperren wie oben, zusätzlich `DEFERRED_WORK_IN_MINUTE`: eine Minute
 mit DEFERRED-Einträgen gehört in den Umfang `deferred` und wird hier nicht doppelt bearbeitet.
 Geschrieben wird ausschließlich `candles`; es entsteht kein Outbox-Eintrag. Metrik
 `candles_uncandled_rebuilt_total`. Bibliothek: `inventory_uncandled`, `rebuild_uncandled_candles`.

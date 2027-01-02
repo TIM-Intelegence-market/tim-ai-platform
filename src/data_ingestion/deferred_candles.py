@@ -338,7 +338,8 @@ async def inventory_uncandled(
     """Closed minutes in the window with raw trades but no closed 1m candle. Read-only.
 
     The window end is clamped to the last closed minute, so the live minute is
-    never part of the scan.
+    never part of the scan. A bound inside a minute takes in that whole minute:
+    the rebuild counts whole minutes, so a partial count could only conflict.
     """
     if not 1 <= max_minutes <= 10_000:
         raise ValueError("max_minutes must be between 1 and 10000")
@@ -351,6 +352,9 @@ async def inventory_uncandled(
     start = window_start.astimezone(UTC)
     if end <= start:
         return []
+    start = minute_floor(start)
+    if end != minute_floor(end):
+        end = minute_floor(end) + ONE_MINUTE
     rows = await connection.fetch(
         _UNCANDLED_SQL, symbol, start, end, FIRST_WORKER, list(ACTIVE_OUTBOX_STATUSES), max_minutes
     )
