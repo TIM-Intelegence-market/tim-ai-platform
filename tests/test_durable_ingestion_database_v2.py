@@ -511,6 +511,24 @@ async def test_a_gap_row_held_elsewhere_stays_open_and_does_not_stop_ingestion(d
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["resolve_gap", "resolve_gaps_through"])
+async def test_a_gap_row_held_only_briefly_is_waited_for_and_closed(database, method) -> None:
+    store = DurableIngestionStore(database)
+    for trade_id in (100, 101, 102):
+        await store.ingest_trade(trade("BRIEF", trade_id))
+    gap_id = await store.record_gap(symbol="BRIEF", missing_from_id=101, missing_to_id=101, reason="TRADE_ID_GAP")
+    arguments = (gap_id,) if method == "resolve_gap" else ("BRIEF", 102)
+    async with database.acquire() as other:
+        async with other.transaction():
+            await other.execute("UPDATE ingestion_gap_incidents SET status='CATCHING_UP' WHERE gap_id=$1", gap_id)
+            closing = asyncio.create_task(getattr(store, method)(*arguments))
+            await asyncio.sleep(0.1)
+    assert await closing
+    assert await store.open_gaps("BRIEF") == []
+    assert (await store.get_cursor("BRIEF")).recovery_state == "NORMAL"
+
+
+@pytest.mark.asyncio
 async def test_a_gap_given_up_after_the_check_is_not_closed(database) -> None:
     store = DurableIngestionStore(database)
     await store.ingest_trade(trade("GIVENUP", 100))

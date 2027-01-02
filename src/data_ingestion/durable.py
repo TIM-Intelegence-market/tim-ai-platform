@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 from typing import Any
 
+import asyncpg
+
 from src.database.connection import Database
 from src.database.repository import (
     AGG_TRADE_SOURCE,
@@ -1600,33 +1602,36 @@ class DurableIngestionStore:
 
         The cursor is locked first, in the same order as ingestion: resolvers run one after the other, so the last
         one counts zero, and a gap that ingestion records meanwhile is counted too. On any failure the gap stays open
-        and the next run can pick it up. A gap that another transaction holds is left open as well: waiting for it would stop
-        ingestion, which needs the cursor. Callers verify the trades before, without the lock: they are never deleted.
+        and the next run can pick it up. Ingestion waits for the cursor, so a gap row held elsewhere is waited for only
+        briefly; after that nothing is closed. Callers verify the trades before, without the lock: they are never deleted.
         """
-        async with connection.transaction():
-            cursor = await self._cursor_row(connection, symbol, lock=True)
-            closed = await connection.fetch(
-                """UPDATE ingestion_gap_incidents SET status='RESOLVED',resolved_at=clock_timestamp(),
-                   updated_at=clock_timestamp(),last_error=NULL
-                   WHERE gap_id IN (
-                       SELECT gap_id FROM ingestion_gap_incidents
-                       WHERE gap_id=ANY($1::text[]) AND status IN ('OPEN','CATCHING_UP') FOR UPDATE SKIP LOCKED
-                   ) RETURNING gap_id""",
-                list(gap_ids),
-            ) if gap_ids else []
-            remaining = await connection.fetchval(
-                "SELECT count(*) FROM ingestion_gap_incidents WHERE symbol=$1 AND status IN ('OPEN','CATCHING_UP')",
-                symbol,
-            )
-            if cursor and remaining == 0:
-                await self._write_cursor(
-                    connection,
-                    symbol=symbol,
-                    trade_id=cursor["last_aggregate_trade_id"],
-                    event_time=cursor["last_event_time"],
-                    persisted_at=cursor["last_persisted_at"],
-                    recovery_state="NORMAL",
+        try:
+            async with connection.transaction():
+                cursor = await self._cursor_row(connection, symbol, lock=True)
+                closed = []
+                if gap_ids:
+                    await connection.fetchval("SELECT set_config('lock_timeout','500ms',true)")
+                    closed = await connection.fetch(
+                        """UPDATE ingestion_gap_incidents SET status='RESOLVED',resolved_at=clock_timestamp(),
+                           updated_at=clock_timestamp(),last_error=NULL
+                           WHERE gap_id=ANY($1::text[]) AND status IN ('OPEN','CATCHING_UP') RETURNING gap_id""",
+                        list(gap_ids),
+                    )
+                remaining = await connection.fetchval(
+                    "SELECT count(*) FROM ingestion_gap_incidents WHERE symbol=$1 AND status IN ('OPEN','CATCHING_UP')",
+                    symbol,
                 )
+                if cursor and remaining == 0:
+                    await self._write_cursor(
+                        connection,
+                        symbol=symbol,
+                        trade_id=cursor["last_aggregate_trade_id"],
+                        event_time=cursor["last_event_time"],
+                        persisted_at=cursor["last_persisted_at"],
+                        recovery_state="NORMAL",
+                    )
+        except asyncpg.LockNotAvailableError:
+            return 0
         return len(closed)
 
     async def resolve_gaps_through(self, symbol: str, aggregate_trade_id: int) -> int:
