@@ -742,6 +742,20 @@ def remove(mine: "str | None" = None) -> None:
     say("Alles entfernt.")
 
 
+@contextmanager
+def alone() -> Iterator[None]:
+    """install, check and remove exclude each other. The lock ends with this process, however that ends, and leaves nothing behind."""
+    place = os.open(KEEP, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(place, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise Failed("install, check or remove is already running") from error
+        yield
+    finally:
+        os.close(place)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
     parser.add_argument("command", choices=("install", "check", "remove"))
@@ -752,14 +766,15 @@ def main() -> int:
     os.umask(0o022)
     os.chdir("/")
     try:
-        if args.command == "install":
-            if not args.operator:
-                parser.error("--operator is missing")
-            install(args.operator)
-        elif args.command == "check":
-            check()
-        else:
-            remove()
+        if args.command == "install" and not args.operator:
+            parser.error("--operator is missing")
+        with alone():
+            if args.command == "install":
+                install(args.operator)
+            elif args.command == "check":
+                check()
+            else:
+                remove()
     except (Failed, launch.Refused, OSError, subprocess.SubprocessError, KeyError, ValueError) as error:
         say(f"NICHT ERFOLGREICH: {type(error).__name__}: {error}")
         return 1

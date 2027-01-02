@@ -228,7 +228,8 @@ class Resolver(loop.Loop):
         names = {name for entry in merges.values() for name in entry}
         # every run of digits outside of a name counts as a number, whatever is broken around it; better one too many than one too few
         outside = re.sub(r'(branch|commit) [^\s",:\[\]{}]*', " ", text)
-        missing = {str(int(number)) for number in re.findall(r"(?<![0-9])[0-9]{1,9}(?![0-9])", outside) if int(number)} - set(merges)
+        digits = re.findall(r"(?<![0-9])[0-9]{1,9}(?![0-9])", outside) + re.findall(r"(?<![0-9])([0-9]{1,9})[^\w\s]{0,3}\s*:", text)  # or in front of a colon
+        missing = {str(int(number)) for number in digits if int(number)} - set(merges)
         missing |= {f"commit {sha}" for sha in re.findall(r"(?<!branch )(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])", text)} - names
         missing |= {f"branch {branch}" for branch in re.findall(r"claude/issue-[0-9]+-[0-9a-f]{16}(?![\w/.-])", text)} - names
         if missing:

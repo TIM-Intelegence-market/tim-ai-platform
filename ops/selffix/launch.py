@@ -207,7 +207,6 @@ def switch_pf_on() -> None:
             child.wait()
 
 
-
 def guard_network(source: Path | None = None) -> None:
     """Load our rules, switch pf on if it is off, and read back that both are in force. What holds already is not loaded again under a running role."""
     ours, there = our_rules(), anchor_rules()

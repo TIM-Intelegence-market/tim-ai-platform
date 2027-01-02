@@ -613,6 +613,16 @@ def test_a_stop_right_after_the_first_folder_is_taken_back(install, mac, monkeyp
     assert calls[0] == mac.data and not mac.data.exists()
 
 
+def test_install_check_and_remove_exclude_each_other(install, tmp_path, monkeypatch):
+    monkeypatch.setattr(install, "KEEP", str(tmp_path))
+    with install.alone():
+        with pytest.raises(install.Failed, match="already running"):
+            with install.alone():
+                pass
+    with install.alone():
+        assert not list(tmp_path.iterdir())
+
+
 def test_an_installation_that_was_faster_stays(install, mac, monkeypatch):
     monkeypatch.setattr(install, "require_empty_place", lambda operator: 501)
     monkeypatch.setattr(install.signal, "signal", lambda *a: None)
