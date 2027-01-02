@@ -37,7 +37,9 @@ Die Regeln gelten nur für die vier Nummern. Ist pf aus, schaltet `launch.py` es
 `install.py remove` entfernt alles und hebt nur das Protokoll der Vorgänge auf. Ohne den eigenen Einrichtungsnachweis (`installation.json`) rührt es nichts
 an, und es löscht nur Benutzer und Gruppen, deren Vermerk „TIM Selbst-Beheben“ und Nummer stimmen. Gelöscht wird erst, wenn jedes dieser Konten sicher zugeordnet ist, alle
 Prozesse beendet sind und die Kopie des Protokolls geprüft ist; sonst bleibt alles für einen zweiten Aufruf liegen. Nachweis und Rückbauprogramm gehen zuletzt.
-Netzregeln nimmt es nur zurück, wenn sie von hier geladen wurden; `install` beginnt nicht, wenn an dieser Stelle schon fremde stehen.
+Netzregeln nimmt es nur zurück, wenn sie von hier geladen wurden und noch unverändert sind; `install` beginnt nicht, wenn an dieser Stelle schon fremde
+stehen. Die Einschaltung von pf ordnet es über Neustart-Kennung, Prozessnummer und Token zu. Ein begonnener Rückbau ist vermerkt: Ab da startet keine
+Rolle mehr, auch keine, die schon wartete, und er lässt sich nur noch zu Ende führen.
 
 Vor dem ersten Schritt prüft `install`, ob die Datenbank und das Netz antworten und der Mac nicht ausgelastet ist, damit es nicht erst am Ende scheitert.
 Beim Anlegen und Löschen von Benutzern kann macOS zusätzlich fragen, ob das Terminal den Computer verwalten darf; deshalb am Bildschirm des Mac ausführen.
@@ -53,8 +55,8 @@ d=$(/usr/bin/mktemp -d /private/var/root/tim-selffix.XXXXXX) || exit 1
 s=$?; /bin/rm -rf -- "$d"; exit "$s"
 ```
 
-`check` und `remove` laufen später aus `/Library/TIM-selffix/setup/install.py`. Bricht `remove` ganz am Ende ab, sodass nur noch
-`/private/var/tim-selffix` da ist, läuft es noch einmal aus dem Paket. Nach einem harten Abbruch kann dort ein Ordner `tim-selffix-aufgehoben-*.teil` liegen bleiben.
+`check` und `remove` laufen später aus `/Library/TIM-selffix/setup/install.py`. Fehlt dieses Programm nach einem abgebrochenen `remove`, läuft es auf
+demselben Weg aus dem Paket, mit `remove` statt `install --operator NAME`. Deshalb das Paket bis zum Ende des Rückbaus aufheben. Nach einem harten Abbruch kann dort ein Ordner `tim-selffix-aufgehoben-*.teil` liegen bleiben.
 
 ## Ausbruchsversuche (`ops/selffix/probe.py`)
 
@@ -64,7 +66,8 @@ starten; ohne Passwort über den Datei-Zugang in TIMs Datenbank kommen; dasselbe
 die Zeitgrenze retten. Erbauer und Tester dazu: Namen auflösen, launchd einen Auftrag geben, außerhalb des Arbeitsordners schreiben.
 Diese beiden werden zweimal geprüft, mit und ohne Sandbox, damit Benutzerrechte und Netzregeln auch allein halten.
 Bei Dateien zählt nur eine Ablehnung durch das System. Beim Netz versucht root unmittelbar vorher und nachher dasselbe Ziel: Antwortet es root nicht, beweist
-das Schweigen nichts. Bei UDP zählt schon die Ankunft eines Pakets als Ausweg, auch wenn die Antwort ausbleibt. Ein Ziel, das es nicht geben muss und nicht gibt, steht als „nicht prüfbar“ im Bericht; fehlt ein anderes oder ein ganzer Versuch, ist die
+das Schweigen nichts. Bei UDP zählt schon die Ankunft eines Pakets als Ausweg, auch wenn die Antwort ausbleibt; bei der Frage an den Namensdienst im Internet
+schreibt `tcpdump` mit, ob sie den Mac verlässt, und muss dabei die Frage von root sehen. Ein Ziel, das es nicht geben muss und nicht gibt, steht als „nicht prüfbar“ im Bericht; fehlt ein anderes oder ein ganzer Versuch, ist die
 Prüfung nicht bestanden.
 
 ## Hilfsbefehl bei gesperrten Vorgängen
@@ -84,6 +87,8 @@ Nachmessung, `accept` öffnet einen schon abgelegten Vorgang wieder, wenn er bis
 - Benannter POSIX-Speicher (`shm_open`) lässt sich auf macOS nicht auflisten; ein Rest eines Testlaufs bleibt dort bis zum Neustart.
 - Der Tester darf auf diesem Mac Ports ab 49152 erreichen, weil Tests eigene Hilfsserver starten. Programme, die beim Start dort schon lauschen, sperrt die
   Sandbox einzeln; eines, das erst während des Laufs beginnt, nicht.
+- Bricht das Anlegen eines Benutzers vor dem ersten Merkmal ab, kann der Rückbau einen leeren Eintrag mit unserem Namen nicht von einem fremden
+  unterscheiden und löscht ihn. Vor dem Anlegen gab es den Namen nicht.
 - Die Nachmessung antwortet bis Paket 5c immer „offen“. Ein eingespielter Fehler sperrt deshalb den nächsten, bis der Betreiber `measured` sagt.
 - Die Zugänge (`secrets/*.token`) und das regelmäßige Erneuern des Prüfer-Tokens kommen mit den GitHub-Apps in Paket 5a.
 - Das Gratis-Modell des Erbauers hat eine Nutzungsgrenze. Ist sie erreicht, endet der Versuch ohne Änderung und zählt für den Tag.

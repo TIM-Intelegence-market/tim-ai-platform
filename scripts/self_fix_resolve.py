@@ -64,12 +64,15 @@ class Resolver(loop.Loop):
         pulls = self.readings(record)
         if any(pull["state"] != "closed" for pull in pulls):
             raise loop.LoopError("a pull request of this branch is still open; close it first")
-        merged = [pull for pull in pulls if pull["merged_at"] is not None]
+        # into our base branch first; only such a merge runs anywhere and can be measured
+        merged = sorted((pull for pull in pulls if pull["merged_at"] is not None), key=lambda pull: pull["base"]["ref"] != self.config["base_branch"])
         if merged:
-            merge = self.merge_of(merged[0])
+            merge = self.merge_of_attempt(record, merged[0]["number"])
+            others = sorted({*record.get("unsettled", []), *(pull["number"] for pull in merged if pull["base"]["ref"] == self.config["base_branch"])}
+                            - {merge[0]})
             self.store.save(record, state="merged", pull=merge[0], merge=merge[1], note=note, pulls=[pull["number"] for pull in pulls],
-                            accepted=[merge], unsettled=[pull["number"] for pull in merged[1:]])
-            further = "".join(f"; #{pull['number']} was merged too and needs its own check and `accept` afterwards" for pull in merged[1:])
+                            accepted=[merge], unsettled=others)
+            further = "".join(f"; #{number} was merged too and needs its own check and `accept` afterwards" for number in others)
             return f"it was merged as #{merge[0]}: check the fix, then use `measured`{further}"
         self.store.save(record, state="finishing", reason=record.get("reason") or "closed by the operator",
                         pulls=[pull["number"] for pull in pulls])
@@ -98,10 +101,11 @@ class Resolver(loop.Loop):
         """The same, and only when this pull request carried the branch or the commit of this attempt into the base branch."""
         pull = self.hub.pull(number)
         head = pull.get("head") or {}
-        if (not pull.get("merged_at") or (pull.get("base") or {}).get("ref") != self.config["base_branch"]
-                or (head.get("ref") != record["branch"] and head.get("sha") != record.get("head"))):
+        same_commit = bool(amc.SHA.fullmatch(str(head.get("sha")))) and head.get("sha") == record.get("head")
+        if (pull.get("number") != number or not pull.get("merged_at") or (pull.get("base") or {}).get("ref") != self.config["base_branch"]
+                or (head.get("ref") != record["branch"] and not same_commit)):
             raise loop.LoopError("this pull request is not a merge of this attempt")
-        return self.merge_of({**pull, "number": number})
+        return self.merge_of(pull)
 
     def unmerged(self, record: dict[str, Any], policy: dict[str, Any]) -> list[Any] | None:
         pulls, review = self.readings(record), self.withdrawn(record, policy)
@@ -137,7 +141,7 @@ class Resolver(loop.Loop):
     # --- damaged files -------------------------------------------------------------------------------------------------
     def flaw(self, name: str, record: Any) -> str | None:
         """What the loop would stumble over in this record. The same question for a file that is there and for its replacement."""
-        if not isinstance(record, dict) or not RECORD <= set(record) or not RUN.fullmatch(str(record["run"])):
+        if not isinstance(record, dict) or not RECORD <= set(record) or not isinstance(record["state"], str) or not RUN.fullmatch(str(record["run"])):
             return "fields are missing"
         state, sha = record["state"], lambda key: bool(amc.SHA.fullmatch(str(record.get(key))))
         if state not in (loop.END_STATES | loop.OPEN_STATES if name == "current.json" else loop.END_STATES):
@@ -148,6 +152,14 @@ class Resolver(loop.Loop):
             return "the run has another name"
         if not sha("head") and (state not in {"reserved", "discarded"} or "head" in record):
             return "the commit of the attempt is missing"
+        if any(not isinstance(record.get(key, []), list) or any(type(item) is not int for item in record.get(key, [])) for key in ("pulls", "unsettled")):
+            return "the pull requests are unreadable"
+        if not isinstance(record.get("accepted", []), list) or any(
+                not isinstance(item, list) or len(item) != 2 or type(item[0]) is not int or not amc.SHA.fullmatch(str(item[1]))
+                for item in record.get("accepted", [])):
+            return "the accepted merges are unreadable"
+        if state == "merged" and (type(record.get("pull")) is not int or not (record.get("merge") is None or sha("merge"))):
+            return "the merge is unreadable"
         if state == "measured" and (type(record.get("pull")) is not int or not sha("merge")):
             return "the merge is missing"
         if state == "finishing" and not isinstance(record.get("reason"), str):
@@ -191,6 +203,23 @@ class Resolver(loop.Loop):
                 return
         raise loop.LoopError("too many damaged copies")
 
+    @staticmethod
+    def numbers_in(text: str) -> tuple[set[int], set[int]]:
+        """Pull requests an old record still names, readable or not: all of them, and those known as merged."""
+        def lists(key: str) -> str:
+            return " ".join(re.findall(rf'"{key}"\s*:\s*(\[[^"\]]*|[0-9]+)', text))
+
+        merged = {int(number) for number in re.findall(r"[0-9]+", lists("unsettled"))}
+        merged |= {int(number) for number in re.findall(r'\[\s*([0-9]{1,9})\s*,\s*"[0-9a-f]{40}"', text)}  # as in "accepted"
+        return merged | {int(number) for number in re.findall(r"[0-9]+", lists("pulls") + " " + lists("pull"))}, merged
+
+    def keep_known(self, record: dict[str, Any], *texts: str) -> None:
+        """What an old record knew goes into the new one: each number is then asked for by itself, and a merge waits for the operator."""
+        for known, merged in map(self.numbers_in, texts):
+            settled = {item[0] for item in record.get("accepted", [])} | ({record["pull"]} if record["state"] == "measured" else set())
+            record["pulls"] = sorted({*record.get("pulls", []), *known})
+            record["unsettled"] = sorted({*record.get("unsettled", []), *merged} - settled)
+
     def require_github_agrees(self, record: dict[str, Any]) -> None:
         """An archived attempt may only claim what GitHub shows: every merge of its branch is named, and every named one is real."""
         named = [[record["pull"], record["merge"]]] if record["state"] == "measured" else []
@@ -198,9 +227,15 @@ class Resolver(loop.Loop):
         if record["state"] != "measured" and (named or record.get("merge")):
             raise loop.LoopError("only a measured attempt has a merge")
         for item in named:
-            if not isinstance(item, list) or len(item) != 2 or type(item[0]) is not int or self.merge_of_attempt(record, item[0]) != item:
+            if self.merge_of_attempt(record, item[0]) != item:
                 raise loop.LoopError("GitHub shows another merge than the new record")
-        seen = {(pull.get("head") or {}).get("ref") for pull in self.hub.closed_pulls_since(self.config["base_branch"], self.began(record))}
+        closed = self.hub.closed_pulls_since(self.config["base_branch"], self.began(record))
+        for pull in closed:
+            head = pull.get("head") or {}
+            ours = head.get("ref") == record["branch"] or ("head" in record and head.get("sha") == record["head"])
+            if ours and pull.get("merged_at") and self.merge_of(pull) not in named:
+                raise loop.LoopError(f"GitHub shows pull request {pull['number']}, which the new record does not explain")
+        seen = {(pull.get("head") or {}).get("ref") for pull in closed}
         seen |= set(self.hub.branches_of(record["run"]))
         if any(str(branch).endswith(f"-{record['run']}") and branch != record["branch"] for branch in seen):
             raise loop.LoopError("GitHub knows this run under another fault number")
@@ -208,14 +243,18 @@ class Resolver(loop.Loop):
             if pull["state"] != "closed" or (pull["merged_at"] is not None and self.merge_of(pull) not in named):
                 raise loop.LoopError(f"GitHub shows pull request {pull['number']}, which the new record does not explain")
 
-    def require_same_attempt(self, record: dict[str, Any]) -> None:
-        """Closing the open record writes over the archived one of the same run, which is right only for an attempt opened again."""
+    def require_same_attempt(self, record: dict[str, Any]) -> str:
+        """Closing the open record writes over the archived one of the same run, which is right only for an attempt opened again.
+
+        Gives the text of the archived one, so that what it knew can be kept."""
         path = self.store.archive / f"{record['run']}.json"
         if path.exists():
             old = self.store._read(path)
-            if (old.get("state") == "measured" or any(old.get(key) != record.get(key) for key in ("branch", "base"))
+            if (old.get("state") == "measured" or any(old.get(key) != record.get(key) for key in ("branch", "base", "slip"))
                     or old.get("head") not in {None, record["head"]}):
                 raise loop.LoopError("the archive holds another attempt under this run")
+            return path.read_text(encoding="utf-8")
+        return ""
 
     def replace(self, name: str, note: str, raw: bytes) -> str:
         self.require_off()
@@ -243,9 +282,11 @@ class Resolver(loop.Loop):
         if record["state"] != "discarded" and self.git("rev-parse", f"{record['head']}^").decode().strip() != record["base"]:
             raise loop.LoopError("this commit does not stand on this base")
         start = self.began(record)
+        known = path.read_text(encoding="utf-8", errors="replace")
         if name == "current.json":
-            self.require_same_attempt(record)
+            self.keep_known(record, known, self.require_same_attempt(record))
         else:
+            self.keep_known(record, known)
             self.require_github_agrees(record)
             checkpoint = self.store.root / "checkpoint.json"
             if self.usable("checkpoint.json", checkpoint):  # a damaged one blocks until it is replaced as well, and then starts before this attempt

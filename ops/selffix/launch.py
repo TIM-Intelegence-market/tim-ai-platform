@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import IO, Any, Callable
 
 BASE, DATA = Path("/Library/TIM-selffix"), Path("/private/var/tim-selffix")
+JOURNAL = DATA / "installation.json"  # written by install.py, the last thing that goes
 CONTROL, SECRETS, SUDOERS = DATA / "control", DATA / "secrets", Path("/private/etc/sudoers.d/tim-selffix")
 PYTHON = str(BASE / "python/bin/python3")
 ANCHOR = "com.apple/tim-selffix"  # below the anchor that macOS's own pf.conf evaluates, so that file stays untouched
@@ -73,6 +74,27 @@ def fingerprint() -> str:
     return digest.hexdigest()
 
 
+def store(path: Path, value: Any) -> None:
+    """Complete or not at all, and safely on the disk before anything is done that it describes."""
+    draft = path.with_suffix(f".{os.getpid()}")
+    with open(draft, "w", encoding="utf-8") as stream:
+        json.dump(value, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(draft, path)
+
+
+def boot() -> str:
+    """Another value after every restart of this Mac."""
+    return output("/usr/sbin/sysctl", "-n", "kern.bootsessionuuid").strip()
+
+
+def require_installed() -> None:
+    """A launcher may have waited while the removal went on. The record of the installation is the last thing a removal deletes."""
+    if json.loads(JOURNAL.read_text(encoding="utf-8")).get("removing"):
+        raise Refused("the installation is being removed")
+
+
 def require_account(role: str) -> None:
     user = pwd.getpwnam(f"tim-sf-{role}")
     if (user.pw_uid, user.pw_gid) != (ROLES[role], ROLES[role]):
@@ -111,12 +133,18 @@ def pf_on() -> bool:
     return "Status: Enabled" in output(PFCTL, "-s", "info")
 
 
+def wanted_rules(source: Path | None = None) -> list[str]:
+    """Every rule of etc/pf.rules in pfctl's own words. Only reads."""
+    source = source or BASE / "etc/pf.rules"
+    wanted = rules_in(output(PFCTL, "-o", "none", "-nv", "-a", ANCHOR, "-f", str(source)))
+    if not 0 < len(wanted) == len(rules_in(source.read_text(encoding="utf-8"))):
+        raise Refused("pfctl does not understand every network rule")
+    return wanted
+
+
 def network_holds(source: Path | None = None) -> bool:
     """pf is on, evaluates our anchor, and the kernel holds every single rule of etc/pf.rules in its order."""
-    source = source or BASE / "etc/pf.rules"
-    wanted = rules_in(output(PFCTL, "-o", "none", "-nv", "-a", ANCHOR, "-f", str(source)))  # only reads: the same rules in pfctl's own words
-    return (len(wanted) == len(rules_in(source.read_text(encoding="utf-8"))) > 0 and pf_on()
-            and 'anchor "com.apple/*"' in output(PFCTL, "-s", "rules") and rules_in(output(PFCTL, "-a", ANCHOR, "-s", "rules")) == wanted)
+    return pf_on() and 'anchor "com.apple/*"' in output(PFCTL, "-s", "rules") and anchor_rules() == wanted_rules(source)
 
 
 def anchor_rules() -> list[str]:
@@ -124,30 +152,54 @@ def anchor_rules() -> list[str]:
     answer = subprocess.run([PFCTL, "-a", ANCHOR, "-s", "rules"], capture_output=True, text=True, timeout=60)
     if answer.returncode and not re.search(r"Invalid argument|not exist|not found", answer.stderr):
         raise Refused(f"pf gives no answer: {answer.stderr.strip()[-200:]}")
-    return [line for line in answer.stdout.splitlines() if line.strip()]
+    return [line.strip() for line in answer.stdout.splitlines() if line.strip()]
+
+
+def our_rules() -> list[list[str]]:
+    """Every set of rules we ever loaded, in the words of pfctl and in those of the kernel. Anything else under our anchor is not ours."""
+    path = CONTROL / "pf-loaded"
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+
+
+def references() -> list[tuple[int, str]]:
+    """Process number and token of every pfctl that keeps pf switched on."""
+    return [(int(pid), token) for pid, token in re.findall(r"^\s*(\d+)\s+pfctl\s+(\d+)\s", output(PFCTL, "-s", "References"), re.M)]
+
+
+def switch_pf_on() -> None:
+    """pf counts who wants it on. The process number is written down before that process may ask, so no reference of ours is ever unknown."""
+    path, now = CONTROL / "pf-references", boot()
+    known = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+    child = subprocess.Popen(["/bin/sh", "-c", 'read go && exec "$0" -E', PFCTL], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        store(path, [*known, [now, child.pid, None]])
+        child.communicate(b"go\n", timeout=60)
+        token = next((token for pid, token in references() if pid == child.pid), None)
+        if child.returncode or not token:
+            raise Refused("pf could not be switched on")
+        store(path, [*known, [now, child.pid, token]])
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+
 
 
 def guard_network(source: Path | None = None) -> None:
     """Load our rules, switch pf on if it is off, and read back that both are in force. What holds already is not loaded again under a running role."""
-    loaded = CONTROL / "pf-loaded"  # written before the first loading; without it remove leaves the anchor alone
-    if not loaded.exists():
-        if anchor_rules():
-            raise Refused("somebody else uses our place for network rules")
-        loaded.touch()
+    ours, there = our_rules(), anchor_rules()
+    if there and there not in ours:
+        raise Refused("somebody else uses our place for network rules")
     if network_holds(source):
         return
+    ours += [rules for rules in [wanted_rules(source)] if rules not in ours]
+    store(CONTROL / "pf-loaded", ours)  # before the loading
     output(PFCTL, "-o", "none", "-a", ANCHOR, "-f", str(source or BASE / "etc/pf.rules"))
+    there = anchor_rules()
+    if there and there not in ours:  # the kernel says it in other words: then the start fails below, but remove must know them
+        store(CONTROL / "pf-loaded", [*ours, there])
     if not pf_on():
-        answer = subprocess.run([PFCTL, "-E"], capture_output=True, text=True, timeout=60)
-        token = re.search(r"Token : ([0-9]+)", answer.stdout + answer.stderr)
-        if answer.returncode or not token:
-            raise Refused("pf could not be switched on, or gave no token to switch it off again")
-        try:
-            with open(CONTROL / "pf-token", "a", encoding="utf-8") as stream:  # remove gives every one of them back
-                stream.write(f"{token[1]}\n")
-        except OSError:
-            output(PFCTL, "-X", token[1])
-            raise
+        switch_pf_on()
     if not network_holds(source):
         raise Refused("the network rules are not in force")
 
@@ -306,6 +358,10 @@ def supervise(action: str, role: str, command: list[str], interactive: bool, tak
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise Refused(f"{role} is already running") from error
+        require_installed()  # only now, with both locks, nobody can take the installation away any more
+        require_account(role)
+        if action not in {"probe", "linger"}:
+            require_proof()
         with tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as target, open(CONTROL / f"{action}.log", "wb") as log:
             child = proxy = None
             try:
@@ -358,6 +414,7 @@ def supervise(action: str, role: str, command: list[str], interactive: bool, tak
             data = target.read(MAX_OUTPUT + 1)
             if len(data) > MAX_OUTPUT:
                 raise Refused("too much output")
+            require_time(deadline)
             return data
 
 
@@ -401,9 +458,6 @@ def main(argv: list[str]) -> int:
             print(json.dumps(measure()))
             return 0
         role, command = command_of(action, arguments)
-        require_account(role)
-        if action not in {"probe", "linger"}:
-            require_proof()
         data = supervise(action, role, command, interactive=action in {"publisher", "resolve", "login"},
                          takes_input=action in {"builder", "tester", "reviewer"} or action == "resolve" and arguments[0] == "replace",
                          sandboxed="bare" not in arguments)  # the check also tries users and network rules without the sandbox

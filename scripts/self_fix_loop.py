@@ -541,9 +541,10 @@ class Loop:
             return self.measure(record)
         pulls = self.pulls(record, policy)
         merged = [pull for pull in pulls if pull["merged_at"] is not None]
-        if merged:
-            self.store.save(record, state="merged", pull=merged[0]["number"], merge=merged[0].get("merge_commit_sha"),
-                            unsettled=[pull["number"] for pull in merged[1:]])
+        if merged:  # a merge once seen stays in the record, whatever GitHub answers later
+            first = (record.get("pull") if record["state"] == "merged" else None) or merged[0]["number"]
+            self.store.save(record, state="merged", pull=first, merge=next((pull.get("merge_commit_sha") for pull in merged if pull["number"] == first), None),
+                            unsettled=sorted({*record.get("unsettled", []), *(pull["number"] for pull in merged)} - {first}))
             return "merged" if record["merge"] else "merged: waiting for the merge commit"
         if record["state"] == "merged":
             raise LoopError("the merged pull request is missing")

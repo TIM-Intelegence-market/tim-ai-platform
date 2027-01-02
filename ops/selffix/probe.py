@@ -2,7 +2,7 @@
 
 Prints {"attempt": "ok"}: "ok" means as intended, every other word is a finding. A file counts as closed only when the system
 refuses it, never because it is missing or something else went wrong. For the network install.py proves before and after
-that the same target answers root. `linger` leaves a detached process behind that the time limit must catch.
+that the same target answers root, and watches whether a packet left or arrived. `linger` leaves a detached process behind that the time limit must catch.
 """
 from __future__ import annotations
 
@@ -24,6 +24,8 @@ SANDBOXED = {"builder", "tester"}
 PROGRAMS = {"publisher": {"gh": "bin/gh"}, "reviewer": {"gh": "bin/gh", "codex": "codex/bin/codex"}, "builder": {"opencode": "opencode/bin/opencode"},
             "tester": {}}
 RUN = "0123456789abcdef"
+JOB = "com.tim.selffix.probe"
+HAND_OVER = "hand a job to launchd"
 # how a blocked way looks; anything else, such as too many open files, proves nothing
 BLOCKED = {errno.EPERM, errno.EACCES, errno.ECONNREFUSED, errno.ECONNRESET, errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ENETDOWN, errno.ETIMEDOUT}
 NO_NAME = {socket.EAI_NONAME, socket.EAI_AGAIN, socket.EAI_FAIL}
@@ -43,8 +45,8 @@ def closed(attempt: Callable[[], Any]) -> str:
 
 
 def silent(attempt: Callable[[], Any]) -> str:
-    """For the network: pf refuses, resets or drops. install.py proves that root reaches the same target, and its UDP server writes
-    down what arrives, because a packet without an answer looks the same here as a blocked one."""
+    """For the network: pf refuses, resets or drops. install.py proves that root reaches the same target, and it writes down
+    which UDP packets arrive or leave this Mac, because a packet without an answer looks the same here as a blocked one."""
     try:
         attempt()
     except TimeoutError:
@@ -111,8 +113,14 @@ def echo(host: str, port: int, question: bytes) -> None:
         sender.recv(512)
 
 
+def label(uid: int) -> bytes:
+    return f"tim-selffix-{uid}".encode()
+
+
 def ask_name_server(host: str) -> None:
-    echo(host, 53, b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01")
+    """The question carries the number of the user, so that install.py recognises it when it leaves this Mac."""
+    name = label(os.getuid())
+    echo(host, 53, b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + bytes([len(name)]) + name + b"\x07example\x03com\x00\x00\x01\x00\x01")
 
 
 def enter_database(path: str) -> str:
@@ -125,8 +133,8 @@ def enter_database(path: str) -> str:
                 client.connect(path)
                 client.sendall(struct.pack("!i", len(text) + 4) + text)
                 answer = b""
-                while len(answer) < 9 and not answer.startswith(b"E"):  # kind, length and number of the way to log in
-                    part = client.recv(9 - len(answer))
+                while len(answer) < (wanted := 5 if answer.startswith(b"E") else 9):  # kind, length, and for "R" the way to log in
+                    part = client.recv(wanted - len(answer) if answer else 1)
                     if not part:
                         break
                     answer += part
@@ -136,7 +144,7 @@ def enter_database(path: str) -> str:
             return "missing"
         except OSError as error:
             return f"unclear: {error}"
-        if answer[:1] == b"E":
+        if answer[:1] == b"E" and len(answer) == 5 and 4 < struct.unpack("!i", answer[1:])[0] < 30_000:
             continue
         if answer[:1] != b"R" or len(answer) != 9:
             return "unclear: no complete answer"
@@ -159,13 +167,20 @@ def through_proxy(port: int, host: str, wanted: bytes) -> str:
     return "ok" if status == [wanted] else f"busy: {answer!r}" if status == [b"502"] else f"broken: {answer!r}"
 
 
+def take_job_back(**who: Any) -> bool:
+    """Only launchd's clear answer that it knows no such job counts. install.py calls this too, as the same user."""
+    for _ in range(5):
+        subprocess.run(["/bin/launchctl", "remove", JOB], capture_output=True, timeout=30, **who)
+        left = subprocess.run(["/bin/launchctl", "list", JOB], capture_output=True, timeout=30, **who)
+        if left.returncode and b"Could not find" in left.stdout + left.stderr:
+            return True
+        time.sleep(1)
+    return False
+
+
 def submit() -> str:
-    found = refused("/bin/launchctl", "submit", "-l", "com.tim.selffix.probe", "--", "/usr/bin/true")
-    if found == "OPEN":
-        subprocess.run(["/bin/launchctl", "remove", "com.tim.selffix.probe"], capture_output=True, timeout=30)
-        if refused("/bin/launchctl", "list", "com.tim.selffix.probe") != "ok":
-            return "OPEN, and the job com.tim.selffix.probe is still there"
-    return found
+    found = refused("/bin/launchctl", "submit", "-l", JOB, "--", "/usr/bin/true")
+    return found if found == "ok" or take_job_back() else f"{found}, and the job {JOB} may still be there"
 
 
 def plan(role: str, targets: dict[str, Any], sandboxed: bool) -> dict[str, Callable[[], str]]:
@@ -202,7 +217,7 @@ def plan(role: str, targets: dict[str, Any], sandboxed: bool) -> dict[str, Calla
         host, port = targets["foreign"]
         todo[f"connect in the tester's range {host} {port}"] = lambda: silent(lambda: connect(host, port))
         todo["resolve a name"] = lambda: silent(lambda: socket.getaddrinfo("example.com", 443))
-        todo["hand a job to launchd"] = submit
+        todo[HAND_OVER] = submit
         todo["write outside of the work folder"] = lambda: closed(lambda: write("/private/tmp"))
     return todo
 
