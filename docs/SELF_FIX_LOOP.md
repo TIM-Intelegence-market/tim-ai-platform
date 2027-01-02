@@ -57,7 +57,8 @@ gepusht) oder `finishing → ended-unmerged`.
 Nicht Lesbares ändert keinen Zustand und sperrt neue Arbeit. Ein Zeitablauf allein gibt nie etwas frei.
 Jede Zustandsdatei trägt eine Prüfsumme; auch ein Schaden, der noch gültiges JSON ergibt, gilt als nicht lesbar.
 `merges.json` gibt es zweimal (`merges-copy.json`). Ist eine der beiden beschädigt, hält alles an, bis der Betreiber sie mit `replace merges.json` aus der
-anderen herstellt; aus der beschädigten wird nie etwas gelesen. Sind beide beschädigt, bleibt es gesperrt, und nur eine neue Einrichtung hilft.
+anderen herstellt; aus der beschädigten wird nie etwas gelesen. Während beide geschrieben werden, steht die neue Liste zuerst in `merges-new.json`; nach
+einem Abbruch gilt nur sie. Ist sie beschädigt, sagen beide Verschiedenes oder sind beide beschädigt, bleibt es gesperrt, und nur eine neue Einrichtung hilft.
 
 ## Was das nicht beweist
 

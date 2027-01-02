@@ -40,6 +40,7 @@ class Resolver(loop.Loop):
 
     def open_record(self, run: str) -> dict[str, Any]:
         record = self.store.current()
+        self.store.merges()
         if record is None or record.get("run") != run:
             raise loop.LoopError("this attempt is not the open one")
         return record
@@ -56,6 +57,7 @@ class Resolver(loop.Loop):
 
     def show(self) -> str:
         record = self.store.current()
+        self.store.merges()
         if record is None:
             return "no open attempt"
         pulls = [{name: pull.get(name) for name in ("number", "state", "merged_at", "merge_commit_sha")} for pull in self.readings(record)]
@@ -126,6 +128,7 @@ class Resolver(loop.Loop):
     def accept(self, run: str, number: int, note: str) -> str:
         self.require_off()
         current = self.store.current()
+        self.store.merges()
         if current is not None and current.get("run") == run:
             raise loop.LoopError("this attempt is open; finish it first")
         path = self.store.archive / f"{run}.json"

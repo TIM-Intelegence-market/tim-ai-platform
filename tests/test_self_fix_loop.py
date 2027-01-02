@@ -1474,21 +1474,63 @@ def test_two_damaged_copies_of_the_merges_block_for_good(world):
         world.store.merges()
 
 
-def test_a_stop_between_the_two_copies_loses_nothing(world, monkeypatch):
-    new = {"51": ["branch x", "commit " + "a" * 40]}
+@pytest.mark.parametrize("stop", ["merges-copy.json", "merges.json", "unlink"])
+@pytest.mark.parametrize("lost", [None, "merges-copy.json", "merges.json"])
+def test_a_stop_while_the_list_is_written_loses_nothing(world, monkeypatch, stop, lost):
+    """Also when the newer copy is damaged before anybody reads it again (round 14 of the review)."""
+    old = {"50": ["branch x", "commit " + "a" * 40]}
+    new = {**old, "51": ["branch x", "commit " + "b" * 40]}
+    world.store.keep_merges(old)
     with monkeypatch.context() as patch:
         real = world.store.replace
 
         def stopped(path, value):
-            if path.name == "merges.json":
+            if path.name == stop:
                 raise KeyboardInterrupt
             real(path, value)
 
         patch.setattr(world.store, "replace", stopped)
+        if stop == "unlink":
+            patch.setattr(Path, "unlink", lambda path, missing_ok=False, real=Path.unlink: real(path, missing_ok) if missing_ok else stopped(Path(stop), None))
         with pytest.raises(KeyboardInterrupt):
             world.store.keep_merges(new)
-    assert world.store._read(world.state / "merges.json") == {}
-    assert world.store.merges() == new == world.store._read(world.state / "merges.json")
+    if lost:
+        (world.state / lost).write_text("{")
+    assert world.store.merges() == new
+    assert not world.store.merges_note.exists() and {world.store._read(path) == new for path in world.store.merges_paths} == {True}
+
+
+def test_a_damaged_note_or_two_different_copies_block_for_good(world):
+    switch_off(world)
+    world.store.merges_note.write_text("{")
+    for _ in range(2):
+        with pytest.raises(sfl.LoopError, match="is unreadable"):
+            world.store.merges()
+        with pytest.raises(sfl.LoopError, match="new installation"):
+            helper(world).replace("merges.json", "n", b"")
+        world.store.merges_note.unlink(missing_ok=True)
+        world.store.replace(world.state / "merges.json", {"51": ["branch x"]})
+
+
+def test_a_damaged_list_stops_an_open_attempt_and_the_operator_too(world):
+    world.tick()
+    run = world.store.current()["run"]
+    (world.state / "merges-copy.json").write_text("{")
+    before = world.store.current_path.read_bytes()
+    switch_off(world)
+    tool = helper(world)
+    for call in (world.tick, tool.show, lambda: tool.close(run, "n"), lambda: tool.measured(run, "n"), lambda: tool.accept("a" * 16, 50, "n")):
+        with pytest.raises(sfl.LoopError, match="merges-copy.json is unreadable"):
+            call()
+    assert world.store.current_path.read_bytes() == before
+
+
+def test_a_name_that_is_there_twice_is_damage_even_if_the_last_value_is_right(world):
+    world.store.keep_merges({"51": ["branch x"]})
+    path = world.state / "merges.json"
+    path.write_text(path.read_text().replace('"51"', '"51": [], "51"', 1))
+    with pytest.raises(sfl.LoopError, match="is unreadable"):
+        world.store.merges()
 
 
 def test_a_record_written_with_its_old_checksum_gets_a_new_one(world):
