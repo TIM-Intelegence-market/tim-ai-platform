@@ -53,7 +53,8 @@ d=$(/usr/bin/mktemp -d /private/var/root/tim-selffix.XXXXXX) || exit 1
 s=$?; /bin/rm -rf -- "$d"; exit "$s"
 ```
 
-`check` und `remove` laufen später aus `/Library/TIM-selffix/setup/install.py`.
+`check` und `remove` laufen später aus `/Library/TIM-selffix/setup/install.py`. Bricht `remove` ganz am Ende ab, sodass nur noch
+`/private/var/tim-selffix` da ist, läuft es noch einmal aus dem Paket. Nach einem harten Abbruch kann dort ein Ordner `tim-selffix-aufgehoben-*.teil` liegen bleiben.
 
 ## Ausbruchsversuche (`ops/selffix/probe.py`)
 

@@ -172,6 +172,7 @@ def test_the_start_needs_every_single_network_rule_in_force(launch, monkeypatch,
     assert len(rules) == 21 and rules[0].endswith("port = 18611 user = 611 flags S/SA keep state") and "port 49152:65535 user = 614" in rules[4]
     monkeypatch.setattr(launch, "output", pfctl(rules, rules))
     launch.guard_network()
+    launch.guard_network(HERE / "pf.rules")  # how install tries it before it downloads anything
     wrong = [pfctl(rules, rules[:number] + rules[number + 1:]) for number in range(21)]
     wrong += [pfctl(rules, ["pass out quick all"] + rules), pfctl(rules, rules[5:] + rules[:5]), pfctl([], []), pfctl(rules[:4], rules[:4]),
               pfctl(rules, rules, status="Status: Disabled"), pfctl(rules, rules, main="")]
@@ -194,7 +195,8 @@ def test_pf_is_switched_on_only_with_a_token_to_switch_it_off_again(launch, monk
     monkeypatch.setattr(launch, "CONTROL", tmp_path)
     monkeypatch.setattr(launch, "anchor_rules", lambda: [])
     monkeypatch.setattr(launch, "pf_on", lambda: False)
-    monkeypatch.setattr(launch, "network_holds", lambda: True)
+    answers = iter([False, False, False, True, False])
+    monkeypatch.setattr(launch, "network_holds", lambda source: next(answers))
     given_back = []
     monkeypatch.setattr(launch, "output", lambda *command: given_back.append(command[-1]) or "")
     for code, text in ((1, "Token : 5"), (0, "pf enabled")):
@@ -416,11 +418,11 @@ def deleted(mac):
 
 def test_remove_takes_everything_and_keeps_the_records(install, mac):
     (mac.data / "control/pf-token").write_text("77\n88\n")
-    mac.tokens = "TOKENS:\n12 pfctl 77 1 day"
+    mac.tokens = "TOKENS:\n12 pfctl 77 1 day\n13 socketfilterfw 88 1 day"
     install.remove()
     assert install.leftovers() == [] and len(deleted(mac)) == 8 and set(mac.ended) == {611, 612, 613, 614}
     assert [(path / "state/archive/a.json").read_text() for path in mac.kept()] == ["{}"]
-    assert [call[-1] for call in mac.calls if "-X" in call] == ["77"]  # the other token died with a restart
+    assert [call[-1] for call in mac.calls if "-X" in call] == ["77"]  # the other one belongs to the firewall by now
     assert not [call for call in mac.calls if "-F" in call]  # no rules of ours were ever loaded
     install.remove()  # a second time there is nothing to do
 

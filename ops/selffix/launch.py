@@ -111,9 +111,9 @@ def pf_on() -> bool:
     return "Status: Enabled" in output(PFCTL, "-s", "info")
 
 
-def network_holds() -> bool:
+def network_holds(source: Path | None = None) -> bool:
     """pf is on, evaluates our anchor, and the kernel holds every single rule of etc/pf.rules in its order."""
-    source = BASE / "etc/pf.rules"
+    source = source or BASE / "etc/pf.rules"
     wanted = rules_in(output(PFCTL, "-o", "none", "-nv", "-a", ANCHOR, "-f", str(source)))  # only reads: the same rules in pfctl's own words
     return (len(wanted) == len(rules_in(source.read_text(encoding="utf-8"))) > 0 and pf_on()
             and 'anchor "com.apple/*"' in output(PFCTL, "-s", "rules") and rules_in(output(PFCTL, "-a", ANCHOR, "-s", "rules")) == wanted)
@@ -127,14 +127,16 @@ def anchor_rules() -> list[str]:
     return [line for line in answer.stdout.splitlines() if line.strip()]
 
 
-def guard_network() -> None:
-    """Load our rules, switch pf on if it is off, and read back that both are in force."""
+def guard_network(source: Path | None = None) -> None:
+    """Load our rules, switch pf on if it is off, and read back that both are in force. What holds already is not loaded again under a running role."""
     loaded = CONTROL / "pf-loaded"  # written before the first loading; without it remove leaves the anchor alone
     if not loaded.exists():
         if anchor_rules():
             raise Refused("somebody else uses our place for network rules")
         loaded.touch()
-    output(PFCTL, "-o", "none", "-a", ANCHOR, "-f", str(BASE / "etc/pf.rules"))
+    if network_holds(source):
+        return
+    output(PFCTL, "-o", "none", "-a", ANCHOR, "-f", str(source or BASE / "etc/pf.rules"))
     if not pf_on():
         answer = subprocess.run([PFCTL, "-E"], capture_output=True, text=True, timeout=60)
         token = re.search(r"Token : ([0-9]+)", answer.stdout + answer.stderr)
@@ -146,7 +148,7 @@ def guard_network() -> None:
         except OSError:
             output(PFCTL, "-X", token[1])
             raise
-    if not network_holds():
+    if not network_holds(source):
         raise Refused("the network rules are not in force")
 
 

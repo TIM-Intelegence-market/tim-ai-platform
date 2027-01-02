@@ -187,6 +187,11 @@ class Hub(amc.GhApi):
         found = [ref["object"]["sha"] for ref in refs if ref.get("ref") == f"refs/heads/{branch}"]
         return self._sha(found[0]) if found else None
 
+    def branches_of(self, run: str) -> list[str]:
+        """Every branch that carries this run in its name, whatever fault number stands in front."""
+        refs = self._pages(f"repos/{self.repo}/git/matching-refs/heads/claude/issue-", None)
+        return [ref["ref"].removeprefix("refs/heads/") for ref in refs if str(ref.get("ref")).endswith(f"-{run}")]
+
     def pulls_of(self, branch: str) -> list[dict[str, Any]]:
         owner = self.repo.split("/")[0]
         pulls = self._pages(f"repos/{self.repo}/pulls?state=all&head={owner}:{branch}", None, until_empty=True)

@@ -200,6 +200,10 @@ class Resolver(loop.Loop):
         for item in named:
             if not isinstance(item, list) or len(item) != 2 or type(item[0]) is not int or self.merge_of_attempt(record, item[0]) != item:
                 raise loop.LoopError("GitHub shows another merge than the new record")
+        seen = {(pull.get("head") or {}).get("ref") for pull in self.hub.closed_pulls_since(self.config["base_branch"], self.began(record))}
+        seen |= set(self.hub.branches_of(record["run"]))
+        if any(str(branch).endswith(f"-{record['run']}") and branch != record["branch"] for branch in seen):
+            raise loop.LoopError("GitHub knows this run under another fault number")
         for pull in self.readings(record):  # those the search finds and those the record names
             if pull["state"] != "closed" or (pull["merged_at"] is not None and self.merge_of(pull) not in named):
                 raise loop.LoopError(f"GitHub shows pull request {pull['number']}, which the new record does not explain")
@@ -224,7 +228,8 @@ class Resolver(loop.Loop):
             raise loop.LoopError("this file is readable and stays")
         if name == "checkpoint.json":
             self.keep(path, "checkpoint")
-            self.compare_again_from(min([self.began(record) for record in self.store.archived()], default=self.hub.now()))
+            known = [*self.store.archived(), *(record for record in [self.store.current()] if record)]
+            self.compare_again_from(min([self.began(record) for record in known], default=self.hub.now()))
             return "the comparison starts again"
         record = json.loads(raw) if len(raw) <= MAX_RECORD else None
         now = self.hub.now().strftime("%Y-%m-%dT%H:%M:%SZ")  # never a typed time: it would open the daily limit early
@@ -242,8 +247,10 @@ class Resolver(loop.Loop):
             self.require_same_attempt(record)
         else:
             self.require_github_agrees(record)
-            until = self.store._read(self.store.root / "checkpoint.json").get("checked_until")
-            self.compare_again_from(min(start, amc._time(until)))  # what the damaged record hid is compared once more
+            checkpoint = self.store.root / "checkpoint.json"
+            if self.usable("checkpoint.json", checkpoint):  # a damaged one blocks until it is replaced as well, and then starts before this attempt
+                until = amc._time(self.store._read(checkpoint)["checked_until"])
+                self.compare_again_from(min(start, until))  # what the damaged record hid is compared once more
         self.keep(path, record["run"])
         self.store.replace(path, record)
         return "replaced"

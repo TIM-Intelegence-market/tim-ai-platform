@@ -337,7 +337,8 @@ def install(operator: str) -> None:
         note(BASE)
         for path, mode in ((BASE, 0o755), (CONTROL, 0o700), (launch.SECRETS, 0o700), (DATA / "work", 0o711)):
             folder(path, mode)
-        for text, step in (("Programme", fetch_programs), ("eigene Dateien", lambda: own_files(operator_uid)), ("Testumgebung", test_environment),
+        for text, step in (("Netzregeln", lambda: launch.guard_network(HERE / "pf.rules")),  # first: cheap, and nobody could try it before
+                           ("Programme", fetch_programs), ("eigene Dateien", lambda: own_files(operator_uid)), ("Testumgebung", test_environment),
                            ("Benutzer", users), ("Ordner der Benutzer", lambda: homes(operator_uid)), ("Startrechte", sudo_rule)):
             say(f"Schritt: {text}")
             step()
@@ -583,6 +584,11 @@ def nothing_runs(numbers: list[int]) -> Iterator[None]:
         yield
 
 
+def held(token: str) -> bool:
+    """pf can give the same token to another program after a restart of pf, so the line must name pfctl too."""
+    return any(token in line.split() and "pfctl" in line.split() for line in run(launch.PFCTL, "-s", "References").splitlines())
+
+
 def release_network() -> None:
     """Only what guard_network in launch.py wrote down before doing it."""
     if (CONTROL / "pf-loaded").exists():
@@ -591,10 +597,12 @@ def release_network() -> None:
     tokens = CONTROL / "pf-token"
     if tokens.exists():  # only if we switched pf on; a token from before a restart is no longer listed
         for token in tokens.read_text(encoding="utf-8").split():
-            if token in run(launch.PFCTL, "-s", "References").split():
+            if held(token):
                 run(launch.PFCTL, "-X", token)
-                if token in run(launch.PFCTL, "-s", "References").split():
+                if held(token):
                     raise Failed("pf could not be given back")
+            elif token in run(launch.PFCTL, "-s", "References").split():
+                say("Eine Anmeldung bei der Netzsperre trägt jetzt einen anderen Namen und bleibt deshalb stehen.")
         tokens.unlink()
 
 

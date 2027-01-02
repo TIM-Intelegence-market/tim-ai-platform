@@ -82,6 +82,9 @@ class FakeHub:
         self._call("branch_sha")
         return git(self.origin, "for-each-ref", "--format=%(objectname)", f"refs/heads/{branch}") or None
 
+    def branches_of(self, run):
+        return [name for name in git(self.origin, "for-each-ref", "--format=%(refname:short)", "refs/heads").split() if name.endswith(f"-{run}")]
+
     def pulls_of(self, branch):
         self._call("pulls_of")
         return [] if self.hidden else copy.deepcopy([pull for pull in self.pulls if pull["head"]["ref"] == branch])
@@ -1146,6 +1149,8 @@ def test_a_replaced_archive_record_cannot_hide_a_merge(world):
     without = {key: value for key, value in good.items() if key not in {"merge", "pull"}}
     for bad in ({**without, "state": "ended-unmerged"}, {**without, "state": "measured"}, {**good, "merge": "f" * 40}, {**good, "state": "ended-unmerged"},
                 {**good, "branch": "claude/issue-7-x"}, {key: value for key, value in good.items() if key != "head"}, {**good, "base": "0" * 40},
+                {key: value for key, value in
+                 {**without, "state": "discarded", "fault": 9, "branch": f"claude/issue-9-{good['run']}"}.items() if key != "head"},
                 {**good, "pull": 60, "merge": "9" * 40}):
         with pytest.raises((sfl.LoopError, amc.ControllerError)):
             helper(world).replace(name, "n", json.dumps(bad).encode())
@@ -1195,3 +1200,27 @@ def test_two_merges_found_by_the_loop_itself_wait_for_the_operator_too(world):
     world.slip("2.json", fault=8)
     with pytest.raises(sfl.LoopError, match="51 merged our branch too"):
         world.tick(30)
+
+
+def test_a_repaired_checkpoint_covers_the_open_attempt_too(world):
+    world.tick()
+    switch_off(world)
+    (world.state / "checkpoint.json").write_text("x")
+    helper(world).replace("checkpoint.json", "n", b"")
+    base = int(git(world.origin, "show", "-s", "--format=%ct", world.store.current()["base"]))
+    assert json.loads((world.state / "checkpoint.json").read_text())["checked_until"] == stamp(datetime.fromtimestamp(base, timezone.utc))
+
+
+def test_two_damaged_files_can_be_repaired_one_after_the_other(world):
+    world.tick()
+    world.hub.pulls[0]["state"] = "closed"
+    finish(world)
+    switch_off(world)
+    good = world.store.archived()[0]
+    (world.store.archive / f"{good['run']}.json").write_text("x")
+    (world.state / "checkpoint.json").write_text("x")
+    with pytest.raises(sfl.LoopError):
+        helper(world).replace("checkpoint.json", "n", b"")
+    assert helper(world).replace(f"archive/{good['run']}.json", "n", json.dumps(good).encode()) == "replaced"
+    helper(world).replace("checkpoint.json", "n", b"")
+    assert json.loads((world.state / "checkpoint.json").read_text())["checked_until"] < stamp(world.hub.time)
