@@ -10,6 +10,7 @@ import re
 import secrets
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parents[1]
@@ -40,7 +41,7 @@ Heutiger Inhalt von {file}:
 
 
 def split(answer: str, nonce: str) -> dict[str, str]:
-    """Exactly one block of each kind."""
+    """Exactly one block of each kind. A sentence around them is dropped; the nonce keeps it from looking like a block."""
     found = re.findall(rf"^<<<{nonce} (FIX|TEST)\n(.*?)^{nonce}>>>$", answer.replace("\r\n", "\n"), re.M | re.S)
     parts = dict(found)
     if len(found) != 2 or set(parts) != {"FIX", "TEST"}:
@@ -48,20 +49,37 @@ def split(answer: str, nonce: str) -> dict[str, str]:
     return {"fix": parts["FIX"], "test": parts["TEST"]}
 
 
+def text_of(events: bytes) -> str:
+    """The text of one complete answer. Errors, tools and an answer that was cut off count as no answer."""
+    rows = [json.loads(line) for line in events.splitlines() if line.startswith(b"{")]
+    kinds = {row.get("type") for row in rows}
+    if kinds & {"tool_use", "error"}:
+        raise ValueError("the model used a tool or reported an error")
+    ends = [row["part"].get("reason") for row in rows if row.get("type") == "step_finish"]
+    if not ends or ends[-1] != "stop":
+        raise ValueError("the answer is not complete")
+    return "".join(row["part"]["text"] for row in rows if row.get("type") == "text")
+
+
 def ask(question: str) -> str:
-    """One answer of the model named in etc/builder.json through opencode, whose settings forbid every tool."""
+    """One answer of the model named in etc/builder.json through opencode, whose settings forbid every tool. launch.py limits the time."""
     config = json.loads((BASE / "etc/builder.json").read_text(encoding="utf-8"))
     empty = Path(os.environ["TMPDIR"]) / "empty"
     empty.mkdir()
     env = {**os.environ, "OPENCODE_CONFIG": str(BASE / "etc/opencode.json"), "OPENCODE_DISABLE_MODELS_FETCH": "1", "OPENCODE_DISABLE_FFF": "1"}
-    events = subprocess.run([BASE / "opencode/bin/opencode", "run", "--pure", "--format", "json", "-m", config["model"]], input=question.encode(),
-                            cwd=empty, env=env, stdout=subprocess.PIPE, check=True, timeout=840).stdout
-    if len(events) > MAX_ANSWER:
-        raise ValueError("the answer is too long")
-    rows = [json.loads(line) for line in events.splitlines() if line.startswith(b"{")]
-    if any(row.get("type") == "tool_use" for row in rows):
-        raise ValueError("the model used a tool")
-    return "\n".join(row["part"]["text"] for row in rows if row.get("type") == "text")
+    with tempfile.TemporaryFile() as source:
+        source.write(question.encode())
+        source.seek(0)
+        with subprocess.Popen([BASE / "opencode/bin/opencode", "run", "--pure", "--format", "json", "-m", config["model"]], stdin=source,
+                              cwd=empty, env=env, stdout=subprocess.PIPE) as process:
+            assert process.stdout
+            events = process.stdout.read(MAX_ANSWER + 1)
+            if len(events) > MAX_ANSWER:
+                process.kill()
+                raise ValueError("the answer is too long")
+        if process.returncode:
+            raise ValueError("the model gave no answer")
+    return text_of(events)
 
 
 def main() -> int:

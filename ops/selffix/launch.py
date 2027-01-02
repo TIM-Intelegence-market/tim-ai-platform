@@ -15,6 +15,7 @@ import os
 import pwd
 import re
 import resource
+import select
 import shutil
 import signal
 import subprocess
@@ -22,7 +23,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import IO, Any, NoReturn
+from typing import IO, Any, Callable
 
 BASE, DATA = Path("/Library/TIM-selffix"), Path("/private/var/tim-selffix")
 CONTROL, SECRETS, SUDOERS = DATA / "control", DATA / "secrets", Path("/private/etc/sudoers.d/tim-selffix")
@@ -38,7 +39,11 @@ LIMITS = {"builder": 900, "tester": 5400, "reviewer": 1800, "publisher": 21600, 
 MAX_INPUT, MAX_OUTPUT, MAX_FILE = 500_000_000, 60_000_000, 300_000_000
 MIN_FREE, MAX_LOAD = 15_000_000_000, 15.0
 NEW_TEST = re.compile(r"tests/test_selffix_[0-9]{1,9}_[0-9a-f]{16}\.py")
-PLAIN = re.compile(r"[A-Za-z0-9 .,:#/_-]{1,200}")
+NOTE = r"[A-Za-z0-9ÄÖÜäöüß][A-Za-z0-9ÄÖÜäöüß .,:#/_()-]{0,199}"  # never an option
+RESOLVE = re.compile(rf"show|(close|measured)\n[0-9a-f]{{16}}\n{NOTE}|accept\n[0-9a-f]{{16}}\n[0-9]{{1,9}}\n{NOTE}"
+                     rf"|replace\n(current\.json|checkpoint\.json|archive/[0-9a-f]{{16}}\.json)\n{NOTE}")
+PFCTL = "/sbin/pfctl"
+STOPPED: list[int] = []  # signals received; a flag and no exception, so that no clean-up can be cut in half
 
 
 class Refused(RuntimeError):
@@ -50,12 +55,38 @@ def output(*command: str) -> str:
 
 
 def fingerprint() -> str:
-    """Every file that decides what a role may do, and the macOS build: an update asks for a new check."""
+    """Every installed file with its rights, all programs and libraries included, and the macOS build: an update asks for a new check."""
     digest = hashlib.sha256(output("/usr/bin/sw_vers", "-buildVersion").encode())
-    files = [path for folder in ("bin", "etc", "tim") for path in sorted((BASE / folder).rglob("*")) if path.is_file()]
-    for path in [*files, SUDOERS]:
-        digest.update(f"\0{path}\0".encode() + hashlib.sha256(path.read_bytes()).digest())
+    for path in [*sorted(BASE.rglob("*")), SUDOERS]:
+        info = path.lstat()
+        digest.update(f"\0{path}\0{info.st_mode:o} {info.st_uid}\0".encode())
+        if path.is_symlink():
+            digest.update(os.fsencode(os.readlink(path)))
+        elif path.is_file():
+            with open(path, "rb") as stream:
+                while block := stream.read(1 << 20):
+                    digest.update(block)
     return digest.hexdigest()
+
+
+def require_account(role: str) -> None:
+    user = pwd.getpwnam(f"tim-sf-{role}")
+    if (user.pw_uid, user.pw_gid) != (ROLES[role], ROLES[role]):
+        raise Refused(f"the user of {role} has another number")
+
+
+def require_time(deadline: float) -> None:
+    if STOPPED:
+        raise Refused("stopped from outside")
+    if time.monotonic() >= deadline:
+        raise Refused("time limit reached")
+
+
+def wipe(path: Path) -> None:
+    """Python's own rmtree gives up on very deep folders, and foreign test code could build one. Gone is only what is really gone."""
+    subprocess.run(["/bin/rm", "-rf", "--", str(path)], capture_output=True, timeout=600)
+    if os.path.lexists(path):
+        raise Refused(f"{path} could not be removed")
 
 
 def require_proof() -> None:
@@ -68,21 +99,32 @@ def require_proof() -> None:
 
 
 # --- network -----------------------------------------------------------------------------------------------------------
+def rules_in(text: str) -> list[str]:
+    return [line.strip() for line in text.splitlines() if line.startswith(("pass ", "block "))]
+
+
 def pf_on() -> bool:
-    return "Status: Enabled" in output("/sbin/pfctl", "-s", "info")
+    return "Status: Enabled" in output(PFCTL, "-s", "info")
+
+
+def network_holds() -> bool:
+    """pf is on, evaluates our anchor, and the kernel holds every single rule of etc/pf.rules in its order."""
+    source = BASE / "etc/pf.rules"
+    wanted = rules_in(output(PFCTL, "-o", "none", "-nv", "-a", ANCHOR, "-f", str(source)))  # only reads: the same rules in pfctl's own words
+    return (len(wanted) == len(rules_in(source.read_text(encoding="utf-8"))) > 0 and pf_on()
+            and 'anchor "com.apple/*"' in output(PFCTL, "-s", "rules") and rules_in(output(PFCTL, "-a", ANCHOR, "-s", "rules")) == wanted)
 
 
 def guard_network() -> None:
     """Load our rules, switch pf on if it is off, and read back that both are in force."""
-    output("/sbin/pfctl", "-a", ANCHOR, "-f", str(BASE / "etc/pf.rules"))
+    output(PFCTL, "-o", "none", "-a", ANCHOR, "-f", str(BASE / "etc/pf.rules"))
     if not pf_on():
-        answer = subprocess.run(["/sbin/pfctl", "-E"], capture_output=True, text=True, timeout=60)
+        answer = subprocess.run([PFCTL, "-E"], capture_output=True, text=True, timeout=60)
         token = re.search(r"Token : ([0-9]+)", answer.stdout + answer.stderr)
         if token:
-            (CONTROL / "pf-token").write_text(token[1], encoding="utf-8")
-    loaded = output("/sbin/pfctl", "-a", ANCHOR, "-s", "rules")
-    blocked = {int(uid) for uid in re.findall(r"^block return out quick inet proto tcp all user = ([0-9]+)", loaded, re.M)}
-    if not pf_on() or 'anchor "com.apple/*"' not in output("/sbin/pfctl", "-s", "rules") or blocked != set(ROLES.values()):
+            with open(CONTROL / "pf-token", "a", encoding="utf-8") as stream:  # remove gives every one of them back
+                stream.write(f"{token[1]}\n")
+    if not network_holds():
         raise Refused("the network rules are not in force")
 
 
@@ -92,17 +134,26 @@ def foreign_listeners() -> list[int]:
     return sorted({int(port) for port in re.findall(r"^tcp\S*\s+\d+\s+\d+\s+\S+\.(\d+)\s+\S+\s+LISTEN", listing, re.M)})
 
 
-def start_proxy(role: str) -> subprocess.Popen[bytes]:
+def start_proxy(role: str, deadline: float) -> subprocess.Popen[bytes]:
     nobody = pwd.getpwnam("nobody")
     proxy = subprocess.Popen([PYTHON, "-IBS", str(BASE / "bin/proxy.py"), str(PROXY_PORTS[role]), *HOSTS[role]], user=nobody.pw_uid,
-                             group=nobody.pw_gid, extra_groups=[nobody.pw_gid], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, cwd="/", env={}, start_new_session=True)
-    assert proxy.stdout
-    if proxy.stdout.readline() != b"ready\n":  # an occupied port ends the program, which ends this line too
+                             group=nobody.pw_gid, extra_groups=[nobody.pw_gid], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, cwd="/", env={}, start_new_session=True)  # it ends when its standard input closes
+    try:
+        assert proxy.stdout
+        answer, until = b"", min(deadline, time.monotonic() + 30)
+        while answer != b"ready\n":
+            require_time(until)
+            if select.select([proxy.stdout], [], [], 1)[0]:
+                part = os.read(proxy.stdout.fileno(), 16)
+                if not part:  # an occupied port ends the program, which ends this line too
+                    raise Refused("the proxy did not start")
+                answer += part
+        return proxy
+    except BaseException:
         proxy.kill()
         proxy.wait()
-        raise Refused("the proxy did not start")
-    return proxy
+        raise
 
 
 # --- processes ---------------------------------------------------------------------------------------------------------
@@ -122,14 +173,23 @@ def end_all(uid: int) -> None:
     raise Refused(f"processes of user {uid} could not be ended")
 
 
+def shared_memory(uid: int) -> list[tuple[str, str]]:
+    """Segments, semaphores and queues this user made or owns. The maker counts too, because a program may give its segment away."""
+    name, found = pwd.getpwuid(uid).pw_name, []
+    for kind in ("-m", "-s", "-q"):
+        for line in output("/usr/bin/ipcs", kind, "-c").splitlines():
+            part = line.split()
+            if len(part) >= 8 and part[0] == kind[1] and any(len(who) >= 8 and name.startswith(who) for who in (part[4], part[6])):  # cut or not
+                found.append((kind, part[1]))
+    return found
+
+
 def free_shared_memory(uid: int) -> None:
     """A killed PostgreSQL leaves its segment behind; macOS has few, and TIM's own database needs one."""
-    name = pwd.getpwuid(uid).pw_name
-    for kind in ("-m", "-s"):
-        for line in output("/usr/bin/ipcs", kind).splitlines():
-            part = line.split()
-            if len(part) >= 6 and part[0] in {"m", "s"} and part[4] == name:
-                subprocess.run(["/usr/bin/ipcrm", kind, part[1]], capture_output=True, timeout=30)
+    for kind, number in shared_memory(uid):
+        subprocess.run(["/usr/bin/ipcrm", kind, number], capture_output=True, timeout=30)
+    if shared_memory(uid):
+        raise Refused("shared memory could not be freed")
 
 
 def limits() -> None:
@@ -152,7 +212,7 @@ def command_of(action: str, arguments: list[str]) -> tuple[str, list[str]]:
         return "reviewer", [*tim, "self_fix_review", "--config", str(BASE / "etc/reviewer.json"), *arguments]
     if action == "publisher" and arguments in (["init"], ["tick"]):
         return "publisher", [*tim, "self_fix_loop", "--config", str(BASE / "etc/publisher.json"), *arguments]
-    if action == "resolve" and arguments and all(map(PLAIN.fullmatch, arguments)):
+    if action == "resolve" and RESOLVE.fullmatch("\n".join(arguments)):
         return "publisher", [*tim, "self_fix_resolve", "--config", str(BASE / "etc/publisher.json"), *arguments]
     if action == "login" and not arguments:
         return "reviewer", [str(BASE / "codex/bin/codex"), "login", "--device-auth"]
@@ -173,9 +233,27 @@ def environment(role: str, work: Path) -> dict[str, str]:
     return env
 
 
+def clean_up(uid: int, work: Path, child: subprocess.Popen[bytes] | None, proxy: subprocess.Popen[bytes] | None) -> list[str]:
+    """Every step runs, whatever happens to the others. Returns what did not work."""
+    def end_proxy() -> None:
+        if proxy:
+            proxy.kill()
+            proxy.wait(timeout=30)
+
+    steps: list[Callable[[], Any]] = [lambda: end_all(uid), lambda: child and child.wait(timeout=30), end_proxy, lambda: free_shared_memory(uid),
+                                      lambda: wipe(work)]
+    left = []
+    for step in steps:
+        try:
+            step()
+        except Exception as error:
+            left.append(f"{type(error).__name__}: {error}")
+    return left
+
+
 def supervise(action: str, role: str, command: list[str], interactive: bool, takes_input: bool, sandboxed: bool = True) -> bytes:
-    """Run one command to its end or its time limit. Returns its output; refuses on any other end than success."""
-    uid, work = ROLES[role], DATA / "work" / role
+    """Run one command to its end or its time limit, which covers everything from here on. Refuses on any other end than success."""
+    uid, work, deadline = ROLES[role], DATA / "work" / role, time.monotonic() + LIMITS[action]
     if shutil.disk_usage(DATA).free < MIN_FREE:
         raise Refused("too little free disk space")
     if action == "tester" and os.getloadavg()[0] > MAX_LOAD:
@@ -185,59 +263,53 @@ def supervise(action: str, role: str, command: list[str], interactive: bool, tak
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise Refused(f"{role} is already running") from error
-        end_all(uid)
-        shutil.rmtree(work, ignore_errors=True)
-        for folder in (work, work / "tmp"):
-            folder.mkdir(mode=0o700)
-            os.chown(folder, uid, uid)
-        guard_network()
-        env = environment(role, work)
-        token = SECRETS / f"{role}.token"
-        if action in {"publisher", "resolve", "reviewer"}:
-            if not token.exists():
-                raise Refused(f"no GitHub access is stored for {role}")
-            env["GH_TOKEN"] = token.read_text(encoding="utf-8").strip()
-        if role in SANDBOXED and sandboxed:
-            profile = (BASE / f"etc/{role}.sb").read_text(encoding="utf-8")
-            if role == "tester":  # its own helper servers are allowed, whatever listens already is not
-                profile += "".join(f'(deny network-outbound (remote ip "localhost:{port}"))\n' for port in foreign_listeners())
-            command = ["/usr/bin/sandbox-exec", "-D", f"WORK={work}", "-p", profile, *command]
-        proxy, child = start_proxy(role) if role in HOSTS else None, None
-        reason = None
         with tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as target, open(CONTROL / f"{action}.log", "wb") as log:
+            child = proxy = None
             try:
+                end_all(uid)
+                wipe(work)
+                for folder in (work, work / "tmp"):
+                    folder.mkdir(mode=0o700)
+                    os.chown(folder, uid, uid)
+                guard_network()
+                env = environment(role, work)
+                if action in {"publisher", "resolve", "reviewer"}:
+                    token = SECRETS / f"{role}.token"
+                    if not token.exists():
+                        raise Refused(f"no GitHub access is stored for {role}")
+                    env["GH_TOKEN"] = token.read_text(encoding="utf-8").strip()
+                if role in SANDBOXED and sandboxed:
+                    profile = (BASE / f"etc/{role}.sb").read_text(encoding="utf-8")
+                    if role == "tester":  # its own helper servers are allowed, whatever listens already is not
+                        profile += "".join(f'(deny network-outbound (remote ip "localhost:{port}"))\n' for port in foreign_listeners())
+                    command = ["/usr/bin/sandbox-exec", "-D", f"WORK={work}", "-p", profile, *command]
                 if takes_input:
-                    copy_input(source)
+                    copy_input(source, deadline)
+                if role in HOSTS:
+                    proxy = start_proxy(role, deadline)
+                require_time(deadline)
                 child = subprocess.Popen(command, user=uid, group=uid, extra_groups=[uid], cwd=work, env=env, start_new_session=True,
                                          preexec_fn=limits, stdin=source if takes_input else subprocess.DEVNULL,
                                          stdout=None if interactive else target, stderr=None if interactive else log)
-                deadline = time.monotonic() + LIMITS[action]
-                while reason is None:
+                looked = time.monotonic()
+                while True:
                     try:
-                        child.wait(timeout=max(0.1, min(5.0, deadline - time.monotonic())))
+                        child.wait(timeout=max(0.1, min(1.0, deadline - time.monotonic())))
                         break
                     except subprocess.TimeoutExpired:
-                        if time.monotonic() >= deadline:
-                            reason = "time limit reached"
-                        elif shutil.disk_usage(DATA).free < MIN_FREE:
-                            reason = "disk space ran low"
-                        elif not pf_on():
-                            reason = "the network rules were switched off"
+                        require_time(deadline)
+                    if time.monotonic() > looked + 5:
+                        if shutil.disk_usage(DATA).free < MIN_FREE:
+                            raise Refused("disk space ran low")
+                        if not network_holds():
+                            raise Refused("the network rules were changed or switched off")
+                        looked = time.monotonic()
             finally:
-                for number in (signal.SIGTERM, signal.SIGHUP):
-                    signal.signal(number, signal.SIG_IGN)  # nothing may interrupt the clean-up
-                try:
-                    end_all(uid)
-                finally:
-                    if child:
-                        child.wait(timeout=30)
-                    if proxy:
-                        proxy.kill()
-                        proxy.wait(timeout=30)
-                    free_shared_memory(uid)
-                    shutil.rmtree(work, ignore_errors=True)
-            if reason or not child or child.returncode:
-                raise Refused(reason or f"{action} ended with an error")
+                left = clean_up(uid, work, child, proxy)
+                if left:
+                    raise Refused(f"not cleaned up: {'; '.join(left)}")
+            if child.returncode:
+                raise Refused(f"{action} ended with an error")
             target.seek(0)
             data = target.read(MAX_OUTPUT + 1)
             if len(data) > MAX_OUTPUT:
@@ -245,9 +317,15 @@ def supervise(action: str, role: str, command: list[str], interactive: bool, tak
             return data
 
 
-def copy_input(target: IO[bytes]) -> None:
-    size = 0
-    while part := sys.stdin.buffer.read(1 << 20):
+def copy_input(target: IO[bytes], deadline: float) -> None:
+    source, size = sys.stdin.fileno(), 0
+    while True:
+        require_time(deadline)
+        if not select.select([source], [], [], 1)[0]:
+            continue
+        part = os.read(source, 1 << 20)
+        if not part:
+            break
         size += len(part)
         if size > MAX_INPUT:
             raise Refused("too much input")
@@ -255,34 +333,41 @@ def copy_input(target: IO[bytes]) -> None:
     target.seek(0)
 
 
+def measure() -> dict[str, str]:
+    """Until package 5c there is no measurement, and "pending" releases nothing."""
+    with tempfile.TemporaryFile() as source:
+        copy_input(source, time.monotonic() + 60)
+        asked = json.loads(source.read(10_000))
+    if not isinstance(asked, dict) or not re.fullmatch(r"[0-9a-f]{16}", str(asked.get("run"))):
+        raise Refused("nothing to measure")
+    return {"run": asked["run"], "result": "pending"}
+
+
 def main(argv: list[str]) -> int:
-    signal.signal(signal.SIGTERM, stop)
-    signal.signal(signal.SIGHUP, stop)
+    for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(number, lambda received, frame: STOPPED.append(received))
     try:
         if os.geteuid() != 0 or not argv:
             raise Refused("needs a command and administrator rights")
         action, arguments = argv[0], argv[1:]
         if int(os.environ.get("SUDO_UID", "0")) in ROLES.values() and action not in FROM_PUBLISHER:
             raise Refused("unknown command")
-        if action == "measure" and not arguments:  # until package 5c there is no measurement, and "pending" releases nothing
-            print(json.dumps({"result": "pending"}))
+        if action == "measure" and not arguments:
+            print(json.dumps(measure()))
             return 0
         role, command = command_of(action, arguments)
+        require_account(role)
         if action not in {"probe", "linger"}:
             require_proof()
         data = supervise(action, role, command, interactive=action in {"publisher", "resolve", "login"},
-                         takes_input=action in {"builder", "tester", "reviewer"} or arguments[:1] == ["replace"],
+                         takes_input=action in {"builder", "tester", "reviewer"} or action == "resolve" and arguments[0] == "replace",
                          sandboxed="bare" not in arguments)  # the check also tries users and network rules without the sandbox
         sys.stdout.buffer.write(data)
         sys.stdout.flush()
         return 0
     except (Refused, OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
-        print(f"refused: {type(error).__name__}: {error}"[:300], file=sys.stderr)
+        print(f"refused: {type(error).__name__}: {error}"[:600], file=sys.stderr)
         return 1
-
-
-def stop(number: int, frame: Any) -> NoReturn:
-    raise Refused("stopped from outside")  # the clean-up in supervise still runs
 
 
 if __name__ == "__main__":

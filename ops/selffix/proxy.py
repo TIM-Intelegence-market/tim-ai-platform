@@ -1,12 +1,17 @@
-"""The only way out for one role: tunnels to port 443 of exactly the hosts named on the command line. Runs as `nobody`."""
+"""The only way out for one role: tunnels to port 443 of exactly the hosts named on the command line. Runs as `nobody`.
+
+Ends by itself when its standard input closes, so it never outlives launch.py.
+"""
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
 import select
 import socket
 import socketserver
 import sys
+import threading
 
 IDLE = 900
 REQUEST = re.compile(rb"CONNECT ([a-z0-9.-]{1,200}):443 HTTP/1\.[01]\r\n", re.I)
@@ -73,9 +78,15 @@ class Server(socketserver.ThreadingTCPServer):
     request_queue_size = 64
 
 
+def end_with_the_starter() -> None:
+    os.read(0, 1)
+    os._exit(0)
+
+
 def main(argv: list[str]) -> int:
     Tunnel.hosts = frozenset(argv[1:])
     with Server(("127.0.0.1", int(argv[0])), Tunnel) as server:
+        threading.Thread(target=end_with_the_starter, daemon=True).start()
         print("ready", flush=True)
         server.serve_forever()
     return 0

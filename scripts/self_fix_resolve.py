@@ -6,8 +6,10 @@ closed while one of its pull requests is open, and a merge is never turned into 
 - `close RUN NOTE`: end an attempt whose branch holds a foreign commit or whose merge was announced outside of the workflow.
   Needs two equal readings, 10 minutes apart, like the loop.
 - `measured RUN NOTE`: the operator has checked by hand that the merged fix runs and the fault is gone.
-- `accept RUN PULL NOTE`: a merge of an archived attempt that came about in another way than known.
-- `replace FILE NOTE`: put a record from standard input in the place of an unreadable one, which is kept beside it.
+- `accept RUN PULL NOTE`: a merge of an archived attempt that came about in another way than known. The first merge of an attempt
+  opens it again and then needs `measured`; only a further one is settled by this command alone.
+- `replace FILE NOTE`: put a record from standard input in the place of an unreadable one, which is kept beside it. For
+  checkpoint.json the input is ignored: the comparison simply starts again before the oldest attempt.
 """
 from __future__ import annotations
 
@@ -16,6 +18,7 @@ import json
 import os
 import re
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -23,6 +26,7 @@ from scripts import auto_merge_controller as amc
 from scripts import self_fix_loop as loop
 
 RUN = re.compile(r"[0-9a-f]{16}")
+MAX_RECORD = 1_000_000
 RECORD = {"run", "branch", "state", "slip", "fault", "base", "key"}
 
 
@@ -58,15 +62,15 @@ class Resolver(loop.Loop):
         if record["state"] not in {"publishing", "published", "finishing"}:
             raise loop.LoopError("this state needs no help or another command")
         pulls = self.readings(record)
-        merged = [pull for pull in pulls if pull["merged_at"] is not None]
-        if merged:
-            if not amc.SHA.fullmatch(str(merged[0].get("merge_commit_sha"))):
-                raise loop.LoopError("merge commit is unknown")
-            self.store.save(record, state="merged", pull=merged[0]["number"], merge=merged[0]["merge_commit_sha"], note=note,
-                            pulls=[pull["number"] for pull in pulls], accepted=[pull["number"] for pull in merged])
-            return "it was merged: check the fix, then use `measured`"
         if any(pull["state"] != "closed" for pull in pulls):
             raise loop.LoopError("a pull request of this branch is still open; close it first")
+        merged = [pull for pull in pulls if pull["merged_at"] is not None]
+        if merged:
+            merge = self.merge_of(merged[0])
+            self.store.save(record, state="merged", pull=merge[0], merge=merge[1], note=note, pulls=[pull["number"] for pull in pulls],
+                            accepted=[merge])
+            further = "".join(f"; #{pull['number']} was merged too and needs its own check and `accept` afterwards" for pull in merged[1:])
+            return f"it was merged as #{merge[0]}: check the fix, then use `measured`{further}"
         self.store.save(record, state="finishing", reason=record.get("reason") or "closed by the operator",
                         pulls=[pull["number"] for pull in pulls])
         if self.withdrawn(record, policy) is None:
@@ -82,6 +86,13 @@ class Resolver(loop.Loop):
             return "first reading noted; call again after 10 minutes"
         self.store.save(record, note=note)
         return self.end(record, "ended-unmerged", record["reason"])
+
+    @staticmethod
+    def merge_of(pull: dict[str, Any]) -> list[Any]:
+        """Number and merge commit, the pair self_fix_loop.py compares."""
+        if not pull.get("merged_at") or not amc.SHA.fullmatch(str(pull.get("merge_commit_sha"))):
+            raise loop.LoopError("merge commit is unknown")
+        return [pull["number"], pull["merge_commit_sha"]]
 
     def unmerged(self, record: dict[str, Any], policy: dict[str, Any]) -> list[Any] | None:
         pulls, review = self.readings(record), self.withdrawn(record, policy)
@@ -99,47 +110,111 @@ class Resolver(loop.Loop):
 
     def accept(self, run: str, number: int, note: str) -> str:
         self.require_off()
+        current = self.store.current()
+        if current is not None and current.get("run") == run:
+            raise loop.LoopError("this attempt is open; finish it first")
         path = self.store.archive / f"{run}.json"
         record, pull = self.store._read(path), self.hub.pull(number)
         head = pull.get("head") or {}
-        if not pull.get("merged_at") or (head.get("ref") != record["branch"] and head.get("sha") != record.get("head")):
+        if (not pull.get("merged_at") or (pull.get("base") or {}).get("ref") != self.config["base_branch"]
+                or (head.get("ref") != record["branch"] and head.get("sha") != record.get("head"))):
             raise loop.LoopError("this pull request is not a merge of this attempt")
-        record.update(accepted=sorted({*record.get("accepted", []), number}), note=note)
-        self.store.replace(path, record)
-        return "accepted"
+        merge = self.merge_of({**pull, "number": number})
+        record.update(accepted=[*(item for item in record.get("accepted", []) if item != merge), merge], note=note)
+        if record.get("merge"):
+            self.store.replace(path, record)
+            return "accepted"
+        record.update(state="merged", reason="merged after the attempt was closed", pull=number, merge=merge[1],
+                      pulls=sorted({*record.get("pulls", []), number}))
+        self.store.reopen(record)
+        return "this attempt is open again: check the fix, then use `measured`"
+
+    # --- damaged files -------------------------------------------------------------------------------------------------
+    def usable(self, name: str, path: Path) -> bool:
+        try:
+            value = self.store._read(path)
+            if name == "checkpoint.json":
+                amc._time(value.get("checked_until"))
+                return True
+            states = loop.END_STATES | (loop.OPEN_STATES if name == "current.json" else set())
+            return RECORD <= set(value) and value["state"] in states
+        except (loop.LoopError, amc.ControllerError, TypeError):
+            return False
+
+    def began(self, record: dict[str, Any]) -> datetime:
+        """No merge of an attempt is older than the commit it started from."""
+        if not amc.SHA.fullmatch(str(record.get("base"))):
+            raise loop.LoopError("the base commit is missing")
+        return datetime.fromtimestamp(int(self.git("show", "-s", "--format=%ct", record["base"])), timezone.utc)
+
+    def compare_again_from(self, moment: datetime) -> None:
+        self.store.replace(self.store.root / "checkpoint.json", {"checked_until": moment.strftime("%Y-%m-%dT%H:%M:%SZ")})
+
+    @staticmethod
+    def keep(path: Path, run: str) -> None:
+        """The damaged file stays under a name of its own; the archive reads only *.json."""
+        for number in range(100):
+            kept = path.with_suffix(f".damaged-{run}" + (f"-{number}" if number else ""))
+            if kept.exists() and kept.samefile(path):
+                return  # an earlier call was stopped right after this step
+            if not kept.exists():
+                os.link(path, kept)
+                return
+        raise loop.LoopError("too many damaged copies")
+
+    def require_github_agrees(self, record: dict[str, Any]) -> None:
+        """An archived attempt may only claim what GitHub shows: every merge of its branch is named, and every named one is real."""
+        named = [] if record["state"] != "measured" else [[record.get("pull"), record.get("merge")]]
+        named += [item for item in record.get("accepted", []) if item not in named]
+        if record["state"] != "measured" and (named or record.get("merge")):
+            raise loop.LoopError("only a measured attempt has a merge")
+        for item in named:
+            if not isinstance(item, list) or len(item) != 2 or type(item[0]) is not int or self.merge_of({**self.hub.pull(item[0]), "number": item[0]}) != item:
+                raise loop.LoopError("GitHub shows another merge than the new record")
+        for pull in self.hub.pulls_of(record["branch"]):
+            if pull["state"] != "closed" or (pull["merged_at"] is not None and self.merge_of(pull) not in named):
+                raise loop.LoopError(f"GitHub shows pull request {pull['number']}, which the new record does not explain")
 
     def replace(self, name: str, note: str, raw: bytes) -> str:
         self.require_off()
         path = self.store.root / name
-        if name != "current.json" and not re.fullmatch(r"archive/[0-9a-f]{16}\.json", name):
+        if name not in {"current.json", "checkpoint.json"} and not re.fullmatch(r"archive/[0-9a-f]{16}\.json", name):
             raise loop.LoopError("unknown file")
-        try:
-            self.store._read(path)
-        except loop.LoopError:
-            pass
-        else:
-            raise loop.LoopError("this file is readable and stays")
         if not path.exists():
             raise loop.LoopError("this file does not exist")
-        record = json.loads(raw)
-        states = loop.END_STATES if name != "current.json" else {"publishing"}  # GitHub then decides how it ends
-        if not isinstance(record, dict) or not RECORD <= set(record) or record["state"] not in states or not RUN.fullmatch(str(record["run"])) \
-                or (name != "current.json" and path.stem != record["run"]) \
-                or (name == "current.json" and not amc.SHA.fullmatch(str(record.get("head")))):
+        if self.usable(name, path):
+            raise loop.LoopError("this file is readable and stays")
+        if name == "checkpoint.json":
+            self.keep(path, "checkpoint")
+            self.compare_again_from(min([self.began(record) for record in self.store.archived()], default=self.hub.now()))
+            return "the comparison starts again"
+        record = json.loads(raw) if len(raw) <= MAX_RECORD else None
+        states = {"publishing"} if name == "current.json" else loop.END_STATES  # GitHub then decides how an open one ends
+        if (not isinstance(record, dict) or not RECORD <= set(record) or record["state"] not in states or not RUN.fullmatch(str(record["run"]))
+                or type(record["fault"]) is not int or record["branch"] != f"claude/issue-{record['fault']}-{record['run']}"
+                or (name != "current.json" and path.stem != record["run"])):
             raise loop.LoopError("the new record is incomplete")
+        known_head = amc.SHA.fullmatch(str(record.get("head")))
+        if not known_head and (record["state"] != "discarded" or "head" in record or b'"head"' in path.read_bytes()):
+            raise loop.LoopError("the new record needs the commit of the attempt")
+        start = self.began(record)
+        if name != "current.json":
+            self.require_github_agrees(record)
+            until = self.store._read(self.store.root / "checkpoint.json").get("checked_until")
+            self.compare_again_from(min(start, amc._time(until)))  # what the damaged record hid is compared once more
         now = self.hub.now().strftime("%Y-%m-%dT%H:%M:%SZ")  # never a typed time: it would open the daily limit early
-        os.link(path, path.with_suffix(f".damaged-{record['run']}"))  # the archive reads only *.json
+        self.keep(path, record["run"])
         self.store.replace(path, {**record, "reserved_at": now, "note": note})
         return "replaced"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0], allow_abbrev=False)
     parser.add_argument("--config", type=Path, required=True)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("show")
     for name, first in (("close", "run"), ("measured", "run"), ("accept", "run"), ("replace", "file")):
-        command = commands.add_parser(name)
+        command = commands.add_parser(name, allow_abbrev=False)
         command.add_argument(first)
         if name == "accept":
             command.add_argument("pull", type=int)
@@ -158,7 +233,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = (resolver.show() if args.command == "show" else resolver.close(args.run, args.note) if args.command == "close"
                       else resolver.measured(args.run, args.note) if args.command == "measured"
                       else resolver.accept(args.run, args.pull, args.note) if args.command == "accept"
-                      else resolver.replace(args.file, args.note, sys.stdin.buffer.read(1_000_000)))
+                      else resolver.replace(args.file, args.note, sys.stdin.buffer.read(MAX_RECORD + 1)))
     except Exception as error:  # fail closed, like the loop
         print(f"nothing resolved: {type(error).__name__}: {error}"[:300], file=sys.stderr)
         return 1

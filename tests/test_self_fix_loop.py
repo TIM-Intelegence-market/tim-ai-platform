@@ -86,6 +86,9 @@ class FakeHub:
         self._call("pulls_of")
         return [] if self.hidden else copy.deepcopy([pull for pull in self.pulls if pull["head"]["ref"] == branch])
 
+    def pull(self, number):
+        return self.pull_of(number, None)
+
     def pull_of(self, number, branch):
         return copy.deepcopy(next(pull for pull in self.pulls if pull["number"] == number))
 
@@ -1049,9 +1052,9 @@ def test_a_second_merge_of_an_archived_attempt_is_accepted_one_by_one(world):
         world.tick(30)
     switch_off(world)
     with pytest.raises(sfl.LoopError, match="not a merge"):
-        world.hub.pull = lambda number: {"merged_at": "x", "head": {"ref": "other", "sha": "c" * 40}}
+        world.hub.pull = lambda number: {"merged_at": "x", "head": {"ref": "other", "sha": "c" * 40}, "base": {"ref": "platform-main"}}
         helper(world).accept(record["run"], 51, "n")
-    world.hub.pull = lambda number: world.hub.pull_of(number, record["branch"])
+    del world.hub.pull
     helper(world).accept(record["run"], 51, "n")
     switch_off_and_on(world)
     with pytest.raises(sfl.LoopError, match="another way"):
@@ -1071,8 +1074,10 @@ def test_only_an_unreadable_record_can_be_replaced_and_the_old_one_is_kept(world
         helper(world).replace("current.json", "n", raw)
     world.store.current_path.write_text("{")
     for name, data in (("current.json", b"{}"), ("current.json", json.dumps({**good, "state": "measured"}).encode()),
-                       ("checkpoint.json", raw), ("../inbox/1.json", raw), ("archive/" + "0" * 16 + ".json", raw)):
-        with pytest.raises(sfl.LoopError):
+                       ("checkpoint.json", raw), ("current.json", raw + b" {"),
+                       ("current.json", json.dumps({**good, "state": "publishing", "branch": "claude/issue-7-x"}).encode()),
+                       ("../inbox/1.json", raw), ("archive/" + "0" * 16 + ".json", raw)):
+        with pytest.raises((sfl.LoopError, ValueError)):
             helper(world).replace(name, "n", data)
     assert helper(world).replace("current.json", "n", raw) == "replaced"
     assert (world.state / f"current.damaged-{good['run']}").read_text() == "{"
@@ -1080,3 +1085,80 @@ def test_only_an_unreadable_record_can_be_replaced_and_the_old_one_is_kept(world
     world.hub.pulls[0]["state"] = "closed"
     finish(world)
     assert world.archived() == ["ended-unmerged"]
+
+
+def test_every_merge_of_an_attempt_needs_its_own_look(world):
+    world.tick()
+    run, pull = world.store.current()["run"], world.hub.pulls[0]
+    pull["head"]["sha"] = "d" * 40
+    world.hub.merge(pull)
+    other = world.hub.add_pull(pull["head"]["ref"])
+    switch_off(world)
+    with pytest.raises(sfl.LoopError, match="still open"):
+        helper(world).close(run, "n")
+    world.hub.merge(other)
+    other["merge_commit_sha"] = "f" * 40
+    assert "#51 was merged too" in helper(world).close(run, "n")
+    helper(world).measured(run, "n")
+    switch_off_and_on(world)
+    world.slip("2.json", fault=8)
+    with pytest.raises(sfl.LoopError, match="51 merged"):
+        world.tick(30)
+    switch_off(world)
+    assert helper(world).accept(run, 51, "n") == "accepted"
+    switch_off_and_on(world)
+    assert world.tick() == "published"
+
+
+def test_the_first_merge_of_a_closed_attempt_must_still_be_measured(world):
+    world.tick()
+    record, pull = world.store.current(), world.hub.pulls[0]
+    pull["state"] = "closed"
+    finish(world)
+    assert world.archived() == ["ended-unmerged"]
+    pull["head"]["sha"] = "d" * 40
+    world.hub.merge(pull)
+    switch_off(world)
+    assert "open again" in helper(world).accept(record["run"], 50, "n")
+    assert (world.store.current()["state"], world.store.current()["merge"]) == ("merged", "e" * 40)
+    with pytest.raises(sfl.LoopError, match="finish it first"):
+        helper(world).accept(record["run"], 50, "n")
+    assert helper(world).measured(record["run"], "n") == "measured" and world.archived() == ["measured"]
+
+
+def test_a_replaced_archive_record_cannot_hide_a_merge(world):
+    world.tick()
+    world.hub.merge(world.hub.pulls[0])
+    world.commands.measured = "fixed"
+    world.tick(), world.tick()
+    switch_off(world)
+    good = world.store.archived()[0]
+    name, path = f"archive/{good['run']}.json", world.store.archive / f"{good['run']}.json"
+    later = stamp(world.hub.time)
+    world.store.replace(world.state / "checkpoint.json", {"checked_until": later})
+    path.write_text("{}")  # valid JSON, but no record
+    without = {key: value for key, value in good.items() if key not in {"merge", "pull"}}
+    for bad in ({**without, "state": "ended-unmerged"}, {**without, "state": "measured"}, {**good, "merge": "f" * 40}, {**good, "state": "ended-unmerged"},
+                {**good, "branch": "claude/issue-7-x"}, {key: value for key, value in good.items() if key != "head"}, {**good, "base": "0" * 40}):
+        with pytest.raises((sfl.LoopError, amc.ControllerError)):
+            helper(world).replace(name, "n", json.dumps(bad).encode())
+    os.link(path, path.with_suffix(f".damaged-{good['run']}"))  # an earlier call stopped right here
+    assert helper(world).replace(name, "n", json.dumps(good).encode()) == "replaced"
+    assert world.store.archived()[0]["merge"] == good["merge"]
+    assert json.loads((world.state / "checkpoint.json").read_text())["checked_until"] < later
+
+
+def test_an_unreadable_checkpoint_starts_again_before_the_oldest_attempt(world):
+    world.tick()
+    world.hub.pulls[0]["state"] = "closed"
+    finish(world)
+    switch_off(world)
+    path = world.state / "checkpoint.json"
+    with pytest.raises(sfl.LoopError, match="readable"):
+        helper(world).replace("checkpoint.json", "n", b"")
+    for text in ("{}", "x"):
+        path.write_text(text)
+        helper(world).replace("checkpoint.json", "n", b"")
+        base = int(git(world.origin, "show", "-s", "--format=%ct", world.store.archived()[0]["base"]))
+        assert json.loads(path.read_text())["checked_until"] == stamp(datetime.fromtimestamp(base, timezone.utc))
+    assert len(list(world.state.glob("checkpoint.damaged-*"))) == 2

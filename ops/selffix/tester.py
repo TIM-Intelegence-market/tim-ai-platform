@@ -55,7 +55,11 @@ def pytest(stand: Path, report: Path, url: str, arguments: list[str]) -> Element
                            stdin=subprocess.DEVNULL, stdout=sys.stderr).returncode
     if ended not in {0, 1}:  # 1: some tests failed, which the report shows
         raise RuntimeError(f"pytest ended with {ended}")
-    return ElementTree.parse(report).getroot()
+    root = ElementTree.parse(report).getroot()
+    suites = list(root.iter("testsuite"))
+    if not suites or any(not list(suite.iter("testcase")) for suite in suites):  # an empty part would vanish in the joined report
+        raise RuntimeError("a part of the tests is missing in the report")
+    return root
 
 
 def main(argv: list[str]) -> int:

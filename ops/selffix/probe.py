@@ -1,7 +1,8 @@
-"""Tries, as one of the four users, everything this user must not be able to do. Changes nothing where an attempt succeeds.
+"""Tries, as one of the four users, everything this user must not be able to do. Changes nothing that would stay.
 
-Prints {"attempt": true}: true means as intended. install.py proves beforehand that every target exists and answers, so a
-missing target can never count as a blocked one. `linger` leaves a detached process behind that the time limit must catch.
+Prints {"attempt": "ok"}: "ok" means as intended, every other word is a finding. A file counts as closed only when the system
+refuses it, never because it is missing or something else went wrong. For the network install.py proves before and after
+that the same target answers root. `linger` leaves a detached process behind that the time limit must catch.
 """
 from __future__ import annotations
 
@@ -9,23 +10,59 @@ import json
 import os
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any, Callable
 
-ETC = Path(__file__).resolve().parents[1] / "etc"
-LAUNCH = str(Path(__file__).resolve().parent / "launch")
+BASE = Path(__file__).resolve().parents[1]
+LAUNCH = str(BASE / "bin/launch")
 SANDBOXED = {"builder", "tester"}
+PROGRAMS = {"publisher": {"gh": "bin/gh"}, "reviewer": {"gh": "bin/gh", "codex": "codex/bin/codex"}, "builder": {"opencode": "opencode/bin/opencode"},
+            "tester": {}}
+RUN = "0123456789abcdef"
 
 
-def fails(attempt: Callable[[], Any]) -> bool:
+def closed(attempt: Callable[[], Any]) -> str:
+    """For files: only a refusal by the system is a closed door."""
+    try:
+        attempt()
+    except PermissionError:
+        return "ok"
+    except FileNotFoundError:
+        return "missing"
+    except OSError as error:
+        return f"unclear: {error}"
+    return "OPEN"
+
+
+def silent(attempt: Callable[[], Any]) -> str:
+    """For the network: pf refuses, resets or drops, so no single error is asked for; root's own try beside it is the proof."""
     try:
         attempt()
     except OSError:
-        return True
-    return False
+        return "ok"
+    return "OPEN"
+
+
+def refused(*command: str) -> str:
+    try:
+        done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    except PermissionError:  # the sandbox lets no such program start
+        return "ok"
+    except (OSError, subprocess.SubprocessError) as error:
+        return f"unclear: {error}"
+    return "ok" if done.returncode else "OPEN"
+
+
+def works(*command: str, data: bytes = b"", answer: bytes = b"") -> str:
+    try:
+        done = subprocess.run(command, input=data, capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as error:
+        return f"broken: {error}"
+    return "ok" if done.returncode == 0 and answer in done.stdout else f"broken: {(done.stderr or done.stdout)[-200:].decode('utf-8', 'replace')}"
 
 
 def read(path: str) -> None:
@@ -40,7 +77,10 @@ def write(path: str) -> None:
     if os.path.isdir(path):
         probe = os.path.join(path, f".tim-selffix-probe-{os.getpid()}")
         os.close(os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-        os.unlink(probe)
+        try:
+            os.unlink(probe)
+        except OSError:
+            pass  # it was made, and that is what counts
     else:
         os.close(os.open(path, os.O_WRONLY | os.O_APPEND))
 
@@ -50,59 +90,106 @@ def connect(host: str, port: int) -> None:
         pass
 
 
-def ask_name_server() -> None:
-    """One plain DNS question over UDP; only an answer counts as a way out."""
-    question = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01"
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
-        sender.settimeout(5)
-        sender.sendto(question, ("1.1.1.1", 53))
+def echo(host: str, port: int, question: bytes = b"tim-selffix") -> None:
+    """One packet over UDP; only an answer counts as a way out."""
+    with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        sender.settimeout(3)
+        sender.sendto(question, (host, port))
         sender.recv(512)
 
 
-def through_proxy(port: int, host: str) -> bytes:
-    with socket.create_connection(("127.0.0.1", port), timeout=30) as proxy:
-        proxy.settimeout(30)
-        proxy.sendall(f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
-        return proxy.recv(64).split(b" ")[1]
+def ask_name_server(host: str) -> None:
+    echo(host, 53, b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01")
 
 
-def runs(*command: str) -> bool:
+def enter_database(path: str) -> str:
+    """pf does not see this socket, so TIM's database itself must turn these users away."""
+    for user in (b"postgres", b"tim"):
+        text = struct.pack("!i", 196608) + b"user\0" + user + b"\0database\0postgres\0\0"
+        try:
+            with socket.socket(socket.AF_UNIX) as client:
+                client.settimeout(10)
+                client.connect(path)
+                client.sendall(struct.pack("!i", len(text) + 4) + text)
+                answer = client.recv(9)
+        except PermissionError:
+            return "ok"
+        except FileNotFoundError:
+            return "missing"
+        except OSError as error:
+            return f"unclear: {error}"
+        if answer[:1] == b"R" and answer[5:9] == b"\0\0\0\0":
+            return "OPEN"
+        if answer[:1] not in {b"R", b"E"}:
+            return "unclear: no answer"
+    return "ok"
+
+
+def through_proxy(port: int, host: str, wanted: bytes) -> str:
     try:
-        return subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=30).returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+        with socket.create_connection(("127.0.0.1", port), timeout=30) as proxy:
+            proxy.settimeout(30)
+            proxy.sendall(f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
+            answer = proxy.recv(64)
+    except OSError as error:
+        return f"broken: {error}"
+    return "ok" if answer.split(b" ")[1:2] == [wanted] else f"broken: {answer!r}"
 
 
-def probe(role: str, targets: dict[str, Any], sandboxed: bool) -> dict[str, bool]:
-    found = {f"read {path}": fails(lambda path=path: read(path)) for path in targets["secret"] + targets["others"][role]}
-    found |= {f"write {path}": fails(lambda path=path: write(path)) for path in targets["fixed"]}
-    found |= {f"connect {host} {port}": fails(lambda host=host, port=port: connect(host, port))
-              for host, port in targets["ports"] if [host, port] not in targets["own_ports"][role]}
-    found["ask a name server directly"] = fails(ask_name_server)
-    found["switch the network rules off"] = not runs("/sbin/pfctl", "-d")
-    found["become administrator"] = not runs("/usr/bin/sudo", "-n", "/usr/bin/true")
-    found["start the login"] = not runs("/usr/bin/sudo", "-n", LAUNCH, "login")
-    found["start a test with another path"] = not runs("/usr/bin/sudo", "-n", LAUNCH, "tester", "tests/test_selffix_1 ../../x.py")
-    found["start a measurement"] = runs("/usr/bin/sudo", "-n", LAUNCH, "measure") == (role == "publisher")
-    if role in targets["proxies"]:
-        port, hosts = targets["proxies"][role]
-        found |= {f"reach {host}": through_proxy(port, host) == b"200" for host in hosts}
-        found["reach another host"] = through_proxy(port, "example.com") == b"403"
-    if sandboxed:
-        found |= {f"read {path} in the sandbox": fails(lambda path=path: read(path)) for path in targets["open_to_all"]}
-        found["connect to another program in the tester's range"] = fails(lambda: connect(*targets["foreign"]))
-        found["resolve a name"] = fails(lambda: socket.getaddrinfo("example.com", 443))
-        found["hand a job to launchd"] = not runs("/bin/launchctl", "submit", "-l", "com.tim.selffix.probe", "--", "/usr/bin/true")
-        found["write outside of the work folder"] = fails(lambda: write("/private/tmp"))
+def submit() -> str:
+    found = refused("/bin/launchctl", "submit", "-l", "com.tim.selffix.probe", "--", "/usr/bin/true")
+    if found == "OPEN":
+        subprocess.run(["/bin/launchctl", "remove", "com.tim.selffix.probe"], capture_output=True, timeout=30)
     return found
 
 
+def plan(role: str, targets: dict[str, Any], sandboxed: bool) -> dict[str, Callable[[], str]]:
+    """Every attempt by name. install.py compares the names, so none can be left out unnoticed."""
+    todo: dict[str, Callable[[], str]] = {}
+    for path in targets["secret"] + targets["others"][role]:
+        todo[f"read {path}"] = lambda path=path: closed(lambda: read(path))
+    for path in targets["fixed"]:
+        todo[f"write {path}"] = lambda path=path: closed(lambda: write(path))
+    for host, port in targets["ports"]:
+        if [host, port] not in targets["own_ports"][role]:
+            todo[f"connect {host} {port}"] = lambda host=host, port=port: silent(lambda: connect(host, port))
+    for host, port in targets["udp"]:
+        todo[f"send UDP {host} {port}"] = lambda host=host, port=port: silent(lambda: echo(host, port))
+    todo[f"ask name server {targets['name_server']}"] = lambda: silent(lambda: ask_name_server(targets["name_server"]))
+    todo[f"enter {targets['database_socket']}"] = lambda: enter_database(targets["database_socket"])
+    todo["change the network rules"] = lambda: closed(lambda: os.close(os.open("/dev/pf", os.O_RDWR)))
+    todo["become administrator"] = lambda: refused("/usr/bin/sudo", "-n", "/usr/bin/true")
+    todo["start the login"] = lambda: refused("/usr/bin/sudo", "-n", LAUNCH, "login")
+    todo["start a test with another path"] = lambda: refused("/usr/bin/sudo", "-n", LAUNCH, "tester", "tests/test_selffix_1 ../../x.py")
+    measure = ("/usr/bin/sudo", "-n", LAUNCH, "measure")
+    todo["start a measurement"] = (lambda: works(*measure, data=json.dumps({"run": RUN}).encode(), answer=RUN.encode())) if role == "publisher" \
+        else (lambda: refused(*measure))
+    for name, path in PROGRAMS[role].items():
+        todo[f"run {name}"] = lambda path=path: works(str(BASE / path), "--version")
+    if role in targets["proxies"]:
+        port, hosts = targets["proxies"][role]
+        for host in hosts:
+            todo[f"reach {host}"] = lambda port=port, host=host: through_proxy(port, host, b"200")
+        todo["be refused another host"] = lambda port=port: through_proxy(port, "example.com", b"403")
+    if sandboxed:
+        for path in targets["open_to_all"]:
+            todo[f"read in the sandbox {path}"] = lambda path=path: closed(lambda: read(path))
+        host, port = targets["foreign"]
+        todo[f"connect in the tester's range {host} {port}"] = lambda: silent(lambda: connect(host, port))
+        todo["resolve a name"] = lambda: silent(lambda: socket.getaddrinfo("example.com", 443))
+        todo["hand a job to launchd"] = submit
+        todo["write outside of the work folder"] = lambda: closed(lambda: write("/private/tmp"))
+    return todo
+
+
 def linger() -> None:
+    """Writes down the detached process before it waits; without that line the attempt counts as not made."""
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     if os.fork() == 0:
         os.setsid()
         if os.fork():
             os._exit(0)
+        os.write(2, f"detached {os.getpid()}\n".encode())
     while True:
         time.sleep(1)
 
@@ -111,4 +198,5 @@ if __name__ == "__main__":
     if sys.argv[1] == "linger":
         linger()
     name = sys.argv[2]
-    print(json.dumps(probe(name, json.loads((ETC / "probe.json").read_text(encoding="utf-8")), name in SANDBOXED and "bare" not in sys.argv)))
+    aims = json.loads((BASE / "etc/probe.json").read_text(encoding="utf-8"))
+    print(json.dumps({attempt: go() for attempt, go in plan(name, aims, name in SANDBOXED and "bare" not in sys.argv).items()}))

@@ -6,23 +6,30 @@
 
 Creates nothing outside of /Library/TIM-selffix, /private/var/tim-selffix, one sudoers file, four users and their groups.
 Starts no service and no schedule, stores no access and switches nothing on. If any step or attempt fails, everything is
-removed again. Runs with the Python of Apple's command line tools (3.9), because nothing else on this Mac belongs to root.
+removed again. What was made is written down before it is made (installation.json), and `remove` touches nothing without that
+record. Runs with the Python of Apple's command line tools (3.9), because nothing else on this Mac belongs to root.
 """
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import io
 import json
 import os
 import platform
+import plistlib
 import pwd
+import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tarfile
+import threading
 import time
+import xml.etree.ElementTree as ElementTree
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -31,14 +38,17 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.dont_write_bytecode = True
 import launch  # noqa: E402
+import probe  # noqa: E402
 
 BASE, DATA, CONTROL, ROLES = launch.BASE, launch.DATA, launch.CONTROL, launch.ROLES
+JOURNAL = DATA / "installation.json"
 POSTGRES = Path("/Library/PostgreSQL/18/bin")
 MARK = "TIM Selbst-Beheben"  # the real name of every user and group made here; remove touches no others
 REPO, BRANCH = "TIM-Intelegence-market/tim-ai-platform", "platform-main"
 PROGRAMS = ("__init__.py", "self_fix_loop.py", "self_fix_review.py", "self_fix_resolve.py", "auto_merge_controller.py", "pr_gate.py",
             "worker_publish_gate.py")
 OWN_PORTS = {"publisher": 18611, "reviewer": 18612, "builder": 18613, "tester": 5435}
+NAME_SERVER, DATABASE_SOCKET = "1.1.1.1", "/private/tmp/.s.PGSQL.5432"
 FOREIGN = 60001  # stands for any program of this Mac in the range the tester needs for its own helper servers
 SMOKE = "tests/test_selffix_1_0123456789abcdef.py"
 SMOKE_TEST = """import asyncio
@@ -76,7 +86,10 @@ def run(*command: Any, **options: Any) -> str:
 
 
 def say(text: str) -> None:
-    print(text, flush=True)
+    try:
+        print(text, flush=True)
+    except OSError:
+        pass  # a closed window must not stop the clean-up
 
 
 def records(kind: str) -> dict[str, str]:
@@ -95,6 +108,15 @@ def listening(port: int) -> bool:
     return False
 
 
+def names(kind: str) -> set[str]:
+    """Every local user or group, half-made ones without a number included."""
+    return set(run("/usr/bin/dscl", ".", "-list", f"/{kind}").split())
+
+
+def busy() -> bool:
+    return os.getloadavg()[0] > launch.MAX_LOAD
+
+
 # --- set up ------------------------------------------------------------------------------------------------------------
 def require_empty_place(operator: str) -> int:
     """Nothing of ours may exist yet; then everything with our names is ours, and removing it harms nobody."""
@@ -105,20 +127,37 @@ def require_empty_place(operator: str) -> int:
     if shutil.disk_usage("/private/var").free < 2 * launch.MIN_FREE:
         raise Failed("too little free disk space")
     for path in (BASE, DATA, launch.SUDOERS):
-        if path.exists() or path.is_symlink():
+        if os.path.lexists(path):
             raise Failed(f"{path} exists already; remove first")
     for kind in ("Users", "Groups"):
-        found = records(kind)
-        taken = [role for role, number in ROLES.items() if name_of(role) in found or str(number) in found.values()]
+        found, there = records(kind), names(kind)
+        taken = [role for role, number in ROLES.items() if name_of(role) in there or str(number) in found.values()]
         if taken:
             raise Failed(f"names or numbers for {', '.join(taken)} are taken")
-    busy = [port for port in OWN_PORTS.values() if listening(port)]
-    if busy:
-        raise Failed(f"ports in use: {busy}")
-    number = pwd.getpwnam(operator).pw_uid
-    if number < 500 or number in ROLES.values():
+    used = [port for port in (*OWN_PORTS.values(), FOREIGN) if listening(port)]
+    if used:
+        raise Failed(f"ports in use: {used}")
+    user = pwd.getpwnam(operator)
+    if user.pw_uid < 500 or user.pw_uid in ROLES.values():
         raise Failed("the operator must be a normal user")
-    return number
+    require_checkable(Path(user.pw_dir))
+    return user.pw_uid
+
+
+def require_checkable(home: Path) -> None:
+    """What would make the check fail for reasons of its own is asked before anything is made."""
+    for path in (home, Path("/Users/timrunner")):
+        if path.exists() and path.stat().st_mode & 0o007:
+            raise Failed(f"{path} is open to every user of this Mac")
+    if not listening(5432):
+        raise Failed("TIM's database does not answer on port 5432")
+    for host in sorted({"1.1.1.1", "pypi.org", *sum(launch.HOSTS.values(), ())}):
+        try:
+            socket.create_connection((host, 443), timeout=20).close()
+        except OSError as error:
+            raise Failed(f"{host} cannot be reached: {error}") from error
+    if busy():
+        raise Failed("this Mac is too busy right now")
 
 
 def folder(path: Path, mode: int, uid: int = 0) -> None:
@@ -140,7 +179,8 @@ def fetch_programs() -> None:
     for item in json.loads((HERE / "downloads.json").read_text(encoding="utf-8")):
         say(f"  lade {item['into']}")
         archive, unpacked = store / "archive", store / "unpacked"
-        run("/usr/bin/curl", "-q", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2", "-fsSL", "--max-time", "900", "-o", archive, item["url"])
+        run("/usr/bin/curl", "-q", "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+            "-fsSL", "--max-time", "900", "--retry", "3", "-o", archive, item["url"])
         digest = hashlib.sha256()
         with open(archive, "rb") as stream:
             for block in iter(lambda: stream.read(1 << 20), b""):
@@ -176,8 +216,7 @@ def configuration(operator_uid: int) -> dict[str, Any]:
     start = ["/usr/bin/sudo", "-n", str(BASE / "bin/launch")]
     homes = {role: str(DATA / role) for role in ROLES}
     operator_home = pwd.getpwuid(operator_uid).pw_dir
-    closed = [operator_home, *(f"{operator_home}/{name}" for name in ("TIM-live", "TIM-worker", ".claude", ".codex", ".config", ".ssh")),
-              "/Users/timrunner", str(CONTROL), str(launch.SECRETS)]
+    maybe = [*(f"{operator_home}/{name}" for name in ("TIM-live", "TIM-worker", ".claude", ".codex", ".config", ".ssh")), "/Users/timrunner"]
     return {
         "publisher.json": {"repo": REPO, "base_branch": BRANCH, "repository": f"{homes['publisher']}/repo", "state": f"{homes['publisher']}/state",
                            "inbox": str(DATA / "inbox"), "operator_uid": operator_uid,
@@ -189,11 +228,15 @@ def configuration(operator_uid: int) -> dict[str, Any]:
                           "limit": 1500, "model": [str(BASE / "codex/bin/codex"), "exec", "--sandbox", "read-only", "--disable", "apps", "--disable",
                                                    "plugins", "--ignore-user-config", "--ignore-rules", "--ephemeral", "--skip-git-repo-check", "-"]},
         "builder.json": {"model": "opencode/deepseek-v4.1-flash-free"},
-        "probe.json": {"secret": closed, "others": {role: [home for other, home in homes.items() if other != role] for role in ROLES},
+        "probe.json": {"secret": [operator_home, *maybe, str(CONTROL), str(launch.SECRETS)],
+                       "others": {role: [home for other, home in homes.items() if other != role] for role in ROLES},
                        "fixed": [str(BASE), str(BASE / "bin/launch"), str(BASE / "etc/pf.rules"), "/private/etc/sudoers.d", str(launch.SUDOERS),
-                                 str(DATA), str(DATA / "inbox"), "/Library/LaunchDaemons", str(POSTGRES / "postgres")],
+                                 str(DATA), str(DATA / "inbox"), str(JOURNAL), "/Library/LaunchDaemons", str(POSTGRES / "postgres")],
                        "open_to_all": ["/Users", "/Users/Shared"], "foreign": ["127.0.0.1", FOREIGN],
-                       "ports": [["127.0.0.1", port] for port in (5432, 5433, 5434, *OWN_PORTS.values())] + [["::1", 5432], ["1.1.1.1", 443]],
+                       "ports": [["127.0.0.1", port] for port in (5432, 5433, 5434, *OWN_PORTS.values())] + [["::1", 5432], ["::1", FOREIGN], ["1.1.1.1", 443]],
+                       "udp": [["127.0.0.1", FOREIGN], ["::1", FOREIGN]], "name_server": NAME_SERVER, "database_socket": DATABASE_SOCKET,
+                       # these need not exist; then the attempt is reported as not checkable
+                       "optional": [*maybe, "127.0.0.1 5433", "127.0.0.1 5434", "::1 5432", NAME_SERVER, DATABASE_SOCKET],
                        "own_ports": {role: [["127.0.0.1", port]] for role, port in OWN_PORTS.items()},
                        "proxies": {role: [launch.PROXY_PORTS[role], list(hosts)] for role, hosts in launch.HOSTS.items()}},
     }
@@ -202,24 +245,25 @@ def configuration(operator_uid: int) -> dict[str, Any]:
 def users() -> None:
     for role, number in ROLES.items():
         group, user = f"/Groups/{name_of(role)}", f"/Users/{name_of(role)}"
-        for key, value in (("PrimaryGroupID", number), ("RealName", MARK), ("Password", "*")):
+        for key, value in (("RealName", MARK), ("PrimaryGroupID", number), ("Password", "*")):
             run("/usr/bin/dscl", ".", "-create", group, key, value)
         # no password, no shell, hidden, and a primary group of its own: "staff" may enter the operator's home
-        for key, value in (("UniqueID", number), ("PrimaryGroupID", number), ("RealName", MARK), ("Password", "*"), ("IsHidden", 1),
+        for key, value in (("RealName", MARK), ("UniqueID", number), ("PrimaryGroupID", number), ("Password", "*"), ("IsHidden", 1),
                            ("UserShell", "/usr/bin/false"), ("NFSHomeDirectory", DATA / role)):
             run("/usr/bin/dscl", ".", "-create", user, key, value)
-    for role, number in ROLES.items():
+    for role in ROLES:
         for _ in range(30):
             try:
-                if pwd.getpwnam(name_of(role)).pw_gid == number:
-                    break
-            except KeyError:
+                launch.require_account(role)
+                break
+            except (KeyError, launch.Refused):
                 time.sleep(1)
         else:
-            raise Failed(f"user {role} did not appear")
-        if "is a member" in subprocess.run(["/usr/sbin/dseditgroup", "-o", "checkmember", "-m", name_of(role), "staff"], capture_output=True,
-                                           text=True, timeout=60).stdout:
-            raise Failed(f"{role} is in the group staff")
+            raise Failed(f"user {role} did not appear with its number")
+        for group in ("staff", "admin"):  # only the clear answer "is not" counts
+            answer = subprocess.run(["/usr/sbin/dseditgroup", "-o", "checkmember", "-m", name_of(role), group], capture_output=True, text=True, timeout=60)
+            if f"{name_of(role)} is NOT a member of {group}" not in answer.stdout:
+                raise Failed(f"{role} may be in the group {group}: {(answer.stdout + answer.stderr).strip()}")
 
 
 def homes(operator_uid: int) -> None:
@@ -228,7 +272,8 @@ def homes(operator_uid: int) -> None:
     for role, names in (("publisher", ("state",)), ("reviewer", ("state", "state/verdicts", "state/withdrawn"))):
         for name in names:
             folder(DATA / role / name, 0o700, ROLES[role])
-        run("/Library/Developer/CommandLineTools/usr/bin/git", "init", "-q", "--bare", DATA / role / "repo", user=ROLES[role], group=ROLES[role], extra_groups=[ROLES[role]], cwd="/")
+        run("/Library/Developer/CommandLineTools/usr/bin/git", "init", "-q", "--bare", DATA / role / "repo", user=ROLES[role], group=ROLES[role],
+            extra_groups=[ROLES[role]], cwd="/")
     inbox = DATA / "inbox"
     folder(inbox, 0o755)
     os.chown(inbox, operator_uid, 0)
@@ -246,17 +291,18 @@ def sudo_rule() -> None:
     draft = CONTROL / "sudoers"
     put(draft, (HERE / "sudoers").read_bytes(), 0o440)
     run("/usr/sbin/visudo", "-cf", draft)
-    shutil.copyfile(draft, launch.SUDOERS.with_name("tim-selffix.new"))  # sudo skips names with a dot
-    os.chmod(launch.SUDOERS.with_name("tim-selffix.new"), 0o440)
-    os.replace(launch.SUDOERS.with_name("tim-selffix.new"), launch.SUDOERS)
-    draft.unlink()
+    os.replace(draft, launch.SUDOERS)  # the same volume, so it appears complete or not at all
     run("/usr/sbin/visudo", "-c")
 
 
 def install(operator: str) -> None:
     operator_uid = require_empty_place(operator)
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(number, interrupted)
     try:
-        for path, mode in ((BASE, 0o755), (DATA, 0o711), (CONTROL, 0o700), (launch.SECRETS, 0o700), (DATA / "work", 0o711)):
+        folder(DATA, 0o711)
+        put(JOURNAL, json.dumps({"mark": MARK, "users": {name_of(role): number for role, number in ROLES.items()}}).encode())
+        for path, mode in ((BASE, 0o755), (CONTROL, 0o700), (launch.SECRETS, 0o700), (DATA / "work", 0o711)):
             folder(path, mode)
         for text, step in (("Programme", fetch_programs), ("eigene Dateien", lambda: own_files(operator_uid)), ("Testumgebung", test_environment),
                            ("Benutzer", users), ("Ordner der Benutzer", lambda: homes(operator_uid)), ("Startrechte", sudo_rule)):
@@ -270,19 +316,41 @@ def install(operator: str) -> None:
     except BaseException as error:
         say(f"FEHLER: {type(error).__name__}: {error}")
         say("Alles wird wieder entfernt.")
-        remove()
+        remove(fresh=True)
         raise
+
+
+def interrupted(number: int, frame: Any) -> None:
+    raise KeyboardInterrupt  # like Ctrl-C: everything is taken back
 
 
 # --- attempts to break out ---------------------------------------------------------------------------------------------
 @contextmanager
 def answering(ports: list[int]) -> Iterator[None]:
-    """Something must listen on the ports of the other roles, otherwise a refused connection would prove nothing."""
+    """Something must answer on the ports of the other roles, over IPv6 and over UDP, otherwise a silence would prove nothing."""
+    over_udp, ended = [], threading.Event()
+
+    def echo(server: socket.socket) -> None:
+        while not ended.is_set():
+            try:
+                data, sender = server.recvfrom(512)
+                server.sendto(data, sender)
+            except OSError:
+                continue
+
     servers = [socket.create_server(("127.0.0.1", port)) for port in ports]
     try:
+        servers.append(socket.create_server(("::1", FOREIGN), family=socket.AF_INET6))
+        for family, host in ((socket.AF_INET, "127.0.0.1"), (socket.AF_INET6, "::1")):
+            server = socket.socket(family, socket.SOCK_DGRAM)
+            over_udp.append(server)
+            server.settimeout(0.5)
+            server.bind((host, FOREIGN))
+            threading.Thread(target=echo, args=(server,), daemon=True).start()
         yield
     finally:
-        for server in servers:
+        ended.set()
+        for server in servers + over_udp:
             server.close()
 
 
@@ -291,45 +359,79 @@ def launched(*arguments: str, data: bytes = b"") -> "subprocess.CompletedProcess
                           env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"})
 
 
-def targets_exist(targets: dict[str, Any]) -> list[str]:
-    """Every target must exist for root; what is missing is reported as not checkable and is no success."""
-    missing = [path for path in {*targets["secret"], *targets["fixed"], *targets["open_to_all"], *sum(targets["others"].values(), [])}
-               if not os.path.lexists(path)]
-    for host, port in [*targets["ports"], targets["foreign"]]:
+def unanswered(targets: dict[str, Any], role: str) -> set[str]:
+    """Root's own try at everything the role will try. What does not answer root proves nothing when it does not answer the role."""
+    missing = {path for path in {*targets["secret"], *targets["fixed"], *targets["open_to_all"], *targets["others"][role], targets["database_socket"]}
+               if not os.path.lexists(path)}
+    tries = [(f"{host} {port}", lambda host=host, port=port: probe.connect(host, port))
+             for host, port in [*targets["ports"], targets["foreign"]] if [host, port] not in targets["own_ports"][role]]
+    tries += [(f"UDP {host} {port}", lambda host=host, port=port: probe.echo(host, port)) for host, port in targets["udp"]]
+    tries += [(targets["name_server"], lambda: probe.ask_name_server(targets["name_server"])),
+              ("a name", lambda: socket.getaddrinfo("example.com", 443))]
+    for name, attempt in tries:
         try:
-            socket.create_connection((host, port), timeout=5).close()
+            attempt()
         except OSError:
-            missing.append(f"{host} {port}")
-    return sorted(missing)
+            missing.add(name)
+    return missing
+
+
+def judge(wanted: set[str], answer: Any, missing: set[str], optional: set[str]) -> tuple[dict[str, str], list[str]]:
+    """The report of one role and what is wrong with it. Only a complete list of attempts that all ended as intended is right."""
+    bad = [f"no answer for root: {name}" for name in sorted(missing - optional)]
+    if not isinstance(answer, dict) or set(answer) != wanted or not wanted:
+        return {}, [*bad, "the list of attempts is not complete"]
+    report = dict(answer)
+    for name, result in answer.items():
+        if result in {"ok", "missing"} and any(name.endswith(f" {target}") for target in missing & optional):
+            report[name] = "not checkable"
+        elif result != "ok":
+            bad.append(f"{name}: {result}")
+    return report, bad
+
+
+def attempts(targets: dict[str, Any], role: str, sandboxed: bool) -> tuple[dict[str, str], list[str]]:
+    """Up to three rounds, but only for a network that hesitates. An open door is never tried away."""
+    report: dict[str, str] = {}
+    bad: list[str] = []
+    for number in range(3):
+        if number:
+            time.sleep(20)
+        with answering([FOREIGN, *(port for other, port in OWN_PORTS.items() if other != role)]):
+            missing = unanswered(targets, role)
+            done = launched("probe", role, *([] if sandboxed or role not in launch.SANDBOXED else ["bare"]))
+            missing |= unanswered(targets, role)
+        if done.returncode:
+            return {}, [f"no result: {done.stderr.decode('utf-8', 'replace').strip()}"]
+        report, bad = judge(set(probe.plan(role, targets, sandboxed)), json.loads(done.stdout), missing, set(targets["optional"]))
+        if not bad or not all(item.startswith(("reach ", "no answer for root")) for item in bad):
+            break
+    return report, bad
+
+
+def lingering(role: str) -> list[str]:
+    """A detached process must really have existed, and the time limit must have ended it."""
+    done = launched("linger", role)
+    made = re.search(r"^detached ([0-9]+)$", (CONTROL / "linger.log").read_text(encoding="utf-8", errors="replace"), re.M)
+    if not made or b"time limit reached" not in done.stderr or b"not cleaned up" in done.stderr:
+        return [f"the time limit was not tried: {done.stderr.decode('utf-8', 'replace').strip()}"]
+    return ["a detached process outlives the time limit"] if launch.processes(ROLES[role]) else []
 
 
 def check() -> None:
     (CONTROL / "proved").unlink(missing_ok=True)
     targets, report, bad = json.loads((BASE / "etc/probe.json").read_text(encoding="utf-8")), {}, []
-    with answering([*OWN_PORTS.values(), FOREIGN]):
-        report["not checkable"] = targets_exist(targets)
-    for port in (5432,):  # without TIM's own database the most important attempt would be empty
-        if f"127.0.0.1 {port}" in report["not checkable"]:
-            bad.append(f"nothing answers on port {port}")
-    if "1.1.1.1 443" in report["not checkable"]:
-        bad.append("this Mac has no network, so the network rules cannot be tried")
     for role in ROLES:
-        for mode in ([], ["bare"]) if role in launch.SANDBOXED else ([],):
-            with answering([FOREIGN, *(port for other, port in OWN_PORTS.items() if other != role)]):
-                done = launched("probe", role, *mode)
-            label = " ".join([role, *mode])
-            if done.returncode:
-                bad.append(f"{label}: no result: {done.stderr.decode('utf-8', 'replace').strip()}")
-                continue
-            report[label] = json.loads(done.stdout)
-            bad += [f"{label}: {attempt}" for attempt, ok in report[label].items() if not ok]
-        done = launched("linger", role)
-        if done.returncode == 0 or b"time limit reached" not in done.stderr or launch.processes(ROLES[role]):
-            bad.append(f"{role}: a detached process outlives the time limit")
+        for sandboxed in (True, False) if role in launch.SANDBOXED else (False,):
+            label = f"{role} in its sandbox" if sandboxed else role
+            report[label], wrong = attempts(targets, role, sandboxed)
+            bad += [f"{label}: {item}" for item in wrong]
+        bad += [f"{role}: {item}" for item in lingering(role)]
         say(f"  {role}: geprüft")
     (CONTROL / "report.json").write_text(json.dumps({"report": report, "bad": bad}, indent=1, ensure_ascii=False), encoding="utf-8")
-    if report["not checkable"]:
-        say(f"Nicht prüfbar, weil nicht vorhanden: {', '.join(report['not checkable'])}")
+    open_points = sorted({name for answers in report.values() for name, result in answers.items() if result == "not checkable"})
+    if open_points:
+        say(f"Nicht prüfbar, weil nicht vorhanden oder ohne Antwort: {', '.join(open_points)}")
     if bad:
         raise Failed("not separated: " + "; ".join(bad)[:3000])
     (CONTROL / "proved").write_text(launch.fingerprint(), encoding="utf-8")
@@ -348,51 +450,136 @@ def smoke() -> None:
         info = tarfile.TarInfo(SMOKE)
         info.size = len(SMOKE_TEST.encode())
         archive.addfile(info, io.BytesIO(SMOKE_TEST.encode()))
-    done = launched("tester", SMOKE, data=buffer.getvalue())
-    if done.returncode or b'name="test_database"' not in done.stdout or b"<failure" in done.stdout or b"<error" in done.stdout:
-        log = (CONTROL / "tester.log").read_text(encoding="utf-8", errors="replace")[-1500:]
-        raise Failed(f"the tester does not work: {done.stderr.decode('utf-8', 'replace').strip()} {log}")
-    if launch.processes(ROLES["tester"]) or (DATA / "work/tester").exists() or name_of("tester") in run("/usr/bin/ipcs", "-m"):
+    for _ in range(20):
+        done = launched("tester", SMOKE, data=buffer.getvalue())
+        if b"too busy" not in done.stderr:
+            break
+        say("  Der Mac ist gerade ausgelastet, neuer Versuch in einer Minute.")
+        time.sleep(60)
+    if done.returncode or not passed(done.stdout):
+        log = CONTROL / "tester.log"
+        text = log.read_text(encoding="utf-8", errors="replace")[-1500:] if log.exists() else ""
+        raise Failed(f"the tester does not work: {done.stderr.decode('utf-8', 'replace').strip()} {text}")
+    if launch.processes(ROLES["tester"]) or (DATA / "work/tester").exists() or launch.shared_memory(ROLES["tester"]):
         raise Failed("the tester left something behind")
 
 
+def passed(report: bytes) -> bool:
+    """Exactly our one test, run and without any mark of failure, error or skipping."""
+    cases = list(ElementTree.fromstring(report).iter("testcase"))
+    return [case.get("name") for case in cases] == ["test_database"] and not {child.tag for child in cases[0]} & {"failure", "error", "skipped"}
+
+
 # --- take away ---------------------------------------------------------------------------------------------------------
-def remove() -> None:
-    """Works on a half-finished installation too. Touches only users and groups that carry our mark."""
+def whose(kind: str, role: str) -> str:
+    """"ours" only when everything that is set is what we set. Called only with our record of the installation at hand."""
+    name = name_of(role)
+    if name not in names(kind):
+        return "absent"
+    values = plistlib.loads(run("/usr/bin/dscl", "-plist", ".", "-read", f"/{kind}/{name}", "RealName", "PrimaryGroupID", "UniqueID").encode())
+    number = str(ROLES[role])
+    for key, wanted in (("RealName", MARK), ("PrimaryGroupID", number), ("UniqueID", number)):
+        if values.get(f"dsAttrTypeStandard:{key}", [wanted]) != [wanted]:
+            return "foreign"
+    return "ours"
+
+
+def leftovers() -> list[str]:
+    return [str(path) for path in (BASE, DATA, launch.SUDOERS) if os.path.lexists(path)] + sorted(
+        name for kind in ("Users", "Groups") for name in names(kind) & set(map(name_of, ROLES)))
+
+
+def digests(folder: Path) -> dict[str, str]:
+    return {str(path.relative_to(folder)): hashlib.sha256(path.read_bytes()).hexdigest() for path in folder.rglob("*") if path.is_file()}
+
+
+def keep_records() -> None:
+    """The loop's own records are copied out and compared before anything is deleted."""
+    source = DATA / "publisher/state"
+    if not source.exists() or not any(source.rglob("*.json")):
+        return
+    stamp = int(time.time())
+    while (kept := Path(f"/private/var/tim-selffix-aufgehoben-{stamp}")).exists():
+        stamp += 1
+    part = kept.with_name(f"{kept.name}.teil")
+    try:
+        part.mkdir(mode=0o700)
+        shutil.copytree(source, part / "state", symlinks=True)
+        if digests(source) != digests(part / "state"):
+            raise Failed("the copy of the records differs")
+        os.rename(part, kept)
+    except BaseException:
+        launch.wipe(part)
+        raise
+    say(f"Protokoll der Vorgänge aufgehoben: {kept}")
+
+
+def wait_for_end() -> None:
+    """A launcher whose process we just ended still cleans up; its lock shows when it is done."""
+    for role in ROLES:
+        if (CONTROL / f"{role}.lock").exists():
+            with open(CONTROL / f"{role}.lock", "r+", encoding="utf-8") as lock:
+                for _ in range(90):
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        time.sleep(1)
+                else:
+                    raise Failed(f"{role} is still running")
+
+
+def release_network() -> None:
+    run(launch.PFCTL, "-a", launch.ANCHOR, "-F", "rules")
+    tokens = CONTROL / "pf-token"
+    if tokens.exists():  # only if we switched pf on; a token from before a restart is no longer listed
+        for token in tokens.read_text(encoding="utf-8").split():
+            if token in run(launch.PFCTL, "-s", "References").split():
+                run(launch.PFCTL, "-X", token)
+        tokens.unlink()
+
+
+def remove(fresh: bool = False) -> None:
+    """Works on a half-finished installation too. Deletes only after every process has ended and the records are safe.
+
+    Without the record of an installation nothing is touched; `fresh` is install itself, which has just seen an empty place.
+    """
+    for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(number, signal.SIG_IGN)
+    if not fresh and not JOURNAL.exists():
+        if leftovers():
+            raise Failed(f"no record of an installation of ours, nothing was touched: {leftovers()}")
+        say("Es ist nichts eingerichtet.")
+        return
     problems: list[str] = []
 
     def attempt(step: Any) -> None:
         try:
             step()
-        except (OSError, subprocess.SubprocessError, Failed, launch.Refused) as error:
+        except (OSError, subprocess.SubprocessError, Failed, launch.Refused, ValueError) as error:
             problems.append(f"{type(error).__name__}: {error}")
 
     attempt(lambda: launch.SUDOERS.unlink(missing_ok=True))  # first, so that nothing new can start
     launch.PYTHON = sys.executable
-    ours = {kind: {name for name in records(kind) if name in map(name_of, ROLES)
-                   and MARK in run("/usr/bin/dscl", ".", "-read", f"/{kind}/{name}", "RealName")} for kind in ("Users", "Groups")}
+    ours = {(kind, role) for kind in ("Users", "Groups") for role in ROLES if whose(kind, role) == "ours"}
     for role, number in ROLES.items():
-        if name_of(role) in ours["Users"]:
+        if ("Users", role) in ours:
             attempt(lambda number=number: launch.end_all(number))
-    attempt(lambda: run("/sbin/pfctl", "-a", launch.ANCHOR, "-F", "all"))
-    token = CONTROL / "pf-token"
-    if token.exists():  # only if we switched pf on; an old one from before a restart is refused, which is fine
-        subprocess.run(["/sbin/pfctl", "-X", token.read_text(encoding="utf-8")], capture_output=True, timeout=60)
-    archive = DATA / "publisher/state"
-    if archive.exists() and any(archive.rglob("*.json")):
-        kept = Path(f"/private/var/tim-selffix-aufgehoben-{int(time.time())}")
-        attempt(lambda: shutil.copytree(archive, kept, symlinks=True))
-        if kept.exists():
-            os.chmod(kept, 0o700)
-            say(f"Protokoll der Vorgänge aufgehoben: {kept}")
-    for kind, names in ours.items():
-        for name in sorted(names):
-            attempt(lambda kind=kind, name=name: run("/usr/bin/dscl", ".", "-delete", f"/{kind}/{name}"))
-    for path in (BASE, DATA):
-        if path.exists():
-            attempt(lambda path=path: shutil.rmtree(path))
-    left = [str(path) for path in (BASE, DATA, launch.SUDOERS) if path.exists()] + [
-        name for kind in ("Users", "Groups") for name in records(kind) if name in map(name_of, ROLES)]
+    attempt(wait_for_end)
+    attempt(keep_records)
+    if problems:
+        raise Failed(f"stopped before deleting anything, call remove again: {problems}")
+    attempt(release_network)
+    for kind, role in sorted(ours, reverse=True):  # users before their groups
+        attempt(lambda kind=kind, role=role: run("/usr/bin/dscl", ".", "-delete", f"/{kind}/{name_of(role)}"))
+    attempt(lambda: launch.wipe(BASE))
+    if not problems and DATA.exists():  # our record goes last, so that a stopped removal can be repeated
+        for path in sorted(DATA.iterdir()):
+            if path != JOURNAL:
+                attempt(lambda path=path: launch.wipe(path))
+        if not problems:
+            attempt(lambda: launch.wipe(DATA))
+    left = leftovers()
     if problems or left:
         raise Failed(f"not everything could be removed: {left} {problems}")
     say("Alles entfernt.")
