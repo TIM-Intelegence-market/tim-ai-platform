@@ -67,9 +67,10 @@ class Resolver(loop.Loop):
         # into our base branch first; only such a merge runs anywhere and can be measured
         merged = sorted((pull for pull in pulls if pull["merged_at"] is not None), key=lambda pull: pull["base"]["ref"] != self.config["base_branch"])
         if merged:
+            seen = {*record.get("unsettled", []), *(pull["number"] for pull in merged if pull["base"]["ref"] == self.config["base_branch"])}
+            self.store.save(record, unsettled=sorted(seen))  # before the next question, whose answer may be missing or different
             merge = self.merge_of_attempt(record, merged[0]["number"])
-            others = sorted({*record.get("unsettled", []), *(pull["number"] for pull in merged if pull["base"]["ref"] == self.config["base_branch"])}
-                            - {merge[0]})
+            others = sorted(seen - {merge[0]})
             self.store.save(record, state="merged", pull=merge[0], merge=merge[1], note=note, pulls=[pull["number"] for pull in pulls],
                             accepted=[merge], unsettled=others)
             further = "".join(f"; #{number} was merged too and needs its own check and `accept` afterwards" for number in others)
@@ -210,6 +211,8 @@ class Resolver(loop.Loop):
             return " ".join(re.findall(rf'"{key}"\s*:\s*(\[[^"\]]*|[0-9]+)', text))
 
         merged = {int(number) for number in re.findall(r"[0-9]+", lists("unsettled"))}
+        if re.search(r'"state"\s*:\s*"(merged|measured)"|"merge"\s*:\s*"', text):
+            merged |= {int(number) for number in re.findall(r"[0-9]+", lists("pull"))}
         merged |= {int(number) for number in re.findall(r'\[\s*([0-9]{1,9})\s*,\s*"[0-9a-f]{40}"', text)}  # as in "accepted"
         return merged | {int(number) for number in re.findall(r"[0-9]+", lists("pulls") + " " + lists("pull"))}, merged
 
@@ -284,6 +287,7 @@ class Resolver(loop.Loop):
         start = self.began(record)
         known = path.read_text(encoding="utf-8", errors="replace")
         if name == "current.json":
+            record["accepted"] = []  # what was accepted before is only a claim now; `accept` asks GitHub again
             self.keep_known(record, known, self.require_same_attempt(record))
         else:
             self.keep_known(record, known)

@@ -38,7 +38,8 @@ Die Regeln gelten nur für die vier Nummern. Ist pf aus, schaltet `launch.py` es
 an, und es löscht nur Benutzer und Gruppen, deren Vermerk „TIM Selbst-Beheben“ und Nummer stimmen. Gelöscht wird erst, wenn jedes dieser Konten sicher zugeordnet ist, alle
 Prozesse beendet sind und die Kopie des Protokolls geprüft ist; sonst bleibt alles für einen zweiten Aufruf liegen. Nachweis und Rückbauprogramm gehen zuletzt.
 Netzregeln nimmt es nur zurück, wenn sie von hier geladen wurden und noch unverändert sind; `install` beginnt nicht, wenn an dieser Stelle schon fremde
-stehen. Die Einschaltung von pf ordnet es über Neustart-Kennung, Prozessnummer und Token zu. Ein begonnener Rückbau ist vermerkt: Ab da startet keine
+stehen. Die Einschaltung von pf ordnet es über Neustart-Kennung, Prozessnummer und Token (oder Uhrzeit) zu; ist sie nicht
+eindeutig, bleibt sie stehen und der Rückbau verlangt einen Neustart des Mac. Ein begonnener Rückbau ist vermerkt: Ab da startet keine
 Rolle mehr, auch keine, die schon wartete, und er lässt sich nur noch zu Ende führen.
 
 Vor dem ersten Schritt prüft `install`, ob die Datenbank und das Netz antworten und der Mac nicht ausgelastet ist, damit es nicht erst am Ende scheitert.
@@ -67,7 +68,7 @@ die Zeitgrenze retten. Erbauer und Tester dazu: Namen auflösen, launchd einen A
 Diese beiden werden zweimal geprüft, mit und ohne Sandbox, damit Benutzerrechte und Netzregeln auch allein halten.
 Bei Dateien zählt nur eine Ablehnung durch das System. Beim Netz versucht root unmittelbar vorher und nachher dasselbe Ziel: Antwortet es root nicht, beweist
 das Schweigen nichts. Bei UDP zählt schon die Ankunft eines Pakets als Ausweg, auch wenn die Antwort ausbleibt; bei der Frage an den Namensdienst im Internet
-schreibt `tcpdump` mit, ob sie den Mac verlässt, und muss dabei die Frage von root sehen. Ein Ziel, das es nicht geben muss und nicht gibt, steht als „nicht prüfbar“ im Bericht; fehlt ein anderes oder ein ganzer Versuch, ist die
+schreibt `tcpdump` mit, ob sie den Mac verlässt. Der Mitschnitt zählt nur, wenn er vollständig ist und die Fragen von root davor und danach zeigt. Ein Ziel, das es nicht geben muss und nicht gibt, steht als „nicht prüfbar“ im Bericht; fehlt ein anderes oder ein ganzer Versuch, ist die
 Prüfung nicht bestanden.
 
 ## Hilfsbefehl bei gesperrten Vorgängen

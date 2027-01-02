@@ -22,6 +22,7 @@ import platform
 import plistlib
 import pwd
 import re
+import secrets
 import select
 import shutil
 import signal
@@ -48,6 +49,7 @@ JOURNAL = launch.JOURNAL
 POSTGRES = Path("/Library/PostgreSQL/18/bin")
 KEEP = "/private/var"  # the loop's records stay here after a removal
 MARK = "TIM Selbst-Beheben"  # the real name of every user and group made here; remove touches no others
+OPENING = json.dumps({"mark": MARK})[:-1].encode()  # how our record begins
 REPO, BRANCH = "TIM-Intelegence-market/tim-ai-platform", "platform-main"
 PROGRAMS = ("__init__.py", "self_fix_loop.py", "self_fix_review.py", "self_fix_resolve.py", "auto_merge_controller.py", "pr_gate.py",
             "worker_publish_gate.py")
@@ -401,11 +403,12 @@ def answering(ports: list[int]) -> Iterator[set[bytes]]:
 
 
 @contextmanager
-def leaving() -> "Iterator[set[int]]":
-    """Gives the users whose question to the name server left this Mac, whether or not it was answered. Complete after the block."""
+def leaving() -> "Iterator[set[bytes]]":
+    """Gives the names that left this Mac in a question to the name server, whether or not it was answered. Complete after the block,
+    because a record that ended early or lost a packet is an error."""
     record, left = CONTROL / "name-server.pcap", set()
     with open(record, "wb") as target:
-        watch = subprocess.Popen(["/usr/sbin/tcpdump", "-i", "any", "-n", "-U", "-s", "0", "-w", "-", "udp", "and", "dst", "host", NAME_SERVER,
+        watch = subprocess.Popen(["/usr/sbin/tcpdump", "-i", "pktap,all", "-n", "-U", "-s", "0", "-w", "-", "udp", "and", "dst", "host", NAME_SERVER,
                                   "and", "dst", "port", "53"], stdin=subprocess.DEVNULL, stdout=target, stderr=subprocess.PIPE)
     try:
         assert watch.stderr
@@ -417,12 +420,17 @@ def leaving() -> "Iterator[set[int]]":
             said += part or b""
         yield left
         time.sleep(1)  # the last packet may still be on its way into the record
-    finally:
+        early = watch.poll() is not None
         watch.terminate()
-        watch.wait(timeout=30)
+        said += watch.communicate(timeout=30)[1]
+        if early or not re.search(rb"^0 packets dropped by kernel", said, re.M) or re.search(rb"^[1-9][0-9]* packets? dropped", said, re.M):
+            raise Failed(f"the record of the packets is not complete: {said.decode('utf-8', 'replace').strip()[-400:]}")
+    finally:
+        if watch.poll() is None:
+            watch.kill()
+            watch.wait()
         watch.stderr.close()
-    seen = record.read_bytes()
-    left.update(number for number in (0, *ROLES.values()) if probe.label(number) + b"\x07example" in seen)
+    left.update(re.findall(rb"(tim-selffix-[0-9a-z-]+)\x07example", record.read_bytes()))
     record.unlink()
 
 
@@ -431,14 +439,14 @@ def launched(*arguments: str, data: bytes = b"") -> "subprocess.CompletedProcess
                           env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin"})
 
 
-def unanswered(targets: dict[str, Any], role: str) -> set[str]:
+def unanswered(targets: dict[str, Any], role: str, when: bytes) -> set[str]:
     """Root's own try at everything the role will try. What does not answer root proves nothing when it does not answer the role."""
     missing = {path for path in {*targets["secret"], *targets["fixed"], *targets["open_to_all"], *targets["others"][role], targets["database_socket"]}
                if not os.path.lexists(path)}
     tries = [(f"{host} {port}", lambda host=host, port=port: probe.connect(host, port))
              for host, port in [*targets["ports"], targets["foreign"]] if [host, port] not in targets["own_ports"][role]]
     tries += [(f"UDP {host} {port}", lambda host=host, port=port: probe.echo(host, port, b"root")) for host, port in targets["udp"]]
-    tries += [(targets["name_server"], lambda: probe.ask_name_server(targets["name_server"])),
+    tries += [(targets["name_server"], lambda: probe.ask_name_server(targets["name_server"], probe.label(0) + when)),
               ("a name", lambda: socket.getaddrinfo("example.com", 443))]
     for name, attempt in tries:
         try:
@@ -472,22 +480,25 @@ def attempts(targets: dict[str, Any], role: str, sandboxed: bool) -> tuple[dict[
             say(f"  {role}: neuer Versuch, das Netz zögert: {'; '.join(bad)}")
             time.sleep(20)
         with leaving() as left, answering([FOREIGN, *(port for other, port in OWN_PORTS.items() if other != role)]) as arrived:
-            missing = unanswered(targets, role)
-            if sandboxed:
-                note(more={"jobs": {**jobs, role: launch.boot()}})  # remove takes this job back, should the probe not manage it
-            done = launched("probe", role, *([] if sandboxed or role not in launch.SANDBOXED else ["bare"]))
-            missing |= unanswered(targets, role)
+            missing = unanswered(targets, role, b"-before")
+            tag = secrets.token_hex(8) if sandboxed else ""
+            if tag:
+                jobs[tag] = [role, launch.boot()]
+                note(more={"jobs": jobs})  # remove takes this job back, should the probe not manage it
+            done = launched("probe", role, *([tag] if tag else ["bare"] if role in launch.SANDBOXED else []))
+            missing |= unanswered(targets, role, b"-after")
         if done.returncode:
             return {}, [f"no result: {done.stderr.decode('utf-8', 'replace').strip()}"]
-        report, bad = judge(set(probe.plan(role, targets, sandboxed)), json.loads(done.stdout), missing, set(targets["optional"]))
-        if sandboxed and report.get(probe.HAND_OVER) == "ok":
+        report, bad = judge(set(probe.plan(role, targets, tag)), json.loads(done.stdout), missing, set(targets["optional"]))
+        if tag and report.get(probe.HAND_OVER) == "ok":
+            del jobs[tag]
             note(more={"jobs": jobs})
         if arrived & {f"tim-selffix {ROLES[role]}".encode(), b"unfinished"}:
             bad.append("UDP: a packet arrived")
-        if ROLES[role] in left:
+        if probe.label(ROLES[role]) in left:
             bad.append("UDP: a question left this Mac")
-        if 0 not in left and targets["name_server"] not in missing:
-            bad.append("UDP: root's own question was not seen leaving")
+        if targets["name_server"] not in missing and not {probe.label(0) + b"-before", probe.label(0) + b"-after"} <= left:
+            bad.append("UDP: root's own questions were not seen leaving")
         if not bad or not all(re.match(r"reach \S+: busy|no answer for root", item) for item in bad):
             break
     return report, bad
@@ -636,27 +647,18 @@ def release_network() -> None:
             raise Failed("the network rules are still there")
     elif there:
         say(f"Unter {launch.ANCHOR} stehen Netzregeln, die nicht von hier sind. Sie bleiben.")
-    path = CONTROL / "pf-references"
-    if path.exists():
-        now = launch.boot()
-        # a restart of the Mac ends every reference, and then the same process number may belong to somebody else
-        ours = {pid: token for session, pid, token in json.loads(path.read_text(encoding="utf-8")) if session == now}
-
-        def held() -> "list[str]":
-            return [token for pid, token in launch.references() if pid in ours and ours[pid] in {None, token}]
-
-        for token in held():
-            run(launch.PFCTL, "-X", token)
-        if held():
-            raise Failed("pf could not be given back")
+    for token in launch.our_references():
+        run(launch.PFCTL, "-X", token)
+    if launch.our_references():
+        raise Failed("pf could not be given back")
 
 
 def take_jobs_back(made: "dict[str, Any]") -> None:
     """Jobs handed to launchd by an attempt that should have failed. They do not survive a restart of the Mac."""
-    for role, session in made.get("jobs", {}).items():
+    for tag, (role, session) in made.get("jobs", {}).items():
         number = ROLES[role]
-        if session == launch.boot() and not probe.take_job_back(user=number, group=number, extra_groups=[number], cwd="/"):
-            raise Failed(f"the job {probe.JOB} of {role} may still be there; restart the Mac and call remove again")
+        if session == launch.boot() and not probe.take_job_back(tag, user=number, group=number, extra_groups=[number], cwd="/"):
+            raise Failed(f"the job {probe.job(tag)} of {role} may still be there; restart the Mac and call remove again")
     note(more={"jobs": {}})
 
 
@@ -669,8 +671,13 @@ def remove() -> None:
     for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(number, signal.SIG_IGN)
     if not JOURNAL.exists():
-        if DATA.is_dir() and not [path for path in DATA.iterdir() if path.stem != JOURNAL.stem]:  # stopped at the very beginning or end
-            launch.wipe(DATA)
+        if DATA.is_dir():  # stopped at the very beginning or end: our folder is empty or holds only our half-written record
+            for path in DATA.iterdir():
+                if re.fullmatch(r"installation\.[0-9]+", path.name) and not path.is_symlink() and path.is_file() and \
+                        path.read_bytes()[:len(OPENING)] in {b"", OPENING}:
+                    path.unlink()
+            if not any(DATA.iterdir()):
+                DATA.rmdir()
         if leftovers():
             raise Failed(f"no record of an installation of ours, nothing was touched: {leftovers()}")
         say("Es ist nichts eingerichtet.")

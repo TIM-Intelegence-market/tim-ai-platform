@@ -1316,3 +1316,25 @@ def test_close_measures_only_a_merge_into_our_base_branch(world):
     world.hub.merge(world.hub.add_pull(first["head"]["ref"]))
     helper(world).close(run, "n")
     assert (world.store.current()["pull"], world.store.current()["unsettled"]) == (51, [])
+
+
+def test_close_writes_a_merge_down_before_it_asks_again(world):
+    world.tick()
+    run, first = world.store.current()["run"], world.hub.pulls[0]
+    world.hub.merge(first)
+    first["merge_commit_sha"] = None
+    switch_off(world)
+    with pytest.raises(sfl.LoopError, match="merge commit is unknown"):
+        helper(world).close(run, "n")
+    assert world.store.current()["unsettled"] == [50]
+
+
+def test_an_open_record_put_back_takes_no_claimed_approval_and_keeps_the_merge(world):
+    world.tick()
+    good = world.store.current()
+    switch_off(world)
+    world.hub.add_pull(good["branch"])["state"] = "closed"
+    world.store.current_path.write_text(json.dumps({**good, "state": "merged", "merge": None, "unsettled": [51]})[:-1])
+    new = {**good, "state": "publishing", "accepted": [[51, "9" * 40]]}
+    assert helper(world).replace("current.json", "n", json.dumps(new).encode()) == "replaced"
+    assert (world.store.current()["accepted"], world.store.current()["unsettled"]) == ([], [50, 51])

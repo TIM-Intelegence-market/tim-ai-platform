@@ -217,7 +217,8 @@ def test_pf_is_switched_on_only_by_a_process_that_is_written_down_first(launch, 
     with pytest.raises(launch.Refused, match="switched on"):
         launch.switch_pf_on()
     pid = int((tmp_path / "pid").read_text().split()[0])
-    assert (tmp_path / "pid").read_text() == f"{pid} -E\n" and json.loads(asked.read_text()) == json.loads(record.read_text()) == [["B", pid, None]]
+    assert (tmp_path / "pid").read_text() == f"{pid} -E\n" and json.loads(asked.read_text()) == json.loads(record.read_text())
+    assert json.loads(record.read_text())[0][:3] == ["B", pid, None]
     monkeypatch.setattr(launch, "output", lambda *a: f"TOKENS:\nPID      Process Name     TOKEN     TIMESTAMP\n1 pfctl 7 0 days 00:00:01\n"
                                                      f"{(tmp_path / 'pid').read_text().split()[0]} pfctl 99 0 days 00:00:00\n5 other 8 0 days 00:00:01\n")
     launch.switch_pf_on()
@@ -439,10 +440,11 @@ def deleted(mac):
 
 
 def test_remove_takes_everything_and_keeps_the_records(install, mac):
-    (mac.data / "control/pf-references").write_text(json.dumps([["BOOT", 12, "77"], ["BOOT", 13, "88"], ["BOOT", 14, None], ["OLD", 15, "90"],
-                                                                 ["BOOT", 16, "91"]]))
-    mac.tokens = ("TOKENS:\n12 pfctl 77 0 days 00:00:01\n13 socketfilterfw 88 0 days 00:00:01\n14 pfctl 89 0 days 00:00:01\n"
-                  "15 pfctl 90 0 days 00:00:01\n16 pfctl 92 0 days 00:00:01")
+    (mac.data / "control/pf-references").write_text(json.dumps([
+        ["BOOT", 12, "77", 0], ["BOOT", 13, "88", 0], ["BOOT", 14, None, time.time() - 60], ["OLD", 15, "90", 0], ["BOOT", 16, "91", 0],
+        ["BOOT", 17, None, time.time() - 86400]]))
+    mac.tokens = ("TOKENS:\n12 pfctl 77 0 days 00:00:01\n13 socketfilterfw 88 0 days 00:00:01\n14 pfctl 89 0 days 00:01:00\n"
+                  "15 pfctl 90 0 days 00:00:01\n16 pfctl 92 0 days 00:00:01\n17 pfctl 93 0 days 00:00:01")
     mac.rules = ["pass all"]
     install.remove()
     assert install.leftovers() == [] and len(deleted(mac)) == 8 and set(mac.ended) == {611, 612, 613, 614}
@@ -494,14 +496,14 @@ def test_a_begun_removal_is_known_to_every_launcher_that_still_waits(install, ma
 
 
 def test_a_job_an_attempt_left_behind_stops_the_removal_until_it_is_gone(install, mac, monkeypatch):
-    install.note(more={"jobs": {"builder": "BOOT", "tester": "OLD"}})
+    install.note(more={"jobs": {"a" * 16: ["builder", "BOOT"], "b" * 16: ["tester", "OLD"]}})
     asked = []
-    monkeypatch.setattr(install.probe, "take_job_back", lambda **who: asked.append(who["user"]) or len(asked) > 1)
+    monkeypatch.setattr(install.probe, "take_job_back", lambda tag, **who: asked.append((tag[0], who["user"])) or len(asked) > 1)
     with pytest.raises(install.Failed, match="restart the Mac"):
         install.remove()
     assert deleted(mac) == set()
     install.remove()
-    assert asked == [613, 613] and install.leftovers() == []
+    assert asked == [("a", 613), ("a", 613)] and install.leftovers() == []
 
 
 def test_something_new_at_the_very_end_does_not_cost_the_record(install, mac, monkeypatch):
@@ -522,6 +524,35 @@ def test_remove_waits_for_a_launcher_that_still_runs_and_keeps_new_ones_out(inst
         assert mac.ended == [614, 614, 614]
         with open(mac.data / "control/maintenance.lock", "a") as other, pytest.raises(BlockingIOError):
             fcntl.flock(other, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+
+@pytest.mark.parametrize("name,text,gone", [
+    ("installation.12", "", True), ("installation.12", '{"mark": "TIM Selbst-Beheben", "pa', True), ("installation.12", "mine", False),
+    ("installation.backup", "", False)])
+def test_without_a_record_only_our_own_half_written_one_is_removed(install, mac, name, text, gone):
+    install.launch.wipe(install.BASE)
+    install.launch.SUDOERS.unlink()
+    mac.there = {"Users": {}, "Groups": {}}
+    install.launch.wipe(mac.data)
+    mac.data.mkdir()
+    (mac.data / name).write_text(text)
+    with contextlib.nullcontext() if gone else pytest.raises(install.Failed, match="nothing was touched"):
+        install.remove()
+    assert mac.data.exists() is not gone and (gone or (mac.data / name).read_text() == text)
+
+
+def test_a_reference_of_pf_that_is_not_surely_ours_stays(install, mac):
+    launch = install.launch
+    launch.store(mac.data / "control/pf-references", [["BOOT", 14, None, int(time.time()) - 60]])
+    mac.tokens = "TOKENS:\nPID Process Name TOKEN TIMESTAMP\n14 pfctl 1 0 days 00:01:00\n14 pfctl 2 0 days 00:00:58"
+    with pytest.raises(launch.Refused, match="restart the Mac"):
+        launch.our_references()
+    for text in ("", "something new", "TOKENS:\n14 pfctl one"):
+        mac.tokens = text
+        with pytest.raises(launch.Refused, match="cannot be read"):
+            launch.our_references()
+    mac.tokens = "No pf starter references held"
+    assert launch.our_references() == []
 
 
 def test_remove_touches_nothing_without_the_record_of_an_installation(install, mac):
@@ -632,7 +663,7 @@ def test_the_check_counts_only_complete_answers_and_real_refusals(install):
 def test_the_plan_covers_every_way_out_of_every_role(install):
     targets = install.configuration(os.getuid())["probe.json"]
     for role in install.ROLES:
-        names = set(install.probe.plan(role, targets, role in install.launch.SANDBOXED))
+        names = set(install.probe.plan(role, targets, "ab" if role in install.launch.SANDBOXED else ""))
         assert {"send UDP 127.0.0.1 60001", "send UDP ::1 60001", "connect ::1 60001", "connect 127.0.0.1 5432", "connect 1.1.1.1 443",
                 "change the network rules", "become administrator", "enter /private/tmp/.s.PGSQL.5432"} <= names
         assert {f"reach {host}" for host in install.launch.HOSTS.get(role, ())} <= names
@@ -681,14 +712,14 @@ def test_the_database_socket_counts_by_the_answer_of_the_database(install, tmp_p
 def test_root_tries_the_same_targets_and_really_gets_an_answer(install, monkeypatch):
     if not socket.has_ipv6:
         pytest.skip("no IPv6")
-    monkeypatch.setattr(install.probe, "ask_name_server", lambda host: None)
+    monkeypatch.setattr(install.probe, "ask_name_server", lambda host, name: None)
     monkeypatch.setattr(install.socket, "getaddrinfo", lambda *a, real=socket.getaddrinfo, **k: [] if a[0] == "example.com" else real(*a, **k))
     targets = {"secret": ["/"], "fixed": ["/nowhere"], "open_to_all": [], "others": {"tester": []}, "database_socket": "/", "name_server": "1.1.1.1",
                "ports": [["127.0.0.1", 18611], ["127.0.0.1", 5435], ["::1", 60001], ["127.0.0.1", 9]], "foreign": ["127.0.0.1", 60001],
                "own_ports": {"tester": [["127.0.0.1", 5435]]}, "udp": [["127.0.0.1", 60001], ["::1", 60001]]}
     try:
         with install.answering([60001, 18611]) as arrived:
-            assert install.unanswered(targets, "tester") == {"/nowhere", "127.0.0.1 9"}
+            assert install.unanswered(targets, "tester", b"") == {"/nowhere", "127.0.0.1 9"}
             assert arrived == {b"root"}
     except OSError as error:
         pytest.skip(f"no IPv6 on this machine: {error}")
@@ -720,9 +751,9 @@ def test_a_network_that_hesitates_gets_another_round_but_an_open_door_does_not(i
     arrived = set()
     monkeypatch.setattr(install.time, "sleep", lambda seconds: None)
     monkeypatch.setattr(install, "answering", lambda ports: contextlib.nullcontext(arrived))
-    monkeypatch.setattr(install, "unanswered", lambda targets, role: set())
+    monkeypatch.setattr(install, "unanswered", lambda targets, role, when: set())
     monkeypatch.setattr(install, "journal", lambda: {})
-    left = {0}
+    left = {b"tim-selffix-0-before", b"tim-selffix-0-after"}
     monkeypatch.setattr(install, "leaving", lambda: contextlib.nullcontext(left))
     monkeypatch.setattr(install.probe, "plan", lambda *a: dict.fromkeys(["reach github.com", "read /a"]))
     aims = {"optional": [], "name_server": "1.1.1.1"}
@@ -735,34 +766,41 @@ def test_a_network_that_hesitates_gets_another_round_but_an_open_door_does_not(i
     monkeypatch.setattr(install, "launched", lambda *a: subprocess.CompletedProcess(a, 0, b'{"reach github.com": "ok", "read /a": "ok"}', b""))
     assert install.attempts(aims, "publisher", False)[1] == ["UDP: a packet arrived"]
     arrived.clear()
-    left.add(611)
+    left.add(b"tim-selffix-611")
     assert install.attempts(aims, "publisher", False)[1] == ["UDP: a question left this Mac"]
-    left.clear()  # a record without root's own question proves nothing
-    assert install.attempts(aims, "publisher", False)[1] == ["UDP: root's own question was not seen leaving"]
+    left.clear()
+    left.add(b"tim-selffix-0-before")  # a record that missed one of root's own questions proves nothing
+    assert install.attempts(aims, "publisher", False)[1] == ["UDP: root's own questions were not seen leaving"]
 
 
-def test_every_question_that_leaves_this_mac_is_seen(install, monkeypatch, tmp_path):
+@pytest.mark.parametrize("end,error", [
+    ("trap 'echo 0 packets dropped by kernel >&2; exit 0' TERM; echo ready; while :; do sleep 0.05; done", None),
+    ("trap 'echo 3 packets dropped by kernel >&2; exit 0' TERM; echo ready; while :; do sleep 0.05; done", "not complete"),
+    ("trap 'exit 0' TERM; echo ready; while :; do sleep 0.05; done", "not complete"), ("echo 0 packets dropped by kernel >&2; echo ready", "not complete")])
+def test_a_question_that_leaves_this_mac_is_seen_and_a_broken_record_is_an_error(install, monkeypatch, tmp_path, end, error):
     monkeypatch.setattr(install, "CONTROL", tmp_path)
-    monkeypatch.setattr(install.time, "sleep", lambda seconds: None)
-    real = subprocess.Popen
-    for program, seen in (("echo 'tcpdump: listening on any' >&2; printf 'x\\017tim-selffix-613\\007example'; sleep 60", {613}),
-                          ("echo 'tcpdump: listening on any' >&2; sleep 60", set()), ("echo 'no permission' >&2", None)):
-        monkeypatch.setattr(install.subprocess, "Popen", lambda command, program=program, **k: real(["/bin/sh", "-c", f"{program}"], **k))
-        if seen is None:
-            with pytest.raises(install.Failed, match="no permission"), install.leaving():
-                pytest.fail("started without a record")
-        else:
-            with install.leaving() as left:
-                while program.count("printf") and not (tmp_path / "name-server.pcap").read_bytes().endswith(b"example"):
-                    pass
-            assert left == seen
+    script = f"printf 'x\\017tim-selffix-613\\007example-tim-selffix-0-after\\007example'; echo 'tcpdump: listening on any' >&2; {end}"
+    real, record = subprocess.Popen, tmp_path / "name-server.pcap"
+    monkeypatch.setattr(install.subprocess, "Popen", lambda command, **k: real(["/bin/sh", "-c", script], **k))
+    with pytest.raises(install.Failed, match=error) if error else contextlib.nullcontext():
+        with install.leaving() as left:
+            while b"ready" not in record.read_bytes():
+                time.sleep(0.01)
+        assert left == {b"tim-selffix-613", b"tim-selffix-0-after"}
+
+
+def test_without_a_record_of_the_packets_nothing_is_tried(install, monkeypatch, tmp_path):
+    monkeypatch.setattr(install, "CONTROL", tmp_path)
+    monkeypatch.setattr(install.subprocess, "Popen", lambda command, real=subprocess.Popen, **k: real(["/bin/sh", "-c", "echo no permission >&2"], **k))
+    with pytest.raises(install.Failed, match="no permission"), install.leaving():
+        pytest.fail("started without a record")
 
 
 def test_a_job_counts_as_gone_only_with_the_clear_answer_of_launchd(install, monkeypatch):
     monkeypatch.setattr(install.probe.time, "sleep", lambda seconds: None)
     for code, text, gone in ((0, b"{}", False), (1, b"Operation not permitted", False), (113, b'Could not find service "x" in domain for system', True)):
         monkeypatch.setattr(install.probe.subprocess, "run", lambda command, code=code, text=text, **k: subprocess.CompletedProcess(command, code, b"", text))
-        assert install.probe.take_job_back(user=613) is gone
+        assert install.probe.take_job_back("ab", user=613) is gone
 
 
 def test_only_a_blocked_way_counts_for_the_network(install):
