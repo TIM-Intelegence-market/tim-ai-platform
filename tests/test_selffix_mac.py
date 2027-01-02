@@ -210,7 +210,7 @@ def test_pf_is_switched_on_only_by_a_process_that_is_written_down_first(launch, 
     monkeypatch.setattr(launch, "boot", lambda: "B")
     record, asked = tmp_path / "pf-references", tmp_path / "asked"
     pfctl = tmp_path / "pfctl"
-    pfctl.write_text(f'#!/bin/sh\ncp {record} {asked}\necho "$$ $1" > {tmp_path}/pid\n')
+    pfctl.write_text(f'#!/bin/sh\ncp {record} {asked}\necho "$$ $1" > {tmp_path}/pid\necho "Token : 99"\n')
     pfctl.chmod(0o755)
     monkeypatch.setattr(launch, "PFCTL", str(pfctl))
     monkeypatch.setattr(launch, "output", lambda *a: "No pf starter references held\n")
@@ -220,6 +220,7 @@ def test_pf_is_switched_on_only_by_a_process_that_is_written_down_first(launch, 
     assert (tmp_path / "pid").read_text() == f"{pid} -E\n" and json.loads(asked.read_text()) == json.loads(record.read_text())
     assert json.loads(record.read_text())[0][:3] == ["B", pid, None]
     monkeypatch.setattr(launch, "output", lambda *a: f"TOKENS:\nPID      Process Name     TOKEN     TIMESTAMP\n1 pfctl 7 0 days 00:00:01\n"
+                                                     f"{(tmp_path / 'pid').read_text().split()[0]} pfctl 98 0 days 00:00:09\n"
                                                      f"{(tmp_path / 'pid').read_text().split()[0]} pfctl 99 0 days 00:00:00\n5 other 8 0 days 00:00:01\n")
     launch.switch_pf_on()
     assert [entry[2] for entry in json.loads(record.read_text())] == [None, "99"]
@@ -369,6 +370,7 @@ def test_install_refuses_when_something_with_our_name_or_number_exists(install, 
 def test_a_failed_step_takes_everything_back(install, monkeypatch):
     done = []
     monkeypatch.setattr(install, "require_empty_place", lambda operator: 501)
+    monkeypatch.setattr(install, "begin", lambda: None)
     monkeypatch.setattr(install, "folder", lambda *a: (_ for _ in ()).throw(OSError("full")))
     monkeypatch.setattr(install, "remove", lambda: done.append(True))
     with pytest.raises(OSError):
@@ -421,6 +423,7 @@ def mac(install, monkeypatch, tmp_path):
     monkeypatch.setattr(install.launch, "CONTROL", place.data / "control")
     monkeypatch.setattr(install, "JOURNAL", place.data / "installation.json")
     monkeypatch.setattr(install.launch, "SUDOERS", tmp_path / "sudoers")
+    install.JOURNAL.write_text(json.dumps({"mark": install.MARK, "paths": [], "accounts": {}}))
     for path in (install.DATA, install.BASE, install.launch.SUDOERS):
         install.note(path)
     install.note(**{f"/{kind}/{name}": "done" for kind in place.there for name in place.there[kind]})
@@ -441,10 +444,9 @@ def deleted(mac):
 
 def test_remove_takes_everything_and_keeps_the_records(install, mac):
     (mac.data / "control/pf-references").write_text(json.dumps([
-        ["BOOT", 12, "77", 0], ["BOOT", 13, "88", 0], ["BOOT", 14, None, time.time() - 60], ["OLD", 15, "90", 0], ["BOOT", 16, "91", 0],
-        ["BOOT", 17, None, time.time() - 86400]]))
+        ["BOOT", 12, "77"], ["BOOT", 13, "88"], ["BOOT", 14, "89"], ["OLD", 15, "90"], ["BOOT", 16, "91"], ["BOOT", 18, None]]))
     mac.tokens = ("TOKENS:\n12 pfctl 77 0 days 00:00:01\n13 socketfilterfw 88 0 days 00:00:01\n14 pfctl 89 0 days 00:01:00\n"
-                  "15 pfctl 90 0 days 00:00:01\n16 pfctl 92 0 days 00:00:01\n17 pfctl 93 0 days 00:00:01")
+                  "15 pfctl 90 0 days 00:00:01\n16 pfctl 92 0 days 00:00:01")
     mac.rules = ["pass all"]
     install.remove()
     assert install.leftovers() == [] and len(deleted(mac)) == 8 and set(mac.ended) == {611, 612, 613, 614}
@@ -507,11 +509,12 @@ def test_a_job_an_attempt_left_behind_stops_the_removal_until_it_is_gone(install
 
 
 def test_something_new_at_the_very_end_does_not_cost_the_record(install, mac, monkeypatch):
-    real = install.Path.rmdir
-    monkeypatch.setattr(install.Path, "rmdir", lambda path: (path / "new").touch() or real(path))
-    with pytest.raises(OSError):
+    real = install.tempfile.mkdtemp
+    monkeypatch.setattr(install.tempfile, "mkdtemp", lambda prefix, **k: ("ende" in prefix and (mac.data / "new").touch()) or real(prefix=prefix, **k))
+    with pytest.raises(install.Failed, match="something new"):
         install.remove()
-    monkeypatch.setattr(install.Path, "rmdir", real)
+    assert install.JOURNAL.exists()
+    monkeypatch.setattr(install.tempfile, "mkdtemp", real)
     install.remove()
     assert install.leftovers() == []
 
@@ -526,25 +529,45 @@ def test_remove_waits_for_a_launcher_that_still_runs_and_keeps_new_ones_out(inst
             fcntl.flock(other, fcntl.LOCK_SH | fcntl.LOCK_NB)
 
 
-@pytest.mark.parametrize("name,text,gone", [
-    ("installation.12", "", True), ("installation.12", '{"mark": "TIM Selbst-Beheben", "pa', True), ("installation.12", "mine", False),
-    ("installation.backup", "", False)])
-def test_without_a_record_only_our_own_half_written_one_is_removed(install, mac, name, text, gone):
+@pytest.mark.parametrize("name", ["installation.12", "installation.backup", None])
+@pytest.mark.parametrize("link", [False, True])
+def test_without_a_record_a_folder_in_our_place_is_not_ours(install, mac, tmp_path, name, link):
     install.launch.wipe(install.BASE)
     install.launch.SUDOERS.unlink()
     mac.there = {"Users": {}, "Groups": {}}
     install.launch.wipe(mac.data)
-    mac.data.mkdir()
-    (mac.data / name).write_text(text)
-    with contextlib.nullcontext() if gone else pytest.raises(install.Failed, match="nothing was touched"):
+    other = tmp_path / "other" if link else mac.data
+    other.mkdir()
+    if link:
+        mac.data.symlink_to(other)
+    if name:
+        (other / name).touch()
+    with pytest.raises(install.Failed, match="nothing was touched"):
         install.remove()
-    assert mac.data.exists() is not gone and (gone or (mac.data / name).read_text() == text)
+    assert mac.data.exists() and [path.name for path in other.iterdir()] == ([name] if name else [])
+
+
+def test_our_folder_appears_only_together_with_its_record(install, mac, tmp_path, monkeypatch):
+    install.remove()
+    monkeypatch.setattr(install.os, "rename", lambda *a: (_ for _ in ()).throw(OSError("full")))
+    with pytest.raises(OSError, match="full"):
+        install.begin()
+    assert not mac.data.exists() and not list(tmp_path.glob("tim-selffix-neu-*"))
+    monkeypatch.undo()
+
+
+def test_a_fresh_record_names_both_folders(install, monkeypatch, tmp_path):
+    for name, value in (("DATA", tmp_path / "data"), ("BASE", tmp_path / "base"), ("JOURNAL", tmp_path / "data/installation.json"), ("KEEP", str(tmp_path))):
+        monkeypatch.setattr(install, name, value)
+    install.begin()
+    assert install.journal()["paths"] == [str(tmp_path / "data"), str(tmp_path / "base")] and [path.name for path in tmp_path.iterdir()] == ["data"]
+    assert (tmp_path / "data").stat().st_mode & 0o777 == 0o711
 
 
 def test_a_reference_of_pf_that_is_not_surely_ours_stays(install, mac):
     launch = install.launch
-    launch.store(mac.data / "control/pf-references", [["BOOT", 14, None, int(time.time()) - 60]])
-    mac.tokens = "TOKENS:\nPID Process Name TOKEN TIMESTAMP\n14 pfctl 1 0 days 00:01:00\n14 pfctl 2 0 days 00:00:58"
+    launch.store(mac.data / "control/pf-references", [["BOOT", 14, None]])
+    mac.tokens = "TOKENS:\nPID Process Name TOKEN TIMESTAMP\n14 pfctl 1 0 days 00:01:00"
     with pytest.raises(launch.Refused, match="restart the Mac"):
         launch.our_references()
     for text in ("", "something new", "TOKENS:\n14 pfctl one"):
@@ -776,6 +799,7 @@ def test_a_network_that_hesitates_gets_another_round_but_an_open_door_does_not(i
 @pytest.mark.parametrize("end,error", [
     ("trap 'echo 0 packets dropped by kernel >&2; exit 0' TERM; echo ready; while :; do sleep 0.05; done", None),
     ("trap 'echo 3 packets dropped by kernel >&2; exit 0' TERM; echo ready; while :; do sleep 0.05; done", "not complete"),
+    ("trap 'echo 0 packets dropped by kernel >&2; exit 1' TERM; echo ready; while :; do sleep 0.05; done", "not complete"),
     ("trap 'exit 0' TERM; echo ready; while :; do sleep 0.05; done", "not complete"), ("echo 0 packets dropped by kernel >&2; echo ready", "not complete")])
 def test_a_question_that_leaves_this_mac_is_seen_and_a_broken_record_is_an_error(install, monkeypatch, tmp_path, end, error):
     monkeypatch.setattr(install, "CONTROL", tmp_path)

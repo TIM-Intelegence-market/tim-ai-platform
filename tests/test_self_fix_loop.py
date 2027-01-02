@@ -1338,3 +1338,43 @@ def test_an_open_record_put_back_takes_no_claimed_approval_and_keeps_the_merge(w
     new = {**good, "state": "publishing", "accepted": [[51, "9" * 40]]}
     assert helper(world).replace("current.json", "n", json.dumps(new).encode()) == "replaced"
     assert (world.store.current()["accepted"], world.store.current()["unsettled"]) == ([], [50, 51])
+
+
+@pytest.mark.parametrize("trouble", ["a second one is open", "a single question fails"])
+def test_a_merge_seen_in_the_list_is_kept_whatever_happens_next(world, monkeypatch, trouble):
+    world.tick()
+    run, first = world.store.current()["run"], world.hub.pulls[0]
+    world.hub.merge(first)
+    if trouble == "a second one is open":
+        world.hub.add_pull(first["head"]["ref"])
+    else:
+        world.store.save(world.store.current(), pulls=[50, 77])
+        monkeypatch.setattr(world.hub, "pull_of", lambda *a: (_ for _ in ()).throw(amc.ApiError("down")))
+        with pytest.raises((sfl.LoopError, amc.ControllerError)):
+            world.tick()
+        assert world.store.current()["unsettled"] == [50]
+        world.store.save(world.store.current(), unsettled=[])
+    switch_off(world)
+    with pytest.raises((sfl.LoopError, amc.ControllerError)):
+        helper(world).close(run, "n")
+    assert world.store.current()["unsettled"] == [50]
+
+
+def test_a_claimed_merge_in_an_attempt_that_ended_unmerged_hides_nothing(world):
+    world.tick()
+    good, pull = world.store.current(), world.hub.pulls[0]
+    switch_off(world)
+    world.store.current_path.write_text("{")
+    helper(world).replace("current.json", "n", json.dumps({**good, "state": "publishing", "merge": "e" * 40}).encode())
+    assert "merge" not in world.store.current()
+    pull["state"] = "closed"
+    finish(world)
+    path = world.store.archive / f"{good['run']}.json"
+    world.store.replace(path, {**world.store.archived()[0], "merge": "e" * 40})
+    world.hub.merge(pull)
+    switch_off_and_on(world)
+    world.slip("2.json", fault=8)
+    with pytest.raises(sfl.LoopError, match="another way"):
+        world.tick(30)
+    switch_off(world)
+    assert "open again" in helper(world).accept(good["run"], 50, "n")

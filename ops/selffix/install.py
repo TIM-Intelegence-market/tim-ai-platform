@@ -49,7 +49,6 @@ JOURNAL = launch.JOURNAL
 POSTGRES = Path("/Library/PostgreSQL/18/bin")
 KEEP = "/private/var"  # the loop's records stay here after a removal
 MARK = "TIM Selbst-Beheben"  # the real name of every user and group made here; remove touches no others
-OPENING = json.dumps({"mark": MARK})[:-1].encode()  # how our record begins
 REPO, BRANCH = "TIM-Intelegence-market/tim-ai-platform", "platform-main"
 PROGRAMS = ("__init__.py", "self_fix_loop.py", "self_fix_review.py", "self_fix_resolve.py", "auto_merge_controller.py", "pr_gate.py",
             "worker_publish_gate.py")
@@ -129,7 +128,7 @@ def journal() -> dict[str, Any]:
 
 def note(path: Any = None, more: "dict[str, Any] | None" = None, **accounts: str) -> None:
     """Written down safely before the thing itself is made."""
-    value = journal() if JOURNAL.exists() else {"mark": MARK, "paths": [], "accounts": {}}
+    value = journal()
     if path is not None:
         value["paths"].append(str(path))
     value.update(more or {})
@@ -329,14 +328,24 @@ def sudo_rule() -> None:
     run("/usr/sbin/visudo", "-c")
 
 
+def begin() -> None:
+    """Our folder appears together with its record, so without a record nothing there is ours."""
+    draft = Path(tempfile.mkdtemp(prefix="tim-selffix-neu-", dir=KEEP))
+    try:
+        os.chmod(draft, 0o711)
+        launch.store(draft / JOURNAL.name, {"mark": MARK, "paths": [str(DATA), str(BASE)], "accounts": {}})
+        os.rename(draft, DATA)
+    except BaseException:
+        launch.wipe(draft)
+        raise
+
+
 def install(operator: str) -> None:
     operator_uid = require_empty_place(operator)
     for number in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, interrupted)
+    begin()
     try:
-        folder(DATA, 0o711)
-        note(DATA)
-        note(BASE)
         for path, mode in ((BASE, 0o755), (CONTROL, 0o700), (launch.SECRETS, 0o700), (DATA / "work", 0o711)):
             folder(path, mode)
         for text, step in (("Netzregeln", lambda: launch.guard_network(HERE / "pf.rules")),  # first: cheap, and nobody could try it before
@@ -423,7 +432,7 @@ def leaving() -> "Iterator[set[bytes]]":
         early = watch.poll() is not None
         watch.terminate()
         said += watch.communicate(timeout=30)[1]
-        if early or not re.search(rb"^0 packets dropped by kernel", said, re.M) or re.search(rb"^[1-9][0-9]* packets? dropped", said, re.M):
+        if early or watch.returncode or not re.search(rb"^0 packets dropped by kernel", said, re.M) or re.search(rb"^[1-9][0-9]* packets? dropped", said, re.M):
             raise Failed(f"the record of the packets is not complete: {said.decode('utf-8', 'replace').strip()[-400:]}")
     finally:
         if watch.poll() is None:
@@ -666,18 +675,11 @@ def remove() -> None:
     """Works on a half-finished installation too, and can be repeated until it succeeds. Once begun it can only be finished.
 
     Nothing is deleted before every user is known to be ours, every process has ended and the records are safe. The record of the
-    installation and this program go last. Without that record nothing is touched, except our own folder when it is empty.
+    installation and this program go last. Without that record nothing is touched.
     """
     for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(number, signal.SIG_IGN)
     if not JOURNAL.exists():
-        if DATA.is_dir():  # stopped at the very beginning or end: our folder is empty or holds only our half-written record
-            for path in DATA.iterdir():
-                if re.fullmatch(r"installation\.[0-9]+", path.name) and not path.is_symlink() and path.is_file() and \
-                        path.read_bytes()[:len(OPENING)] in {b"", OPENING}:
-                    path.unlink()
-            if not any(DATA.iterdir()):
-                DATA.rmdir()
         if leftovers():
             raise Failed(f"no record of an installation of ours, nothing was touched: {leftovers()}")
         say("Es ist nichts eingerichtet.")
@@ -715,14 +717,14 @@ def remove() -> None:
                     launch.wipe(path)
         if str(BASE) in made["paths"]:
             launch.wipe(BASE)
-        if set(DATA.iterdir()) != {JOURNAL}:  # the record goes only when nothing else is left that would need it
-            raise Failed(f"still there, call remove again: {sorted(map(str, DATA.iterdir()))}")
-        JOURNAL.unlink()
-        try:
-            DATA.rmdir()
-        except OSError:
-            launch.store(JOURNAL, made)  # something new lies there; the next call needs the record
-            raise
+        # record and folder go in one step; under the new name nobody else writes there any more
+        last = Path(tempfile.mkdtemp(prefix="tim-selffix-ende-", dir=KEEP))
+        os.rename(DATA, last)
+        if [path.name for path in last.iterdir()] != [JOURNAL.name]:
+            os.rename(last, DATA)
+            raise Failed(f"something new is there, call remove again: {sorted(map(str, DATA.iterdir()))}")
+        (last / JOURNAL.name).unlink()
+        last.rmdir()
     if leftovers():
         raise Failed(f"not everything could be removed: {leftovers()}")
     say("Alles entfernt.")

@@ -432,7 +432,7 @@ class Loop:
             if record is not None and list(merge) in record.get("accepted", []):
                 continue  # the operator looked at it (scripts/self_fix_resolve.py)
             ours = record is not None and (record["branch"], record.get("head")) == (head["ref"], head["sha"])
-            if record is None or (ours and record.get("merge") and (record.get("pull"), record["merge"]) == merge):
+            if record is None or (ours and record["state"] == "measured" and (record.get("pull"), record["merge"]) == merge):
                 continue  # not our work, or exactly the merge that was already followed up
             if not ours or record.get("merge"):
                 raise LoopError(f"pull request {pull.get('number')} merged our branch or our commit in another way than known")
@@ -527,12 +527,21 @@ class Loop:
         """Every pull request of our branch that was ever seen. A number is kept at once; the search may forget it, we do not."""
         pulls = self.hub.pulls_of(record["branch"])
         known, found = set(record.get("pulls", [])), {pull["number"] for pull in pulls}
-        if found - known:
-            self.store.save(record, pulls=sorted(known | found))
-        pulls += [self.hub.pull_of(number, record["branch"]) for number in sorted(known - found)]
+        self.keep_seen(record, pulls)
+        for number in sorted(known - found):
+            pulls.append(self.hub.pull_of(number, record["branch"]))
+            self.keep_seen(record, pulls[-1:])
         if any((pull.get("head") or {}).get("sha") != record["head"] or pull["base"]["ref"] != policy["base_branch"] for pull in pulls):
             raise LoopError("a pull request of this branch has another head or base")
         return pulls
+
+    def keep_seen(self, record: dict[str, Any], pulls: list[dict[str, Any]]) -> None:
+        """Before any further question: a later answer may be missing or different. A merge blocks the next fault until it is settled."""
+        numbers = {*record.get("pulls", []), *(pull["number"] for pull in pulls)}
+        merged = {pull["number"] for pull in pulls if pull["merged_at"] is not None and pull["base"]["ref"] == self.config["base_branch"]}
+        merged = {*record.get("unsettled", []), *merged} - ({record.get("pull")} if record["state"] == "merged" else set())
+        if numbers != set(record.get("pulls", [])) or merged != set(record.get("unsettled", [])):
+            self.store.save(record, pulls=sorted(numbers), unsettled=sorted(merged))
 
     def follow(self, record: dict[str, Any]) -> str:
         """Works with the loop switched off as well: reading, withdrawing and closing are always allowed."""

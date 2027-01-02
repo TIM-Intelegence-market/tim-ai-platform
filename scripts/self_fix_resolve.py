@@ -43,11 +43,16 @@ class Resolver(loop.Loop):
             raise loop.LoopError("this attempt is not the open one")
         return record
 
-    def readings(self, record: dict[str, Any]) -> list[dict[str, Any]]:
-        """All pull requests of the branch, whatever commit they hold now."""
+    def readings(self, record: dict[str, Any], keep: bool = False) -> list[dict[str, Any]]:
+        """All pull requests of the branch, whatever commit they hold now. `keep` writes into the open record what was seen."""
         pulls = {pull["number"]: pull for pull in self.hub.pulls_of(record["branch"])}
-        for number in record.get("pulls", []):
-            pulls.setdefault(number, self.hub.pull_of(number, record["branch"]))
+        missing = [number for number in record.get("pulls", []) if number not in pulls]
+        if keep:
+            self.keep_seen(record, list(pulls.values()))
+        for number in missing:
+            pulls[number] = self.hub.pull_of(number, record["branch"])
+            if keep:
+                self.keep_seen(record, [pulls[number]])
         return [pulls[number] for number in sorted(pulls)]
 
     def show(self) -> str:
@@ -61,16 +66,14 @@ class Resolver(loop.Loop):
         policy, record = self.require_off(), self.open_record(run)
         if record["state"] not in {"publishing", "published", "finishing"}:
             raise loop.LoopError("this state needs no help or another command")
-        pulls = self.readings(record)
+        pulls = self.readings(record, keep=True)
         if any(pull["state"] != "closed" for pull in pulls):
             raise loop.LoopError("a pull request of this branch is still open; close it first")
         # into our base branch first; only such a merge runs anywhere and can be measured
         merged = sorted((pull for pull in pulls if pull["merged_at"] is not None), key=lambda pull: pull["base"]["ref"] != self.config["base_branch"])
         if merged:
-            seen = {*record.get("unsettled", []), *(pull["number"] for pull in merged if pull["base"]["ref"] == self.config["base_branch"])}
-            self.store.save(record, unsettled=sorted(seen))  # before the next question, whose answer may be missing or different
             merge = self.merge_of_attempt(record, merged[0]["number"])
-            others = sorted(seen - {merge[0]})
+            others = sorted({*record.get("unsettled", [])} - {merge[0]})
             self.store.save(record, state="merged", pull=merge[0], merge=merge[1], note=note, pulls=[pull["number"] for pull in pulls],
                             accepted=[merge], unsettled=others)
             further = "".join(f"; #{number} was merged too and needs its own check and `accept` afterwards" for number in others)
@@ -109,7 +112,7 @@ class Resolver(loop.Loop):
         return self.merge_of(pull)
 
     def unmerged(self, record: dict[str, Any], policy: dict[str, Any]) -> list[Any] | None:
-        pulls, review = self.readings(record), self.withdrawn(record, policy)
+        pulls, review = self.readings(record, keep=True), self.withdrawn(record, policy)
         if review is None or any(pull["state"] != "closed" or pull["merged_at"] is not None for pull in pulls):
             return None
         return [review, self.hub.branch_sha(record["branch"]), *(pull["number"] for pull in pulls)]
@@ -131,7 +134,7 @@ class Resolver(loop.Loop):
         record = self.store._read(path)
         merge = self.merge_of_attempt(record, number)
         record.update(accepted=[*(item for item in record.get("accepted", []) if item != merge), merge], note=note)
-        if record.get("merge"):
+        if record["state"] == "measured":
             self.store.replace(path, record)
             return "accepted"
         record.update(state="merged", reason="merged after the attempt was closed", pull=number, merge=merge[1],
@@ -287,7 +290,8 @@ class Resolver(loop.Loop):
         start = self.began(record)
         known = path.read_text(encoding="utf-8", errors="replace")
         if name == "current.json":
-            record["accepted"] = []  # what was accepted before is only a claim now; `accept` asks GitHub again
+            record["accepted"] = []  # what was accepted or merged before is only a claim now; GitHub is asked again
+            record.pop("merge", None)
             self.keep_known(record, known, self.require_same_attempt(record))
         else:
             self.keep_known(record, known)

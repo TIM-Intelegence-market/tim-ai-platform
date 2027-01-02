@@ -161,8 +161,8 @@ def our_rules() -> list[list[str]]:
     return json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
 
 
-def references() -> list[tuple[int, str, int]]:
-    """Process number, token and age in seconds of every pfctl that keeps pf switched on. A list we cannot read is an error, not an empty one."""
+def references() -> list[tuple[int, str]]:
+    """Process number and token of every pfctl that keeps pf switched on. A list we cannot read is an error, not an empty one."""
     text, found = output(PFCTL, "-s", "References"), []
     if "No pf starter references held" in text:
         return []
@@ -171,41 +171,36 @@ def references() -> list[tuple[int, str, int]]:
     for line in text.split("TOKENS:", 1)[1].splitlines():
         if not line.strip() or line.split()[0] == "PID":
             continue
-        row = re.fullmatch(r"\s*(\d+)\s+(.+?)\s+(\d+)\s+(\d+) days? (\d+):(\d+):(\d+)\s*", line)
+        row = re.fullmatch(r"\s*(\d+)\s+(.+?)\s+(\d+)\s+\d+ days?\b.*", line)
         if not row:
             raise Refused("the references of pf cannot be read")
         if row[2] == "pfctl":
-            days, hours, minutes, seconds = map(int, row.groups()[3:])
-            found.append((int(row[1]), row[3], ((days * 24 + hours) * 60 + minutes) * 60 + seconds))
+            found.append((int(row[1]), row[3]))
     return found
 
 
 def our_references() -> list[str]:
-    """Tokens that are surely ours. A restart of the Mac ends every reference, and then a process number may belong to somebody else."""
+    """Tokens that are surely ours: pfctl named them to us, and pf still lists them for that process. A restart of the Mac ends every reference."""
     path, session = CONTROL / "pf-references", boot()
     noted = [entry for entry in json.loads(path.read_text(encoding="utf-8")) if entry[0] == session] if path.exists() else []
     there = references() if noted else []
-    tokens = []
-    for _, pid, token, asked in noted:  # stopped before the token was noted: then only one of that process and that minute can be ours
-        fits = [held for number, held, age in there if number == pid and (held == token if token else -5 < time.time() - age - asked < 90)]
-        if len(fits) > 1:
-            raise Refused("it is not clear which reference of pf is ours; restart the Mac, which ends them all, and call remove again")
-        tokens += fits
-    return tokens
+    if any(token is None and pid in {number for number, _ in there} for _, pid, token in noted):  # stopped before we knew the token
+        raise Refused("it is not clear which reference of pf is ours; restart the Mac, which ends them all, and call remove again")
+    return [token for _, pid, token in noted if (pid, token) in there]
 
 
 def switch_pf_on() -> None:
     """pf counts who wants it on. The process number is written down before that process may ask, so no reference of ours is ever unknown."""
-    path, now, asked = CONTROL / "pf-references", boot(), int(time.time())
+    path, now = CONTROL / "pf-references", boot()
     known = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
-    child = subprocess.Popen(["/bin/sh", "-c", 'read go && exec "$0" -E', PFCTL], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    child = subprocess.Popen(["/bin/sh", "-c", 'read go && exec "$0" -E', PFCTL], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     try:
-        store(path, [*known, [now, child.pid, None, asked]])
-        child.communicate(b"go\n", timeout=60)
-        token = next((token for pid, token, _ in references() if pid == child.pid), None)
-        if child.returncode or not token:
-            raise Refused("pf could not be switched on")
-        store(path, [*known, [now, child.pid, token, asked]])
+        store(path, [*known, [now, child.pid, None]])
+        said = child.communicate(b"go\n", timeout=60)[0].decode("utf-8", "replace")
+        token = re.search(r"Token : ([0-9]+)", said)
+        if child.returncode or not token or (child.pid, token[1]) not in references():
+            raise Refused(f"pf could not be switched on: {said.strip()[-200:]}")
+        store(path, [*known, [now, child.pid, token[1]]])
     finally:
         if child.poll() is None:
             child.kill()

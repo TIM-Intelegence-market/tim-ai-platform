@@ -38,8 +38,8 @@ Die Regeln gelten nur für die vier Nummern. Ist pf aus, schaltet `launch.py` es
 an, und es löscht nur Benutzer und Gruppen, deren Vermerk „TIM Selbst-Beheben“ und Nummer stimmen. Gelöscht wird erst, wenn jedes dieser Konten sicher zugeordnet ist, alle
 Prozesse beendet sind und die Kopie des Protokolls geprüft ist; sonst bleibt alles für einen zweiten Aufruf liegen. Nachweis und Rückbauprogramm gehen zuletzt.
 Netzregeln nimmt es nur zurück, wenn sie von hier geladen wurden und noch unverändert sind; `install` beginnt nicht, wenn an dieser Stelle schon fremde
-stehen. Die Einschaltung von pf ordnet es über Neustart-Kennung, Prozessnummer und Token (oder Uhrzeit) zu; ist sie nicht
-eindeutig, bleibt sie stehen und der Rückbau verlangt einen Neustart des Mac. Ein begonnener Rückbau ist vermerkt: Ab da startet keine
+stehen. Die Einschaltung von pf ordnet es über Neustart-Kennung, Prozessnummer und Token zu; fehlt das Token noch,
+bleibt sie stehen und der Rückbau verlangt einen Neustart des Mac. Ein begonnener Rückbau ist vermerkt: Ab da startet keine
 Rolle mehr, auch keine, die schon wartete, und er lässt sich nur noch zu Ende führen.
 
 Vor dem ersten Schritt prüft `install`, ob die Datenbank und das Netz antworten und der Mac nicht ausgelastet ist, damit es nicht erst am Ende scheitert.
@@ -57,7 +57,8 @@ s=$?; /bin/rm -rf -- "$d"; exit "$s"
 ```
 
 `check` und `remove` laufen später aus `/Library/TIM-selffix/setup/install.py`. Fehlt dieses Programm nach einem abgebrochenen `remove`, läuft es auf
-demselben Weg aus dem Paket, mit `remove` statt `install --operator NAME`. Deshalb das Paket bis zum Ende des Rückbaus aufheben. Nach einem harten Abbruch kann dort ein Ordner `tim-selffix-aufgehoben-*.teil` liegen bleiben.
+demselben Weg aus dem Paket, mit `remove` statt `install --operator NAME`. Deshalb das Paket bis zum Ende des Rückbaus aufheben. Nach einem harten Abbruch kann in
+`/private/var` ein Ordner `tim-selffix-aufgehoben-*.teil`, `tim-selffix-neu-*` oder `tim-selffix-ende-*` liegen bleiben; er enthält keine Programme.
 
 ## Ausbruchsversuche (`ops/selffix/probe.py`)
 
