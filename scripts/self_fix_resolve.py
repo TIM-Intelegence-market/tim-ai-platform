@@ -226,9 +226,11 @@ class Resolver(loop.Loop):
         if not loop.Store.are_merges(merges):
             raise loop.LoopError('the new list is not of the form {"51": ["branch NAME", "commit SHA"]}')
         names = {name for entry in merges.values() for name in entry}
-        # every run of digits outside of a name counts as a number, whatever is broken around it; better one too many than one too few
-        outside = re.sub(r'(branch|commit) [^\s",:\[\]{}]*', " ", text)
-        digits = re.findall(r"(?<![0-9])[0-9]{1,9}(?![0-9])", outside) + re.findall(r"(?<![0-9])([0-9]{1,9})[^\w\s]{0,3}\s*:", text)  # or in front of a colon
+        # only the names of the new list, whole and where a key cannot stand, explain digits; all others count, whatever is broken around them
+        outside = text
+        for name in names:
+            outside = re.sub(re.escape(json.dumps(name)) + r"(?=\s*[^\s:])", " ", outside)
+        digits = re.findall(r"[0-9]{1,9}", outside)
         missing = {str(int(number)) for number in digits if int(number)} - set(merges)
         missing |= {f"commit {sha}" for sha in re.findall(r"(?<!branch )(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])", text)} - names
         missing |= {f"branch {branch}" for branch in re.findall(r"claude/issue-[0-9]+-[0-9a-f]{16}(?![\w/.-])", text)} - names

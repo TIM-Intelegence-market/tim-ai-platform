@@ -334,7 +334,7 @@ class Loop:
         """Every branch and commit this merge was ever shown with. Names are only added, so a later answer cannot undo an earlier one."""
         known = self.store.merges()
         before = known.get(str(number))
-        commit = commit if amc.SHA.fullmatch(str(commit)) else None  # anything else is no answer, and require_names asks again
+        commit = commit if isinstance(commit, str) and amc.SHA.fullmatch(commit) else None  # anything else is no answer, and require_names asks again
         branch = branch if isinstance(branch, str) else None
         after = sorted({*(before or []), *(f"{kind} {name}" for kind, name in (("branch", branch), ("commit", commit)) if name)})
         if after != before:

@@ -621,6 +621,15 @@ def test_install_check_and_remove_exclude_each_other(install, tmp_path, monkeypa
                 pass
     with install.alone():
         assert not list(tmp_path.iterdir())
+    with install.alone():
+        child = install.subprocess.Popen(["/bin/sleep", "30"], pass_fds=install.HELD)  # as run() starts every program
+    try:
+        with pytest.raises(install.Failed, match="already running"):
+            with install.alone():
+                pass
+    finally:
+        child.kill()
+        child.wait()
 
 
 def test_an_installation_that_was_faster_stays(install, mac, monkeypatch):

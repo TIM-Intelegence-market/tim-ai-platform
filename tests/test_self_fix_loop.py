@@ -1446,12 +1446,13 @@ def test_a_damaged_record_that_speaks_of_a_merge_needs_its_number(world):
     assert helper(world).unsettled(world.store.current()) == [50]
 
 
-@pytest.mark.parametrize("old, new", [(']', ''), ('"51"', '"51'), ('"51"', '51"'), ('"51"', '"51."'), ('"51"', '"x51y"'),
-                                      ('"51"', '"branch x51"'), ('"51"', None)])
+@pytest.mark.parametrize("old, new", [
+    (']', ''), ('"51"', '"51'), ('"51"', '51"'), ('"51"', '"51."'), ('"51"', '"x51y"'), ('"51"', '"branch x51"'), ('"51"', '"branch 51!x"'),
+    ('"51"', '"commit 51x"'), ('"51"', '"branch other"51'), ('"51"', None), ('"51"', "branch ")])
 def test_no_number_of_a_damaged_list_can_be_left_out(world, old, new):
     entry = ["branch claude/issue-7-" + "a" * 16, "commit " + "b" * 40]
     text = json.dumps({"50": entry, "51": entry}, indent=1)
-    (world.state / "merges.json").write_text(text.split(old)[0] + '"51' if new is None else text.replace(old, new, 1))
+    (world.state / "merges.json").write_text(text.split(old)[0] + f'"{new or ""}51' if new in (None, "branch ") else text.replace(old, new, 1))
     switch_off(world)
     with pytest.raises(sfl.LoopError, match=r"still shows: \['51'\]"):
         helper(world).replace("merges.json", "n", json.dumps({"50": entry}).encode())

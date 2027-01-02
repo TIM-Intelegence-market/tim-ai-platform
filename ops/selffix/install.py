@@ -75,6 +75,9 @@ def test_database():
 """
 
 
+HELD: "list[int]" = []  # the lock of alone(), which a program we started keeps until it has ended, even if we are killed
+
+
 class Failed(RuntimeError):
     pass
 
@@ -85,7 +88,7 @@ def name_of(role: str) -> str:
 
 def run(*command: Any, **options: Any) -> str:
     done = subprocess.run([str(part) for part in command], capture_output=True, text=True, timeout=1800,
-                          env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8"}, **options)
+                          env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "en_US.UTF-8"}, pass_fds=HELD, **options)
     if done.returncode:
         raise Failed(f"{Path(str(command[0])).name} {' '.join(map(str, command[1:4]))}: {(done.stderr or done.stdout).strip()[-400:]}")
     return done.stdout
@@ -744,15 +747,17 @@ def remove(mine: "str | None" = None) -> None:
 
 @contextmanager
 def alone() -> Iterator[None]:
-    """install, check and remove exclude each other. The lock ends with this process, however that ends, and leaves nothing behind."""
+    """install, check and remove exclude each other. The lock ends with this process and the programs it started."""
     place = os.open(KEEP, os.O_RDONLY)
     try:
         try:
             fcntl.flock(place, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise Failed("install, check or remove is already running") from error
+        HELD.append(place)
         yield
     finally:
+        HELD.clear()
         os.close(place)
 
 
