@@ -362,15 +362,8 @@ def install(operator: str) -> None:
         check()
     except BaseException as error:
         say(f"FEHLER: {type(error).__name__}: {error}")
-        try:
-            other = journal().get("by") != mine
-        except Exception:
-            other = False  # missing or damaged: remove() itself decides, and touches nothing without a record
-        if other:
-            say("Eine andere Einrichtung ist schneller gewesen. Sie bleibt unberührt.")
-            raise
         say("Alles wird wieder entfernt.")
-        remove()
+        remove(mine)
         raise
 
 
@@ -689,7 +682,7 @@ def require_own_folders() -> None:
                 raise Failed(f"{path} is not as we made it, nothing was touched")
 
 
-def remove() -> None:
+def remove(mine: "str | None" = None) -> None:
     """Works on a half-finished installation too, and can be repeated until it succeeds. Once begun it can only be finished.
 
     Nothing is deleted before every user is known to be ours, every process has ended and the records are safe. The record of the
@@ -703,6 +696,9 @@ def remove() -> None:
         say("Es ist nichts eingerichtet.")
         return
     require_own_folders()
+    if mine is not None and journal().get("by") != mine:
+        say("Eine andere Einrichtung war schneller. Sie bleibt unberührt.")
+        return
     note(more={"removing": True})  # from here on no launcher starts anything, one that is already waiting included
     made = journal()
     if str(launch.SUDOERS) in made["paths"]:

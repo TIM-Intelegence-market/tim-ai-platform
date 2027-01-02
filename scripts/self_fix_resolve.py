@@ -9,8 +9,8 @@ closed while one of its pull requests is open, and a merge is never turned into 
 - `accept RUN PULL NOTE`: a merge of an archived attempt that came about in another way than known. The first merge of an attempt
   opens it again and then needs `measured`; only a further one is settled by this command alone.
 - `replace FILE NOTE`: put a record from standard input in the place of an unreadable one, which is kept beside it. For
-  checkpoint.json the input is ignored: the comparison simply starts again before the oldest attempt. The same for
-  merges.json, which keeps what can still be read and then asks for a new checkpoint.json.
+  checkpoint.json the input is ignored: the comparison simply starts again before the oldest attempt. For merges.json the new
+  list must name everything the damaged one still shows; checkpoint.json has to be replaced after it.
 """
 from __future__ import annotations
 
@@ -208,12 +208,28 @@ class Resolver(loop.Loop):
         raise loop.LoopError("too many damaged copies")
 
     @staticmethod
-    def merged_in(text: str) -> set[int]:
-        """Pull requests a damaged record calls merged."""
-        merged = re.findall(r'\[\s*([0-9]{1,9})\s*,\s*"[0-9a-f]{40}"', text)  # as in "accepted"
-        if re.search(r'"state"\s*:\s*"(merged|measured)"|"merge"\s*:\s*"', text):
-            merged += re.findall(r'"pull"\s*:\s*([0-9]{1,9})', text)
-        return set(map(int, merged))
+    def merged_in(text: str, record: dict[str, Any]) -> set[int]:
+        """Pull requests a damaged record calls merged. If it does not say which one, the operator has to, in `pull` of the new record."""
+        merged = {int(number) for number in re.findall(r'([0-9]{1,9})\s*,\s*"[0-9a-f]{40}"', text)}  # as in "accepted"
+        if re.search(r'"(merged|measured)"|"merge"\s*:\s*"', text):
+            named = re.findall(r'"pull"\s*:\s*([0-9]{1,9})\s*[,}]', text) or [record.get("pull")]
+            if type(named[0]) is not int and not isinstance(named[0], str):
+                raise loop.LoopError("the damaged record speaks of a merge without a readable number; name it as pull in the new record")
+            merged |= set(map(int, named))
+        return merged
+
+    @staticmethod
+    def require_all_named(text: str, merges: Any) -> None:
+        """Nobody guesses what belongs together in a damaged list: the operator writes it anew, and everything still readable must be in it."""
+        if (not isinstance(merges, dict) or not all(re.fullmatch(r"[1-9][0-9]{0,8}", number) and isinstance(names, list) for number, names in merges.items())
+                or not all(isinstance(name, str) and re.fullmatch(r"branch .+|commit [0-9a-f]{40}", name) for names in merges.values() for name in names)):
+            raise loop.LoopError('the new list is not of the form {"51": ["branch NAME", "commit SHA"]}')
+        names = {name for entry in merges.values() for name in entry}
+        missing = {number for number in re.findall(r"(?<![\w/.-])[0-9]{1,9}(?=[^\w/.-])", text)} - set(merges)
+        missing |= {f"commit {sha}" for sha in re.findall(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])", text)} - names
+        missing |= {f"branch {branch}" for branch in re.findall(r"claude/issue-[0-9]+-[0-9a-f]{16}(?![\w/.-])", text)} - names
+        if missing:
+            raise loop.LoopError(f"the new list lacks what the damaged one still shows: {sorted(missing)}")
 
     @staticmethod
     def keep_known(record: dict[str, Any], *texts: str) -> None:
@@ -268,12 +284,12 @@ class Resolver(loop.Loop):
         if self.usable(name, path):
             raise loop.LoopError("this file is readable and stays")
         if name == "merges.json":
-            # a number whose names cannot be read stays without them, and the loop then asks for it or blocks
-            entries = re.findall(r'"([0-9]{1,9})"\s*:\s*(?:\[([^\]]*))?', path.read_text(encoding="utf-8", errors="replace"))
+            merges = json.loads(raw) if len(raw) <= MAX_RECORD else None
+            self.require_all_named(path.read_text(encoding="utf-8", errors="replace"), merges)
             self.keep(path, "merges")
             self.store.replace(self.store.root / "checkpoint.json", {})  # first: what cannot be read any more must be looked for again
-            self.store.replace(path, {number: re.findall(r'"([^"\\]+)"', names) for number, names in entries})
-            return f"{len(entries)} merges could still be read; now replace checkpoint.json, then all since the oldest attempt are compared again"
+            self.store.replace(path, merges)
+            return "replaced; now replace checkpoint.json, then all since the oldest attempt are compared again"
         if name == "checkpoint.json":
             self.keep(path, "checkpoint")
             known = [*self.store.archived(), *(record for record in [self.store.current()] if record)]
@@ -292,6 +308,7 @@ class Resolver(loop.Loop):
             raise loop.LoopError("this commit does not stand on this base")
         start = self.began(record)
         known = path.read_text(encoding="utf-8", errors="replace")
+        merged = self.merged_in(known, record)
         if name == "current.json":
             record["accepted"] = []  # what was accepted or merged before is only a claim now; GitHub is asked again
             for claim in ("merge", "seen"):
@@ -304,7 +321,7 @@ class Resolver(loop.Loop):
             if self.usable("checkpoint.json", checkpoint):  # a damaged one blocks until it is replaced as well, and then starts before this attempt
                 until = amc._time(self.store._read(checkpoint)["checked_until"])
                 self.compare_again_from(min(start, until))  # what the damaged record hid is compared once more
-        for number in sorted(self.merged_in(known)):
+        for number in sorted(merged):
             self.keep_merge(number, record["branch"])  # settled only if the new record says so and GitHub agreed
         self.keep(path, record["run"])
         self.store.replace(path, record)

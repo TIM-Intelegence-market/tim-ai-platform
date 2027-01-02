@@ -1396,7 +1396,7 @@ def test_a_merge_on_an_early_page_is_kept_when_a_later_page_fails(world):
     loop = sfl.Loop(world.config, world.store, hub, world.commands)
     with pytest.raises(amc.ApiError):
         loop.hub.closed_pulls_since("platform-main", datetime(2027, 1, 1, tzinfo=timezone.utc))
-    assert world.store.merges() == {"51": ["a" * 40, "x"]}
+    assert world.store.merges() == {"51": ["branch x", "commit " + "a" * 40]}
 
 
 @pytest.mark.parametrize("known", ["branch", "commit"])
@@ -1410,9 +1410,10 @@ def test_a_merge_shown_with_one_name_still_blocks_after_a_repair_and_after_anoth
     shown = {"number": 50, "merged_at": "x", "base": {"ref": "platform-main"}}
     loop.saw([{**shown, "head": {"ref": branch, "sha": None} if known == "branch" else {"ref": None, "sha": head}}])
     path = world.state / "merges.json"
-    path.write_text(path.read_text().rstrip()[:-1])
+    good = path.read_bytes()
+    path.write_bytes(good.rstrip()[:-1])
     switch_off(world)
-    loop.replace("merges.json", "n", b"")
+    loop.replace("merges.json", "n", good)
     loop.replace("checkpoint.json", "n", b"")
     switch_off_and_on(world)
     hide(world)
@@ -1431,6 +1432,28 @@ def test_a_merge_only_a_damaged_record_knew_is_kept(world):
     switch_off(world)
     helper(world).replace("current.json", "n", json.dumps({**good, "state": "publishing"}).encode())
     assert helper(world).unsettled(world.store.current()) == [50]
+
+
+def test_a_damaged_record_that_speaks_of_a_merge_needs_its_number(world):
+    world.tick()
+    good = world.store.current()
+    world.store.current_path.write_text(json.dumps({**good, "state": "merged", "pull": 50, "merge": "e" * 40}).replace('"pull": 50', '"pull": #'))
+    switch_off(world)
+    new = {key: value for key, value in good.items() if key != "pull"} | {"state": "publishing"}
+    with pytest.raises(sfl.LoopError, match="name it as pull"):
+        helper(world).replace("current.json", "n", json.dumps(new).encode())
+    helper(world).replace("current.json", "n", json.dumps({**new, "pull": 50}).encode())
+    assert helper(world).unsettled(world.store.current()) == [50]
+
+
+@pytest.mark.parametrize("cut", ['"],"51"', '"51"'])
+def test_no_number_of_a_damaged_list_can_be_left_out(world, cut):
+    entry = ["branch claude/issue-7-" + "a" * 16, "commit " + "b" * 40]
+    text = json.dumps({"50": entry, "51": entry}, separators=(",", ":"))
+    (world.state / "merges.json").write_text(text.replace(cut, '","51"' if "]" in cut else '"51', 1))
+    switch_off(world)
+    with pytest.raises(sfl.LoopError, match=r"still shows: \['51'\]"):
+        helper(world).replace("merges.json", "n", json.dumps({"50": entry}).encode())
 
 
 def test_close_keeps_a_new_number_before_it_gives_up(world):
@@ -1455,7 +1478,10 @@ def test_a_damaged_list_of_merges_blocks_and_keeps_what_can_be_read(world):
     with pytest.raises(sfl.LoopError, match="merges.json"):
         world.tick(30)
     switch_off(world)
-    assert "1 merges" in helper(world).replace("merges.json", "n", b"") and world.store.merges() == before
+    for wrong in ({}, [], {"50": [1]}, {"50": ["x"]}, {"50": before["50"][:1]}, {"5": before["50"]}):
+        with pytest.raises(sfl.LoopError, match="new list"):
+            helper(world).replace("merges.json", "n", json.dumps(wrong).encode())
+    assert "replaced" in helper(world).replace("merges.json", "n", json.dumps(before).encode()) and world.store.merges() == before
     with pytest.raises(sfl.LoopError, match="readable"):
         helper(world).replace("merges.json", "n", b"")
     helper(world).replace("checkpoint.json", "n", b"")

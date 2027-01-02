@@ -120,7 +120,7 @@ class Store:
         return value
 
     def merges(self) -> dict[str, Any]:
-        """Every merge into the base branch that was ever seen: number, then the names of its branch and commit."""
+        """Every merge into the base branch that was ever seen: number, then "branch NAME" and "commit SHA"."""
         value = self._read(self.merges_path)
         if not all(re.fullmatch(r"[0-9]+", number) and isinstance(names, list) and all(isinstance(name, str) for name in names)
                    for number, names in value.items()):
@@ -325,23 +325,24 @@ class Loop:
                 head = pull.get("head") or {}
                 self.keep_merge(pull["number"], head.get("ref"), head.get("sha"))
 
-    def keep_merge(self, number: int, *names: Any) -> None:
+    def keep_merge(self, number: int, branch: Any, commit: Any = None) -> None:
         """Every branch and commit this merge was ever shown with. Names are only added, so a later answer cannot undo an earlier one."""
         known = self.store.merges()
         before = known.get(str(number))
-        after = sorted({*(before or []), *(name for name in names if name and isinstance(name, str))})
+        after = sorted({*(before or []), *(f"{kind} {name}" for kind, name in (("branch", branch), ("commit", commit)) if name and isinstance(name, str))})
         if after != before:
             self.store.replace(self.store.merges_path, {**known, str(number): after})
 
     def unsettled(self, record: dict[str, Any]) -> list[int]:
         """Merges of this attempt that nobody has measured or accepted yet. One matching name is enough."""
         settled = {merge[0] for merge in record.get("accepted", [])} | ({record.get("pull")} if record["state"] == "measured" else set())
-        return sorted({int(number) for number, names in self.store.merges().items() if {record["branch"], record.get("head")} & set(names)} - settled)
+        ours = {f"branch {record['branch']}", f"commit {record.get('head')}"}
+        return sorted({int(number) for number, names in self.store.merges().items() if ours & set(names)} - settled)
 
     def require_names(self) -> None:
         """A merge whose branch or commit is unknown could be ours. It is asked for once more, then it blocks."""
         def unclear() -> list[int]:
-            return [int(number) for number, names in self.store.merges().items() if {bool(amc.SHA.fullmatch(name)) for name in names} != {True, False}]
+            return [int(number) for number, names in self.store.merges().items() if {name.split(" ")[0] for name in names} != {"branch", "commit"}]
 
         for number in unclear():
             self.hub.pull(number)  # the answer goes through saw()
