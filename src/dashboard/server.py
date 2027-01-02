@@ -81,9 +81,15 @@ class DashboardServer:
                 self.end_headers()
                 self.wfile.write(payload)
 
+            def from_this_machine(self) -> bool:
+                """A local Host name alone proves nothing, the sender writes it: a request that came through
+                ``tailscale serve`` (or another proxy) carries one of these headers and is never local."""
+                return _is_loopback_request_host(self.headers.get("Host")) and \
+                    self.headers.get("Tailscale-User-Login") is None and self.headers.get("X-Forwarded-For") is None
+
             def do_GET(self):
                 host = self.headers.get("Host")
-                if not (_is_loopback_request_host(host)
+                if not (self.from_this_machine()
                         or _is_remote_view_request(host, self.headers.get("Tailscale-User-Login"))):
                     return self.respond(421, b'{"error":"loopback Host header required"}', "application/json")
                 parsed = urlparse(self.path)
@@ -631,7 +637,7 @@ class DashboardServer:
             def do_POST(self):
                 if _is_remote_view_request(self.headers.get("Host"), self.headers.get("Tailscale-User-Login")):
                     return self.respond(403, b'{"error":"remote view is read-only"}', "application/json")
-                if not _is_loopback_request_host(self.headers.get("Host")):
+                if not self.from_this_machine():
                     return self.respond(421, b'{"error":"loopback Host header required"}', "application/json")
                 path = urlparse(self.path).path
                 if path in {"/trader-journal/entry", "/trader-journal/review", "/trader-journal/cancel"}:
