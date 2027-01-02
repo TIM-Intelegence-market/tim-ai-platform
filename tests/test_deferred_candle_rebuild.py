@@ -9,7 +9,9 @@ active rows, cursor, gap ledger and queue_depth stay as they were.
 from __future__ import annotations
 
 import os
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from math import fsum
 
 import pytest
 import pytest_asyncio
@@ -91,6 +93,136 @@ def test_output_hash_is_deterministic_and_bound_to_the_candle_and_rebuild_versio
     assert candle_output_hash(first) != candle_output_hash(other)
     assert len(candle_output_hash(first)) == 64 and candle_output_hash(first).islower()
     assert module.REBUILD_VERSION == "DEFERRED_CANDLE_REBUILD_V1"
+
+
+class RawConnection:
+    """Raw trades and candles in memory. It answers the module's queries in Python; the SQL itself is not tested."""
+
+    def __init__(
+        self, trades: list[tuple[int, datetime, float, float]], stored: dict[datetime, dict] | None = None,
+        deferred: set[int] | None = None,
+    ) -> None:
+        self.trades = trades
+        self.deferred = set(deferred or ())  # trade IDs with a DEFERRED row
+        self.completed_hashes: list[str] = []
+        self.candles = dict(stored or {})
+        self.candle_writes = 0
+
+    @asynccontextmanager
+    async def transaction(self):
+        yield
+
+    def _between(self, start: datetime, end: datetime) -> list[tuple[int, datetime, float, float]]:
+        return [item for item in self.trades if start <= item[1] < end]
+
+    async def fetch(self, sql, *args):
+        if "FOR UPDATE OF o" in sql:
+            minute = self._between(args[2], args[2] + timedelta(minutes=1))
+            return [dict(outbox_id=str(item[0])) for item in minute if item[0] in self.deferred]
+        if sql not in (module._UNCANDLED_SQL, module._INVENTORY_SQL):
+            return []
+        uncandled = sql == module._UNCANDLED_SQL
+        minutes: dict[datetime, list[int]] = {}
+        for trade_id, at, _, _ in self._between(args[1], args[2]) if uncandled else self.trades:
+            minutes.setdefault(at.replace(second=0, microsecond=0), []).append(trade_id)
+        return [
+            dict(open_time=at, raw_trades=len(ids), min_trade_id=min(ids), max_trade_id=max(ids),
+                 active_items=0, deferred_items=len(self.deferred.intersection(ids)), completed_items=0, open_gaps=0)
+            for at, ids in sorted(minutes.items())
+            if (at not in self.candles if uncandled else self.deferred.intersection(ids))
+        ]
+
+    async def fetchval(self, sql, *args):
+        return 0
+
+    async def fetchrow(self, sql, *args):
+        if sql != module._CANDLE_SQL:
+            return self.candles.get(args[1])
+        rows = self._between(args[1], args[1] + timedelta(minutes=1))
+        prices = [price for _, _, price, _ in rows]
+        volume = 0.0
+        for _, _, _, quantity in rows:  # one after the other like SQL sum; Python's sum() compensates since 3.12
+            volume += quantity
+        return dict(open=prices[0], high=max(prices), low=min(prices), close=prices[-1], volume=volume, trade_count=len(rows))
+
+    async def execute(self, sql, *args):
+        if "INSERT INTO candles" in sql:
+            self.candle_writes += 1
+            names = ("close_time", "open", "high", "low", "close", "volume", "trade_count")
+            self.candles[args[1]] = dict(zip(names, args[2:], strict=True), closed=True)
+        elif "UPDATE ingestion_outbox SET status='COMPLETED'" in sql:
+            self.deferred -= {int(outbox_id) for outbox_id in args[0]}
+            self.completed_hashes.append(args[2])
+            return f"UPDATE {len(args[0])}"
+
+
+MINUTE = datetime(2026, 10, 12, 11, 0, tzinfo=UTC)
+
+
+def _at(seconds: int) -> datetime:
+    return MINUTE + timedelta(seconds=seconds)
+
+
+@pytest.mark.parametrize("window", [(30, 60), (0, 30), (10, 30), (10, 20)], ids=["start", "end", "both", "no-trade-inside"])
+@pytest.mark.asyncio
+async def test_window_bound_inside_a_minute_plans_and_rebuilds_the_whole_minute(window) -> None:
+    # Trades at second 5, 20 and 40: each window sees only some of them, the last one none.
+    connection = RawConnection([(1, _at(5), 100.0, 0.5), (2, _at(20), 102.0, 1.0), (3, _at(40), 99.0, 0.5)])
+    bounds = dict(window_start=_at(window[0]), window_end=_at(window[1]), now=NOW)
+
+    dry = await rebuild_uncandled_candles(connection, "BTCUSDT", apply=False, **bounds)
+    assert [(m.status, m.raw_trades) for m in dry.minutes] == [("PLANNED", 3)]
+    assert connection.candle_writes == 0
+
+    done = await rebuild_uncandled_candles(connection, "BTCUSDT", apply=True, **bounds)
+    assert [(m.status, m.raw_trades, m.detail) for m in done.minutes] == [("REBUILT", 3, None)]
+    assert (done.candles_inserted, done.conflict_minutes) == (1, 0)
+    assert list(connection.candles) == [MINUTE]
+    assert (connection.candles[MINUTE]["volume"], connection.candles[MINUTE]["trade_count"]) == (2.0, 3)
+
+
+@pytest.mark.asyncio
+async def test_rounded_window_stays_closed_and_an_empty_window_stays_empty() -> None:
+    last_closed = closed_before(NOW, 120)
+    live = last_closed + timedelta(minutes=1)
+    connection = RawConnection([(1, last_closed + timedelta(seconds=5), 100.0, 1.0), (2, live + timedelta(seconds=5), 101.0, 1.0)])
+
+    async def planned(start: datetime, end: datetime) -> list[datetime]:
+        plans = await module.inventory_uncandled(connection, "BTCUSDT", window_start=start, window_end=end, now=NOW)
+        return [plan.open_time for plan in plans]
+
+    assert await planned(last_closed, live + timedelta(seconds=30)) == [last_closed]
+    assert await planned(live + timedelta(seconds=1), live + timedelta(seconds=30)) == []
+    # Same minute, but nothing was asked for: rounding must not turn this into a whole minute.
+    assert await planned(last_closed + timedelta(seconds=30), last_closed + timedelta(seconds=30)) == []
+    assert await planned(last_closed + timedelta(seconds=40), last_closed + timedelta(seconds=10)) == []
+
+
+@pytest.mark.parametrize(
+    ("quantities", "stored", "action", "writes"),
+    [
+        ([0.1, 0.2, 0.3], fsum([0.1, 0.2, 0.3]), "UPDATED", 1),  # history_recovery stores fsum: last digit differs
+        ([250_000.0, 250_000.0, 500_000.0], 1_000_000.0005, "UPDATED", 1),
+        ([0.1, 0.2, 0.3], 0.1 + 0.2 + 0.3, "UNCHANGED", 0),
+    ],
+    ids=["last-digit", "small-difference", "same"],
+)
+@pytest.mark.asyncio
+async def test_completed_hash_belongs_to_the_candle_stored_after_the_run(quantities, stored, action, writes) -> None:
+    connection = RawConnection(
+        [(i, _at(i), 100.0, quantity) for i, quantity in enumerate(quantities, start=1)],
+        {MINUTE: dict(close_time=_at(60), open=100.0, high=100.0, low=100.0, close=100.0,
+                      volume=stored, trade_count=3, closed=True)},
+        deferred={1, 2, 3},
+    )
+    report = await rebuild_deferred_candles(connection, "BTCUSDT", apply=True, now=NOW)
+    assert [(m.status, m.candle_action, m.detail) for m in report.minutes] == [("REBUILT", action, None)]
+    assert connection.candle_writes == writes
+    assert connection.deferred == set()
+
+    after = Candle(symbol="BTCUSDT", timeframe="1m", open_time=MINUTE, **connection.candles[MINUTE])
+    assert after.volume == quantities[0] + quantities[1] + quantities[2]
+    assert connection.completed_hashes == [candle_output_hash(after)]
 
 
 # --- database-backed tests -------------------------------------------------
