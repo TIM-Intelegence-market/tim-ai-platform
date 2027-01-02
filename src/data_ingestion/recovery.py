@@ -406,22 +406,26 @@ class TIMRecoveryContext:
                 }
                 records.append(record)
                 if previous_snapshot is not None:
-                    if record_guard_supported:
-                        immediate = items[index:index + 1]
-                        current_snapshot = await self.store.recovery_record_guard_snapshot(
-                            self.worker.worker_name,
-                            items[0].symbol,
-                            [expected.outbox_id, *(item.outbox_id for item in immediate)],
-                        )
-                        safety_stop = self._record_guard_error(before, current_snapshot, expected, immediate)
-                    else:
-                        current_snapshot = await self.store.recovery_guard_snapshot(
-                            self.worker.worker_name, items[0].symbol, target_ids
-                        )
-                        safety_stop = self._transition_guard_error(
-                            previous_snapshot, current_snapshot, expected, items[index:]
-                        )
-                        previous_snapshot = current_snapshot
+                    try:
+                        if record_guard_supported:
+                            immediate = items[index:index + 1]
+                            current_snapshot = await self.store.recovery_record_guard_snapshot(
+                                self.worker.worker_name,
+                                items[0].symbol,
+                                [expected.outbox_id, *(item.outbox_id for item in immediate)],
+                            )
+                            safety_stop = self._record_guard_error(before, current_snapshot, expected, immediate)
+                        else:
+                            current_snapshot = await self.store.recovery_guard_snapshot(
+                                self.worker.worker_name, items[0].symbol, target_ids
+                            )
+                            safety_stop = self._transition_guard_error(
+                                previous_snapshot, current_snapshot, expected, items[index:]
+                            )
+                            previous_snapshot = current_snapshot
+                    except Exception as error:
+                        # The record is already committed: a failed check stops the batch, it does not undo the work.
+                        safety_stop = f"control query failed after commit: {type(error).__name__}: {error}"
                     if safety_stop:
                         record["safety_stop"] = safety_stop
                         break
@@ -454,10 +458,15 @@ class TIMRecoveryContext:
                 break
         completed = sum(record["status"] == "COMPLETED" for record in records)
         if before is not None and record_guard_supported and safety_stop is None:
-            final_snapshot = await self.store.recovery_guard_snapshot(
-                self.worker.worker_name, items[0].symbol, target_ids
-            )
-            safety_stop = self._batch_transition_guard_error(before, final_snapshot, items[:completed], items[completed:])
+            try:
+                final_snapshot = await self.store.recovery_guard_snapshot(
+                    self.worker.worker_name, items[0].symbol, target_ids
+                )
+                safety_stop = self._batch_transition_guard_error(
+                    before, final_snapshot, items[:completed], items[completed:]
+                )
+            except Exception as error:
+                safety_stop = f"final control query failed: {type(error).__name__}: {error}"
             if safety_stop and records:
                 records[-1]["safety_stop"] = safety_stop
         status = (

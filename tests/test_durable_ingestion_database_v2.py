@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import os
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -448,6 +449,94 @@ async def test_a_restart_looks_past_deferred_trades_for_the_last_finished_one(ru
     await runtime.restore_persisted_state(reset=True)
     await runtime.run_worker_once()
     assert await _candle(runtime, "1m") == await _candle(runtime, "5m") == (100.0, 101.0, 100.0, 101.0, 3.0, 2)
+
+
+@pytest.mark.asyncio
+async def test_two_concurrent_gap_resolvers_leave_the_cursor_normal(database) -> None:
+    """Each resolver used to see the other's gap as still open, so at times neither wrote NORMAL; hence many runs."""
+    store = DurableIngestionStore(database)
+    for run in range(40):
+        symbol = f"RESOLVERS{run}"
+        for trade_id in range(100, 106):
+            await store.ingest_trade(trade(symbol, trade_id))
+        for first in (101, 103):
+            await store.record_gap(symbol=symbol, missing_from_id=first, missing_to_id=first + 1, reason="TRADE_ID_GAP")
+        await store.set_recovery_state(symbol, "GAP_DETECTED")
+        gaps = [gap["gap_id"] for gap in await store.open_gaps(symbol)]
+        assert await asyncio.gather(*(store.resolve_gap(gap) for gap in gaps)) == [True, True]
+        assert (await store.get_cursor(symbol)).recovery_state == "NORMAL", run
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["resolve_gap", "resolve_gaps_through"])
+async def test_failure_while_closing_leaves_the_gap_open_and_the_next_run_heals(database, monkeypatch, method) -> None:
+    store = DurableIngestionStore(database)
+    for trade_id in (100, 101, 102):
+        await store.ingest_trade(trade("HEALS", trade_id))
+    gap_id = await store.record_gap(symbol="HEALS", missing_from_id=101, missing_to_id=101, reason="TRADE_ID_GAP")
+    await store.set_recovery_state("HEALS", "GAP_DETECTED")
+    arguments = (gap_id,) if method == "resolve_gap" else ("HEALS", 102)
+
+    async def timeout(*_args, **_kwargs):
+        raise TimeoutError
+
+    with monkeypatch.context() as broken:
+        broken.setattr(store, "_write_cursor", timeout)
+        with pytest.raises(TimeoutError):
+            await getattr(store, method)(*arguments)
+    assert [gap["gap_id"] for gap in await store.open_gaps("HEALS")] == [gap_id]
+    assert await getattr(store, method)(*arguments)
+    assert await store.open_gaps("HEALS") == []
+    assert (await store.get_cursor("HEALS")).recovery_state == "NORMAL"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["resolve_gap", "resolve_gaps_through"])
+async def test_a_gap_row_held_elsewhere_stays_open_and_does_not_stop_ingestion(database, method) -> None:
+    store = DurableIngestionStore(database)
+    for trade_id in (100, 101, 102):
+        await store.ingest_trade(trade("HELD", trade_id))
+    gap_id = await store.record_gap(symbol="HELD", missing_from_id=101, missing_to_id=101, reason="TRADE_ID_GAP")
+    arguments = (gap_id,) if method == "resolve_gap" else ("HELD", 102)
+    async with database.acquire() as other:
+        async with other.transaction():
+            await other.execute("SELECT 1 FROM ingestion_gap_incidents WHERE gap_id=$1 FOR UPDATE", gap_id)
+            closing = asyncio.create_task(getattr(store, method)(*arguments))
+            await asyncio.sleep(0.2)
+            await asyncio.wait_for(store.ingest_trade(trade("HELD", 103)), 2)
+            assert not await asyncio.wait_for(closing, 2)
+    assert [gap["gap_id"] for gap in await store.open_gaps("HELD")] == [gap_id]
+    assert await getattr(store, method)(*arguments)
+    assert (await store.get_cursor("HELD")).recovery_state == "NORMAL"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["resolve_gap", "resolve_gaps_through"])
+async def test_a_gap_row_held_only_briefly_is_waited_for_and_closed(database, method) -> None:
+    store = DurableIngestionStore(database)
+    for trade_id in (100, 101, 102):
+        await store.ingest_trade(trade("BRIEF", trade_id))
+    gap_id = await store.record_gap(symbol="BRIEF", missing_from_id=101, missing_to_id=101, reason="TRADE_ID_GAP")
+    arguments = (gap_id,) if method == "resolve_gap" else ("BRIEF", 102)
+    async with database.acquire() as other:
+        async with other.transaction():
+            await other.execute("UPDATE ingestion_gap_incidents SET status='CATCHING_UP' WHERE gap_id=$1", gap_id)
+            closing = asyncio.create_task(getattr(store, method)(*arguments))
+            await asyncio.sleep(0.1)
+    assert await closing
+    assert await store.open_gaps("BRIEF") == []
+    assert (await store.get_cursor("BRIEF")).recovery_state == "NORMAL"
+
+
+@pytest.mark.asyncio
+async def test_a_gap_given_up_after_the_check_is_not_closed(database) -> None:
+    store = DurableIngestionStore(database)
+    await store.ingest_trade(trade("GIVENUP", 100))
+    gap_id = await store.record_gap(symbol="GIVENUP", missing_from_id=100, missing_to_id=100, reason="TRADE_ID_GAP")
+    await store.set_gap_status(gap_id, "IRREPARABLE", error="decided by a person")
+    async with database.acquire() as connection:
+        assert await store._close_verified_gaps(connection, "GIVENUP", [gap_id]) == 0
+        assert await connection.fetchval("SELECT status FROM ingestion_gap_incidents WHERE gap_id=$1", gap_id) == "IRREPARABLE"
 
 
 @pytest.mark.asyncio

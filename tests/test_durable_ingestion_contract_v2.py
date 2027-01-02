@@ -137,6 +137,38 @@ async def test_worker_crash_is_retryable_then_quarantined_at_attempt_limit() -> 
     assert quarantine["quarantined"] == 1 and quarantine_store.failures == 1
 
 
+class MetricTimeoutStore(WorkerStore):
+    async def record_metric(self, *_args, **_kwargs):
+        raise TimeoutError()
+
+
+class StrictMetricTimeoutStore(MetricTimeoutStore):
+    async def claim_strict_prefix(self, *_args, **_kwargs):
+        return await self.claim()
+
+    async def load_trades(self, symbol, ids):
+        return {trade_id: await self.load_trade(symbol, trade_id) for trade_id in ids}
+
+    async def acknowledge(self, outbox_id, output_hash, *, charge_attempt=False):
+        return await super().acknowledge(outbox_id, output_hash)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("store_type", "strict_order"), [(MetricTimeoutStore, False), (StrictMetricTimeoutStore, True)])
+async def test_unrecorded_latency_metric_never_turns_finished_work_into_a_failure(store_type, strict_order, caplog) -> None:
+    store = store_type()
+
+    async def handler(_item, _trade):
+        return {"candle": "persisted"}
+
+    with caplog.at_level("WARNING"):
+        result = await DurableOutboxWorker(store, "CANDLE_V1", handler, strict_order=strict_order).run_once()
+    assert (result["claimed"], result["completed"], result["retried"], result["quarantined"]) == (1, 1, 0, 0)
+    assert len(store.acknowledged) == 1
+    assert store.failures == 0
+    assert "worker_latency not recorded (TimeoutError)" in caplog.text
+
+
 def test_only_transient_database_errors_count_as_transient_quarantine() -> None:
     from src.data_ingestion.durable import is_transient_quarantine
     assert is_transient_quarantine("TimeoutError: ")

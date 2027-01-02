@@ -3,12 +3,15 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import re
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 from typing import Any
+
+import asyncpg
 
 from src.database.connection import Database
 from src.database.repository import (
@@ -18,6 +21,8 @@ from src.database.repository import (
 )
 from src.models.market_data import Trade
 
+
+log = logging.getLogger(__name__)
 
 SOURCE = "BINANCE"
 MARKET = "SPOT"
@@ -1592,35 +1597,30 @@ class DurableIngestionStore:
             )
         return [dict(row) for row in rows]
 
-    async def resolve_gaps_through(self, symbol: str, aggregate_trade_id: int) -> int:
-        # Bounded oldest-first verification: the gap table can hold far more
-        # candidates than fit into one command timeout. Verify at most
-        # resolve_verify_limit rows per call; the predicate per gap is unchanged.
-        async with self.database.acquire() as connection:
+    async def _close_verified_gaps(self, connection: Any, symbol: str, gap_ids: Sequence[str]) -> int:
+        """Close gaps whose trades are all stored, and set the cursor to NORMAL if none stays open, in one transaction.
+
+        The cursor is locked first, in the same order as ingestion: resolvers run one after the other, so the last
+        one counts zero, and a gap that ingestion records meanwhile is counted too. On any failure the gap stays open
+        and the next run can pick it up. Ingestion waits for the cursor, so a gap row held elsewhere is waited for only
+        briefly; after that nothing is closed. Callers verify the trades before, without the lock: they are never deleted.
+        """
+        try:
             async with connection.transaction():
-                rows = await connection.fetch(
-                    """UPDATE ingestion_gap_incidents SET status='RESOLVED',resolved_at=clock_timestamp(),updated_at=clock_timestamp()
-                       WHERE gap_id IN (
-                           SELECT gap_id FROM ingestion_gap_incidents
-                           WHERE symbol=$1 AND status IN ('OPEN','CATCHING_UP') AND missing_to_id<=$2
-                           AND missing_from_id IS NOT NULL AND missing_to_id IS NOT NULL
-                           ORDER BY detected_at,gap_id LIMIT $3
-                       )
-                       AND (SELECT count(*) FROM agg_trades raw WHERE raw.symbol=ingestion_gap_incidents.symbol
-                            AND raw.aggregate_trade_id BETWEEN ingestion_gap_incidents.missing_from_id
-                            AND ingestion_gap_incidents.missing_to_id)=(missing_to_id-missing_from_id+1)
-                       RETURNING gap_id""",
-                    symbol,
-                    aggregate_trade_id,
-                    self.resolve_verify_limit,
-                )
-                remaining = int(
-                    await connection.fetchval(
-                        "SELECT count(*) FROM ingestion_gap_incidents WHERE symbol=$1 AND status IN ('OPEN','CATCHING_UP')",
-                        symbol,
-                    )
-                )
                 cursor = await self._cursor_row(connection, symbol, lock=True)
+                closed = []
+                if gap_ids:
+                    await connection.fetchval("SELECT set_config('lock_timeout','500ms',true)")
+                    closed = await connection.fetch(
+                        """UPDATE ingestion_gap_incidents SET status='RESOLVED',resolved_at=clock_timestamp(),
+                           updated_at=clock_timestamp(),last_error=NULL
+                           WHERE gap_id=ANY($1::text[]) AND status IN ('OPEN','CATCHING_UP') RETURNING gap_id""",
+                        list(gap_ids),
+                    )
+                remaining = await connection.fetchval(
+                    "SELECT count(*) FROM ingestion_gap_incidents WHERE symbol=$1 AND status IN ('OPEN','CATCHING_UP')",
+                    symbol,
+                )
                 if cursor and remaining == 0:
                     await self._write_cursor(
                         connection,
@@ -1630,7 +1630,30 @@ class DurableIngestionStore:
                         persisted_at=cursor["last_persisted_at"],
                         recovery_state="NORMAL",
                     )
-        return len(rows)
+        except asyncpg.LockNotAvailableError:
+            return 0
+        return len(closed)
+
+    async def resolve_gaps_through(self, symbol: str, aggregate_trade_id: int) -> int:
+        # Bounded oldest-first verification: the gap table can hold far more
+        # candidates than fit into one command timeout. Verify at most
+        # resolve_verify_limit rows per call; the predicate per gap is unchanged.
+        async with self.database.acquire() as connection:
+            rows = await connection.fetch(
+                """SELECT gap_id FROM (
+                       SELECT gap_id,symbol,missing_from_id,missing_to_id FROM ingestion_gap_incidents
+                       WHERE symbol=$1 AND status IN ('OPEN','CATCHING_UP') AND missing_to_id<=$2
+                       AND missing_from_id IS NOT NULL AND missing_to_id IS NOT NULL
+                       ORDER BY detected_at,gap_id LIMIT $3
+                   ) gap
+                   WHERE (SELECT count(*) FROM agg_trades raw WHERE raw.symbol=gap.symbol
+                          AND raw.aggregate_trade_id BETWEEN gap.missing_from_id AND gap.missing_to_id)
+                         =(gap.missing_to_id-gap.missing_from_id+1)""",
+                symbol,
+                aggregate_trade_id,
+                self.resolve_verify_limit,
+            )
+            return await self._close_verified_gaps(connection, symbol, [row["gap_id"] for row in rows])
 
     async def first_missing_trade_id(self, symbol: str, from_id: int, to_id: int) -> int:
         """Return the lowest aggregate ID in ``from_id..to_id`` without a raw row.
@@ -1670,39 +1693,18 @@ class DurableIngestionStore:
         the named range and changes only that incident.
         """
         async with self.database.acquire() as connection:
-            async with connection.transaction():
-                row = await connection.fetchrow(
-                    """UPDATE ingestion_gap_incidents SET status='RESOLVED',resolved_at=clock_timestamp(),
-                       updated_at=clock_timestamp(),last_error=NULL
-                       WHERE gap_id=$1 AND status IN ('OPEN','CATCHING_UP')
-                       AND missing_from_id IS NOT NULL AND missing_to_id IS NOT NULL
-                       AND (SELECT count(*) FROM agg_trades raw
-                            WHERE raw.symbol=ingestion_gap_incidents.symbol
-                              AND raw.aggregate_trade_id BETWEEN ingestion_gap_incidents.missing_from_id
-                                  AND ingestion_gap_incidents.missing_to_id)
-                           =(missing_to_id-missing_from_id+1)
-                       RETURNING symbol""",
-                    gap_id,
-                )
-                if row is None:
-                    return False
-                symbol = str(row["symbol"])
-                remaining = int(await connection.fetchval(
-                    "SELECT count(*) FROM ingestion_gap_incidents WHERE symbol=$1 AND status IN ('OPEN','CATCHING_UP')",
-                    symbol,
-                ))
-                if remaining == 0:
-                    cursor = await self._cursor_row(connection, symbol, lock=True)
-                    if cursor:
-                        await self._write_cursor(
-                            connection,
-                            symbol=symbol,
-                            trade_id=cursor["last_aggregate_trade_id"],
-                            event_time=cursor["last_event_time"],
-                            persisted_at=cursor["last_persisted_at"],
-                            recovery_state="NORMAL",
-                        )
-        return True
+            row = await connection.fetchrow(
+                """SELECT symbol FROM ingestion_gap_incidents gap
+                   WHERE gap_id=$1 AND status IN ('OPEN','CATCHING_UP')
+                   AND missing_from_id IS NOT NULL AND missing_to_id IS NOT NULL
+                   AND (SELECT count(*) FROM agg_trades raw WHERE raw.symbol=gap.symbol
+                        AND raw.aggregate_trade_id BETWEEN gap.missing_from_id AND gap.missing_to_id)
+                       =(missing_to_id-missing_from_id+1)""",
+                gap_id,
+            )
+            if row is None:
+                return False
+            return await self._close_verified_gaps(connection, str(row["symbol"]), [gap_id]) == 1
 
     async def set_recovery_state(self, symbol: str, recovery_state: str) -> None:
         if recovery_state not in {"NORMAL", "GAP_DETECTED", "CATCHING_UP", "DEGRADED"}:
@@ -1887,12 +1889,6 @@ class DurableOutboxWorker:
                 if not acknowledged:
                     raise DurableIngestionError("worker lease was not acknowledgeable")
                 completed += 1
-                await self.store.record_metric(
-                    "worker_latency",
-                    (datetime.now(timezone.utc) - started).total_seconds(),
-                    kind="GAUGE",
-                    metadata={"worker_name": self.worker_name},
-                )
             except asyncio.CancelledError:
                 await asyncio.shield(self.store.defer(item.outbox_id))
                 raise
@@ -1902,12 +1898,23 @@ class DurableOutboxWorker:
                     quarantined += 1
                 else:
                     retried += 1
+            else:
+                await self._record_latency(
+                    (datetime.now(timezone.utc) - started).total_seconds(), {"worker_name": self.worker_name}
+                )
         return {
             "claimed": len(items),
             "completed": completed,
             "retried": retried,
             "quarantined": quarantined,
         }
+
+    async def _record_latency(self, seconds: float, metadata: Mapping[str, Any]) -> None:
+        """Telemetry after the acknowledgement: a lost sample must not turn finished work into a failure."""
+        try:
+            await self.store.record_metric("worker_latency", seconds, kind="GAUGE", metadata=metadata)
+        except Exception as error:
+            log.warning("worker_latency not recorded (%s)", type(error).__name__)
 
     async def _run_strict_batch(self, items: list[OutboxItem]) -> dict[str, Any]:
         """Process a claimed strict-order prefix one item at a time, in order.
@@ -1980,12 +1987,7 @@ class DurableOutboxWorker:
         if index < len(items):
             await asyncio.shield(self._defer_items(items, index, "strict batch stopped at an earlier item"))
         if max_latency is not None:
-            await self.store.record_metric(
-                "worker_latency",
-                max_latency,
-                kind="GAUGE",
-                metadata={"worker_name": self.worker_name, "batch_completed": completed},
-            )
+            await self._record_latency(max_latency, {"worker_name": self.worker_name, "batch_completed": completed})
         return {
             "claimed": len(items),
             "completed": completed,
