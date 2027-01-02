@@ -71,8 +71,10 @@ def test_sudo_offers_the_publisher_exactly_what_the_loop_calls(launch, install):
     assert allowed == ["builder", "tester", "tester tests/test_selffix_*.py", "reviewer judge", "reviewer pass", "reviewer withdraw", "measure"]
     assert {line.split()[0] for line in allowed} == launch.FROM_PUBLISHER
     assert not {"publisher", "resolve", "login", "probe", "linger"} & launch.FROM_PUBLISHER
-    if shutil.which("visudo"):
-        subprocess.run(["visudo", "-cf", str(HERE / "sudoers")], check=True, capture_output=True)
+    # macOS has Todd Miller's sudo. The rewrite sudo-rs, which Ubuntu installs as `visudo` since 25.10, knows neither `Defaults!` nor these patterns.
+    for program in filter(None, map(shutil.which, ("visudo", "visudo.ws"))):
+        if "grammar version" in subprocess.run([program, "-V"], capture_output=True, text=True).stdout:
+            subprocess.run([program, "-cf", str(HERE / "sudoers")], check=True, capture_output=True)
 
 
 def typed(monkeypatch, launch, data):
