@@ -60,11 +60,27 @@ def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def is_sha(value: Any) -> bool:
+    return isinstance(value, str) and bool(amc.SHA.fullmatch(value))
+
+
+def sha_or_none(value: Any) -> str | None:
+    return value if is_sha(value) else None
+
+
+def _once(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    if len({name for name, _ in pairs}) < len(pairs):
+        raise ValueError("a name is there twice")
+    return dict(pairs)
+
+
 class Store:
     """One open record, an archive nobody deletes from, and the lock that makes this process the only writer."""
 
     def __init__(self, root: Path) -> None:
         self.root, self.current_path, self.archive = root, root / "current.json", root / "archive"
+        self.merges_paths = (root / "merges-copy.json", root / "merges.json")  # two equal ones, so that one can be damaged and nothing is lost
+        self.merges_note = root / "merges-new.json"  # the list being written, until both copies hold it
         self.lock_fd = -1
 
     @contextmanager
@@ -89,10 +105,15 @@ class Store:
         finally:
             os.close(handle)
 
+    @staticmethod
+    def _sum(value: dict[str, Any]) -> str:
+        return _digest(json.dumps(value, sort_keys=True).encode())
+
     def _write(self, path: Path, value: dict[str, Any], flags: int) -> None:
+        value = {key: item for key, item in value.items() if key != "sum"}  # a record the operator copied may still carry its old one
         handle = os.open(path, os.O_WRONLY | os.O_CREAT | flags, 0o600)
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
-            json.dump(value, stream, indent=1, sort_keys=True)
+            json.dump({**value, "sum": self._sum(value)}, stream, indent=1, sort_keys=True)
             stream.flush()
             os.fsync(stream.fileno())
         self._sync(path.parent)
@@ -108,15 +129,47 @@ class Store:
         os.replace(self._prepare(path, value), path)
         self._sync(path.parent)
 
-    @staticmethod
-    def _read(path: Path) -> dict[str, Any]:
+    @classmethod
+    def _read(cls, path: Path) -> dict[str, Any]:
+        """Exactly what was written. The checksum also finds damage that is still valid JSON, such as a changed number or a key that is there twice."""
         try:
-            value = json.loads(path.read_text(encoding="utf-8"))
+            value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_once)
         except (OSError, ValueError) as error:
             raise LoopError(f"state file {path.name} is unreadable") from error
-        if not isinstance(value, dict):
+        if not isinstance(value, dict) or value.pop("sum", None) != cls._sum(value):
             raise LoopError(f"state file {path.name} is unreadable")
         return value
+
+    def merges(self) -> dict[str, Any]:
+        """Every merge into the base branch that was ever seen: number, then "branch NAME" and "commit SHA". Both copies must be whole.
+
+        A note that is still there means a call was stopped while writing them: it alone is sure to be complete, and both are written again from it."""
+        if self.merges_note.exists():
+            self.keep_merges(self._read(self.merges_note))
+        first, second = (self._read(path) for path in self.merges_paths)
+        if first != second:
+            raise LoopError("state file merges.json is unreadable: its copy says something else")
+        return first
+
+    def keep_merges(self, value: dict[str, Any]) -> None:
+        for path in (self.merges_note, *self.merges_paths):
+            self.replace(path, value)
+        self.merges_note.unlink()
+        self._sync(self.root)
+
+    def damaged_merges(self) -> tuple[Path, dict[str, Any]]:
+        """The damaged copy and what the whole one says. Nothing is ever read out of a damaged one."""
+        if self.merges_note.exists():  # unreadable, or nobody would ask; either copy may be older than what it held
+            raise LoopError("the note of a stopped call is damaged; only a new installation helps")
+        for path, other in (self.merges_paths, self.merges_paths[::-1]):
+            try:
+                self._read(path)
+            except LoopError:
+                try:
+                    return path, self._read(other)
+                except LoopError as error:
+                    raise LoopError("both copies of the seen merges are damaged; only a new installation helps") from error
+        raise LoopError("the two copies of the seen merges differ; only a new installation helps")
 
     def current(self) -> dict[str, Any] | None:
         if not self.current_path.exists():
@@ -167,11 +220,18 @@ class Hub(amc.GhApi):
         super().__init__(repo, self._run)
         self.raw_runner = runner
         self.keep_open: Callable[[], int] = lambda: -1
+        self.saw: Callable[[list[Any]], None] = lambda answers: None
 
     def _run(self, command: Sequence[str], **options: Any) -> Any:
         """Every child keeps our lock open: after a crash no later run starts while a push or request is still on its way."""
         fd = self.keep_open()
         return self.raw_runner(command, pass_fds=[fd] if fd >= 0 else [], **options)
+
+    def _gh(self, *args: str) -> Any:
+        """Every answer goes to `saw` page by page, before anybody checks it, asks on or concludes anything."""
+        answer = super()._gh(*args)
+        self.saw(answer if isinstance(answer, list) else [answer])
+        return answer
 
     def now(self) -> datetime:
         """GitHub's clock. The clock of this machine decides nothing."""
@@ -186,6 +246,11 @@ class Hub(amc.GhApi):
         refs = self._pages(f"repos/{self.repo}/git/matching-refs/heads/{branch}", None)
         found = [ref["object"]["sha"] for ref in refs if ref.get("ref") == f"refs/heads/{branch}"]
         return self._sha(found[0]) if found else None
+
+    def branches_of(self, run: str) -> list[str]:
+        """Every branch that carries this run in its name, whatever fault number stands in front."""
+        refs = self._pages(f"repos/{self.repo}/git/matching-refs/heads/claude/issue-", None)
+        return [ref["ref"].removeprefix("refs/heads/") for ref in refs if str(ref.get("ref")).endswith(f"-{run}")]
 
     def pulls_of(self, branch: str) -> list[dict[str, Any]]:
         owner = self.repo.split("/")[0]
@@ -292,7 +357,43 @@ def read_slip(path: Path, owner_uid: int, listed: Sequence[str]) -> dict[str, An
 class Loop:
     def __init__(self, config: dict[str, Any], store: Store, hub: Any, commands: Any) -> None:
         self.config, self.store, self.hub, self.commands = config, store, hub, commands
+        if hub is not None:
+            hub.saw = self.saw
         self.repository = Path(config["repository"])
+
+    def saw(self, pulls: list[Any]) -> None:
+        """Keeps every merge into our base branch that an answer shows, ours or not."""
+        for pull in pulls:
+            if (isinstance(pull, dict) and type(pull.get("number")) is int and pull.get("merged_at")
+                    and (pull.get("base") or {}).get("ref") == self.config["base_branch"]):
+                head = pull.get("head") or {}
+                self.keep_merge(pull["number"], head.get("ref"), head.get("sha"))
+
+    def keep_merge(self, number: int, branch: Any, commit: Any = None) -> None:
+        """Every branch and commit this merge was ever shown with. Names are only added, so a later answer cannot undo an earlier one."""
+        known = self.store.merges()
+        before = known.get(str(number))
+        commit = sha_or_none(commit)  # anything else is no answer, and require_names asks again
+        branch = branch if isinstance(branch, str) else None
+        after = sorted({*(before or []), *(f"{kind} {name}" for kind, name in (("branch", branch), ("commit", commit)) if name)})
+        if after != before:
+            self.store.keep_merges({**known, str(number): after})
+
+    def unsettled(self, record: dict[str, Any]) -> list[int]:
+        """Merges of this attempt that nobody has measured or accepted yet. One matching name is enough."""
+        settled = {merge[0] for merge in record.get("accepted", [])} | ({record.get("pull")} if record["state"] == "measured" else set())
+        ours = {f"branch {record['branch']}", f"commit {record.get('head')}"}
+        return sorted({int(number) for number, names in self.store.merges().items() if ours & set(names)} - settled)
+
+    def require_names(self) -> None:
+        """A merge whose branch or commit is unknown could be ours. It is asked for once more, then it blocks."""
+        def unclear() -> list[int]:
+            return [int(number) for number, names in self.store.merges().items() if {name.split(" ")[0] for name in names} != {"branch", "commit"}]
+
+        for number in unclear():
+            self.hub.pull(number)  # the answer goes through saw()
+        if unclear():
+            raise LoopError(f"branch or commit of the merged pull requests {unclear()} is unknown")
 
     # --- git, without a work tree and without hooks ---------------------------------------------------------------
     def git(self, *args: str, data: bytes | None = None, env: dict[str, str] | None = None) -> bytes:
@@ -351,6 +452,7 @@ class Loop:
                 return "busy"
             self.hub.keep_open = lambda: self.store.lock_fd
             record = self.store.current()
+            self.store.merges()  # damaged: nothing goes on, not even an open attempt
             if record is None:
                 return self.start()
             if record["state"] in END_STATES:  # stopped between the last save and the archive
@@ -415,14 +517,16 @@ class Loop:
         since = amc._time(self.store._read(path).get("checked_until"))
         for pull in self.hub.closed_pulls_since(base_branch, since):
             head = pull.get("head") or {}
-            if "merged_at" not in pull or not head.get("ref") or not amc.SHA.fullmatch(str(head.get("sha"))):
+            if "merged_at" not in pull or not head.get("ref") or not is_sha(head.get("sha")):
                 raise LoopError("closed pull request is unreadable")
             if pull["merged_at"] is None:
                 continue
-            merge = (pull.get("number"), pull.get("merge_commit_sha"))
+            merge = (pull.get("number"), sha_or_none(pull.get("merge_commit_sha")))
             record = next((item for item in archive if item["branch"] == head["ref"] or item.get("head") == head["sha"]), None)
+            if record is not None and list(merge) in record.get("accepted", []):
+                continue  # the operator looked at it (scripts/self_fix_resolve.py)
             ours = record is not None and (record["branch"], record.get("head")) == (head["ref"], head["sha"])
-            if record is None or (ours and record.get("merge") and (record.get("pull"), record["merge"]) == merge):
+            if record is None or (ours and record["state"] == "measured" and (record.get("pull"), record["merge"]) == merge):
                 continue  # not our work, or exactly the merge that was already followed up
             if not ours or record.get("merge"):
                 raise LoopError(f"pull request {pull.get('number')} merged our branch or our commit in another way than known")
@@ -430,6 +534,10 @@ class Loop:
                           pulls=sorted({*record.get("pulls", []), merge[0]}))
             self.store.reopen(record)
             return True  # the checkpoint stays, so the next call looks for more
+        self.require_names()
+        for item in archive:  # seen at any time by anybody, even if GitHub does not show it now
+            for number in self.unsettled(item):
+                raise LoopError(f"pull request {number} merged our branch too and waits for the operator")
         until = now - timedelta(hours=1)
         if until > since:
             self.store.replace(path, {"checked_until": until.strftime("%Y-%m-%dT%H:%M:%SZ")})
@@ -531,8 +639,10 @@ class Loop:
             return self.measure(record)
         pulls = self.pulls(record, policy)
         merged = [pull for pull in pulls if pull["merged_at"] is not None]
-        if merged:
-            self.store.save(record, state="merged", pull=merged[0]["number"], merge=merged[0].get("merge_commit_sha"))
+        if merged:  # the first one that was seen stays the one to measure; a further one waits in unsettled()
+            first = (record.get("pull") if record["state"] == "merged" else None) or merged[0]["number"]
+            commit = next((sha_or_none(pull.get("merge_commit_sha")) for pull in merged if pull["number"] == first), None)
+            self.store.save(record, state="merged", pull=first, merge=commit)
             return "merged" if record["merge"] else "merged: waiting for the merge commit"
         if record["state"] == "merged":
             raise LoopError("the merged pull request is missing")
@@ -634,7 +744,7 @@ class Loop:
 
     def measure(self, record: dict[str, Any]) -> str:
         """A merged fix blocks the next fault until the operator's own check confirms that it runs and the fault is gone."""
-        if not amc.SHA.fullmatch(str(record.get("merge"))):
+        if not is_sha(record.get("merge")):
             raise LoopError("merge commit is unknown")
         try:
             answer = json.loads(self.commands.run("measure", [], json.dumps(
@@ -691,6 +801,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         store, hub = Store(Path(config["state"])), Hub(config["repo"])
         if args.command == "init":
             store.archive.mkdir(mode=0o700)
+            for path in store.merges_paths:
+                store._write(path, {}, os.O_EXCL)
             store._write(store.root / "checkpoint.json", {"checked_until": hub.now().strftime("%Y-%m-%dT%H:%M:%SZ")}, os.O_EXCL)
             result = "ready"
         else:

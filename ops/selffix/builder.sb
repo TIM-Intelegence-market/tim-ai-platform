@@ -1,0 +1,18 @@
+(version 1)
+; Builder: reads programs, writes its work folder, reaches only its proxy.
+(deny default)
+(allow process-exec process-fork)
+(allow signal (target same-sandbox))
+(allow process-info* (target same-sandbox))
+(allow sysctl-read)
+(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.system.logger"))
+(allow file-read-metadata)
+(allow file-read*
+  (literal "/") (literal "/dev/null") (literal "/dev/zero") (literal "/dev/random") (literal "/dev/urandom")
+  (subpath "/bin") (subpath "/sbin") (subpath "/usr") (subpath "/System/Library") (subpath "/System/Cryptexes")
+  (subpath "/System/Volumes/Preboot/Cryptexes") (subpath "/private/etc") (subpath "/private/var/db/timezone")
+  (subpath "/private/var/db/dyld") (subpath "/Library/TIM-selffix") (subpath "/Library/Developer/CommandLineTools")
+  (subpath (param "WORK")))
+(allow file-write* (subpath (param "WORK")) (literal "/dev/null"))
+(deny file-write-flags)  ; an immutable file would survive the clean-up
+(allow network-outbound (remote ip "localhost:18613"))

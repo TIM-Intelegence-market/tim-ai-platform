@@ -686,7 +686,7 @@ def pr_blockers(pr: dict[str, Any], policy: dict[str, Any], repo: str) -> list[s
         blockers.append("head is not in this repository")
     if not re.fullmatch(policy["head_branch_regex"], str(head.get("ref") or "")):
         blockers.append("head branch name does not match the worker pattern")
-    if not SHA.fullmatch(str(head.get("sha") or "")):
+    if not isinstance(head.get("sha"), str) or not SHA.fullmatch(head["sha"]):
         blockers.append("head SHA is missing or malformed")
     if _login(pr) not in {login.casefold() for login in policy["worker_logins"]}:
         blockers.append("author is not a configured worker identity")
@@ -778,7 +778,7 @@ def decide(api: Any, gate: Callable[[dict[str, Any]], list[str]], policy: dict[s
         except Exception as error:
             return Decision(number, "unknown", sha, [f"{type(error).__name__}: {error}"[:300]])
         if not isinstance(answer, dict) or answer.get("merged") is not True \
-                or not SHA.fullmatch(str(answer.get("sha"))):
+                or not isinstance(answer.get("sha"), str) or not SHA.fullmatch(answer["sha"]):
             return Decision(number, "unknown", sha, ["GitHub did not confirm the merge"])
         reasons = [f"merge commit {answer['sha']}"]
         try:

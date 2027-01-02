@@ -12,6 +12,7 @@ import pytest
 
 from scripts import auto_merge_controller as amc
 from scripts import self_fix_loop as sfl
+from scripts import self_fix_resolve as sfx
 from scripts import self_fix_review as sfr
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,6 +41,11 @@ class FakeHub:
         self.events, self.runs, self.closed_extra = [], {}, []
         self.lost, self.down, self.calls = set(), set(), []
         self.hidden = False  # the search finds no pull request for a while
+        self.saw = lambda answers: None
+
+    def _seen(self, pulls):
+        self.saw(pulls)  # as the real one does with every answer
+        return pulls
 
     def _call(self, name):
         self.calls.append(name)
@@ -70,7 +76,7 @@ class FakeHub:
 
     def closed_pulls_since(self, base, since):
         self._call("closed_pulls_since")
-        return copy.deepcopy([pull for pull in self.pulls if pull["state"] == "closed" and pull["updated_at"] >= stamp(since)])
+        return self._seen(copy.deepcopy([pull for pull in self.pulls if pull["state"] == "closed" and pull["updated_at"] >= stamp(since)]))
 
     def push(self, repository, sha, branch):
         self._call("push")
@@ -81,12 +87,18 @@ class FakeHub:
         self._call("branch_sha")
         return git(self.origin, "for-each-ref", "--format=%(objectname)", f"refs/heads/{branch}") or None
 
+    def branches_of(self, run):
+        return [name for name in git(self.origin, "for-each-ref", "--format=%(refname:short)", "refs/heads").split() if name.endswith(f"-{run}")]
+
     def pulls_of(self, branch):
         self._call("pulls_of")
-        return [] if self.hidden else copy.deepcopy([pull for pull in self.pulls if pull["head"]["ref"] == branch])
+        return [] if self.hidden else self._seen(copy.deepcopy([pull for pull in self.pulls if pull["head"]["ref"] == branch]))
+
+    def pull(self, number):
+        return self.pull_of(number, None)
 
     def pull_of(self, number, branch):
-        return copy.deepcopy(next(pull for pull in self.pulls if pull["number"] == number))
+        return self._seen([copy.deepcopy(next(pull for pull in self.pulls if pull["number"] == number))])[0]
 
     def add_pull(self, branch, state="open"):
         pull = {"number": 50 + len(self.pulls), "state": state, "merged_at": None, "merge_commit_sha": None, "updated_at": stamp(self.time),
@@ -199,7 +211,8 @@ def world(tmp_path):
     git(clone, "config", f"url.{origin}.insteadOf", f"https://github.com/{REPO}.git")
     inbox.mkdir()
     (state / "archive").mkdir(parents=True)
-    (state / "checkpoint.json").write_text(json.dumps({"checked_until": "2027-01-09T00:00:00Z"}))
+    sfl.Store(state).replace(state / "checkpoint.json", {"checked_until": "2027-01-09T00:00:00Z"})
+    sfl.Store(state).keep_merges({})
     config = {"repo": REPO, "base_branch": "platform-main", "repository": str(clone), "state": str(state), "inbox": str(inbox),
               "operator_uid": os.getuid(), "author": "TIM Worker <tim-worker@example.invalid>"}
 
@@ -969,3 +982,645 @@ def test_lock_is_really_exclusive(world):
         with pytest.raises(BlockingIOError):
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         os.close(handle)
+
+
+# --- the operator's helper (scripts/self_fix_resolve.py) ------------------------------------------------------------------
+
+def helper(world):
+    return sfx.Resolver(world.config, world.store, world.hub, world.commands)
+
+
+def test_the_helper_does_nothing_while_the_loop_is_on(world):
+    world.tick()
+    run = world.store.current()["run"]
+    for call in (lambda: helper(world).close(run, "n"), lambda: helper(world).measured(run, "n"), lambda: helper(world).accept(run, 50, "n"),
+                 lambda: helper(world).replace("current.json", "n", b"{}")):
+        with pytest.raises(sfl.LoopError, match="switched on"):
+            call()
+
+
+def test_a_foreign_commit_on_our_branch_is_closed_by_the_operator_only_after_two_readings(world):
+    world.tick()
+    run, pull = world.store.current()["run"], world.hub.pulls[0]
+    pull["head"]["sha"] = "d" * 40
+    with pytest.raises(sfl.LoopError, match="another head"):
+        world.tick(1)
+    switch_off(world)
+    with pytest.raises(sfl.LoopError, match="still open"):
+        helper(world).close(run, "n")
+    pull["state"] = "closed"
+    assert helper(world).close(run, "n") == "review withdrawn; call again"
+    assert helper(world).close(run, "n").startswith("first reading")
+    world.hub.time += timedelta(minutes=9)
+    assert helper(world).close(run, "n").startswith("first reading")
+    world.hub.time += timedelta(minutes=10)
+    assert helper(world).close(run, "gesehen") == "ended-unmerged"
+    assert [(item["state"], item["note"]) for item in world.store.archived()] == [("ended-unmerged", "gesehen")]
+
+
+def test_the_helper_never_turns_a_merge_into_not_merged(world):
+    world.tick()
+    run, pull = world.store.current()["run"], world.hub.pulls[0]
+    pull["head"]["sha"] = "d" * 40
+    world.hub.merge(pull)
+    switch_off(world)
+    assert helper(world).close(run, "n").startswith("it was merged") and world.store.current()["state"] == "merged"
+    assert helper(world).measured(run, "n") == "measured"
+    switch_off_and_on(world)
+    world.slip("2.json", fault=8)
+    assert world.tick(30) == "published"  # the accepted merge does not block a second time
+
+
+def test_a_merge_announced_outside_of_the_workflow_is_left_to_the_operator(world):
+    world.tick()
+    record = world.store.current()
+    world.hub.notes = [{"state": "pending", "description": f"{record['key']} pr=50 sha={record['head']} run=local-{'0' * 16}"}]
+    switch_off(world)
+    for _ in range(3):
+        try:
+            world.tick(0.5)
+        except sfl.LoopError as error:
+            assert "outside" in str(error)
+    world.hub.pulls[0]["state"] = "closed"
+    while world.store.current():
+        helper(world).close(record["run"], "n")
+        world.hub.time += timedelta(minutes=11)
+    assert world.archived() == ["ended-unmerged"]
+
+
+def test_a_second_merge_of_an_archived_attempt_is_accepted_one_by_one(world):
+    world.tick()
+    world.hub.merge(world.hub.pulls[0])
+    world.commands.measured = "fixed"
+    world.tick(), world.tick()
+    record = world.store.archived()[0]
+    for _ in range(2):
+        world.hub.merge(world.hub.add_pull(record["branch"]))
+    world.slip("2.json", fault=8)
+    with pytest.raises(sfl.LoopError, match="another way"):
+        world.tick(30)
+    switch_off(world)
+    with pytest.raises(sfl.LoopError, match="not a merge"):
+        world.hub.pull = lambda number: {"merged_at": "x", "head": {"ref": "other", "sha": "c" * 40}, "base": {"ref": "platform-main"}}
+        helper(world).accept(record["run"], 51, "n")
+    del world.hub.pull
+    helper(world).accept(record["run"], 51, "n")
+    switch_off_and_on(world)
+    with pytest.raises(sfl.LoopError, match="another way"):
+        world.tick()
+    switch_off(world)
+    helper(world).accept(record["run"], 52, "n")
+    switch_off_and_on(world)
+    assert world.tick() == "published"
+
+
+def test_only_an_unreadable_record_can_be_replaced_and_the_old_one_is_kept(world):
+    world.tick()
+    good = world.store.current()
+    switch_off(world)
+    raw = json.dumps({**good, "state": "publishing", "reserved_at": "2020-01-01T00:00:00Z"}).encode()
+    with pytest.raises(sfl.LoopError, match="readable"):
+        helper(world).replace("current.json", "n", raw)
+    world.store.current_path.write_text("{")
+    for name, data in (("current.json", b"{}"), ("current.json", json.dumps({**good, "state": "measured"}).encode()),
+                       ("checkpoint.json", raw), ("current.json", raw + b" {"),
+                       ("current.json", json.dumps({**good, "state": "publishing", "branch": "claude/issue-7-x"}).encode()),
+                       ("../inbox/1.json", raw), ("archive/" + "0" * 16 + ".json", raw)):
+        with pytest.raises((sfl.LoopError, ValueError)):
+            helper(world).replace(name, "n", data)
+    assert helper(world).replace("current.json", "n", raw) == "replaced"
+    assert (world.state / f"current.damaged-{good['run']}").read_text() == "{"
+    assert world.store.current()["reserved_at"] == stamp(world.hub.time)  # the daily limit counts from now, whatever was typed
+    world.hub.pulls[0]["state"] = "closed"
+    finish(world)
+    assert world.archived() == ["ended-unmerged"]
+
+
+def test_every_merge_of_an_attempt_needs_its_own_look(world):
+    world.tick()
+    run, pull = world.store.current()["run"], world.hub.pulls[0]
+    pull["head"]["sha"] = "d" * 40
+    world.hub.merge(pull)
+    other = world.hub.add_pull(pull["head"]["ref"])
+    switch_off(world)
+    with pytest.raises(sfl.LoopError, match="still open"):
+        helper(world).close(run, "n")
+    world.hub.merge(other)
+    other["merge_commit_sha"] = "f" * 40
+    assert "#51 was merged too" in helper(world).close(run, "n")
+    helper(world).measured(run, "n")
+    switch_off_and_on(world)
+    world.slip("2.json", fault=8)
+    with pytest.raises(sfl.LoopError, match="51 merged our branch or our commit"):
+        world.tick(30)
+    hide(world, 51)
+    with pytest.raises(sfl.LoopError, match="51 merged our branch too"):
+        world.tick()
+    other["merged_at"] = stamp(world.hub.time)
+    switch_off(world)
+    assert helper(world).accept(run, 51, "n") == "accepted"
+    switch_off_and_on(world)
+    assert world.tick() == "published"
+
+
+def test_the_first_merge_of_a_closed_attempt_must_still_be_measured(world):
+    world.tick()
+    record, pull = world.store.current(), world.hub.pulls[0]
+    pull["state"] = "closed"
+    finish(world)
+    assert world.archived() == ["ended-unmerged"]
+    pull["head"]["sha"] = "d" * 40
+    world.hub.merge(pull)
+    switch_off(world)
+    assert "open again" in helper(world).accept(record["run"], 50, "n")
+    assert (world.store.current()["state"], world.store.current()["merge"]) == ("merged", "e" * 40)
+    with pytest.raises(sfl.LoopError, match="finish it first"):
+        helper(world).accept(record["run"], 50, "n")
+    assert helper(world).measured(record["run"], "n") == "measured" and world.archived() == ["measured"]
+
+
+def test_a_replaced_archive_record_cannot_hide_a_merge(world):
+    world.tick()
+    world.hub.merge(world.hub.pulls[0])
+    world.commands.measured = "fixed"
+    world.tick(), world.tick()
+    switch_off(world)
+    good = world.store.archived()[0]
+    name, path = f"archive/{good['run']}.json", world.store.archive / f"{good['run']}.json"
+    later = stamp(world.hub.time)
+    stranger = world.hub.add_pull(None)  # merged, but nothing to do with this attempt
+    stranger.update(number=60, head={"ref": "other", "sha": "c" * 40})
+    world.hub.merge(stranger)
+    stranger["merge_commit_sha"] = "9" * 40
+    world.store.replace(world.state / "checkpoint.json", {"checked_until": later})
+    for wrong in ({**good, "merge": None}, {}):  # whole, but not what the loop needs
+        world.store.replace(path, wrong)
+        assert not helper(world).usable(name, path)
+    without = {key: value for key, value in good.items() if key not in {"merge", "pull"}}
+    for bad in ({**without, "state": "ended-unmerged"}, {**without, "state": "measured"}, {**good, "merge": "f" * 40}, {**good, "state": "ended-unmerged"},
+                {**good, "branch": "claude/issue-7-x"}, {key: value for key, value in good.items() if key != "head"}, {**good, "base": "0" * 40},
+                {key: value for key, value in
+                 {**without, "state": "discarded", "fault": 9, "branch": f"claude/issue-9-{good['run']}"}.items() if key != "head"},
+                {**good, "pull": 60, "merge": "9" * 40}):
+        with pytest.raises((sfl.LoopError, amc.ControllerError)):
+            helper(world).replace(name, "n", json.dumps(bad).encode())
+    os.link(path, path.with_suffix(f".damaged-{good['run']}"))  # an earlier call stopped right here
+    assert helper(world).replace(name, "n", json.dumps(good).encode()) == "replaced"
+    assert world.store.archived()[0]["merge"] == good["merge"]
+    assert json.loads((world.state / "checkpoint.json").read_text())["checked_until"] < later
+
+
+def test_an_unreadable_checkpoint_starts_again_before_the_oldest_attempt(world):
+    world.tick()
+    world.hub.pulls[0]["state"] = "closed"
+    finish(world)
+    switch_off(world)
+    path = world.state / "checkpoint.json"
+    with pytest.raises(sfl.LoopError, match="readable"):
+        helper(world).replace("checkpoint.json", "n", b"")
+    for text in ("{}", "x"):
+        path.write_text(text)
+        helper(world).replace("checkpoint.json", "n", b"")
+        base = int(git(world.origin, "show", "-s", "--format=%ct", world.store.archived()[0]["base"]))
+        assert json.loads(path.read_text())["checked_until"] == stamp(datetime.fromtimestamp(base, timezone.utc))
+    assert len(list(world.state.glob("checkpoint.damaged-*"))) == 2
+
+
+def test_a_replaced_open_record_never_writes_over_another_attempt(world):
+    world.tick()
+    world.hub.merge(world.hub.pulls[0])
+    world.commands.measured = "fixed"
+    world.tick(), world.tick()
+    switch_off(world)
+    old = world.store.archived()[0]
+    world.store.current_path.write_text("{")
+    with pytest.raises(sfl.LoopError, match="another attempt"):
+        helper(world).replace("current.json", "n", json.dumps({**old, "state": "publishing"}).encode())
+    assert world.store.archived() == [old]
+
+
+def test_two_merges_found_by_the_loop_itself_wait_for_the_operator_too(world):
+    world.tick()
+    world.hub.merge(world.hub.pulls[0])
+    world.hub.merge(world.hub.add_pull(world.hub.pulls[0]["head"]["ref"]))
+    world.commands.measured = "fixed"
+    world.tick(), world.tick()
+    assert world.archived() == ["measured"]
+    world.store.replace(world.state / "checkpoint.json", {"checked_until": stamp(world.hub.time + timedelta(days=1))})  # no time window helps here
+    world.slip("2.json", fault=8)
+    with pytest.raises(sfl.LoopError, match="51 merged our branch too"):
+        world.tick(30)
+
+
+def test_a_repaired_checkpoint_covers_the_open_attempt_too(world):
+    world.tick()
+    switch_off(world)
+    (world.state / "checkpoint.json").write_text("x")
+    helper(world).replace("checkpoint.json", "n", b"")
+    base = int(git(world.origin, "show", "-s", "--format=%ct", world.store.current()["base"]))
+    assert json.loads((world.state / "checkpoint.json").read_text())["checked_until"] == stamp(datetime.fromtimestamp(base, timezone.utc))
+
+
+def test_two_damaged_files_can_be_repaired_one_after_the_other(world):
+    world.tick()
+    world.hub.pulls[0]["state"] = "closed"
+    finish(world)
+    switch_off(world)
+    good = world.store.archived()[0]
+    (world.store.archive / f"{good['run']}.json").write_text("x")
+    (world.state / "checkpoint.json").write_text("x")
+    with pytest.raises(sfl.LoopError):
+        helper(world).replace("checkpoint.json", "n", b"")
+    assert helper(world).replace(f"archive/{good['run']}.json", "n", json.dumps(good).encode()) == "replaced"
+    helper(world).replace("checkpoint.json", "n", b"")
+    assert json.loads((world.state / "checkpoint.json").read_text())["checked_until"] < stamp(world.hub.time)
+
+
+def test_a_merge_once_seen_stays_known_when_github_forgets_it_for_a_while(world):
+    world.tick()
+    first = world.hub.pulls[0]
+    world.hub.merge(first)
+    first["merge_commit_sha"] = None
+    second = world.hub.add_pull(first["head"]["ref"])
+    world.hub.merge(second)
+    world.commands.measured = "fixed"
+    world.tick()
+    assert world.store.current()["pull"] == 50 and set(world.store.merges()) == {"50", "51"}
+    second["merged_at"], first["merge_commit_sha"] = None, "e" * 40
+    world.tick(), world.tick()
+    assert world.archived() == ["measured"]
+    world.store.replace(world.state / "checkpoint.json", {"checked_until": stamp(world.hub.time + timedelta(days=1))})
+    world.slip("2.json", fault=8)
+    with pytest.raises(sfl.LoopError, match="51 merged our branch too"):
+        world.tick(30)
+
+
+def test_a_replacement_keeps_every_merge_the_damaged_record_still_names(world):
+    world.tick()
+    world.hub.merge(world.hub.pulls[0])
+    world.commands.measured = "fixed"
+    world.tick(), world.tick()
+    switch_off(world)
+    good = world.store.archived()[0]
+    name, path = f"archive/{good['run']}.json", world.store.archive / f"{good['run']}.json"
+    second = world.hub.add_pull(good["branch"])
+    second["state"] = "closed"  # GitHub does not show the merge at the moment
+    path.write_text(json.dumps({**good, "pulls": [50, 51]}, indent=1)[:-3])
+    assert helper(world).replace(name, "n", json.dumps(good).encode()) == "replaced"
+    new = world.store.archived()[0]
+    assert (new["pulls"], new["pull"]) == ([50, 51], 50)
+    world.hub.hidden = True  # the search by branch finds nothing, the one by time does
+    world.hub.merge(second)
+    path.write_text("{")
+    with pytest.raises(sfl.LoopError, match="51, which the new record does not explain"):
+        helper(world).replace(name, "n", json.dumps(good).encode())
+
+
+def test_an_open_record_put_back_keeps_what_the_archive_knew(world):
+    world.tick()
+    world.hub.pulls[0]["state"] = "closed"
+    finish(world)
+    switch_off(world)
+    old = world.store.archived()[0]
+    world.store.replace(world.store.archive / f"{old['run']}.json", {**old, "pulls": [50, 51]})
+    world.hub.add_pull(old["branch"])["state"] = "closed"
+    world.store.current_path.write_text('{"accepted": [[50, "' + "e" * 40 + '"]], "pull": 5')
+    world.hub.pulls[0]["number"], world.hub.pulls[1]["number"] = 50, 51
+    with pytest.raises(sfl.LoopError, match="another attempt"):
+        helper(world).replace("current.json", "n", json.dumps({**old, "state": "publishing", "slip": "0" * 64}).encode())
+    assert helper(world).replace("current.json", "n", json.dumps({**old, "state": "publishing", "pulls": []}).encode()) == "replaced"
+    assert (world.store.current()["pulls"], world.store.current()["accepted"]) == ([5, 50, 51], [])
+
+
+@pytest.mark.parametrize("change", [{"state": []}, {"state": "merged"}, {"state": "merged", "pull": 50, "merge": "x"}, {"pulls": 5}, {"pulls": ["5"]},
+                                    {"accepted": [5]}])
+def test_a_damaged_field_makes_a_record_replaceable_instead_of_failing(world, change):
+    world.tick()
+    record = {key: value for key, value in world.store.current().items() if key != "pull"}
+    world.store.replace(world.store.current_path, {**record, **change})
+    assert not helper(world).usable("current.json", world.store.current_path)
+
+
+def test_a_missing_commit_never_proves_that_a_merge_is_ours(world):
+    world.tick()
+    record = {key: value for key, value in world.store.current().items() if key != "head"}
+    world.hub.pull = lambda number: {"number": number, "merged_at": "x", "merge_commit_sha": "e" * 40, "head": {"ref": "other"},
+                                     "base": {"ref": "platform-main"}}
+    with pytest.raises(sfl.LoopError, match="not a merge"):
+        helper(world).merge_of_attempt(record, 50)
+    record["head"] = "c" * 40
+    world.hub.pull = lambda number: {"number": 9, "merged_at": "x", "merge_commit_sha": "e" * 40, "head": {"ref": record["branch"]},
+                                     "base": {"ref": "platform-main"}}
+    with pytest.raises(sfl.LoopError, match="not a merge"):
+        helper(world).merge_of_attempt(record, 50)
+
+
+def test_close_measures_only_a_merge_into_our_base_branch(world):
+    world.tick()
+    run, first = world.store.current()["run"], world.hub.pulls[0]
+    first["base"] = {"ref": "elsewhere"}
+    world.hub.merge(first)
+    switch_off(world)
+    with pytest.raises(sfl.LoopError, match="not a merge"):
+        helper(world).close(run, "n")
+    world.hub.merge(world.hub.add_pull(first["head"]["ref"]))
+    helper(world).close(run, "n")
+    assert world.store.current()["pull"] == 51 and helper(world).unsettled(world.store.current()) == []
+
+
+def hide(world, *numbers):
+    """GitHub shows these merges no longer, and no time window helps."""
+    for pull in world.hub.pulls:
+        if pull["number"] in numbers:
+            pull["merged_at"] = None
+    world.store.replace(world.state / "checkpoint.json", {"checked_until": stamp(world.hub.time + timedelta(days=3))})
+
+
+@pytest.mark.parametrize("seen_by", ["show", "close without its commit", "close while another is open", "close when a single question fails", "follow"])
+def test_a_merge_seen_once_by_anybody_blocks_the_next_fault(world, monkeypatch, seen_by):
+    world.tick()
+    run, first = world.store.current()["run"], world.hub.pulls[0]
+    world.hub.merge(first)
+    problems = (sfl.LoopError, amc.ControllerError)
+    if seen_by == "show":
+        helper(world).show()
+    elif seen_by == "follow":
+        world.store.save(world.store.current(), pulls=[50, 77])
+        with monkeypatch.context() as patch, pytest.raises(problems):
+            patch.setattr(world.hub, "pull_of", lambda *a: (_ for _ in ()).throw(amc.ApiError("down")))
+            world.tick()
+        world.store.save(world.store.current(), pulls=[50])
+    else:
+        other = world.hub.add_pull(first["head"]["ref"]) if "another" in seen_by else None
+        if "single" in seen_by:
+            world.store.save(world.store.current(), pulls=[50, 77])
+        if "commit" in seen_by:
+            first["merge_commit_sha"] = None
+        switch_off(world)
+        with monkeypatch.context() as patch, pytest.raises(problems):
+            if "single" in seen_by:
+                patch.setattr(world.hub, "pull_of", lambda *a: (_ for _ in ()).throw(amc.ApiError("down")))
+            helper(world).close(run, "n")
+        world.store.save(world.store.current(), pulls=[50])
+        if other:
+            other["state"] = "closed"
+        switch_off_and_on(world)
+    hide(world, 50)
+    finish(world)
+    assert world.archived() == ["ended-unmerged"]
+    hide(world)
+    world.slip("2.json", fault=8)
+    with pytest.raises(sfl.LoopError, match="50 merged our branch too"):
+        world.tick(30)
+
+
+def test_a_further_merge_found_after_the_measurement_is_not_forgotten(world):
+    world.tick()
+    world.hub.merge(world.hub.pulls[0])
+    world.commands.measured = "fixed"
+    world.tick(), world.tick()
+    world.hub.merge(world.hub.add_pull(world.store.archived()[0]["branch"]))
+    world.slip("2.json", fault=8)
+    with pytest.raises(sfl.LoopError, match="another way"):
+        world.tick(30)
+    hide(world, 51)
+    with pytest.raises(sfl.LoopError, match="51 merged our branch too"):
+        world.tick()
+
+
+def test_a_merge_on_an_early_page_is_kept_when_a_later_page_fails(world):
+    pull = {"number": 51, "merged_at": "2027-01-10T00:00:00Z", "updated_at": "2027-01-10T00:00:00Z",
+            "head": {"ref": "x", "sha": "a" * 40}, "base": {"ref": "platform-main"}}
+    replies = [json.dumps([pull, {**pull, "number": 52, "base": {"ref": "other"}}]), "no json"]
+    hub = sfl.Hub(REPO, lambda command, **_: subprocess.CompletedProcess(command, 0, replies.pop(0), ""))
+    loop = sfl.Loop(world.config, world.store, hub, world.commands)
+    with pytest.raises(amc.ApiError):
+        loop.hub.closed_pulls_since("platform-main", datetime(2027, 1, 1, tzinfo=timezone.utc))
+    assert world.store.merges() == {"51": ["branch x", "commit " + "a" * 40]}
+
+
+@pytest.mark.parametrize("known", ["branch", "commit"])
+def test_a_merge_shown_with_one_name_still_blocks_after_a_repair_and_after_another_answer(world, known):
+    world.tick()
+    pull = world.hub.pulls[0]
+    pull["state"] = "closed"
+    branch, head = pull["head"]["ref"], pull["head"]["sha"]
+    finish(world)
+    loop = helper(world)
+    shown = {"number": 50, "merged_at": "x", "base": {"ref": "platform-main"}}
+    loop.saw([{**shown, "head": {"ref": branch, "sha": None} if known == "branch" else {"ref": None, "sha": head}}])
+    path = world.state / "merges.json"
+    path.write_bytes(path.read_bytes().rstrip()[:-1])
+    switch_off(world)
+    loop.replace("merges.json", "n", b"")
+    loop.replace("checkpoint.json", "n", b"")
+    switch_off_and_on(world)
+    hide(world)
+    world.slip("2.json", fault=8)
+    with pytest.raises(sfl.LoopError, match="is unknown"):
+        world.tick(30)
+    loop.saw([{**shown, "head": {"ref": "other", "sha": "b" * 40}}, {**shown, "head": {"ref": "third", "sha": "c" * 40}}])
+    with pytest.raises(sfl.LoopError, match="50 merged our branch too"):
+        world.tick()
+
+
+def test_a_merge_only_a_damaged_record_knew_is_kept(world):
+    world.tick()
+    good = world.store.current()
+    world.store.current_path.write_text(json.dumps({**good, "state": "merged", "pull": 50, "merge": None})[:-1])
+    switch_off(world)
+    helper(world).replace("current.json", "n", json.dumps({**good, "state": "publishing"}).encode())
+    assert helper(world).unsettled(world.store.current()) == [50]
+
+
+def test_a_damaged_record_that_speaks_of_a_merge_needs_its_number(world):
+    world.tick()
+    good = world.store.current()
+    world.store.current_path.write_text(json.dumps({**good, "state": "merged", "pull": 50, "merge": "e" * 40}).replace('"pull": 50', '"pull": #'))
+    switch_off(world)
+    new = {key: value for key, value in good.items() if key != "pull"} | {"state": "publishing"}
+    with pytest.raises(sfl.LoopError, match="name it as pull"):
+        helper(world).replace("current.json", "n", json.dumps(new).encode())
+    helper(world).replace("current.json", "n", json.dumps({**new, "pull": 50}).encode())
+    assert helper(world).unsettled(world.store.current()) == [50]
+
+
+@pytest.mark.parametrize("name", ["merges.json", "merges-copy.json"])
+@pytest.mark.parametrize("damage", [lambda text: text[:-5], lambda text: text.replace('"52"', '"51"'), lambda text: text.replace('"51"', '"53"'),
+                                    lambda text: text.replace("other", "others"), lambda text: "{}", None])
+def test_whatever_happens_to_one_copy_of_the_merges_nothing_is_lost(world, name, damage):
+    ours, theirs = ["branch claude/issue-7-" + "a" * 16, "commit " + "b" * 40], ["branch other", "commit " + "c" * 40]
+    good = {"50": ours, "51": ours, "52": theirs}
+    world.store.keep_merges(good)
+    assert world.store.merges() == good
+    path = world.state / name
+    path.write_text(damage(path.read_text())) if damage else path.unlink()
+    with pytest.raises(sfl.LoopError, match="is unreadable"):
+        world.store.merges()
+    switch_off(world)
+    assert "restored" in helper(world).replace("merges.json", "n", b"")
+    assert len(list(world.state.glob("*.damaged-merges"))) == (1 if damage else 0)
+    assert world.store.merges() == good and not helper(world).usable("checkpoint.json", world.state / "checkpoint.json")
+
+
+def test_two_damaged_copies_of_the_merges_block_for_good(world):
+    for path in world.store.merges_paths:
+        path.write_text("{}")
+    switch_off(world)
+    with pytest.raises(sfl.LoopError, match="new installation"):
+        helper(world).replace("merges.json", "n", b"{}")
+    assert helper(world).usable("checkpoint.json", world.state / "checkpoint.json")
+    with pytest.raises(sfl.LoopError, match="is unreadable"):
+        world.store.merges()
+
+
+@pytest.mark.parametrize("stop", ["merges-copy.json", "merges.json", "unlink"])
+@pytest.mark.parametrize("lost", [None, "merges-copy.json", "merges.json"])
+def test_a_stop_while_the_list_is_written_loses_nothing(world, monkeypatch, stop, lost):
+    """Also when the newer copy is damaged before anybody reads it again (round 14 of the review)."""
+    old = {"50": ["branch x", "commit " + "a" * 40]}
+    new = {**old, "51": ["branch x", "commit " + "b" * 40]}
+    world.store.keep_merges(old)
+    with monkeypatch.context() as patch:
+        real = world.store.replace
+
+        def stopped(path, value):
+            if path.name == stop:
+                raise KeyboardInterrupt
+            real(path, value)
+
+        patch.setattr(world.store, "replace", stopped)
+        if stop == "unlink":
+            patch.setattr(Path, "unlink", lambda path, missing_ok=False, real=Path.unlink: real(path, missing_ok) if missing_ok else stopped(Path(stop), None))
+        with pytest.raises(KeyboardInterrupt):
+            world.store.keep_merges(new)
+    if lost:
+        (world.state / lost).write_text("{")
+    assert world.store.merges() == new
+    assert not world.store.merges_note.exists() and {world.store._read(path) == new for path in world.store.merges_paths} == {True}
+
+
+def test_a_damaged_note_or_two_different_copies_block_for_good(world):
+    switch_off(world)
+    world.store.merges_note.write_text("{")
+    for _ in range(2):
+        with pytest.raises(sfl.LoopError, match="is unreadable"):
+            world.store.merges()
+        with pytest.raises(sfl.LoopError, match="new installation"):
+            helper(world).replace("merges.json", "n", b"")
+        world.store.merges_note.unlink(missing_ok=True)
+        world.store.replace(world.state / "merges.json", {"51": ["branch x"]})
+
+
+def test_a_damaged_list_stops_an_open_attempt_and_the_operator_too(world):
+    world.tick()
+    run = world.store.current()["run"]
+    (world.state / "merges-copy.json").write_text("{")
+    before = world.store.current_path.read_bytes()
+    switch_off(world)
+    tool = helper(world)
+    for call in (world.tick, tool.show, lambda: tool.close(run, "n"), lambda: tool.measured(run, "n"), lambda: tool.accept("a" * 16, 50, "n")):
+        with pytest.raises(sfl.LoopError, match="merges-copy.json is unreadable"):
+            call()
+    assert world.store.current_path.read_bytes() == before
+
+
+def test_a_name_that_is_there_twice_is_damage_even_if_the_last_value_is_right(world):
+    world.store.keep_merges({"51": ["branch x"]})
+    path = world.state / "merges.json"
+    path.write_text(path.read_text().replace('"51"', '"51": [], "51"', 1))
+    with pytest.raises(sfl.LoopError, match="is unreadable"):
+        world.store.merges()
+
+
+def test_a_record_written_with_its_old_checksum_gets_a_new_one(world):
+    path = world.state / "checkpoint.json"
+    world.store.replace(path, {**json.loads(path.read_text()), "checked_until": "2027-01-08T00:00:00Z"})
+    assert world.store._read(path) == {"checked_until": "2027-01-08T00:00:00Z"}
+
+
+@pytest.mark.parametrize("change", [('"measured"', '"discarded"'), ('"pull": 50', '"pull": 5'), ('"sum"', '"sun"')])
+def test_damage_that_is_still_valid_json_is_found(world, change):
+    world.tick()
+    world.hub.merge(world.hub.pulls[0])
+    world.commands.measured = "fixed"
+    world.tick(), world.tick()
+    path = world.store.archive / f"{world.store.archived()[0]['run']}.json"
+    assert change[0] in path.read_text()
+    path.write_text(path.read_text().replace(*change))
+    with pytest.raises(sfl.LoopError, match="is unreadable"):
+        world.store.archived()
+
+
+def test_a_torn_commit_is_no_answer(world):
+    world.tick()
+    branch, head = world.store.current()["branch"], world.store.current()["head"]
+    world.hub.pulls[0]["state"] = "closed"
+    finish(world)
+    loop = helper(world)
+    loop.saw([{"number": 50, "merged_at": "x", "base": {"ref": "platform-main"}, "head": {"ref": "other", "sha": head[:12]}}])
+    assert world.store.merges() == {"50": ["branch other"]} and branch
+    hide(world)
+    world.slip("2.json", fault=8)
+    with pytest.raises(sfl.LoopError, match="is unknown"):
+        world.tick(30)
+
+
+def test_close_keeps_a_new_number_before_it_gives_up(world):
+    world.tick()
+    world.hub.add_pull(world.hub.pulls[0]["head"]["ref"])
+    world.hub.pulls[0]["state"] = "closed"
+    switch_off(world)
+    with pytest.raises(sfl.LoopError, match="still open"):
+        helper(world).close(world.store.current()["run"], "n")
+    assert world.store.current()["pulls"] == [50, 51]
+
+
+def test_a_damaged_list_of_merges_blocks_and_keeps_what_can_be_read(world):
+    world.tick()
+    world.hub.merge(world.hub.pulls[0])
+    world.commands.measured = "fixed"
+    world.tick(), world.tick()
+    path = world.state / "merges.json"
+    before = world.store.merges()
+    path.write_text(path.read_text().rstrip()[:-1])
+    world.slip("2.json", fault=8)
+    with pytest.raises(sfl.LoopError, match="merges.json"):
+        world.tick(30)
+    switch_off(world)
+    assert "restored" in helper(world).replace("merges.json", "n", b"") and world.store.merges() == before
+    with pytest.raises(sfl.LoopError, match="readable"):
+        helper(world).replace("merges.json", "n", b"")
+    helper(world).replace("checkpoint.json", "n", b"")
+    switch_off_and_on(world)
+    assert world.tick() == "published"
+
+
+def test_an_open_record_put_back_takes_no_claim_along(world):
+    world.tick()
+    good = world.store.current()
+    switch_off(world)
+    world.store.current_path.write_text("{")
+    new = {**good, "state": "publishing", "accepted": [[51, "9" * 40]], "merge": "e" * 40, "seen": {"x": 1}}
+    assert helper(world).replace("current.json", "n", json.dumps(new).encode()) == "replaced"
+    assert world.store.current()["accepted"] == [] and not {"merge", "seen"} & set(world.store.current())
+
+
+def test_a_claimed_merge_in_an_attempt_that_ended_unmerged_hides_nothing(world):
+    world.tick()
+    good, pull = world.store.current(), world.hub.pulls[0]
+    switch_off(world)
+    world.store.current_path.write_text("{")
+    helper(world).replace("current.json", "n", json.dumps({**good, "state": "publishing", "merge": "e" * 40}).encode())
+    assert "merge" not in world.store.current()
+    pull["state"] = "closed"
+    finish(world)
+    path = world.store.archive / f"{good['run']}.json"
+    world.store.replace(path, {**world.store.archived()[0], "merge": "e" * 40})
+    world.hub.merge(pull)
+    switch_off_and_on(world)
+    world.slip("2.json", fault=8)
+    with pytest.raises(sfl.LoopError, match="another way"):
+        world.tick(30)
+    switch_off(world)
+    assert "open again" in helper(world).accept(good["run"], 50, "n")

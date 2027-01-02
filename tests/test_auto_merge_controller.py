@@ -255,6 +255,13 @@ def test_a_clean_worker_pr_is_merged_with_the_exact_sha():
     assert calls == [("merge", 7, SHA, "squash")]
 
 
+def test_a_number_of_forty_digits_is_no_commit():
+    api = FakeApi()
+    api.merge = lambda *a: {"merged": True, "sha": int("1" * 40)}
+    assert [item["outcome"] for item in outcome(api)[1]] == ["unknown"]
+    assert "head SHA is missing or malformed" in amc.pr_blockers(make_pr(head={**make_pr()["head"], "sha": int("1" * 40)}), POLICY, REPO)
+
+
 def test_labels_body_and_title_are_never_consulted():
     api = FakeApi(prs=[make_pr(labels=[{"name": "agent:auto-merge"}], body="Closes #1 <!-- TIM_CODEX_CLAUDE_RUN_V1 -->")])
     assert outcome(api)[2] == [("merge", 7, SHA, "squash")]

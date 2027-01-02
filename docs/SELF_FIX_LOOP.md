@@ -50,8 +50,15 @@ gepusht) oder `finishing → ended-unmerged`.
 6. **Nach dem Merge:** Erst wenn die Nachmessung „behoben“ meldet, ist der Vorgang zu Ende und der nächste Fehler darf beginnen.
 7. **Später Merge:** Vor jedem neuen Bau werden alle Merges seit dem letzten Abgleich mit dem ganzen Archiv verglichen, nach Branch und Commit. Passt nur eines
    von beiden oder ist es ein zweiter Merge nach der Nachmessung, sperrt das: Der Betreiber muss klären, was eingespielt wurde.
+   Jeder Merge nach `platform-main`, den irgendeine Antwort von GitHub zeigt, steht sofort und dauerhaft in `merges.json`, auch wenn der Aufruf danach
+   abbricht oder nur `show` lief. Gehört einer zu einem Versuch im Archiv und ist weder nachgemessen noch angenommen, sperrt er den nächsten Fehler.
+   Namen von Branch und Commit kommen dort nur dazu; fehlt einer, wird einmal nachgefragt und sonst gesperrt.
 
 Nicht Lesbares ändert keinen Zustand und sperrt neue Arbeit. Ein Zeitablauf allein gibt nie etwas frei.
+Jede Zustandsdatei trägt eine Prüfsumme; auch ein Schaden, der noch gültiges JSON ergibt, gilt als nicht lesbar.
+`merges.json` gibt es zweimal (`merges-copy.json`). Ist eine der beiden beschädigt, hält alles an, bis der Betreiber sie mit `replace merges.json` aus der
+anderen herstellt; aus der beschädigten wird nie etwas gelesen. Während beide geschrieben werden, steht die neue Liste zuerst in `merges-new.json`; nach
+einem Abbruch gilt nur sie. Ist sie beschädigt, sagen beide Verschiedenes oder sind beide beschädigt, bleibt es gesperrt, und nur eine neue Einrichtung hilft.
 
 ## Was das nicht beweist
 
@@ -62,6 +69,6 @@ Nicht Lesbares ändert keinen Zustand und sperrt neue Arbeit. Ein Zeitablauf all
 - Nach einem Absturz kann ein Kommando bis zu seiner Zeitgrenze weiterlaufen. Seine Antwort liest niemand mehr, und der verworfene Versuch zählt für
   den Tag. Es bekommt die Sperre des Veröffentlichers absichtlich nicht in die Hand.
 - Einige Sperren löst nur der Betreiber nach eigener Prüfung: unlesbarer Zustand, fremder Stand auf dem Branch, ein Merge außerhalb des Workflows.
-  Ein Hilfsbefehl dafür fehlt noch.
+  Dafür gibt es `scripts/self_fix_resolve.py` (nur bei ausgeschaltetem Schalter, Fakten kommen weiter von GitHub).
 - Bewegt sich `platform-main` nach der Veröffentlichung, endet der Versuch und zählt für den Tag.
-- Einrichtung am Mac, Zugänge und das Verhalten des echten GitHub sind noch nicht erprobt.
+- Die Einrichtung am Mac steht in [`SELF_FIX_MAC.md`](SELF_FIX_MAC.md). Sie, die Zugänge und das Verhalten des echten GitHub sind noch nicht erprobt.
