@@ -1446,14 +1446,36 @@ def test_a_damaged_record_that_speaks_of_a_merge_needs_its_number(world):
     assert helper(world).unsettled(world.store.current()) == [50]
 
 
-@pytest.mark.parametrize("cut", ['"],"51"', '"51"'])
-def test_no_number_of_a_damaged_list_can_be_left_out(world, cut):
+@pytest.mark.parametrize("old, new", [(']', ''), ('"51"', '"51'), ('"51"', '51"'), ('"51"', '"51."'), ('"51"', '"x51y"'), ('"51"', None)])
+def test_no_number_of_a_damaged_list_can_be_left_out(world, old, new):
     entry = ["branch claude/issue-7-" + "a" * 16, "commit " + "b" * 40]
-    text = json.dumps({"50": entry, "51": entry}, separators=(",", ":"))
-    (world.state / "merges.json").write_text(text.replace(cut, '","51"' if "]" in cut else '"51', 1))
+    text = json.dumps({"50": entry, "51": entry}, indent=1)
+    (world.state / "merges.json").write_text(text.split(old)[0] + '"51' if new is None else text.replace(old, new, 1))
     switch_off(world)
     with pytest.raises(sfl.LoopError, match=r"still shows: \['51'\]"):
         helper(world).replace("merges.json", "n", json.dumps({"50": entry}).encode())
+
+
+def test_branches_that_look_like_numbers_or_commits_are_asked_for_as_branches(world):
+    good = {"50": ["branch " + "a" * 40, "commit " + "b" * 40], "51": ["branch 123", "commit " + "c" * 40]}
+    (world.state / "merges.json").write_text(json.dumps(good, indent=1)[:-1])
+    switch_off(world)
+    helper(world).replace("merges.json", "n", json.dumps(good).encode())
+    assert world.store.merges() == good
+
+
+def test_a_torn_commit_is_no_answer(world):
+    world.tick()
+    branch, head = world.store.current()["branch"], world.store.current()["head"]
+    world.hub.pulls[0]["state"] = "closed"
+    finish(world)
+    loop = helper(world)
+    loop.saw([{"number": 50, "merged_at": "x", "base": {"ref": "platform-main"}, "head": {"ref": "other", "sha": head[:12]}}])
+    assert world.store.merges() == {"50": ["branch other"]} and branch
+    hide(world)
+    world.slip("2.json", fault=8)
+    with pytest.raises(sfl.LoopError, match="is unknown"):
+        world.tick(30)
 
 
 def test_close_keeps_a_new_number_before_it_gives_up(world):

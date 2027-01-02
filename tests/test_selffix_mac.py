@@ -53,7 +53,7 @@ NEW = "tests/test_selffix_7_0123456789abcdef.py"
     ["tester", NEW + "\n"], ["reviewer"], ["reviewer", "judge", "--config"], ["reviewer", "steal"], ["publisher", "resolve"], ["resolve"],
     ["resolve", "show; id"], ["resolve", "--help"], ["resolve", "close", "0" * 16], ["resolve", "close", "0" * 16, "--config=x"], ["resolve", "sho"],
     ["resolve", "replace", "../x", "n"], ["resolve", "show", "x"], ["resolve", "close", "0" * 16, "a\nb"],
-    ["login", "x"], ["probe", "root"], ["probe", "tester", "x"], ["sh"],
+    ["login", "x"], ["probe", "root"], ["probe", "tester", "x"], ["sh"], ["smoke"], ["smoke", "tests/test_old.py"],
 ])
 def test_any_other_command_is_refused(launch, line):
     with pytest.raises(launch.Refused):
@@ -70,7 +70,7 @@ def test_sudo_offers_the_publisher_exactly_what_the_loop_calls(launch, install):
     allowed = [item.split("/bin/launch ")[1].strip() for item in re.search(r"Cmnd_Alias TIM_SELFFIX = (.*)", text)[1].split(",")]
     assert allowed == ["builder", "tester", "tester tests/test_selffix_*.py", "reviewer judge", "reviewer pass", "reviewer withdraw", "measure"]
     assert {line.split()[0] for line in allowed} == launch.FROM_PUBLISHER
-    assert not {"publisher", "resolve", "login", "probe", "linger"} & launch.FROM_PUBLISHER
+    assert not {"publisher", "resolve", "login", "probe", "linger", "smoke"} & launch.FROM_PUBLISHER
     # macOS has Todd Miller's sudo. The rewrite sudo-rs, which Ubuntu installs as `visudo` since 25.10, knows neither `Defaults!` nor these patterns.
     for program in filter(None, map(shutil.which, ("visudo", "visudo.ws"))):
         if "grammar version" in subprocess.run([program, "-V"], capture_output=True, text=True).stdout:
@@ -415,7 +415,7 @@ def mac(install, monkeypatch, tmp_path):
         (tmp_path / name).mkdir()
         monkeypatch.setattr(install, name, tmp_path / name)
         monkeypatch.setattr(install.launch, name, tmp_path / name)
-    place.data = tmp_path / "DATA"
+    place.data, place.base = tmp_path / "DATA", tmp_path / "BASE"
     for name in ("control", "publisher/state/archive"):
         (place.data / name).mkdir(parents=True)
     (place.data / "publisher/state/archive/a.json").write_text("{}")
@@ -476,6 +476,31 @@ def test_network_rules_are_taken_back_only_when_we_loaded_them(install, mac):
     mac.rules = ["b", "c"]
     install.remove()
     assert [call[-2:] for call in mac.calls if "-F" in call] == [("-F", "rules")]
+
+
+@pytest.mark.parametrize("ends", [None, KeyboardInterrupt])
+def test_the_permission_to_start_comes_only_after_the_last_attempt(install, mac, monkeypatch, ends):
+    (mac.base / "etc").mkdir()
+    (mac.base / "etc/probe.json").write_text("{}")
+    proved = install.CONTROL / "proved"
+    proved.write_text("old")
+    monkeypatch.setattr(install, "attempts", lambda *a: ({}, []))
+    monkeypatch.setattr(install, "lingering", lambda role: [])
+    monkeypatch.setattr(install.launch, "fingerprint", lambda: "new")
+
+    def smoke():
+        assert not proved.exists()
+        if ends:
+            raise ends
+
+    monkeypatch.setattr(install, "smoke", smoke)
+    if ends:
+        with pytest.raises(ends):
+            install.check()
+        assert not proved.exists()
+    else:
+        install.check()
+        assert proved.read_text() == "new"
 
 
 def test_a_begun_removal_is_known_to_every_launcher_that_still_waits(install, mac, monkeypatch):

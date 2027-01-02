@@ -38,7 +38,7 @@ HOSTS = {"publisher": GITHUB, "reviewer": (*GITHUB, "chatgpt.com", "auth.openai.
 PROXY_PORTS = {"publisher": 18611, "reviewer": 18612, "builder": 18613}
 SANDBOXED = {"builder", "tester"}
 FROM_PUBLISHER = {"builder", "tester", "reviewer", "measure"}
-LIMITS = {"builder": 900, "tester": 5400, "reviewer": 1800, "publisher": 21600, "login": 900, "resolve": 300, "probe": 240, "linger": 5}
+LIMITS = {"builder": 900, "tester": 5400, "reviewer": 1800, "publisher": 21600, "login": 900, "resolve": 300, "probe": 240, "linger": 5, "smoke": 900}
 MAX_INPUT, MAX_OUTPUT, MAX_FILE = 500_000_000, 60_000_000, 300_000_000
 MIN_FREE, MAX_LOAD = 15_000_000_000, 15.0
 NEW_TEST = re.compile(r"tests/test_selffix_[0-9]{1,9}_[0-9a-f]{16}\.py")
@@ -320,7 +320,7 @@ def command_of(action: str, arguments: list[str]) -> tuple[str, list[str]]:
     tim, run = [PYTHON, "-IB", str(BASE / "bin/tim.py")], [PYTHON, "-IB"]
     if action == "builder" and not arguments:
         return "builder", [*run, str(BASE / "bin/builder.py")]
-    if action == "tester" and (not arguments or len(arguments) == 1 and NEW_TEST.fullmatch(arguments[0])):
+    if action in {"tester", "smoke"} and (len(arguments) == 1 and NEW_TEST.fullmatch(arguments[0]) or action == "tester" and not arguments):
         return "tester", [str(BASE / "testenv/bin/python3"), "-IB", str(BASE / "bin/tester.py"), *arguments]
     if action == "reviewer" and arguments in (["judge"], ["pass"], ["withdraw"]):
         return "reviewer", [*tim, "self_fix_review", "--config", str(BASE / "etc/reviewer.json"), *arguments]
@@ -371,7 +371,7 @@ def supervise(action: str, role: str, command: list[str], interactive: bool, tak
     uid, work, deadline = ROLES[role], DATA / "work" / role, time.monotonic() + LIMITS[action]
     if shutil.disk_usage(DATA).free < MIN_FREE:
         raise Refused("too little free disk space")
-    if action == "tester" and os.getloadavg()[0] > MAX_LOAD:
+    if action in {"tester", "smoke"} and os.getloadavg()[0] > MAX_LOAD:
         raise Refused("this Mac is too busy")
     with open(CONTROL / f"{role}.lock", "w", encoding="utf-8") as lock, open(CONTROL / "maintenance.lock", "a", encoding="utf-8") as maintenance:
         try:
@@ -384,7 +384,7 @@ def supervise(action: str, role: str, command: list[str], interactive: bool, tak
             raise Refused(f"{role} is already running") from error
         require_installed()  # only now, with both locks, nobody can take the installation away any more
         require_account(role)
-        if action not in {"probe", "linger"}:
+        if action not in {"probe", "linger", "smoke"}:  # the attempts of the check itself, which only root can start
             require_proof()
         with tempfile.TemporaryFile() as source, tempfile.TemporaryFile() as target, open(CONTROL / f"{action}.log", "wb") as log:
             child = proxy = None
@@ -483,7 +483,7 @@ def main(argv: list[str]) -> int:
             return 0
         role, command = command_of(action, arguments)
         data = supervise(action, role, command, interactive=action in {"publisher", "resolve", "login"},
-                         takes_input=action in {"builder", "tester", "reviewer"} or action == "resolve" and arguments[0] == "replace",
+                         takes_input=action in {"builder", "tester", "smoke", "reviewer"} or action == "resolve" and arguments[0] == "replace",
                          sandboxed="bare" not in arguments)  # the check also tries users and network rules without the sandbox
         sys.stdout.buffer.write(data)
         sys.stdout.flush()

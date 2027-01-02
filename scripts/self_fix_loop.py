@@ -122,10 +122,15 @@ class Store:
     def merges(self) -> dict[str, Any]:
         """Every merge into the base branch that was ever seen: number, then "branch NAME" and "commit SHA"."""
         value = self._read(self.merges_path)
-        if not all(re.fullmatch(r"[0-9]+", number) and isinstance(names, list) and all(isinstance(name, str) for name in names)
-                   for number, names in value.items()):
+        if not self.are_merges(value):
             raise LoopError("state file merges.json is unreadable")
         return value
+
+    @staticmethod
+    def are_merges(value: Any) -> bool:
+        return isinstance(value, dict) and all(
+            re.fullmatch(r"[1-9][0-9]{0,8}", number) and isinstance(names, list)
+            and all(isinstance(name, str) and re.fullmatch(r"(?s:branch .+)|commit [0-9a-f]{40}", name) for name in names) for number, names in value.items())
 
     def current(self) -> dict[str, Any] | None:
         if not self.current_path.exists():
@@ -329,7 +334,9 @@ class Loop:
         """Every branch and commit this merge was ever shown with. Names are only added, so a later answer cannot undo an earlier one."""
         known = self.store.merges()
         before = known.get(str(number))
-        after = sorted({*(before or []), *(f"{kind} {name}" for kind, name in (("branch", branch), ("commit", commit)) if name and isinstance(name, str))})
+        commit = commit if amc.SHA.fullmatch(str(commit)) else None  # anything else is no answer, and require_names asks again
+        branch = branch if isinstance(branch, str) else None
+        after = sorted({*(before or []), *(f"{kind} {name}" for kind, name in (("branch", branch), ("commit", commit)) if name)})
         if after != before:
             self.store.replace(self.store.merges_path, {**known, str(number): after})
 

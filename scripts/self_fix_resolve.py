@@ -220,13 +220,16 @@ class Resolver(loop.Loop):
 
     @staticmethod
     def require_all_named(text: str, merges: Any) -> None:
-        """Nobody guesses what belongs together in a damaged list: the operator writes it anew, and everything still readable must be in it."""
-        if (not isinstance(merges, dict) or not all(re.fullmatch(r"[1-9][0-9]{0,8}", number) and isinstance(names, list) for number, names in merges.items())
-                or not all(isinstance(name, str) and re.fullmatch(r"branch .+|commit [0-9a-f]{40}", name) for names in merges.values() for name in names)):
+        """Nobody guesses what belongs together in a damaged list: the operator writes it anew, and everything still readable must be in it.
+
+        A number that was none (a torn one, say) is written down with any branch and commit that is not ours."""
+        if not loop.Store.are_merges(merges):
             raise loop.LoopError('the new list is not of the form {"51": ["branch NAME", "commit SHA"]}')
         names = {name for entry in merges.values() for name in entry}
-        missing = {number for number in re.findall(r"(?<![\w/.-])[0-9]{1,9}(?=[^\w/.-])", text)} - set(merges)
-        missing |= {f"commit {sha}" for sha in re.findall(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])", text)} - names
+        # every run of digits outside of a name counts as a number, whatever is broken around it; better one too many than one too few
+        outside = re.sub(r'(branch|commit) [^\s",:\[\]{}]*', " ", text)
+        missing = {str(int(number)) for number in re.findall(r"(?<![0-9])[0-9]{1,9}(?![0-9])", outside) if int(number)} - set(merges)
+        missing |= {f"commit {sha}" for sha in re.findall(r"(?<!branch )(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])", text)} - names
         missing |= {f"branch {branch}" for branch in re.findall(r"claude/issue-[0-9]+-[0-9a-f]{16}(?![\w/.-])", text)} - names
         if missing:
             raise loop.LoopError(f"the new list lacks what the damaged one still shows: {sorted(missing)}")

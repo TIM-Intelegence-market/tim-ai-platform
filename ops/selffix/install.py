@@ -540,12 +540,9 @@ def check() -> None:
         say(f"Nicht prüfbar, weil nicht vorhanden oder ohne Antwort: {', '.join(open_points)}")
     if bad:
         raise Failed("not separated: " + "; ".join(bad)[:3000])
-    (CONTROL / "proved").write_text(launch.fingerprint(), encoding="utf-8")
-    try:
-        smoke()
-    except BaseException:
-        (CONTROL / "proved").unlink()
-        raise
+    smoke()
+    (CONTROL / "proved.new").write_text(launch.fingerprint(), encoding="utf-8")
+    os.replace(CONTROL / "proved.new", CONTROL / "proved")  # last of all: whatever ends the check earlier leaves no permission behind
     say("PASS: alle Ausbruchsversuche gescheitert, Tester und Datenbank laufen.")
 
 
@@ -557,13 +554,13 @@ def smoke() -> None:
         info.size = len(SMOKE_TEST.encode())
         archive.addfile(info, io.BytesIO(SMOKE_TEST.encode()))
     for _ in range(20):
-        done = launched("tester", SMOKE, data=buffer.getvalue())
+        done = launched("smoke", SMOKE, data=buffer.getvalue())
         if b"too busy" not in done.stderr:
             break
         say("  Der Mac ist gerade ausgelastet, neuer Versuch in einer Minute.")
         time.sleep(60)
     if done.returncode or not passed(done.stdout):
-        log = CONTROL / "tester.log"
+        log = CONTROL / "smoke.log"
         text = log.read_text(encoding="utf-8", errors="replace")[-1500:] if log.exists() else ""
         raise Failed(f"the tester does not work: {done.stderr.decode('utf-8', 'replace').strip()} {text}")
     if launch.processes(ROLES["tester"]) or (DATA / "work/tester").exists() or launch.shared_memory(ROLES["tester"]):
