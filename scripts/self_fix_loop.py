@@ -120,9 +120,10 @@ class Store:
         return value
 
     def merges(self) -> dict[str, Any]:
-        """Every merge into the base branch that was ever seen: number, then branch and commit."""
+        """Every merge into the base branch that was ever seen: number, then the names of its branch and commit."""
         value = self._read(self.merges_path)
-        if not all(re.fullmatch(r"[0-9]+", number) and isinstance(entry, list) and len(entry) == 2 for number, entry in value.items()):
+        if not all(re.fullmatch(r"[0-9]+", number) and isinstance(names, list) and all(isinstance(name, str) for name in names)
+                   for number, names in value.items()):
             raise LoopError("state file merges.json is unreadable")
         return value
 
@@ -317,20 +318,35 @@ class Loop:
         self.repository = Path(config["repository"])
 
     def saw(self, pulls: list[Any]) -> None:
-        """Keeps number, branch and commit of every merge into our base branch, ours or not. Nothing is ever taken out again."""
+        """Keeps every merge into our base branch that an answer shows, ours or not."""
+        for pull in pulls:
+            if (isinstance(pull, dict) and type(pull.get("number")) is int and pull.get("merged_at")
+                    and (pull.get("base") or {}).get("ref") == self.config["base_branch"]):
+                head = pull.get("head") or {}
+                self.keep_merge(pull["number"], head.get("ref"), head.get("sha"))
+
+    def keep_merge(self, number: int, *names: Any) -> None:
+        """Every branch and commit this merge was ever shown with. Names are only added, so a later answer cannot undo an earlier one."""
         known = self.store.merges()
-        new = {str(pull["number"]): [(pull.get("head") or {}).get("ref"), (pull.get("head") or {}).get("sha")] for pull in pulls
-               if isinstance(pull, dict) and type(pull.get("number")) is int and pull.get("merged_at")
-               and (pull.get("base") or {}).get("ref") == self.config["base_branch"]}
-        new = {number: entry for number, entry in new.items() if None in known.get(number, [None])}
-        if new:
-            self.store.replace(self.store.merges_path, {**known, **new})
+        before = known.get(str(number))
+        after = sorted({*(before or []), *(name for name in names if name and isinstance(name, str))})
+        if after != before:
+            self.store.replace(self.store.merges_path, {**known, str(number): after})
 
     def unsettled(self, record: dict[str, Any]) -> list[int]:
-        """Merges of this attempt that nobody has measured or accepted yet."""
+        """Merges of this attempt that nobody has measured or accepted yet. One matching name is enough."""
         settled = {merge[0] for merge in record.get("accepted", [])} | ({record.get("pull")} if record["state"] == "measured" else set())
-        ours = {int(number) for number, (branch, sha) in self.store.merges().items() if branch == record["branch"] or (sha and sha == record.get("head"))}
-        return sorted(ours - settled)
+        return sorted({int(number) for number, names in self.store.merges().items() if {record["branch"], record.get("head")} & set(names)} - settled)
+
+    def require_names(self) -> None:
+        """A merge whose branch or commit is unknown could be ours. It is asked for once more, then it blocks."""
+        def unclear() -> list[int]:
+            return [int(number) for number, names in self.store.merges().items() if {bool(amc.SHA.fullmatch(name)) for name in names} != {True, False}]
+
+        for number in unclear():
+            self.hub.pull(number)  # the answer goes through saw()
+        if unclear():
+            raise LoopError(f"branch or commit of the merged pull requests {unclear()} is unknown")
 
     # --- git, without a work tree and without hooks ---------------------------------------------------------------
     def git(self, *args: str, data: bytes | None = None, env: dict[str, str] | None = None) -> bytes:
@@ -470,6 +486,7 @@ class Loop:
                           pulls=sorted({*record.get("pulls", []), merge[0]}))
             self.store.reopen(record)
             return True  # the checkpoint stays, so the next call looks for more
+        self.require_names()
         for item in archive:  # seen at any time by anybody, even if GitHub does not show it now
             for number in self.unsettled(item):
                 raise LoopError(f"pull request {number} merged our branch too and waits for the operator")

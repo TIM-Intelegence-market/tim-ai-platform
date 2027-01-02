@@ -52,6 +52,7 @@ gepusht) oder `finishing → ended-unmerged`.
    von beiden oder ist es ein zweiter Merge nach der Nachmessung, sperrt das: Der Betreiber muss klären, was eingespielt wurde.
    Jeder Merge nach `platform-main`, den irgendeine Antwort von GitHub zeigt, steht sofort und dauerhaft in `merges.json`, auch wenn der Aufruf danach
    abbricht oder nur `show` lief. Gehört einer zu einem Versuch im Archiv und ist weder nachgemessen noch angenommen, sperrt er den nächsten Fehler.
+   Namen von Branch und Commit kommen dort nur dazu; fehlt einer, wird einmal nachgefragt und sonst gesperrt.
 
 Nicht Lesbares ändert keinen Zustand und sperrt neue Arbeit; ein beschädigtes `merges.json` hält auch das Abschließen an, bis der Betreiber es ersetzt. Ein Zeitablauf allein gibt nie etwas frei.
 

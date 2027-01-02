@@ -44,9 +44,11 @@ class Resolver(loop.Loop):
             raise loop.LoopError("this attempt is not the open one")
         return record
 
-    def readings(self, record: dict[str, Any]) -> list[dict[str, Any]]:
-        """All pull requests of the branch, whatever commit they hold now."""
+    def readings(self, record: dict[str, Any], keep: bool = True) -> list[dict[str, Any]]:
+        """All pull requests of the branch, whatever commit they hold now. New numbers go into the open record before any further question."""
         pulls = {pull["number"]: pull for pull in self.hub.pulls_of(record["branch"])}
+        if keep and set(pulls) - set(record.get("pulls", [])):
+            self.store.save(record, pulls=sorted({*record.get("pulls", []), *pulls}))
         for number in record.get("pulls", []):
             if number not in pulls:
                 pulls[number] = self.hub.pull_of(number, record["branch"])
@@ -206,6 +208,14 @@ class Resolver(loop.Loop):
         raise loop.LoopError("too many damaged copies")
 
     @staticmethod
+    def merged_in(text: str) -> set[int]:
+        """Pull requests a damaged record calls merged."""
+        merged = re.findall(r'\[\s*([0-9]{1,9})\s*,\s*"[0-9a-f]{40}"', text)  # as in "accepted"
+        if re.search(r'"state"\s*:\s*"(merged|measured)"|"merge"\s*:\s*"', text):
+            merged += re.findall(r'"pull"\s*:\s*([0-9]{1,9})', text)
+        return set(map(int, merged))
+
+    @staticmethod
     def keep_known(record: dict[str, Any], *texts: str) -> None:
         """Pull requests an old record still names, readable or not, go into the new one, so that each is asked for by itself."""
         for text in texts:
@@ -231,7 +241,7 @@ class Resolver(loop.Loop):
         seen |= set(self.hub.branches_of(record["run"]))
         if any(str(branch).endswith(f"-{record['run']}") and branch != record["branch"] for branch in seen):
             raise loop.LoopError("GitHub knows this run under another fault number")
-        for pull in self.readings(record):  # those the search finds and those the record names
+        for pull in self.readings(record, keep=False):  # those the search finds and those the record names
             if pull["state"] != "closed" or (pull["merged_at"] is not None and self.merge_of(pull) not in named):
                 raise loop.LoopError(f"GitHub shows pull request {pull['number']}, which the new record does not explain")
 
@@ -258,10 +268,11 @@ class Resolver(loop.Loop):
         if self.usable(name, path):
             raise loop.LoopError("this file is readable and stays")
         if name == "merges.json":
-            entries = re.findall(r'"([0-9]{1,9})"\s*:\s*\[\s*"([^"\\]*)"\s*,\s*"([0-9a-f]{40})"\s*\]', path.read_text(encoding="utf-8", errors="replace"))
+            # a number whose names cannot be read stays without them, and the loop then asks for it or blocks
+            entries = re.findall(r'"([0-9]{1,9})"\s*:\s*(?:\[([^\]]*))?', path.read_text(encoding="utf-8", errors="replace"))
             self.keep(path, "merges")
             self.store.replace(self.store.root / "checkpoint.json", {})  # first: what cannot be read any more must be looked for again
-            self.store.replace(path, {number: [branch, sha] for number, branch, sha in entries})
+            self.store.replace(path, {number: re.findall(r'"([^"\\]+)"', names) for number, names in entries})
             return f"{len(entries)} merges could still be read; now replace checkpoint.json, then all since the oldest attempt are compared again"
         if name == "checkpoint.json":
             self.keep(path, "checkpoint")
@@ -293,6 +304,8 @@ class Resolver(loop.Loop):
             if self.usable("checkpoint.json", checkpoint):  # a damaged one blocks until it is replaced as well, and then starts before this attempt
                 until = amc._time(self.store._read(checkpoint)["checked_until"])
                 self.compare_again_from(min(start, until))  # what the damaged record hid is compared once more
+        for number in sorted(self.merged_in(known)):
+            self.keep_merge(number, record["branch"])  # settled only if the new record says so and GitHub agreed
         self.keep(path, record["run"])
         self.store.replace(path, record)
         return "replaced"

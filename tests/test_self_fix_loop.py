@@ -1396,7 +1396,51 @@ def test_a_merge_on_an_early_page_is_kept_when_a_later_page_fails(world):
     loop = sfl.Loop(world.config, world.store, hub, world.commands)
     with pytest.raises(amc.ApiError):
         loop.hub.closed_pulls_since("platform-main", datetime(2027, 1, 1, tzinfo=timezone.utc))
-    assert world.store.merges() == {"51": ["x", "a" * 40]}
+    assert world.store.merges() == {"51": ["a" * 40, "x"]}
+
+
+@pytest.mark.parametrize("known", ["branch", "commit"])
+def test_a_merge_shown_with_one_name_still_blocks_after_a_repair_and_after_another_answer(world, known):
+    world.tick()
+    pull = world.hub.pulls[0]
+    pull["state"] = "closed"
+    branch, head = pull["head"]["ref"], pull["head"]["sha"]
+    finish(world)
+    loop = helper(world)
+    shown = {"number": 50, "merged_at": "x", "base": {"ref": "platform-main"}}
+    loop.saw([{**shown, "head": {"ref": branch, "sha": None} if known == "branch" else {"ref": None, "sha": head}}])
+    path = world.state / "merges.json"
+    path.write_text(path.read_text().rstrip()[:-1])
+    switch_off(world)
+    loop.replace("merges.json", "n", b"")
+    loop.replace("checkpoint.json", "n", b"")
+    switch_off_and_on(world)
+    hide(world)
+    world.slip("2.json", fault=8)
+    with pytest.raises(sfl.LoopError, match="is unknown"):
+        world.tick(30)
+    loop.saw([{**shown, "head": {"ref": "other", "sha": "b" * 40}}, {**shown, "head": {"ref": "third", "sha": "c" * 40}}])
+    with pytest.raises(sfl.LoopError, match="50 merged our branch too"):
+        world.tick()
+
+
+def test_a_merge_only_a_damaged_record_knew_is_kept(world):
+    world.tick()
+    good = world.store.current()
+    world.store.current_path.write_text(json.dumps({**good, "state": "merged", "pull": 50, "merge": None})[:-1])
+    switch_off(world)
+    helper(world).replace("current.json", "n", json.dumps({**good, "state": "publishing"}).encode())
+    assert helper(world).unsettled(world.store.current()) == [50]
+
+
+def test_close_keeps_a_new_number_before_it_gives_up(world):
+    world.tick()
+    world.hub.add_pull(world.hub.pulls[0]["head"]["ref"])
+    world.hub.pulls[0]["state"] = "closed"
+    switch_off(world)
+    with pytest.raises(sfl.LoopError, match="still open"):
+        helper(world).close(world.store.current()["run"], "n")
+    assert world.store.current()["pulls"] == [50, 51]
 
 
 def test_a_damaged_list_of_merges_blocks_and_keeps_what_can_be_read(world):

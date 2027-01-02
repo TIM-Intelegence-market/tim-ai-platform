@@ -329,12 +329,12 @@ def sudo_rule() -> None:
     run("/usr/sbin/visudo", "-c")
 
 
-def begin() -> None:
+def begin(mine: str) -> None:
     """Our folder appears together with its record, so without a record nothing there is ours."""
     draft = Path(tempfile.mkdtemp(prefix="tim-selffix-neu-", dir=KEEP))
     try:
         os.chmod(draft, 0o711)
-        launch.store(draft / JOURNAL.name, {"mark": MARK, "paths": [str(DATA), str(BASE)], "accounts": {}})
+        launch.store(draft / JOURNAL.name, {"mark": MARK, "by": mine, "paths": [str(DATA), str(BASE)], "accounts": {}})
         os.rename(draft, DATA)
     except BaseException:
         launch.wipe(draft)
@@ -345,8 +345,9 @@ def install(operator: str) -> None:
     operator_uid = require_empty_place(operator)
     for number in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, interrupted)
+    mine = secrets.token_hex(8)
     try:
-        begin()
+        begin(mine)
         for path, mode in ((BASE, 0o755), (CONTROL, 0o700), (launch.SECRETS, 0o700), (DATA / "work", 0o711)):
             folder(path, mode)
         for text, step in (("Netzregeln", lambda: launch.guard_network(HERE / "pf.rules")),  # first: cheap, and nobody could try it before
@@ -361,6 +362,13 @@ def install(operator: str) -> None:
         check()
     except BaseException as error:
         say(f"FEHLER: {type(error).__name__}: {error}")
+        try:
+            other = journal().get("by") != mine
+        except Exception:
+            other = False  # missing or damaged: remove() itself decides, and touches nothing without a record
+        if other:
+            say("Eine andere Einrichtung ist schneller gewesen. Sie bleibt unberührt.")
+            raise
         say("Alles wird wieder entfernt.")
         remove()
         raise

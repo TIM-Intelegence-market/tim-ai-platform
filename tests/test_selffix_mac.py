@@ -370,7 +370,7 @@ def test_install_refuses_when_something_with_our_name_or_number_exists(install, 
 def test_a_failed_step_takes_everything_back(install, monkeypatch):
     done = []
     monkeypatch.setattr(install, "require_empty_place", lambda operator: 501)
-    monkeypatch.setattr(install, "begin", lambda: None)
+    monkeypatch.setattr(install, "begin", lambda mine: None)
     monkeypatch.setattr(install, "folder", lambda *a: (_ for _ in ()).throw(OSError("full")))
     monkeypatch.setattr(install, "remove", lambda: done.append(True))
     with pytest.raises(OSError):
@@ -565,7 +565,7 @@ def test_our_folder_appears_only_together_with_its_record(install, mac, tmp_path
     install.remove()
     monkeypatch.setattr(install.os, "rename", lambda *a: (_ for _ in ()).throw(OSError("full")))
     with pytest.raises(OSError, match="full"):
-        install.begin()
+        install.begin("x")
     assert not mac.data.exists() and not list(tmp_path.glob("tim-selffix-neu-*"))
     monkeypatch.undo()
 
@@ -588,10 +588,19 @@ def test_a_stop_right_after_the_first_folder_is_taken_back(install, mac, monkeyp
     assert calls[0] == mac.data and not mac.data.exists()
 
 
+def test_an_installation_that_was_faster_stays(install, mac, monkeypatch):
+    monkeypatch.setattr(install, "require_empty_place", lambda operator: 501)
+    monkeypatch.setattr(install.signal, "signal", lambda *a: None)
+    monkeypatch.setattr(install, "remove", lambda: pytest.fail("this is not ours"))
+    with pytest.raises(OSError):
+        install.install("x")
+    assert install.JOURNAL.exists()
+
+
 def test_a_fresh_record_names_both_folders(install, monkeypatch, tmp_path):
     for name, value in (("DATA", tmp_path / "data"), ("BASE", tmp_path / "base"), ("JOURNAL", tmp_path / "data/installation.json"), ("KEEP", str(tmp_path))):
         monkeypatch.setattr(install, name, value)
-    install.begin()
+    install.begin("x")
     assert install.journal()["paths"] == [str(tmp_path / "data"), str(tmp_path / "base")] and [path.name for path in tmp_path.iterdir()] == ["data"]
     assert (tmp_path / "data").stat().st_mode & 0o777 == 0o711
 
