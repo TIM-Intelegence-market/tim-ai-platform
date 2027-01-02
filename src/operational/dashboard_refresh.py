@@ -32,6 +32,7 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any, Callable, Iterable
 from urllib.error import HTTPError, URLError
@@ -54,7 +55,7 @@ REASON_TEXT = {
     "study_protected_paths": "Studie läuft: neuer Stand ändert mehr als die Anzeige.",
     "busy_deferred": "CI-Testjob läuft, Neustart wird kurz verschoben.",
     "local_changes": "Lokale Änderungen in ~/TIM-live.",
-    "busy": "CI-Testjob oder Backup läuft gerade.",
+    "busy": "CI-Testjob oder Backup läuft gerade, oder die Prozessliste fehlt.",
     "restart_interval": "Updates werden gesammelt, der letzte Neustart ist zu kurz her.",
     "deploy": "Neuer Stand wird eingespielt.",
 }
@@ -471,7 +472,7 @@ class DashboardRefresh:
             try:
                 with urlopen(f"https://api.github.com/{endpoint}", timeout=timeout) as response:
                     return json.loads(response.read())
-            except (OSError, ValueError):
+            except (OSError, ValueError, HTTPException):  # HTTPException: the answer broke off halfway
                 return None
         result = self.run([self.policy.get("gh", "gh"), "api", endpoint], timeout=timeout)
         if result.returncode != 0:
@@ -585,8 +586,10 @@ class DashboardRefresh:
                     changed = changed_up_to(chosen)
             if fast_forward and not blockers:
                 ci = self.ci_result(chosen)
-        ps_output = self.run(["ps", "-axo", "command="], timeout=15).stdout
-        busy = busy_processes(ps_output, self.policy.get("busy_process_patterns", {}))
+        ps = self.run(["ps", "-axo", "command="], timeout=15)
+        ps_output = ps.stdout
+        busy = (busy_processes(ps_output, self.policy.get("busy_process_patterns", {})) if ps.returncode == 0
+                else ["process_list_unavailable"])  # unknown is not idle: a backup may be running
         deferred = busy_processes(ps_output, self.policy.get("deferrable_process_patterns", {}))
         dirty = parse_porcelain(self.git("status", "--porcelain", "--untracked-files=no").stdout,
                                 [*self.policy.get("generated_tracked_files", []),
@@ -614,7 +617,7 @@ class DashboardRefresh:
         if decision.reason == "busy_deferred":
             state["deferral"] = {"target": chosen, "deployed": deployed,
                                  "since_utc": decision.details["deferred_since_utc"]}
-        else:
+        elif decision.action != "WAIT":  # e.g. ci_pending after a new merge: the clock keeps running
             state.pop("deferral", None)
 
         deploy_result = None
