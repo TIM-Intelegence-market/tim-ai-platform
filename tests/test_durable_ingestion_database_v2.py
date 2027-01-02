@@ -468,6 +468,29 @@ async def test_two_concurrent_gap_resolvers_leave_the_cursor_normal(database) ->
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["resolve_gap", "resolve_gaps_through"])
+async def test_failure_while_closing_leaves_the_gap_open_and_the_next_run_heals(database, monkeypatch, method) -> None:
+    store = DurableIngestionStore(database)
+    for trade_id in (100, 101, 102):
+        await store.ingest_trade(trade("HEALS", trade_id))
+    gap_id = await store.record_gap(symbol="HEALS", missing_from_id=101, missing_to_id=101, reason="TRADE_ID_GAP")
+    await store.set_recovery_state("HEALS", "GAP_DETECTED")
+    arguments = (gap_id,) if method == "resolve_gap" else ("HEALS", 102)
+
+    async def timeout(*_args, **_kwargs):
+        raise TimeoutError
+
+    with monkeypatch.context() as broken:
+        broken.setattr(store, "_write_cursor", timeout)
+        with pytest.raises(TimeoutError):
+            await getattr(store, method)(*arguments)
+    assert [gap["gap_id"] for gap in await store.open_gaps("HEALS")] == [gap_id]
+    assert await getattr(store, method)(*arguments)
+    assert await store.open_gaps("HEALS") == []
+    assert (await store.get_cursor("HEALS")).recovery_state == "NORMAL"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('statuses', [[], ['COMPLETED'], ['PENDING', 'PROCESSING', 'RETRY', 'QUARANTINED', 'COMPLETED']])
 async def test_metrics_queue_population_and_oldest_ignore_completed(database, statuses):
     store = DurableIngestionStore(database)

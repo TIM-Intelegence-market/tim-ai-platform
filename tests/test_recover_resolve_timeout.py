@@ -182,6 +182,10 @@ class ScaleFakeConn(FakeConn):
         self.verified_order: list[int] = []
 
     async def fetch(self, sql, *args):
+        if sql.startswith("UPDATE"):
+            for i in args[0]:
+                self.states[i] = "RESOLVED"
+            return [{"gap_id": i} for i in args[0]]
         self.fetch_calls.append((sql, args))
         _symbol, cap, limit = args[0], args[1], args[2]
         assert "LIMIT $3" in sql and "ORDER BY detected_at" in sql
@@ -192,7 +196,6 @@ class ScaleFakeConn(FakeConn):
             # Fake verification: every selected gap is complete (as measured
             # for the production prefix: 100/100 verifiable).
             self.verified_order.append(i)
-            self.states[i] = "RESOLVED"
             resolved.append({"gap_id": i})
         return resolved
 
