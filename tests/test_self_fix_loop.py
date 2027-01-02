@@ -1182,3 +1182,16 @@ def test_a_replaced_open_record_never_writes_over_another_attempt(world):
     with pytest.raises(sfl.LoopError, match="another attempt"):
         helper(world).replace("current.json", "n", json.dumps({**old, "state": "publishing"}).encode())
     assert world.store.archived() == [old]
+
+
+def test_two_merges_found_by_the_loop_itself_wait_for_the_operator_too(world):
+    world.tick()
+    world.hub.merge(world.hub.pulls[0])
+    world.hub.merge(world.hub.add_pull(world.hub.pulls[0]["head"]["ref"]))
+    world.commands.measured = "fixed"
+    world.tick(), world.tick()
+    assert world.archived() == ["measured"]
+    world.store.replace(world.state / "checkpoint.json", {"checked_until": stamp(world.hub.time + timedelta(days=1))})  # no time window helps here
+    world.slip("2.json", fault=8)
+    with pytest.raises(sfl.LoopError, match="51 merged our branch too"):
+        world.tick(30)

@@ -123,11 +123,13 @@ def journal() -> dict[str, Any]:
     return value
 
 
-def note(path: Any = None, **accounts: str) -> None:
+def note(path: Any = None, kept: str = "", **accounts: str) -> None:
     """Written down safely before the thing itself is made."""
     value = journal() if JOURNAL.exists() else {"mark": MARK, "paths": [], "accounts": {}}
     if path is not None:
         value["paths"].append(str(path))
+    if kept:
+        value["kept"] = kept
     value["accounts"].update(accounts)
     draft = JOURNAL.with_suffix(".new")
     with open(draft, "w", encoding="utf-8") as stream:
@@ -347,7 +349,7 @@ def install(operator: str) -> None:
     except BaseException as error:
         say(f"FEHLER: {type(error).__name__}: {error}")
         say("Alles wird wieder entfernt.")
-        remove(fresh=True)
+        remove()
         raise
 
 
@@ -537,9 +539,9 @@ def digests(folder: Path) -> dict[str, str]:
 
 
 def keep_records() -> None:
-    """The loop's own records are copied out and compared before anything is deleted."""
+    """The loop's own records are copied out and compared before anything is deleted. Once is enough: after that no role can start."""
     source = DATA / "publisher/state"
-    if not source.exists() or not any(source.rglob("*.json")):
+    if journal().get("kept") or not source.exists() or not any(source.rglob("*.json")):
         return
     part = Path(tempfile.mkdtemp(prefix="tim-selffix-aufgehoben-", suffix=".teil", dir=KEEP))  # new and ours alone, so it may be wiped
     try:
@@ -550,6 +552,8 @@ def keep_records() -> None:
         if os.path.lexists(kept):
             raise Failed(f"{kept} exists already")
         os.rename(part, kept)
+        part = kept  # until it is written down, a failure takes this copy away again
+        note(kept=str(kept))
     except BaseException:
         launch.wipe(part)
         raise
@@ -594,16 +598,16 @@ def release_network() -> None:
         tokens.unlink()
 
 
-def remove(fresh: bool = False) -> None:
+def remove() -> None:
     """Works on a half-finished installation too, and can be repeated until it succeeds.
 
     Nothing is deleted before every user is known to be ours, every process has ended and the records are safe. The record of the
-    installation and this program go last. Without that record nothing is touched; `fresh` is install itself, stopped before its first line.
+    installation and this program go last. Without that record nothing is touched, except our own folder when it is empty.
     """
     for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(number, signal.SIG_IGN)
     if not JOURNAL.exists():
-        if fresh and DATA.exists() and not set(DATA.iterdir()) - {JOURNAL.with_suffix(".new")}:
+        if DATA.is_dir() and not set(DATA.iterdir()) - {JOURNAL.with_suffix(".new")}:  # stopped right at the beginning or at the very end
             launch.wipe(DATA)
         if leftovers():
             raise Failed(f"no record of an installation of ours, nothing was touched: {leftovers()}")
@@ -612,6 +616,7 @@ def remove(fresh: bool = False) -> None:
     made = journal()
     if str(launch.SUDOERS) in made["paths"]:
         launch.SUDOERS.unlink(missing_ok=True)  # first, so that nothing new can start
+    (CONTROL / "proved").unlink(missing_ok=True)  # launch.py starts no role any more
     launch.PYTHON = sys.executable
     found, problems = {}, []
     for kind in ("Users", "Groups"):  # users before their groups
@@ -639,6 +644,7 @@ def remove(fresh: bool = False) -> None:
                     launch.wipe(path)
         if str(BASE) in made["paths"]:
             launch.wipe(BASE)
+        JOURNAL.unlink()
         launch.wipe(DATA)
     if leftovers():
         raise Failed(f"not everything could be removed: {leftovers()}")

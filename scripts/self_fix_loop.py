@@ -414,7 +414,7 @@ class Loop:
         path = self.store.root / "checkpoint.json"
         since = amc._time(self.store._read(path).get("checked_until"))
         for item in archive:  # seen by the operator's helper, but not yet decided; independent of any time window
-            for number, _ in [merge for merge in item.get("unsettled", []) if merge not in item.get("accepted", [])]:
+            for number in set(item.get("unsettled", [])) - {merge[0] for merge in item.get("accepted", [])}:
                 raise LoopError(f"pull request {number} merged our branch too and waits for the operator")
         for pull in self.hub.closed_pulls_since(base_branch, since):
             head = pull.get("head") or {}
@@ -537,7 +537,8 @@ class Loop:
         pulls = self.pulls(record, policy)
         merged = [pull for pull in pulls if pull["merged_at"] is not None]
         if merged:
-            self.store.save(record, state="merged", pull=merged[0]["number"], merge=merged[0].get("merge_commit_sha"))
+            self.store.save(record, state="merged", pull=merged[0]["number"], merge=merged[0].get("merge_commit_sha"),
+                            unsettled=[pull["number"] for pull in merged[1:]])
             return "merged" if record["merge"] else "merged: waiting for the merge commit"
         if record["state"] == "merged":
             raise LoopError("the merged pull request is missing")

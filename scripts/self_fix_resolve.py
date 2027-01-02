@@ -68,7 +68,7 @@ class Resolver(loop.Loop):
         if merged:
             merge = self.merge_of(merged[0])
             self.store.save(record, state="merged", pull=merge[0], merge=merge[1], note=note, pulls=[pull["number"] for pull in pulls],
-                            accepted=[merge], unsettled=[self.merge_of(pull) for pull in merged[1:]])
+                            accepted=[merge], unsettled=[pull["number"] for pull in merged[1:]])
             further = "".join(f"; #{pull['number']} was merged too and needs its own check and `accept` afterwards" for pull in merged[1:])
             return f"it was merged as #{merge[0]}: check the fix, then use `measured`{further}"
         self.store.save(record, state="finishing", reason=record.get("reason") or "closed by the operator",

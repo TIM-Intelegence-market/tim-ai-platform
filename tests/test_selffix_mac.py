@@ -351,7 +351,7 @@ def test_a_failed_step_takes_everything_back(install, monkeypatch):
     done = []
     monkeypatch.setattr(install, "require_empty_place", lambda operator: 501)
     monkeypatch.setattr(install, "folder", lambda *a: (_ for _ in ()).throw(OSError("full")))
-    monkeypatch.setattr(install, "remove", lambda fresh: done.append(fresh))
+    monkeypatch.setattr(install, "remove", lambda: done.append(True))
     with pytest.raises(OSError):
         install.install("x")
     assert done == [True]
@@ -490,6 +490,24 @@ def test_a_removal_that_stopped_halfway_can_be_repeated(install, mac):
     mac.broken = ""
     install.remove()
     assert install.leftovers() == []
+
+
+@pytest.mark.parametrize("stuck", ["publisher", "DATA", "BASE", "control"])
+def test_a_delete_that_fails_late_needs_no_second_copy_of_the_records(install, mac, monkeypatch, stuck):
+    real = install.launch.wipe
+
+    def wipe(path):
+        if path.name == stuck:
+            raise install.launch.Refused("stuck")
+        real(path)
+
+    monkeypatch.setattr(install.launch, "wipe", wipe)
+    with pytest.raises(install.launch.Refused):
+        install.remove()
+    monkeypatch.setattr(install.launch, "wipe", real)
+    monkeypatch.setattr(install.shutil, "copytree", lambda *a, **k: pytest.fail("copied again"))
+    install.remove()
+    assert install.leftovers() == [] and len(mac.kept()) == 1
 
 
 def test_users_are_marked_before_anything_else_is_set(install, monkeypatch):
