@@ -1691,21 +1691,19 @@ class DurableIngestionStore:
                 if row is None:
                     return False
                 symbol = str(row["symbol"])
-                # Lock first, count second: ingestion holds this lock while it records a gap, so the count sees it.
-                cursor = await self._cursor_row(connection, symbol, lock=True)
-                remaining = int(await connection.fetchval(
-                    "SELECT count(*) FROM ingestion_gap_incidents WHERE symbol=$1 AND status IN ('OPEN','CATCHING_UP')",
-                    symbol,
-                ))
-                if cursor and remaining == 0:
-                    await self._write_cursor(
-                        connection,
-                        symbol=symbol,
-                        trade_id=cursor["last_aggregate_trade_id"],
-                        event_time=cursor["last_event_time"],
-                        persisted_at=cursor["last_persisted_at"],
-                        recovery_state="NORMAL",
-                    )
+                count_open = "SELECT count(*) FROM ingestion_gap_incidents WHERE symbol=$1 AND status IN ('OPEN','CATCHING_UP')"
+                if await connection.fetchval(count_open, symbol) == 0:
+                    cursor = await self._cursor_row(connection, symbol, lock=True)
+                    # Count again under the lock: ingestion holds it while it records a gap, the first count may miss that one.
+                    if cursor and await connection.fetchval(count_open, symbol) == 0:
+                        await self._write_cursor(
+                            connection,
+                            symbol=symbol,
+                            trade_id=cursor["last_aggregate_trade_id"],
+                            event_time=cursor["last_event_time"],
+                            persisted_at=cursor["last_persisted_at"],
+                            recovery_state="NORMAL",
+                        )
         return True
 
     async def set_recovery_state(self, symbol: str, recovery_state: str) -> None:
