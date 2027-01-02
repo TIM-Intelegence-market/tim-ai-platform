@@ -8,6 +8,8 @@ of this user is killed, detached ones included. Nothing runs without a passed ch
 """
 from __future__ import annotations
 
+import ctypes
+import errno
 import fcntl
 import hashlib
 import json
@@ -57,10 +59,12 @@ def output(*command: str) -> str:
 def fingerprint() -> str:
     """Every installed file with its rights, all programs and libraries included, and the macOS build: an update asks for a new check."""
     digest = hashlib.sha256(output("/usr/bin/sw_vers", "-buildVersion").encode())
-    for path in [*sorted(BASE.rglob("*")), SUDOERS]:
+    for path in [BASE, *sorted(BASE.rglob("*")), SUDOERS]:
         info = path.lstat()
-        digest.update(f"\0{path}\0{info.st_mode:o} {info.st_uid}\0".encode())
+        digest.update(f"\0{path}\0{info.st_mode:o} {info.st_uid} {info.st_gid}\0".encode())
         if path.is_symlink():
+            if not Path(os.path.realpath(path)).is_relative_to(os.path.realpath(BASE)):  # what lies outside is not covered by this sum
+                raise Refused(f"{path} points out of the installation")
             digest.update(os.fsencode(os.readlink(path)))
         elif path.is_file():
             with open(path, "rb") as stream:
@@ -115,15 +119,33 @@ def network_holds() -> bool:
             and 'anchor "com.apple/*"' in output(PFCTL, "-s", "rules") and rules_in(output(PFCTL, "-a", ANCHOR, "-s", "rules")) == wanted)
 
 
+def anchor_rules() -> list[str]:
+    """What stands under our anchor. An anchor nobody has used yet may be answered with an error, which means empty."""
+    answer = subprocess.run([PFCTL, "-a", ANCHOR, "-s", "rules"], capture_output=True, text=True, timeout=60)
+    if answer.returncode and not re.search(r"Invalid argument|not exist|not found", answer.stderr):
+        raise Refused(f"pf gives no answer: {answer.stderr.strip()[-200:]}")
+    return [line for line in answer.stdout.splitlines() if line.strip()]
+
+
 def guard_network() -> None:
     """Load our rules, switch pf on if it is off, and read back that both are in force."""
+    loaded = CONTROL / "pf-loaded"  # written before the first loading; without it remove leaves the anchor alone
+    if not loaded.exists():
+        if anchor_rules():
+            raise Refused("somebody else uses our place for network rules")
+        loaded.touch()
     output(PFCTL, "-o", "none", "-a", ANCHOR, "-f", str(BASE / "etc/pf.rules"))
     if not pf_on():
         answer = subprocess.run([PFCTL, "-E"], capture_output=True, text=True, timeout=60)
         token = re.search(r"Token : ([0-9]+)", answer.stdout + answer.stderr)
-        if token:
+        if answer.returncode or not token:
+            raise Refused("pf could not be switched on, or gave no token to switch it off again")
+        try:
             with open(CONTROL / "pf-token", "a", encoding="utf-8") as stream:  # remove gives every one of them back
                 stream.write(f"{token[1]}\n")
+        except OSError:
+            output(PFCTL, "-X", token[1])
+            raise
     if not network_holds():
         raise Refused("the network rules are not in force")
 
@@ -173,13 +195,28 @@ def end_all(uid: int) -> None:
     raise Refused(f"processes of user {uid} could not be ended")
 
 
+def owners(kind: str, number: int) -> set[int]:
+    """User numbers of owner and maker, from the kernel: the names ipcs prints may be cut. Every record begins with struct ipc_perm."""
+    system, record = ctypes.CDLL(None, use_errno=True), (ctypes.c_uint32 * 256)()
+    call, arguments = {"-m": (system.shmctl, (number, 2, ctypes.byref(record))), "-q": (system.msgctl, (number, 2, ctypes.byref(record))),
+                       "-s": (system.semctl, (number, 0, 2, ctypes.byref(record)))}[kind]  # 2 is IPC_STAT
+    if kind == "-s":
+        call.argtypes = [ctypes.c_int] * 3  # the fourth is a variable argument, which Apple's processors pass differently
+    if call(*arguments):
+        if ctypes.get_errno() in {errno.EINVAL, errno.EIDRM}:
+            return set()  # gone since ipcs listed it
+        raise OSError(ctypes.get_errno(), f"ipcs {kind} {number} cannot be read")
+    first = 0 if sys.platform == "darwin" else 1  # Linux, where only the tests run, puts the key in front
+    return {record[first], record[first + 2]}
+
+
 def shared_memory(uid: int) -> list[tuple[str, str]]:
     """Segments, semaphores and queues this user made or owns. The maker counts too, because a program may give its segment away."""
-    name, found = pwd.getpwuid(uid).pw_name, []
+    found = []
     for kind in ("-m", "-s", "-q"):
-        for line in output("/usr/bin/ipcs", kind, "-c").splitlines():
+        for line in output("/usr/bin/ipcs", kind).splitlines():
             part = line.split()
-            if len(part) >= 8 and part[0] == kind[1] and any(len(who) >= 8 and name.startswith(who) for who in (part[4], part[6])):  # cut or not
+            if len(part) >= 6 and part[0] == kind[1] and part[1].isdecimal() and uid in owners(kind, int(part[1])):
                 found.append((kind, part[1]))
     return found
 
@@ -258,7 +295,11 @@ def supervise(action: str, role: str, command: list[str], interactive: bool, tak
         raise Refused("too little free disk space")
     if action == "tester" and os.getloadavg()[0] > MAX_LOAD:
         raise Refused("this Mac is too busy")
-    with open(CONTROL / f"{role}.lock", "w", encoding="utf-8") as lock:
+    with open(CONTROL / f"{role}.lock", "w", encoding="utf-8") as lock, open(CONTROL / "maintenance.lock", "a", encoding="utf-8") as maintenance:
+        try:
+            fcntl.flock(maintenance, fcntl.LOCK_SH | fcntl.LOCK_NB)  # every running launcher shares it; remove needs it alone
+        except BlockingIOError as error:
+            raise Refused("the installation is being removed") from error
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
@@ -308,6 +349,7 @@ def supervise(action: str, role: str, command: list[str], interactive: bool, tak
                 left = clean_up(uid, work, child, proxy)
                 if left:
                     raise Refused(f"not cleaned up: {'; '.join(left)}")
+            require_time(deadline)
             if child.returncode:
                 raise Refused(f"{action} ended with an error")
             target.seek(0)
@@ -337,8 +379,9 @@ def measure() -> dict[str, str]:
     """Until package 5c there is no measurement, and "pending" releases nothing."""
     with tempfile.TemporaryFile() as source:
         copy_input(source, time.monotonic() + 60)
-        asked = json.loads(source.read(10_000))
-    if not isinstance(asked, dict) or not re.fullmatch(r"[0-9a-f]{16}", str(asked.get("run"))):
+        raw = source.read(10_001)
+    asked = json.loads(raw) if len(raw) <= 10_000 else None
+    if not isinstance(asked, dict) or not isinstance(asked.get("run"), str) or not re.fullmatch(r"[0-9a-f]{16}", asked["run"]):
         raise Refused("nothing to measure")
     return {"run": asked["run"], "result": "pending"}
 

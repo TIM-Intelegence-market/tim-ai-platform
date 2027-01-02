@@ -413,6 +413,9 @@ class Loop:
         """Compare every merge since the last confirmed comparison with the whole archive, however old the attempt is."""
         path = self.store.root / "checkpoint.json"
         since = amc._time(self.store._read(path).get("checked_until"))
+        for item in archive:  # seen by the operator's helper, but not yet decided; independent of any time window
+            for number, _ in [merge for merge in item.get("unsettled", []) if merge not in item.get("accepted", [])]:
+                raise LoopError(f"pull request {number} merged our branch too and waits for the operator")
         for pull in self.hub.closed_pulls_since(base_branch, since):
             head = pull.get("head") or {}
             if "merged_at" not in pull or not head.get("ref") or not amc.SHA.fullmatch(str(head.get("sha"))):

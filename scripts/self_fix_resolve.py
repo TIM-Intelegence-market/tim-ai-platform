@@ -68,7 +68,7 @@ class Resolver(loop.Loop):
         if merged:
             merge = self.merge_of(merged[0])
             self.store.save(record, state="merged", pull=merge[0], merge=merge[1], note=note, pulls=[pull["number"] for pull in pulls],
-                            accepted=[merge])
+                            accepted=[merge], unsettled=[self.merge_of(pull) for pull in merged[1:]])
             further = "".join(f"; #{pull['number']} was merged too and needs its own check and `accept` afterwards" for pull in merged[1:])
             return f"it was merged as #{merge[0]}: check the fix, then use `measured`{further}"
         self.store.save(record, state="finishing", reason=record.get("reason") or "closed by the operator",
@@ -94,6 +94,15 @@ class Resolver(loop.Loop):
             raise loop.LoopError("merge commit is unknown")
         return [pull["number"], pull["merge_commit_sha"]]
 
+    def merge_of_attempt(self, record: dict[str, Any], number: int) -> list[Any]:
+        """The same, and only when this pull request carried the branch or the commit of this attempt into the base branch."""
+        pull = self.hub.pull(number)
+        head = pull.get("head") or {}
+        if (not pull.get("merged_at") or (pull.get("base") or {}).get("ref") != self.config["base_branch"]
+                or (head.get("ref") != record["branch"] and head.get("sha") != record.get("head"))):
+            raise loop.LoopError("this pull request is not a merge of this attempt")
+        return self.merge_of({**pull, "number": number})
+
     def unmerged(self, record: dict[str, Any], policy: dict[str, Any]) -> list[Any] | None:
         pulls, review = self.readings(record), self.withdrawn(record, policy)
         if review is None or any(pull["state"] != "closed" or pull["merged_at"] is not None for pull in pulls):
@@ -114,12 +123,8 @@ class Resolver(loop.Loop):
         if current is not None and current.get("run") == run:
             raise loop.LoopError("this attempt is open; finish it first")
         path = self.store.archive / f"{run}.json"
-        record, pull = self.store._read(path), self.hub.pull(number)
-        head = pull.get("head") or {}
-        if (not pull.get("merged_at") or (pull.get("base") or {}).get("ref") != self.config["base_branch"]
-                or (head.get("ref") != record["branch"] and head.get("sha") != record.get("head"))):
-            raise loop.LoopError("this pull request is not a merge of this attempt")
-        merge = self.merge_of({**pull, "number": number})
+        record = self.store._read(path)
+        merge = self.merge_of_attempt(record, number)
         record.update(accepted=[*(item for item in record.get("accepted", []) if item != merge), merge], note=note)
         if record.get("merge"):
             self.store.replace(path, record)
@@ -130,16 +135,40 @@ class Resolver(loop.Loop):
         return "this attempt is open again: check the fix, then use `measured`"
 
     # --- damaged files -------------------------------------------------------------------------------------------------
+    def flaw(self, name: str, record: Any) -> str | None:
+        """What the loop would stumble over in this record. The same question for a file that is there and for its replacement."""
+        if not isinstance(record, dict) or not RECORD <= set(record) or not RUN.fullmatch(str(record["run"])):
+            return "fields are missing"
+        state, sha = record["state"], lambda key: bool(amc.SHA.fullmatch(str(record.get(key))))
+        if state not in (loop.END_STATES | loop.OPEN_STATES if name == "current.json" else loop.END_STATES):
+            return "unknown state"
+        if type(record["fault"]) is not int or record["branch"] != f"claude/issue-{record['fault']}-{record['run']}" or not sha("base"):
+            return "fault, branch or base do not fit"
+        if name != "current.json" and name != f"archive/{record['run']}.json":
+            return "the run has another name"
+        if not sha("head") and (state not in {"reserved", "discarded"} or "head" in record):
+            return "the commit of the attempt is missing"
+        if state == "measured" and (type(record.get("pull")) is not int or not sha("merge")):
+            return "the merge is missing"
+        if state == "finishing" and not isinstance(record.get("reason"), str):
+            return "the reason is missing"
+        try:
+            amc._time(record.get("reserved_at"))
+            if state == "published":
+                amc._time(record.get("published_at"))
+        except amc.ControllerError:
+            return "a time is missing"
+        return None
+
     def usable(self, name: str, path: Path) -> bool:
         try:
             value = self.store._read(path)
             if name == "checkpoint.json":
                 amc._time(value.get("checked_until"))
                 return True
-            states = loop.END_STATES | (loop.OPEN_STATES if name == "current.json" else set())
-            return RECORD <= set(value) and value["state"] in states
-        except (loop.LoopError, amc.ControllerError, TypeError):
+        except (loop.LoopError, amc.ControllerError):
             return False
+        return self.flaw(name, value) is None
 
     def began(self, record: dict[str, Any]) -> datetime:
         """No merge of an attempt is older than the commit it started from."""
@@ -164,16 +193,25 @@ class Resolver(loop.Loop):
 
     def require_github_agrees(self, record: dict[str, Any]) -> None:
         """An archived attempt may only claim what GitHub shows: every merge of its branch is named, and every named one is real."""
-        named = [] if record["state"] != "measured" else [[record.get("pull"), record.get("merge")]]
+        named = [[record["pull"], record["merge"]]] if record["state"] == "measured" else []
         named += [item for item in record.get("accepted", []) if item not in named]
         if record["state"] != "measured" and (named or record.get("merge")):
             raise loop.LoopError("only a measured attempt has a merge")
         for item in named:
-            if not isinstance(item, list) or len(item) != 2 or type(item[0]) is not int or self.merge_of({**self.hub.pull(item[0]), "number": item[0]}) != item:
+            if not isinstance(item, list) or len(item) != 2 or type(item[0]) is not int or self.merge_of_attempt(record, item[0]) != item:
                 raise loop.LoopError("GitHub shows another merge than the new record")
-        for pull in self.hub.pulls_of(record["branch"]):
+        for pull in self.readings(record):  # those the search finds and those the record names
             if pull["state"] != "closed" or (pull["merged_at"] is not None and self.merge_of(pull) not in named):
                 raise loop.LoopError(f"GitHub shows pull request {pull['number']}, which the new record does not explain")
+
+    def require_same_attempt(self, record: dict[str, Any]) -> None:
+        """Closing the open record writes over the archived one of the same run, which is right only for an attempt opened again."""
+        path = self.store.archive / f"{record['run']}.json"
+        if path.exists():
+            old = self.store._read(path)
+            if (old.get("state") == "measured" or any(old.get(key) != record.get(key) for key in ("branch", "base"))
+                    or old.get("head") not in {None, record["head"]}):
+                raise loop.LoopError("the archive holds another attempt under this run")
 
     def replace(self, name: str, note: str, raw: bytes) -> str:
         self.require_off()
@@ -189,22 +227,25 @@ class Resolver(loop.Loop):
             self.compare_again_from(min([self.began(record) for record in self.store.archived()], default=self.hub.now()))
             return "the comparison starts again"
         record = json.loads(raw) if len(raw) <= MAX_RECORD else None
-        states = {"publishing"} if name == "current.json" else loop.END_STATES  # GitHub then decides how an open one ends
-        if (not isinstance(record, dict) or not RECORD <= set(record) or record["state"] not in states or not RUN.fullmatch(str(record["run"]))
-                or type(record["fault"]) is not int or record["branch"] != f"claude/issue-{record['fault']}-{record['run']}"
-                or (name != "current.json" and path.stem != record["run"])):
-            raise loop.LoopError("the new record is incomplete")
-        known_head = amc.SHA.fullmatch(str(record.get("head")))
-        if not known_head and (record["state"] != "discarded" or "head" in record or b'"head"' in path.read_bytes()):
+        now = self.hub.now().strftime("%Y-%m-%dT%H:%M:%SZ")  # never a typed time: it would open the daily limit early
+        if isinstance(record, dict):
+            record |= {"reserved_at": now, "note": note}
+        problem = self.flaw(name, record)
+        if problem or (name == "current.json" and record["state"] != "publishing"):  # GitHub then decides how an open one ends
+            raise loop.LoopError(f"the new record is incomplete: {problem or 'only publishing can be open again'}")
+        if "head" not in record and b'"head"' in path.read_bytes():
             raise loop.LoopError("the new record needs the commit of the attempt")
+        if record["state"] != "discarded" and self.git("rev-parse", f"{record['head']}^").decode().strip() != record["base"]:
+            raise loop.LoopError("this commit does not stand on this base")
         start = self.began(record)
-        if name != "current.json":
+        if name == "current.json":
+            self.require_same_attempt(record)
+        else:
             self.require_github_agrees(record)
             until = self.store._read(self.store.root / "checkpoint.json").get("checked_until")
             self.compare_again_from(min(start, amc._time(until)))  # what the damaged record hid is compared once more
-        now = self.hub.now().strftime("%Y-%m-%dT%H:%M:%SZ")  # never a typed time: it would open the daily limit early
         self.keep(path, record["run"])
-        self.store.replace(path, {**record, "reserved_at": now, "note": note})
+        self.store.replace(path, record)
         return "replaced"
 
 

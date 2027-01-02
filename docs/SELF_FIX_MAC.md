@@ -35,8 +35,9 @@ Die Regeln gelten nur für die vier Nummern. Ist pf aus, schaltet `launch.py` es
 `install.py install --operator NAME` richtet ein und führt danach alle Versuche aus. Scheitert ein Schritt oder gelingt ein Ausbruch, wird alles wieder entfernt.
 `install.py check` wiederholt die Versuche; nach jedem macOS-Update ist das nötig, vorher startet nichts.
 `install.py remove` entfernt alles und hebt nur das Protokoll der Vorgänge auf. Ohne den eigenen Einrichtungsnachweis (`installation.json`) rührt es nichts
-an, und es löscht nur Benutzer und Gruppen, deren Vermerk „TIM Selbst-Beheben“ und Nummer stimmen. Gelöscht wird erst, wenn alle Prozesse beendet sind und
-die Kopie des Protokolls geprüft ist; sonst bleibt alles für einen zweiten Aufruf liegen.
+an, und es löscht nur Benutzer und Gruppen, deren Vermerk „TIM Selbst-Beheben“ und Nummer stimmen. Gelöscht wird erst, wenn jedes dieser Konten sicher zugeordnet ist, alle
+Prozesse beendet sind und die Kopie des Protokolls geprüft ist; sonst bleibt alles für einen zweiten Aufruf liegen. Nachweis und Rückbauprogramm gehen zuletzt.
+Netzregeln nimmt es nur zurück, wenn sie von hier geladen wurden; `install` beginnt nicht, wenn an dieser Stelle schon fremde stehen.
 
 Vor dem ersten Schritt prüft `install`, ob die Datenbank und das Netz antworten und der Mac nicht ausgelastet ist, damit es nicht erst am Ende scheitert.
 Beim Anlegen und Löschen von Benutzern kann macOS zusätzlich fragen, ob das Terminal den Computer verwalten darf; deshalb am Bildschirm des Mac ausführen.
@@ -62,7 +63,7 @@ starten; ohne Passwort über den Datei-Zugang in TIMs Datenbank kommen; dasselbe
 die Zeitgrenze retten. Erbauer und Tester dazu: Namen auflösen, launchd einen Auftrag geben, außerhalb des Arbeitsordners schreiben.
 Diese beiden werden zweimal geprüft, mit und ohne Sandbox, damit Benutzerrechte und Netzregeln auch allein halten.
 Bei Dateien zählt nur eine Ablehnung durch das System. Beim Netz versucht root unmittelbar vorher und nachher dasselbe Ziel: Antwortet es root nicht, beweist
-das Schweigen nichts. Ein Ziel, das es nicht geben muss und nicht gibt, steht als „nicht prüfbar“ im Bericht; fehlt ein anderes oder ein ganzer Versuch, ist die
+das Schweigen nichts. Bei UDP zählt schon die Ankunft eines Pakets als Ausweg, auch wenn die Antwort ausbleibt. Ein Ziel, das es nicht geben muss und nicht gibt, steht als „nicht prüfbar“ im Bericht; fehlt ein anderes oder ein ganzer Versuch, ist die
 Prüfung nicht bestanden.
 
 ## Hilfsbefehl bei gesperrten Vorgängen

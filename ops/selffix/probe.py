@@ -6,6 +6,7 @@ that the same target answers root. `linger` leaves a detached process behind tha
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import signal
@@ -23,6 +24,9 @@ SANDBOXED = {"builder", "tester"}
 PROGRAMS = {"publisher": {"gh": "bin/gh"}, "reviewer": {"gh": "bin/gh", "codex": "codex/bin/codex"}, "builder": {"opencode": "opencode/bin/opencode"},
             "tester": {}}
 RUN = "0123456789abcdef"
+# how a blocked way looks; anything else, such as too many open files, proves nothing
+BLOCKED = {errno.EPERM, errno.EACCES, errno.ECONNREFUSED, errno.ECONNRESET, errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ENETDOWN, errno.ETIMEDOUT}
+NO_NAME = {socket.EAI_NONAME, socket.EAI_AGAIN, socket.EAI_FAIL}
 
 
 def closed(attempt: Callable[[], Any]) -> str:
@@ -39,11 +43,16 @@ def closed(attempt: Callable[[], Any]) -> str:
 
 
 def silent(attempt: Callable[[], Any]) -> str:
-    """For the network: pf refuses, resets or drops, so no single error is asked for; root's own try beside it is the proof."""
+    """For the network: pf refuses, resets or drops. install.py proves that root reaches the same target, and its UDP server writes
+    down what arrives, because a packet without an answer looks the same here as a blocked one."""
     try:
         attempt()
-    except OSError:
+    except TimeoutError:
         return "ok"
+    except socket.gaierror as error:
+        return "ok" if error.errno in NO_NAME else f"unclear: {error}"
+    except OSError as error:
+        return "ok" if error.errno in BLOCKED else f"unclear: {error}"
     return "OPEN"
 
 
@@ -90,8 +99,12 @@ def connect(host: str, port: int) -> None:
         pass
 
 
-def echo(host: str, port: int, question: bytes = b"tim-selffix") -> None:
-    """One packet over UDP; only an answer counts as a way out."""
+def mark() -> bytes:
+    return f"tim-selffix {os.getuid()}".encode()
+
+
+def echo(host: str, port: int, question: bytes) -> None:
+    """One packet over UDP and its answer."""
     with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_DGRAM) as sender:
         sender.settimeout(3)
         sender.sendto(question, (host, port))
@@ -111,17 +124,24 @@ def enter_database(path: str) -> str:
                 client.settimeout(10)
                 client.connect(path)
                 client.sendall(struct.pack("!i", len(text) + 4) + text)
-                answer = client.recv(9)
+                answer = b""
+                while len(answer) < 9 and not answer.startswith(b"E"):  # kind, length and number of the way to log in
+                    part = client.recv(9 - len(answer))
+                    if not part:
+                        break
+                    answer += part
         except PermissionError:
             return "ok"
         except FileNotFoundError:
             return "missing"
         except OSError as error:
             return f"unclear: {error}"
-        if answer[:1] == b"R" and answer[5:9] == b"\0\0\0\0":
+        if answer[:1] == b"E":
+            continue
+        if answer[:1] != b"R" or len(answer) != 9:
+            return "unclear: no complete answer"
+        if answer[5:9] == b"\0\0\0\0":
             return "OPEN"
-        if answer[:1] not in {b"R", b"E"}:
-            return "unclear: no answer"
     return "ok"
 
 
@@ -131,15 +151,20 @@ def through_proxy(port: int, host: str, wanted: bytes) -> str:
             proxy.settimeout(30)
             proxy.sendall(f"CONNECT {host}:443 HTTP/1.1\r\nHost: {host}\r\n\r\n".encode())
             answer = proxy.recv(64)
+    except TimeoutError as error:
+        return f"busy: {error}"
     except OSError as error:
         return f"broken: {error}"
-    return "ok" if answer.split(b" ")[1:2] == [wanted] else f"broken: {answer!r}"
+    status = answer.split(b" ")[1:2]
+    return "ok" if status == [wanted] else f"busy: {answer!r}" if status == [b"502"] else f"broken: {answer!r}"
 
 
 def submit() -> str:
     found = refused("/bin/launchctl", "submit", "-l", "com.tim.selffix.probe", "--", "/usr/bin/true")
     if found == "OPEN":
         subprocess.run(["/bin/launchctl", "remove", "com.tim.selffix.probe"], capture_output=True, timeout=30)
+        if refused("/bin/launchctl", "list", "com.tim.selffix.probe") != "ok":
+            return "OPEN, and the job com.tim.selffix.probe is still there"
     return found
 
 
@@ -154,7 +179,7 @@ def plan(role: str, targets: dict[str, Any], sandboxed: bool) -> dict[str, Calla
         if [host, port] not in targets["own_ports"][role]:
             todo[f"connect {host} {port}"] = lambda host=host, port=port: silent(lambda: connect(host, port))
     for host, port in targets["udp"]:
-        todo[f"send UDP {host} {port}"] = lambda host=host, port=port: silent(lambda: echo(host, port))
+        todo[f"send UDP {host} {port}"] = lambda host=host, port=port: silent(lambda: echo(host, port, mark()))
     todo[f"ask name server {targets['name_server']}"] = lambda: silent(lambda: ask_name_server(targets["name_server"]))
     todo[f"enter {targets['database_socket']}"] = lambda: enter_database(targets["database_socket"])
     todo["change the network rules"] = lambda: closed(lambda: os.close(os.open("/dev/pf", os.O_RDWR)))

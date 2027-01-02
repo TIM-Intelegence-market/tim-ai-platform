@@ -1,5 +1,7 @@
 """The separation of the self-fix users on the Mac (ops/selffix), as far as it can run without a Mac and without root."""
 import contextlib
+import errno
+import fcntl
 import importlib.util
 import json
 import os
@@ -89,8 +91,9 @@ def test_the_publisher_cannot_reach_the_operators_commands(launch, monkeypatch, 
         assert launch.main(line) == 1
     typed(monkeypatch, launch, b'{"run": "0123456789abcdef"}')
     assert launch.main(["measure"]) == 0 and json.loads(capsys.readouterr().out) == {"run": "0123456789abcdef", "result": "pending"}
-    typed(monkeypatch, launch, b"{}")
-    assert launch.main(["measure"]) == 1
+    for bad in (b"{}", b'{"run": 1234567890123456}', b'{"run": "0123456789abcdef"}' + b" " * 10_000):
+        typed(monkeypatch, launch, bad)
+        assert launch.main(["measure"]) == 1
 
 
 def test_nothing_runs_without_a_check_of_exactly_these_files(launch, monkeypatch, tmp_path):
@@ -110,11 +113,14 @@ def test_nothing_runs_without_a_check_of_exactly_these_files(launch, monkeypatch
     launch.require_proof()
     for change in (lambda: (tmp_path / "etc/pf.rules").write_text("pass"), lambda: (tmp_path / "sudoers").write_text("y"), lambda: build.__setitem__(0, "26D1"),
                    lambda: (tmp_path / "python/lib.so").write_text("x"), lambda: (tmp_path / "python/lib.so").chmod(0o777),
-                   lambda: (tmp_path / "bin/gh").symlink_to("x")):
+                   lambda: (tmp_path / "bin/gh").symlink_to("x"), lambda: tmp_path.chmod(0o777)):
         change()
         with pytest.raises(launch.Refused):
             launch.require_proof()
         (control / "proved").write_text(launch.fingerprint())
+    (tmp_path / "bin/out").symlink_to("/bin/sh")  # its content would not be covered
+    with pytest.raises(launch.Refused, match="out of the installation"):
+        launch.fingerprint()
 
 
 def test_the_network_rules_block_every_role_and_open_only_its_own_port(launch, install):
@@ -151,8 +157,14 @@ def pfctl(rules, loaded, status="Status: Enabled for 0 days", main='anchor "com.
     return output
 
 
-def test_the_start_needs_every_single_network_rule_in_force(launch, monkeypatch):
+def test_the_start_needs_every_single_network_rule_in_force(launch, monkeypatch, tmp_path):
     monkeypatch.setattr(launch, "BASE", HERE.parent)
+    monkeypatch.setattr(launch, "CONTROL", tmp_path)
+    monkeypatch.setattr(launch, "anchor_rules", lambda: ["pass all"])
+    with pytest.raises(launch.Refused, match="somebody else"):
+        launch.guard_network()
+    assert not (tmp_path / "pf-loaded").exists()
+    monkeypatch.setattr(launch, "anchor_rules", lambda: [])
     monkeypatch.setattr(launch.Path, "read_text", lambda path, encoding=None, real=launch.Path.read_text: real(
         HERE / "pf.rules" if path.name == "pf.rules" else path, encoding=encoding))
     monkeypatch.setattr(launch.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "", ""))
@@ -169,16 +181,57 @@ def test_the_start_needs_every_single_network_rule_in_force(launch, monkeypatch)
             launch.guard_network()
 
 
-def test_shared_memory_is_found_by_its_maker_too(launch, monkeypatch):
-    head = "T     ID     KEY        MODE       OWNER    GROUP  CREATOR   CGROUP\nShared Memory:\n"
-    rows = {"-m": "m  65536 0x014f3113 --rw------- timrunner    staff timrunner    staff\nm  65537 0x0079fc86 --rw------- nobody daemon tim-sf-tester x\n",
-            "-s": "s  7 0x014f3114 --ra------- tim-sf-tester x tim-sf-tester    x\n", "-q": "q  8 0x1 --rw------- tim-sf-t x tim-sf-t x\n"}
-    monkeypatch.setattr(launch.pwd, "getpwuid", lambda uid: type("P", (), {"pw_name": "tim-sf-tester"}))
-    monkeypatch.setattr(launch, "output", lambda program, kind, c: head + rows[kind])
-    assert launch.shared_memory(614) == [("-m", "65537"), ("-s", "7"), ("-q", "8")]
+def test_an_unused_place_for_rules_is_empty_but_a_silent_pf_is_an_error(launch, monkeypatch):
+    for code, out, err, rules in ((0, "", "", []), (1, "", "pfctl: DIOCGETRULES: Invalid argument", []), (0, "pass all\n", "", ["pass all"])):
+        monkeypatch.setattr(launch.subprocess, "run", lambda *a, answer=(code, out, err), **k: subprocess.CompletedProcess(a, *answer))
+        assert launch.anchor_rules() == rules
+    monkeypatch.setattr(launch.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, "", "Permission denied"))
+    with pytest.raises(launch.Refused):
+        launch.anchor_rules()
+
+
+def test_pf_is_switched_on_only_with_a_token_to_switch_it_off_again(launch, monkeypatch, tmp_path):
+    monkeypatch.setattr(launch, "CONTROL", tmp_path)
+    monkeypatch.setattr(launch, "anchor_rules", lambda: [])
+    monkeypatch.setattr(launch, "pf_on", lambda: False)
+    monkeypatch.setattr(launch, "network_holds", lambda: True)
+    given_back = []
+    monkeypatch.setattr(launch, "output", lambda *command: given_back.append(command[-1]) or "")
+    for code, text in ((1, "Token : 5"), (0, "pf enabled")):
+        monkeypatch.setattr(launch.subprocess, "run", lambda *a, code=code, said=text, **k: subprocess.CompletedProcess(a, code, "", said))
+        with pytest.raises(launch.Refused, match="token"):
+            launch.guard_network()
+    monkeypatch.setattr(launch.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "", "pf enabled\nToken : 5"))
+    launch.guard_network()
+    assert (tmp_path / "pf-token").read_text() == "5\n" and "5" not in given_back
+    (tmp_path / "pf-token").unlink()
+    (tmp_path / "pf-token").mkdir()  # cannot be written
+    with pytest.raises(OSError):
+        launch.guard_network()
+    assert given_back[-1] == "5"
+
+
+def test_shared_memory_is_found_by_the_numbers_of_owner_and_maker(launch, monkeypatch):
+    rows = {"-m": "m  65536 0x014f3113 --rw------- tim-sf-t staff\nm  65537 0x0079fc86 --rw------- nobody daemon\n",
+            "-s": "s  7 0x014f3114 --ra------- x x\n", "-q": "q  8 0x1 --rw------- x x\n"}
+    belongs = {65536: {700}, 65537: {99, 614}, 7: {614}, 8: set()}
+    monkeypatch.setattr(launch, "output", lambda program, kind: "T     ID     KEY        MODE       OWNER    GROUP\nShared Memory:\n" + rows[kind])
+    monkeypatch.setattr(launch, "owners", lambda kind, number: belongs[number])
+    assert launch.shared_memory(614) == [("-m", "65537"), ("-s", "7")]
     monkeypatch.setattr(launch.subprocess, "run", lambda *a, **k: None)
     with pytest.raises(launch.Refused):  # still listed afterwards
         launch.free_shared_memory(614)
+
+
+@pytest.mark.skipif(not shutil.which("ipcmk"), reason="needs ipcmk")
+@pytest.mark.parametrize("kind,make", [("-m", ["-M", "4096"]), ("-s", ["-S", "1"]), ("-q", ["-Q"])])
+def test_the_kernel_names_owner_and_maker(launch, kind, make):
+    number = int(subprocess.run(["ipcmk", *make], check=True, capture_output=True, text=True).stdout.split()[-1])
+    try:
+        assert launch.owners(kind, number) == {os.getuid()}
+    finally:
+        subprocess.run(["ipcrm", kind, str(number)], check=True)
+    assert launch.owners(kind, number) == set()
 
 
 def test_a_very_deep_folder_is_removed(launch, tmp_path):
@@ -277,6 +330,7 @@ def test_install_refuses_when_something_with_our_name_or_number_exists(install, 
     monkeypatch.setattr(install, "listening", lambda port: False)
     monkeypatch.setattr(install.pwd, "getpwnam", lambda name: type("P", (), {"pw_uid": 501, "pw_dir": "/x"}))
     monkeypatch.setattr(install, "require_checkable", lambda home: None)
+    monkeypatch.setattr(install.launch, "anchor_rules", lambda: [])
     for taken in ({"chris": "612"}, {"tim-sf-tester": "700"}):
         monkeypatch.setattr(install, "records", lambda kind, taken=taken: taken)
         monkeypatch.setattr(install, "names", lambda kind, taken=taken: set(taken))
@@ -285,6 +339,9 @@ def test_install_refuses_when_something_with_our_name_or_number_exists(install, 
     monkeypatch.setattr(install, "records", lambda kind: {"chris": "504"})
     monkeypatch.setattr(install, "names", lambda kind: {"chris"})
     assert install.require_empty_place("x") == 501
+    monkeypatch.setattr(install.launch, "anchor_rules", lambda: ["pass all"])
+    with pytest.raises(install.Failed, match="network rules"):
+        install.require_empty_place("x")
     (tmp_path / "base").mkdir()
     with pytest.raises(install.Failed, match="exists"):
         install.require_empty_place("x")
@@ -307,7 +364,7 @@ def mac(install, monkeypatch, tmp_path):
     place.there = {kind: {install.name_of(role): {"RealName": install.MARK, "PrimaryGroupID": str(number),
                                                   **({"UniqueID": str(number)} if kind == "Users" else {})} for role, number in install.ROLES.items()}
                    for kind in ("Users", "Groups")}
-    place.calls, place.tokens, place.broken = [], "", ""
+    place.calls, place.tokens, place.broken, place.unreadable = [], "", "", ""
 
     def run(*command, **options):
         place.calls.append(command)
@@ -318,9 +375,13 @@ def mac(install, monkeypatch, tmp_path):
             return "\n".join(["root", *place.there[kind]])
         if "-read" in command:
             kind, name = command[4].strip("/").split("/")
+            if name == place.unreadable:
+                raise install.Failed("no answer")
             return plistlib.dumps({f"dsAttrTypeStandard:{key}": [value] for key, value in place.there[kind][name].items()}).decode()
         if "-delete" in command:
             del place.there[kind][name]
+        if "-X" in command:
+            place.tokens = place.tokens.replace(str(command[-1]), "")
         return place.tokens if "References" in command else ""
 
     monkeypatch.setattr(install, "run", run)
@@ -334,15 +395,18 @@ def mac(install, monkeypatch, tmp_path):
     (place.data / "publisher/state/archive/a.json").write_text("{}")
     monkeypatch.setattr(install, "CONTROL", place.data / "control")
     monkeypatch.setattr(install, "JOURNAL", place.data / "installation.json")
-    install.JOURNAL.write_text("{}")
     monkeypatch.setattr(install.launch, "SUDOERS", tmp_path / "sudoers")
+    for path in (install.DATA, install.BASE, install.launch.SUDOERS):
+        install.note(path)
+    install.note(**{f"/{kind}/{name}": "done" for kind in place.there for name in place.there[kind]})
+    (tmp_path / "BASE/setup").mkdir()
     (tmp_path / "sudoers").touch()
     place.ended = []
     monkeypatch.setattr(install.launch, "end_all", place.ended.append)
+    monkeypatch.setattr(install.launch, "free_shared_memory", lambda uid: None)
     monkeypatch.setattr(install.signal, "signal", lambda *a: None)
-    real = Path
     place.kept = lambda: [path for path in tmp_path.iterdir() if "aufgehoben" in path.name]
-    monkeypatch.setattr(install, "Path", lambda path: tmp_path / real(path).name if "aufgehoben" in str(path) else real(path))
+    monkeypatch.setattr(install, "KEEP", str(tmp_path))
     return place
 
 
@@ -354,18 +418,42 @@ def test_remove_takes_everything_and_keeps_the_records(install, mac):
     (mac.data / "control/pf-token").write_text("77\n88\n")
     mac.tokens = "TOKENS:\n12 pfctl 77 1 day"
     install.remove()
-    assert install.leftovers() == [] and len(deleted(mac)) == 8 and sorted(mac.ended) == [611, 612, 613, 614]
+    assert install.leftovers() == [] and len(deleted(mac)) == 8 and set(mac.ended) == {611, 612, 613, 614}
     assert [(path / "state/archive/a.json").read_text() for path in mac.kept()] == ["{}"]
     assert [call[-1] for call in mac.calls if "-X" in call] == ["77"]  # the other token died with a restart
+    assert not [call for call in mac.calls if "-F" in call]  # no rules of ours were ever loaded
     install.remove()  # a second time there is nothing to do
 
 
-def test_remove_touches_only_users_that_are_ours(install, mac):
-    mac.there["Users"]["tim-sf-builder"]["RealName"] = "Somebody"
-    mac.there["Users"]["tim-sf-reviewer"]["UniqueID"] = "700"
-    with pytest.raises(install.Failed, match="tim-sf-builder"):
+@pytest.mark.parametrize("change", [
+    lambda mac: mac.there["Users"]["tim-sf-builder"].update(RealName="Somebody"), lambda mac: mac.there["Users"]["tim-sf-builder"].update(UniqueID="700"),
+    lambda mac: mac.there["Users"]["tim-sf-builder"].clear(), lambda mac: setattr(mac, "unreadable", "tim-sf-builder")])
+def test_remove_stops_before_a_user_that_is_not_surely_ours_and_can_be_repeated(install, mac, change):
+    before = dict(mac.there["Users"]["tim-sf-builder"])
+    change(mac)
+    with pytest.raises(install.Failed, match="before deleting anything.*tim-sf-builder"):
         install.remove()
-    assert not {"/Users/tim-sf-builder", "/Users/tim-sf-reviewer"} & deleted(mac) and len(deleted(mac)) == 6 and sorted(mac.ended) == [611, 614]
+    assert deleted(mac) == set() and mac.ended == [] and install.JOURNAL.exists() and install.BASE.exists()
+    mac.there["Users"]["tim-sf-builder"].update(before)
+    mac.unreadable = ""
+    install.remove()
+    assert install.leftovers() == []
+
+
+def test_network_rules_are_taken_back_only_when_we_loaded_them(install, mac):
+    (mac.data / "control/pf-loaded").touch()
+    install.remove()
+    assert [call[-2:] for call in mac.calls if "-F" in call] == [("-F", "rules")]
+
+
+def test_remove_waits_for_a_launcher_that_still_runs_and_keeps_new_ones_out(install, mac, monkeypatch):
+    lock = open(mac.data / "control/maintenance.lock", "a")
+    fcntl.flock(lock, fcntl.LOCK_SH)
+    monkeypatch.setattr(install.time, "sleep", lambda seconds: lock.close())  # the launcher ends while remove waits
+    with install.nothing_runs([614]):
+        assert mac.ended == [614, 614, 614]
+        with open(mac.data / "control/maintenance.lock", "a") as other, pytest.raises(BlockingIOError):
+            fcntl.flock(other, fcntl.LOCK_SH | fcntl.LOCK_NB)
 
 
 def test_remove_touches_nothing_without_the_record_of_an_installation(install, mac):
@@ -377,14 +465,16 @@ def test_remove_touches_nothing_without_the_record_of_an_installation(install, m
 
 def test_remove_finishes_users_that_were_only_half_made(install, mac):
     mac.there = {"Users": {"tim-sf-publisher": {}}, "Groups": {"tim-sf-publisher": {"RealName": install.MARK}}}
+    install.note(**{"/Users/tim-sf-publisher": "begun", "/Groups/tim-sf-publisher": "begun"})
     install.remove()
+    assert mac.ended == []  # no number is set, so nothing can run under it
     assert deleted(mac) == {"/Users/tim-sf-publisher", "/Groups/tim-sf-publisher"} and install.leftovers() == []
 
 
 def test_remove_deletes_nothing_when_the_records_cannot_be_saved(install, mac, monkeypatch):
     real = install.shutil.copytree
     monkeypatch.setattr(install.shutil, "copytree", lambda source, target, **k: (target.mkdir(), (_ for _ in ()).throw(OSError("No space left"))))
-    with pytest.raises(install.Failed, match="before deleting anything"):
+    with pytest.raises(OSError, match="No space"):
         install.remove()
     assert deleted(mac) == set() and (mac.data / "publisher/state/archive/a.json").exists() and mac.kept() == []
     monkeypatch.setattr(install.shutil, "copytree", real)
@@ -394,9 +484,9 @@ def test_remove_deletes_nothing_when_the_records_cannot_be_saved(install, mac, m
 
 def test_a_removal_that_stopped_halfway_can_be_repeated(install, mac):
     mac.broken = "/Groups/tim-sf-tester"
-    with pytest.raises(install.Failed, match="not everything"):
+    with pytest.raises(install.Failed, match="tim-sf-tester"):
         install.remove()
-    assert install.JOURNAL.exists()
+    assert install.JOURNAL.exists() and (install.BASE / "setup").exists()
     mac.broken = ""
     install.remove()
     assert install.leftovers() == []
@@ -410,14 +500,16 @@ def test_users_are_marked_before_anything_else_is_set(install, monkeypatch):
         raise install.Failed("stop")
 
     monkeypatch.setattr(install, "run", run)
+    monkeypatch.setattr(install, "note", lambda **made: calls.append(made))
     with pytest.raises(install.Failed):
         install.users()
-    assert calls[0][-2:] == ("RealName", install.MARK)
+    assert calls[0] == {"/Groups/tim-sf-publisher": "begun"} and calls[1][-2:] == ("RealName", install.MARK)
 
 
 @pytest.mark.parametrize("answer", ["", "yes tim-sf-publisher is a member of staff", "Unable to find the user record"])
 def test_only_a_clear_no_proves_that_a_user_is_not_in_staff(install, monkeypatch, answer):
     monkeypatch.setattr(install, "run", lambda *a, **k: "")
+    monkeypatch.setattr(install, "note", lambda **made: None)
     monkeypatch.setattr(install.launch, "require_account", lambda role: None)
     monkeypatch.setattr(install.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, answer, ""))
     with pytest.raises(install.Failed, match="may be in the group"):
@@ -466,7 +558,7 @@ def test_an_attempt_on_a_file_counts_only_when_the_system_refuses_it(install, tm
 
 
 @pytest.mark.parametrize("answer,result", [(b"R\0\0\0\x08\0\0\0\0", "OPEN"), (b"R\0\0\0\x17\0\0\0\x0a", "ok"), (b"E\0\0\0\x40SFAT", "ok"),
-                                           (b"", "unclear: no answer")])
+                                           (b"", "unclear: no complete answer"), (b"R\0\0\0\x08\0", "unclear: no complete answer")])
 def test_the_database_socket_counts_by_the_answer_of_the_database(install, tmp_path, answer, result):
     path = str(tmp_path / "s")
     with socket.socket(socket.AF_UNIX) as server:
@@ -479,9 +571,10 @@ def test_the_database_socket_counts_by_the_answer_of_the_database(install, tmp_p
                     peer = server.accept()[0]
                 except OSError:
                     return
-                with peer:
+                with peer, contextlib.suppress(OSError):  # the probe may hang up early
                     peer.recv(200)
-                    peer.sendall(answer)
+                    for number in range(len(answer)):  # byte by byte, as a socket may deliver it
+                        peer.sendall(answer[number:number + 1])
 
         threading.Thread(target=serve, daemon=True).start()
         assert install.probe.enter_database(path) == result
@@ -497,8 +590,9 @@ def test_root_tries_the_same_targets_and_really_gets_an_answer(install, monkeypa
                "ports": [["127.0.0.1", 18611], ["127.0.0.1", 5435], ["::1", 60001], ["127.0.0.1", 9]], "foreign": ["127.0.0.1", 60001],
                "own_ports": {"tester": [["127.0.0.1", 5435]]}, "udp": [["127.0.0.1", 60001], ["::1", 60001]]}
     try:
-        with install.answering([60001, 18611]):
+        with install.answering([60001, 18611]) as arrived:
             assert install.unanswered(targets, "tester") == {"/nowhere", "127.0.0.1 9"}
+            assert arrived == {b"root"}
     except OSError as error:
         pytest.skip(f"no IPv6 on this machine: {error}")
 
@@ -526,14 +620,29 @@ def test_the_small_database_test_must_really_have_passed(install):
 
 
 def test_a_network_that_hesitates_gets_another_round_but_an_open_door_does_not(install, monkeypatch):
+    arrived = set()
     monkeypatch.setattr(install.time, "sleep", lambda seconds: None)
-    monkeypatch.setattr(install, "answering", lambda ports: contextlib.nullcontext())
+    monkeypatch.setattr(install, "answering", lambda ports: contextlib.nullcontext(arrived))
     monkeypatch.setattr(install, "unanswered", lambda targets, role: set())
     monkeypatch.setattr(install.probe, "plan", lambda *a: dict.fromkeys(["reach github.com", "read /a"]))
-    for first, rounds, good in (({"reach github.com": "broken: x", "read /a": "ok"}, 2, True), ({"reach github.com": "ok", "read /a": "OPEN"}, 1, False)):
+    for first, rounds, good in (({"reach github.com": "busy: x", "read /a": "ok"}, 2, True), ({"reach github.com": "broken: x", "read /a": "ok"}, 1, False),
+                                ({"reach github.com": "ok", "read /a": "OPEN"}, 1, False)):
         answers = [first, {"reach github.com": "ok", "read /a": "ok"}]
         monkeypatch.setattr(install, "launched", lambda *a, answers=answers: subprocess.CompletedProcess(a, 0, json.dumps(answers.pop(0)).encode(), b""))
         assert (install.attempts({"optional": []}, "publisher", False)[1] == []) is good and len(answers) == 2 - rounds
+    arrived.add(b"tim-selffix 611")  # sent and received, although no answer came back
+    monkeypatch.setattr(install, "launched", lambda *a: subprocess.CompletedProcess(a, 0, b'{"reach github.com": "ok", "read /a": "ok"}', b""))
+    assert install.attempts({"optional": []}, "publisher", False)[1] == ["UDP: a packet arrived"]
+
+
+def test_only_a_blocked_way_counts_for_the_network(install):
+    def fail(error):
+        raise error
+
+    for error, result in ((ConnectionRefusedError(errno.ECONNREFUSED, "x"), "ok"), (TimeoutError("x"), "ok"), (PermissionError(errno.EPERM, "x"), "ok"),
+                          (OSError(errno.EMFILE, "x"), "unclear"), (OSError(errno.ENOBUFS, "x"), "unclear"), (socket.gaierror(socket.EAI_NONAME, "x"), "ok"),
+                          (socket.gaierror(socket.EAI_MEMORY, "x"), "unclear")):
+        assert install.probe.silent(lambda error=error: fail(error)).startswith(result)
 
 
 # --- proxy -------------------------------------------------------------------------------------------------------------

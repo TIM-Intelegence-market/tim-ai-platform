@@ -1102,7 +1102,7 @@ def test_every_merge_of_an_attempt_needs_its_own_look(world):
     helper(world).measured(run, "n")
     switch_off_and_on(world)
     world.slip("2.json", fault=8)
-    with pytest.raises(sfl.LoopError, match="51 merged"):
+    with pytest.raises(sfl.LoopError, match="51 merged our branch too"):
         world.tick(30)
     switch_off(world)
     assert helper(world).accept(run, 51, "n") == "accepted"
@@ -1135,11 +1135,18 @@ def test_a_replaced_archive_record_cannot_hide_a_merge(world):
     good = world.store.archived()[0]
     name, path = f"archive/{good['run']}.json", world.store.archive / f"{good['run']}.json"
     later = stamp(world.hub.time)
+    stranger = world.hub.add_pull(None)  # merged, but nothing to do with this attempt
+    stranger.update(number=60, head={"ref": "other", "sha": "c" * 40})
+    world.hub.merge(stranger)
+    stranger["merge_commit_sha"] = "9" * 40
     world.store.replace(world.state / "checkpoint.json", {"checked_until": later})
-    path.write_text("{}")  # valid JSON, but no record
+    for text in (json.dumps({**good, "merge": None}), "{}"):  # valid JSON, but not what the loop needs
+        path.write_text(text)
+        assert not helper(world).usable(name, path)
     without = {key: value for key, value in good.items() if key not in {"merge", "pull"}}
     for bad in ({**without, "state": "ended-unmerged"}, {**without, "state": "measured"}, {**good, "merge": "f" * 40}, {**good, "state": "ended-unmerged"},
-                {**good, "branch": "claude/issue-7-x"}, {key: value for key, value in good.items() if key != "head"}, {**good, "base": "0" * 40}):
+                {**good, "branch": "claude/issue-7-x"}, {key: value for key, value in good.items() if key != "head"}, {**good, "base": "0" * 40},
+                {**good, "pull": 60, "merge": "9" * 40}):
         with pytest.raises((sfl.LoopError, amc.ControllerError)):
             helper(world).replace(name, "n", json.dumps(bad).encode())
     os.link(path, path.with_suffix(f".damaged-{good['run']}"))  # an earlier call stopped right here
@@ -1162,3 +1169,16 @@ def test_an_unreadable_checkpoint_starts_again_before_the_oldest_attempt(world):
         base = int(git(world.origin, "show", "-s", "--format=%ct", world.store.archived()[0]["base"]))
         assert json.loads(path.read_text())["checked_until"] == stamp(datetime.fromtimestamp(base, timezone.utc))
     assert len(list(world.state.glob("checkpoint.damaged-*"))) == 2
+
+
+def test_a_replaced_open_record_never_writes_over_another_attempt(world):
+    world.tick()
+    world.hub.merge(world.hub.pulls[0])
+    world.commands.measured = "fixed"
+    world.tick(), world.tick()
+    switch_off(world)
+    old = world.store.archived()[0]
+    world.store.current_path.write_text("{")
+    with pytest.raises(sfl.LoopError, match="another attempt"):
+        helper(world).replace("current.json", "n", json.dumps({**old, "state": "publishing"}).encode())
+    assert world.store.archived() == [old]

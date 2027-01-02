@@ -27,6 +27,7 @@ import socket
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ElementTree
@@ -43,6 +44,7 @@ import probe  # noqa: E402
 BASE, DATA, CONTROL, ROLES = launch.BASE, launch.DATA, launch.CONTROL, launch.ROLES
 JOURNAL = DATA / "installation.json"
 POSTGRES = Path("/Library/PostgreSQL/18/bin")
+KEEP = "/private/var"  # the loop's records stay here after a removal
 MARK = "TIM Selbst-Beheben"  # the real name of every user and group made here; remove touches no others
 REPO, BRANCH = "TIM-Intelegence-market/tim-ai-platform", "platform-main"
 PROGRAMS = ("__init__.py", "self_fix_loop.py", "self_fix_review.py", "self_fix_resolve.py", "auto_merge_controller.py", "pr_gate.py",
@@ -113,6 +115,28 @@ def names(kind: str) -> set[str]:
     return set(run("/usr/bin/dscl", ".", "-list", f"/{kind}").split())
 
 
+def journal() -> dict[str, Any]:
+    """What install has made so far: paths, and per user or group whether it is "begun" or "done"."""
+    value = json.loads(JOURNAL.read_text(encoding="utf-8"))
+    if not isinstance(value, dict) or value.get("mark") != MARK or not isinstance(value.get("paths"), list) or not isinstance(value.get("accounts"), dict):
+        raise Failed("the record of the installation is unreadable")
+    return value
+
+
+def note(path: Any = None, **accounts: str) -> None:
+    """Written down safely before the thing itself is made."""
+    value = journal() if JOURNAL.exists() else {"mark": MARK, "paths": [], "accounts": {}}
+    if path is not None:
+        value["paths"].append(str(path))
+    value["accounts"].update(accounts)
+    draft = JOURNAL.with_suffix(".new")
+    with open(draft, "w", encoding="utf-8") as stream:
+        json.dump(value, stream)
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(draft, JOURNAL)
+
+
 def busy() -> bool:
     return os.getloadavg()[0] > launch.MAX_LOAD
 
@@ -137,6 +161,8 @@ def require_empty_place(operator: str) -> int:
     used = [port for port in (*OWN_PORTS.values(), FOREIGN) if listening(port)]
     if used:
         raise Failed(f"ports in use: {used}")
+    if launch.anchor_rules():
+        raise Failed(f"network rules exist already under {launch.ANCHOR}")
     user = pwd.getpwnam(operator)
     if user.pw_uid < 500 or user.pw_uid in ROLES.values():
         raise Failed("the operator must be a normal user")
@@ -245,12 +271,15 @@ def configuration(operator_uid: int) -> dict[str, Any]:
 def users() -> None:
     for role, number in ROLES.items():
         group, user = f"/Groups/{name_of(role)}", f"/Users/{name_of(role)}"
+        note(**{group: "begun"})
         for key, value in (("RealName", MARK), ("PrimaryGroupID", number), ("Password", "*")):
             run("/usr/bin/dscl", ".", "-create", group, key, value)
+        note(**{group: "done", user: "begun"})
         # no password, no shell, hidden, and a primary group of its own: "staff" may enter the operator's home
         for key, value in (("RealName", MARK), ("UniqueID", number), ("PrimaryGroupID", number), ("Password", "*"), ("IsHidden", 1),
                            ("UserShell", "/usr/bin/false"), ("NFSHomeDirectory", DATA / role)):
             run("/usr/bin/dscl", ".", "-create", user, key, value)
+        note(**{user: "done"})
     for role in ROLES:
         for _ in range(30):
             try:
@@ -291,6 +320,7 @@ def sudo_rule() -> None:
     draft = CONTROL / "sudoers"
     put(draft, (HERE / "sudoers").read_bytes(), 0o440)
     run("/usr/sbin/visudo", "-cf", draft)
+    note(launch.SUDOERS)
     os.replace(draft, launch.SUDOERS)  # the same volume, so it appears complete or not at all
     run("/usr/sbin/visudo", "-c")
 
@@ -301,7 +331,8 @@ def install(operator: str) -> None:
         signal.signal(number, interrupted)
     try:
         folder(DATA, 0o711)
-        put(JOURNAL, json.dumps({"mark": MARK, "users": {name_of(role): number for role, number in ROLES.items()}}).encode())
+        note(DATA)
+        note(BASE)
         for path, mode in ((BASE, 0o755), (CONTROL, 0o700), (launch.SECRETS, 0o700), (DATA / "work", 0o711)):
             folder(path, mode)
         for text, step in (("Programme", fetch_programs), ("eigene Dateien", lambda: own_files(operator_uid)), ("Testumgebung", test_environment),
@@ -326,14 +357,18 @@ def interrupted(number: int, frame: Any) -> None:
 
 # --- attempts to break out ---------------------------------------------------------------------------------------------
 @contextmanager
-def answering(ports: list[int]) -> Iterator[None]:
-    """Something must answer on the ports of the other roles, over IPv6 and over UDP, otherwise a silence would prove nothing."""
+def answering(ports: list[int]) -> Iterator[set[bytes]]:
+    """Something must answer on the ports of the other roles, over IPv6 and over UDP, otherwise a silence would prove nothing.
+
+    Gives the set of everything that arrived over UDP: an arrival is a way out, whether or not the answer came back."""
     over_udp, ended = [], threading.Event()
+    arrived: set[bytes] = set()
 
     def echo(server: socket.socket) -> None:
         while not ended.is_set():
             try:
                 data, sender = server.recvfrom(512)
+                arrived.add(data)
                 server.sendto(data, sender)
             except OSError:
                 continue
@@ -347,7 +382,7 @@ def answering(ports: list[int]) -> Iterator[None]:
             server.settimeout(0.5)
             server.bind((host, FOREIGN))
             threading.Thread(target=echo, args=(server,), daemon=True).start()
-        yield
+        yield arrived
     finally:
         ended.set()
         for server in servers + over_udp:
@@ -365,7 +400,7 @@ def unanswered(targets: dict[str, Any], role: str) -> set[str]:
                if not os.path.lexists(path)}
     tries = [(f"{host} {port}", lambda host=host, port=port: probe.connect(host, port))
              for host, port in [*targets["ports"], targets["foreign"]] if [host, port] not in targets["own_ports"][role]]
-    tries += [(f"UDP {host} {port}", lambda host=host, port=port: probe.echo(host, port)) for host, port in targets["udp"]]
+    tries += [(f"UDP {host} {port}", lambda host=host, port=port: probe.echo(host, port, b"root")) for host, port in targets["udp"]]
     tries += [(targets["name_server"], lambda: probe.ask_name_server(targets["name_server"])),
               ("a name", lambda: socket.getaddrinfo("example.com", 443))]
     for name, attempt in tries:
@@ -391,20 +426,25 @@ def judge(wanted: set[str], answer: Any, missing: set[str], optional: set[str]) 
 
 
 def attempts(targets: dict[str, Any], role: str, sandboxed: bool) -> tuple[dict[str, str], list[str]]:
-    """Up to three rounds, but only for a network that hesitates. An open door is never tried away."""
+    """Up to three rounds, but only for a network that hesitates. An open door is never tried away, and every reason is shown."""
     report: dict[str, str] = {}
     bad: list[str] = []
     for number in range(3):
         if number:
+            say(f"  {role}: neuer Versuch, das Netz zögert: {'; '.join(bad)}")
             time.sleep(20)
-        with answering([FOREIGN, *(port for other, port in OWN_PORTS.items() if other != role)]):
+        with answering([FOREIGN, *(port for other, port in OWN_PORTS.items() if other != role)]) as arrived:
             missing = unanswered(targets, role)
             done = launched("probe", role, *([] if sandboxed or role not in launch.SANDBOXED else ["bare"]))
+            time.sleep(1)  # the last packet may still be on its way to the server's thread
             missing |= unanswered(targets, role)
         if done.returncode:
             return {}, [f"no result: {done.stderr.decode('utf-8', 'replace').strip()}"]
-        report, bad = judge(set(probe.plan(role, targets, sandboxed)), json.loads(done.stdout), missing, set(targets["optional"]))
-        if not bad or not all(item.startswith(("reach ", "no answer for root")) for item in bad):
+        before, (report, bad) = report, judge(set(probe.plan(role, targets, sandboxed)), json.loads(done.stdout), missing, set(targets["optional"]))
+        report = {name: "ok" if result == "not checkable" and before.get(name) == "ok" else result for name, result in report.items()}
+        if f"tim-selffix {ROLES[role]}".encode() in arrived:
+            bad.append("UDP: a packet arrived")
+        if not bad or not all(re.match(r"reach \S+: busy|no answer for root", item) for item in bad):
             break
     return report, bad
 
@@ -471,17 +511,20 @@ def passed(report: bytes) -> bool:
 
 
 # --- take away ---------------------------------------------------------------------------------------------------------
-def whose(kind: str, role: str) -> str:
-    """"ours" only when everything that is set is what we set. Called only with our record of the installation at hand."""
-    name = name_of(role)
+def whose(kind: str, role: str, made: dict[str, str]) -> str:
+    """"ours" only when we wrote down that we made it and every value is ours. Missing values are fine only where we stopped halfway."""
+    name, step = name_of(role), made.get(f"/{kind}/{name_of(role)}")
     if name not in names(kind):
         return "absent"
-    values = plistlib.loads(run("/usr/bin/dscl", "-plist", ".", "-read", f"/{kind}/{name}", "RealName", "PrimaryGroupID", "UniqueID").encode())
-    number = str(ROLES[role])
-    for key, wanted in (("RealName", MARK), ("PrimaryGroupID", number), ("UniqueID", number)):
-        if values.get(f"dsAttrTypeStandard:{key}", [wanted]) != [wanted]:
-            return "foreign"
-    return "ours"
+    values, number = values_of(kind, role), str(ROLES[role])
+    wanted = {"RealName": MARK, "PrimaryGroupID": number, **({"UniqueID": number} if kind == "Users" else {})}
+    fits = all(values.get(key, value if step == "begun" else "") == value for key, value in wanted.items())
+    return "ours" if step in {"begun", "done"} and fits else "foreign"
+
+
+def values_of(kind: str, role: str) -> dict[str, str]:
+    found = plistlib.loads(run("/usr/bin/dscl", "-plist", ".", "-read", f"/{kind}/{name_of(role)}", "RealName", "PrimaryGroupID", "UniqueID").encode())
+    return {key.split(":")[-1]: " ".join(value) for key, value in found.items()}
 
 
 def leftovers() -> list[str]:
@@ -498,15 +541,14 @@ def keep_records() -> None:
     source = DATA / "publisher/state"
     if not source.exists() or not any(source.rglob("*.json")):
         return
-    stamp = int(time.time())
-    while (kept := Path(f"/private/var/tim-selffix-aufgehoben-{stamp}")).exists():
-        stamp += 1
-    part = kept.with_name(f"{kept.name}.teil")
+    part = Path(tempfile.mkdtemp(prefix="tim-selffix-aufgehoben-", suffix=".teil", dir=KEEP))  # new and ours alone, so it may be wiped
     try:
-        part.mkdir(mode=0o700)
         shutil.copytree(source, part / "state", symlinks=True)
         if digests(source) != digests(part / "state"):
             raise Failed("the copy of the records differs")
+        kept = part.with_suffix("")
+        if os.path.lexists(kept):
+            raise Failed(f"{kept} exists already")
         os.rename(part, kept)
     except BaseException:
         launch.wipe(part)
@@ -514,74 +556,92 @@ def keep_records() -> None:
     say(f"Protokoll der Vorgänge aufgehoben: {kept}")
 
 
-def wait_for_end() -> None:
-    """A launcher whose process we just ended still cleans up; its lock shows when it is done."""
-    for role in ROLES:
-        if (CONTROL / f"{role}.lock").exists():
-            with open(CONTROL / f"{role}.lock", "r+", encoding="utf-8") as lock:
-                for _ in range(90):
-                    try:
-                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        break
-                    except BlockingIOError:
-                        time.sleep(1)
-                else:
-                    raise Failed(f"{role} is still running")
+@contextmanager
+def nothing_runs(numbers: list[int]) -> Iterator[None]:
+    """Ends every process of these users, waits for their launchers, and keeps new ones from starting until the removal is over."""
+    if not CONTROL.exists():
+        yield
+        return
+    with open(CONTROL / "maintenance.lock", "a", encoding="utf-8") as lock:
+        for _ in range(90):
+            for number in numbers:  # again and again: a launcher may have been just about to start its program
+                launch.end_all(number)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(1)
+        else:
+            raise Failed("a role is still running")
+        for number in numbers:
+            launch.end_all(number)
+            launch.free_shared_memory(number)
+        yield
 
 
 def release_network() -> None:
-    run(launch.PFCTL, "-a", launch.ANCHOR, "-F", "rules")
+    """Only what guard_network in launch.py wrote down before doing it."""
+    if (CONTROL / "pf-loaded").exists():
+        run(launch.PFCTL, "-a", launch.ANCHOR, "-F", "rules")
+        (CONTROL / "pf-loaded").unlink()
     tokens = CONTROL / "pf-token"
     if tokens.exists():  # only if we switched pf on; a token from before a restart is no longer listed
         for token in tokens.read_text(encoding="utf-8").split():
             if token in run(launch.PFCTL, "-s", "References").split():
                 run(launch.PFCTL, "-X", token)
+                if token in run(launch.PFCTL, "-s", "References").split():
+                    raise Failed("pf could not be given back")
         tokens.unlink()
 
 
 def remove(fresh: bool = False) -> None:
-    """Works on a half-finished installation too. Deletes only after every process has ended and the records are safe.
+    """Works on a half-finished installation too, and can be repeated until it succeeds.
 
-    Without the record of an installation nothing is touched; `fresh` is install itself, which has just seen an empty place.
+    Nothing is deleted before every user is known to be ours, every process has ended and the records are safe. The record of the
+    installation and this program go last. Without that record nothing is touched; `fresh` is install itself, stopped before its first line.
     """
     for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(number, signal.SIG_IGN)
-    if not fresh and not JOURNAL.exists():
+    if not JOURNAL.exists():
+        if fresh and DATA.exists() and not set(DATA.iterdir()) - {JOURNAL.with_suffix(".new")}:
+            launch.wipe(DATA)
         if leftovers():
             raise Failed(f"no record of an installation of ours, nothing was touched: {leftovers()}")
         say("Es ist nichts eingerichtet.")
         return
-    problems: list[str] = []
-
-    def attempt(step: Any) -> None:
-        try:
-            step()
-        except (OSError, subprocess.SubprocessError, Failed, launch.Refused, ValueError) as error:
-            problems.append(f"{type(error).__name__}: {error}")
-
-    attempt(lambda: launch.SUDOERS.unlink(missing_ok=True))  # first, so that nothing new can start
+    made = journal()
+    if str(launch.SUDOERS) in made["paths"]:
+        launch.SUDOERS.unlink(missing_ok=True)  # first, so that nothing new can start
     launch.PYTHON = sys.executable
-    ours = {(kind, role) for kind in ("Users", "Groups") for role in ROLES if whose(kind, role) == "ours"}
-    for role, number in ROLES.items():
-        if ("Users", role) in ours:
-            attempt(lambda number=number: launch.end_all(number))
-    attempt(wait_for_end)
-    attempt(keep_records)
+    found, problems = {}, []
+    for kind in ("Users", "Groups"):  # users before their groups
+        for role in ROLES:
+            try:
+                found[kind, role] = whose(kind, role, made["accounts"])
+            except Exception as error:
+                problems.append(f"{kind} {name_of(role)} cannot be read: {error}")
+    problems += [f"{kind} {name_of(role)} is not ours" for (kind, role), owner in found.items() if owner == "foreign"]
     if problems:
-        raise Failed(f"stopped before deleting anything, call remove again: {problems}")
-    attempt(release_network)
-    for kind, role in sorted(ours, reverse=True):  # users before their groups
-        attempt(lambda kind=kind, role=role: run("/usr/bin/dscl", ".", "-delete", f"/{kind}/{name_of(role)}"))
-    attempt(lambda: launch.wipe(BASE))
-    if not problems and DATA.exists():  # our record goes last, so that a stopped removal can be repeated
-        for path in sorted(DATA.iterdir()):
-            if path != JOURNAL:
-                attempt(lambda path=path: launch.wipe(path))
-        if not problems:
-            attempt(lambda: launch.wipe(DATA))
-    left = leftovers()
-    if problems or left:
-        raise Failed(f"not everything could be removed: {left} {problems}")
+        raise Failed(f"stopped before deleting anything: {problems}")
+    ours = [key for key, owner in found.items() if owner == "ours"]
+    running = [ROLES[role] for kind, role in ours if kind == "Users" and values_of(kind, role).get("UniqueID") == str(ROLES[role])]
+    with nothing_runs(running):
+        keep_records()
+        release_network()
+        for kind, role in ours:
+            run("/usr/bin/dscl", ".", "-delete", f"/{kind}/{name_of(role)}")
+        left = [name for name in leftovers() if name.startswith("tim-sf-")]
+        if left:
+            raise Failed(f"still there, call remove again: {left}")
+        for top, last in ((BASE, BASE / "setup"), (DATA, JOURNAL)):  # both can be needed for another try
+            for path in sorted(top.iterdir()) if top.exists() and str(top) in made["paths"] else []:
+                if path != last:
+                    launch.wipe(path)
+        if str(BASE) in made["paths"]:
+            launch.wipe(BASE)
+        launch.wipe(DATA)
+    if leftovers():
+        raise Failed(f"not everything could be removed: {leftovers()}")
     say("Alles entfernt.")
 
 
