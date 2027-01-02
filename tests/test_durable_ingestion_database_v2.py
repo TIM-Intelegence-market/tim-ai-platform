@@ -491,6 +491,37 @@ async def test_failure_while_closing_leaves_the_gap_open_and_the_next_run_heals(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["resolve_gap", "resolve_gaps_through"])
+async def test_a_gap_row_held_elsewhere_stays_open_and_does_not_stop_ingestion(database, method) -> None:
+    store = DurableIngestionStore(database)
+    for trade_id in (100, 101, 102):
+        await store.ingest_trade(trade("HELD", trade_id))
+    gap_id = await store.record_gap(symbol="HELD", missing_from_id=101, missing_to_id=101, reason="TRADE_ID_GAP")
+    arguments = (gap_id,) if method == "resolve_gap" else ("HELD", 102)
+    async with database.acquire() as other:
+        async with other.transaction():
+            await other.execute("SELECT 1 FROM ingestion_gap_incidents WHERE gap_id=$1 FOR UPDATE", gap_id)
+            closing = asyncio.create_task(getattr(store, method)(*arguments))
+            await asyncio.sleep(0.2)
+            await asyncio.wait_for(store.ingest_trade(trade("HELD", 103)), 2)
+            assert not await asyncio.wait_for(closing, 2)
+    assert [gap["gap_id"] for gap in await store.open_gaps("HELD")] == [gap_id]
+    assert await getattr(store, method)(*arguments)
+    assert (await store.get_cursor("HELD")).recovery_state == "NORMAL"
+
+
+@pytest.mark.asyncio
+async def test_a_gap_given_up_after_the_check_is_not_closed(database) -> None:
+    store = DurableIngestionStore(database)
+    await store.ingest_trade(trade("GIVENUP", 100))
+    gap_id = await store.record_gap(symbol="GIVENUP", missing_from_id=100, missing_to_id=100, reason="TRADE_ID_GAP")
+    await store.set_gap_status(gap_id, "IRREPARABLE", error="decided by a person")
+    async with database.acquire() as connection:
+        assert await store._close_verified_gaps(connection, "GIVENUP", [gap_id]) == 0
+        assert await connection.fetchval("SELECT status FROM ingestion_gap_incidents WHERE gap_id=$1", gap_id) == "IRREPARABLE"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('statuses', [[], ['COMPLETED'], ['PENDING', 'PROCESSING', 'RETRY', 'QUARANTINED', 'COMPLETED']])
 async def test_metrics_queue_population_and_oldest_ignore_completed(database, statuses):
     store = DurableIngestionStore(database)
