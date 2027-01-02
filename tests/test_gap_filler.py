@@ -317,12 +317,21 @@ async def test_large_gap_live_first_then_filled_in_background(database, tmp_path
     assert max(row["missing_to_id"] for row in open_rows) == first_live - 1  # exact IDs on record
 
     filler_calls: list[int] = []
+    rebuild = deferred_candle_rebuilder(database, SYMBOL)
+
+    async def rebuild_with_statistics(min_trade_id: int) -> RebuildProgress:
+        # A fresh test database has no planner statistics yet when the filler has just written 40k trades; the
+        # inventory query then takes minutes and can hit its timeout. Autovacuum may or may not get there first.
+        async with database.acquire() as connection:
+            await connection.execute("ANALYZE agg_trades, ingestion_outbox")
+        return await rebuild(min_trade_id)
+
     filler = GapFiller(
         store,
         CatchUpCoordinator(store, PublicBinanceAggTradeClient(transport=binance(filler_calls), minimum_interval=0),
                            max_pages=200, batch_below_cursor=True),
         SYMBOL,
-        candle_rebuilder=deferred_candle_rebuilder(database, SYMBOL),
+        candle_rebuilder=rebuild_with_statistics,
         status_path=tmp_path / "gap_filler.json",
     )
     for _ in range(20):
