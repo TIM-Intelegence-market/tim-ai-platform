@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import http.client
+import io
 import json
 from pathlib import Path
+from types import SimpleNamespace
+from urllib.parse import urlencode
 
 import pytest
 
@@ -74,3 +77,76 @@ def test_server_serves_get_but_refuses_post_from_tailnet(remote_file: Path) -> N
         assert _request(port, "GET", "/", {"Host": f"127.0.0.1:{port}"}) == 200
     finally:
         server.stop()
+
+
+class _MemorySocket:
+    """One request in memory, so the real handler runs without opening a port."""
+
+    def __init__(self, raw: bytes) -> None:
+        self.raw, self.sent = raw, b""
+
+    def makefile(self, *_args, **_kwargs) -> io.BytesIO:
+        return io.BytesIO(self.raw)
+
+    def sendall(self, data: bytes) -> None:
+        self.sent += bytes(data)
+
+
+@pytest.fixture
+def dashboard(remote_file: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> DashboardServer:
+    monkeypatch.setattr("src.dashboard.server.ThreadingHTTPServer",
+                        lambda _address, handler: SimpleNamespace(handler=handler, serve_forever=None))
+    remote_file.write_text(json.dumps({"hosts": [TAILNET], "users": ["uzi@github"]}))
+    state = DashboardState()
+    state.trader_journal_path = tmp_path / "trader_journal.json"
+    state.daily_prep_path = tmp_path / "daily_prep.json"
+    return DashboardServer(state)
+
+
+def _get(dashboard: DashboardServer, headers: dict[str, str]) -> int:
+    return _in_memory(dashboard, "GET", "/api/trader-journal", headers)
+
+
+def _save_day(dashboard: DashboardServer, headers: dict[str, str]) -> int:
+    body = urlencode({"kind": "NO_TRADE_DAY", "token": dashboard.form_token})
+    return _in_memory(dashboard, "POST", "/my-day/save", {**headers, "Content-Type": "application/x-www-form-urlencoded"}, body)
+
+
+def _in_memory(dashboard: DashboardServer, method: str, path: str, headers: dict[str, str], body: str = "") -> int:
+    lines = [f"{method} {path} HTTP/1.1", *(f"{key}: {value}" for key, value in headers.items()), f"Content-Length: {len(body)}"]
+    connection = _MemorySocket(("\r\n".join(lines) + "\r\n\r\n" + body).encode())
+    dashboard.server.handler(connection, ("127.0.0.1", 50000), dashboard.server)
+    return int(connection.sent.split(b" ", 2)[1])
+
+
+# The sender chooses Host; tailscale serve adds these headers, a browser on the Mac itself never does.
+forwarded = pytest.mark.parametrize("proxy", [{"Tailscale-User-Login": "chris@github"}, {"Tailscale-User-Login": "uzi@github"},
+                                              {"X-Forwarded-For": "100.64.0.9"}], ids=["stranger", "owner", "no-login"])
+local_host = pytest.mark.parametrize("host", ["127.0.0.1:8765", "localhost", "[::1]:8765"])
+
+
+@forwarded
+@local_host
+def test_forwarded_get_cannot_claim_to_be_local(dashboard: DashboardServer, host: str, proxy: dict[str, str]) -> None:
+    assert _get(dashboard, {"Host": host, **proxy}) == 421
+
+
+@forwarded
+@local_host
+def test_forwarded_post_cannot_claim_to_be_local(dashboard: DashboardServer, host: str, proxy: dict[str, str]) -> None:
+    status = _save_day(dashboard, {"Host": host, **proxy})
+    assert (status, dashboard.state.daily_prep_path.exists()) == (421, False)
+
+
+def test_local_browser_still_reads_and_writes(dashboard: DashboardServer) -> None:
+    local = {"Host": "127.0.0.1:8765"}
+    assert _get(dashboard, local) == 200
+    assert _save_day(dashboard, {**local, "Origin": "http://127.0.0.1:8765"}) == 303
+    assert len(json.loads(dashboard.state.daily_prep_path.read_text())["entries"]) == 1
+
+
+def test_allowed_tailnet_view_stays_read_only(dashboard: DashboardServer) -> None:
+    tailnet = {"Host": TAILNET, "Tailscale-User-Login": "uzi@github", "X-Forwarded-For": "100.64.0.9"}
+    assert _get(dashboard, tailnet) == 200
+    assert _save_day(dashboard, tailnet) == 403
+    assert not dashboard.state.daily_prep_path.exists()

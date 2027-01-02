@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPResponse
 import plistlib
 from pathlib import Path
 
@@ -448,6 +450,64 @@ def test_new_merges_do_not_restart_the_defer_clock(live):
     status = at_21.run_once()
     assert status["decision"]["action"] == "DEPLOY" and status["deploy"]["result"] == "DEPLOYED"
     assert git(root, "rev-parse", "HEAD") == newer
+
+
+def test_pending_ci_of_a_new_merge_does_not_restart_the_defer_clock(live):
+    origin, root, mac, agent = live
+    new_commit(origin, "src/dashboard/page.py", "a\n")
+    mac.ps = "/Users/timrunner/actions-runner/bin/Runner.Worker spawnclient\n"
+    assert agent.run_once()["decision"]["reason"] == "busy_deferred"
+    newer = new_commit(origin, "src/dashboard/page.py", "b\n")
+    mac.ci_by_sha = {newer: {"status": "in_progress", "conclusion": None}}
+    agent.clock = lambda: NOW + timedelta(minutes=10)
+    assert agent.run_once()["decision"]["reason"] == "ci_pending"
+    mac.ci_by_sha = {}  # green now, while the next CI job already runs
+    agent.clock = lambda: NOW + timedelta(minutes=25)
+    status = agent.run_once()
+    assert status["decision"]["action"] == "DEPLOY", status["decision"]
+    assert git(root, "rev-parse", "HEAD") == newer
+    assert "deferral" not in json.loads(agent.state_path.read_text())
+
+
+def test_missing_process_list_waits_like_a_running_backup(live):
+    origin, root, mac, agent = live
+    previous = git(root, "rev-parse", "HEAD")
+    new_commit(origin, "src/dashboard/page.py", "x\n")
+    mac.ps = "/usr/bin/pg_dump tim\n"
+    assert agent.run_once()["decision"]["details"] == {"busy": ["db_backup"]}
+
+    def ps_times_out(command, **kwargs):  # what default_runner returns after a timeout
+        if command[0] == "ps":
+            return subprocess.CompletedProcess(command, 124, "", "TimeoutExpired: ps")
+        return mac(command, **kwargs)
+
+    agent.run = ps_times_out
+    status = agent.run_once()
+    assert (status["decision"]["action"], status["decision"]["reason"]) == ("WAIT", "busy"), status["decision"]
+    assert status["decision"]["details"] == {"busy": ["process_list_unavailable"]}
+    assert "Prozessliste" in status["decision"]["text"]
+    assert status["deploy"] is None and git(root, "rev-parse", "HEAD") == previous
+
+
+def test_truncated_github_answer_counts_as_no_answer(live, monkeypatch):
+    origin, root, mac, agent = live
+    agent.policy = {**agent.policy, "gh": ""}  # PS5: no GitHub login, direct HTTPS
+    previous = git(root, "rev-parse", "HEAD")
+    new_commit(origin, "src/dashboard/page.py", "x\n")
+
+    class Socket:
+        def makefile(self, mode):
+            return io.BytesIO(b'HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{"check')
+
+    def truncated(url, timeout):
+        response = HTTPResponse(Socket())
+        response.begin()
+        return response
+
+    monkeypatch.setattr(dr, "urlopen", truncated)
+    status = agent.run_once()
+    assert (status["decision"]["action"], status["decision"]["reason"]) == ("WAIT", "ci_pending")
+    assert status["health_ok"] is True and git(root, "rev-parse", "HEAD") == previous
 
 
 def test_ci_job_defers_then_deploys_and_display_only_shortens_the_interval(live):
