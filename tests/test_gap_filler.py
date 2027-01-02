@@ -228,6 +228,99 @@ async def test_filler_rebuilds_candles_and_survives_errors(tmp_path) -> None:
     assert broken.status.state == "ERROR" and "database restarting" in broken.status.last_error
 
 
+@pytest.mark.asyncio
+async def test_rebuild_start_survives_a_stop_during_the_candle_rebuild(tmp_path) -> None:
+    """A closed gap never comes back from the ledger: its rebuild start must be on disk before the round ends."""
+    path = tmp_path / "gap_filler.json"
+    path.write_text(json.dumps({"symbol": "BTCUSDT", "rebuild_from_trade_id": 5000}))
+    rebuilding = asyncio.Event()
+
+    async def hanging(_min_trade_id):
+        rebuilding.set()
+        await asyncio.Event().wait()
+
+    store = FillerStore([gap("old", 100, 109)])
+    filler = GapFiller(store, ScriptedCoordinator({"old": ("COMPLETE", 10)}), "BTCUSDT", candle_rebuilder=hanging, status_path=path)
+    task = asyncio.create_task(filler.run(asyncio.Event()))
+    await asyncio.wait_for(rebuilding.wait(), 2)
+    task.cancel()  # what main.py does on every shutdown
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert await store.open_gaps("BTCUSDT") == []
+    restarted = GapFiller(store, ScriptedCoordinator({}), "BTCUSDT", status_path=path)
+    assert restarted.status.rebuild_from_trade_id == 100
+    assert json.loads(path.read_text())["checked_at_utc"]  # the reporter treats a missing time as stale
+
+
+@pytest.mark.asyncio
+async def test_waiting_gaps_neither_hide_older_ones_nor_shorten_the_count() -> None:
+    gaps = [gap(f"g{i}", i * 100, i * 100 + 9) for i in range(1, 26)]
+    outcomes = {f"g{i}": ("OPEN", 0) if i <= 20 else ("COMPLETE", 10) for i in range(1, 26)}
+    coordinator = ScriptedCoordinator(outcomes)
+    filler = GapFiller(FillerStore(gaps), coordinator, "BTCUSDT", status_path=None, clock=lambda: 0.0)
+    await filler.run_once()
+    assert len(coordinator.calls) == 20  # still at most max_gaps_per_round
+    assert (filler.status.open_gaps, filler.status.missing_trades) == (25, 250)
+    assert filler.status.waiting_gaps == 0  # the five not reached yet are not in backoff
+    await filler.run_once()
+    assert coordinator.calls[20:] == ["g21", "g22", "g23", "g24", "g25"]
+    assert (filler.status.open_gaps, filler.status.missing_trades, filler.status.waiting_gaps) == (20, 200, 20)
+
+
+@pytest.mark.asyncio
+async def test_filler_keeps_the_pause_binance_asks_for() -> None:
+    """HTTP 429 with Retry-After: no request for any gap until the pause is over."""
+
+    class LedgerStore(FillerStore):
+        def __init__(self, gaps):
+            super().__init__(gaps)
+            self.stored: set[int] = set()
+
+        async def set_gap_status(self, gap_id, status, error=None):
+            next(g for g in self.gaps if g["gap_id"] == gap_id)["status"] = status
+
+        async def set_recovery_state(self, *_args):
+            pass
+
+        async def record_metric(self, *_args, **_kwargs):
+            pass
+
+        async def ingest_trade(self, trade):
+            new = trade.trade_id not in self.stored
+            self.stored.add(trade.trade_id)
+            return SimpleNamespace(raw_inserted=new, duplicate=not new)
+
+        async def resolve_gap(self, gap_id):
+            await self.set_gap_status(gap_id, "RESOLVED")
+            return True
+
+    requests: list[int] = []
+    now = [0.0]
+
+    async def transport(url, _headers, _timeout):
+        query = parse_qs(urlsplit(url).query)
+        start, limit = int(query["fromId"][0]), int(query["limit"][0])
+        requests.append(start)
+        if len(requests) == 2:
+            return HttpResponse(429, {"retry-after": "120"}, b"{}")
+        return HttpResponse(200, {}, json.dumps([item(i) for i in range(start, start + limit)]).encode())
+
+    gaps = [{**gap("first", 1_001, 1_020), "symbol": "BTCUSDT"}, {**gap("second", 2_001, 2_010), "symbol": "BTCUSDT"}]
+    store = LedgerStore(gaps)
+    coordinator = CatchUpCoordinator(store, PublicBinanceAggTradeClient(transport=transport, minimum_interval=0), page_limit=10)
+    filler = GapFiller(store, coordinator, "BTCUSDT", status_path=None, clock=lambda: now[0])
+    await filler.run_once()
+    assert requests == [1_001, 1_011]  # one page, then 429: the second gap is not asked for
+    now[0] = 119.0
+    await filler.run_once()
+    assert requests == [1_001, 1_011]
+    assert filler.status.state == "BACKING_OFF" and filler.status.waiting_gaps == 2
+    now[0] = 120.0
+    await filler.run_once()
+    assert len(requests) > 2 and filler.status.open_gaps == 0
+    assert store.stored == {*range(1_001, 1_021), *range(2_001, 2_011)}
+
+
 # --- PostgreSQL: the 02.11. outage in small -------------------------------------------------------------
 
 DATABASE_URL = os.getenv("TIM_DURABLE_TEST_DATABASE_URL")

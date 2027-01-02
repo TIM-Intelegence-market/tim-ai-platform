@@ -28,7 +28,8 @@ Jetzt gilt:
    `DEFERRED`-Zeilen früherer Cutover bleiben beim Offline-Werkzeug `scripts/rebuild_deferred_candles.py`; sie alle zu
    lesen dauerte am 07.11. über 10 Minuten. Der Neubau läuft jede Runde nur, solange er etwas baut oder neue Trades
    geschrieben wurden, sonst höchstens alle 30 Minuten. Scheitert er, steht der Fehler als `candle_error` im Bericht,
-   und das Nachholen der Lücken läuft trotzdem weiter.
+   und das Nachholen der Lücken läuft trotzdem weiter. `rebuild_from_trade_id` steht nach jeder gefüllten Lücke sofort
+   in der Statusdatei, damit ein Neustart mitten in der Runde keine Kerzen auslässt.
 5. **Anzeige.** Control Center, Betrieb → Eigene Marktdaten → Kachel „Datenlücken (Nachholer)“ (liest
    `data/operational/gap_filler.json`). Grün: keine Lücke oder die Lücken werden kleiner. Gelb: seit über 6 h kein
    Fortschritt. Rot: Fehler im Nachholer.
@@ -38,7 +39,10 @@ Jetzt gilt:
 - Lücken ohne ID-Bereich und Lücken über 20 Mio. Trades (etwa eine Woche) nimmt der Nachholer nicht selbst.
   Das sind alte Belegbereiche, die bleiben offen und erscheinen als `too_large_gaps` im Bericht.
 - Liefert Binance für einen Bereich nichts, wartet der Nachholer bei dieser Lücke immer länger (bis 6 h) und
-  versucht es dann erneut.
+  versucht es dann erneut. Wartende Lücken halten ältere nicht auf: je Runde kommen bis zu 20 Lücken dran, die gerade
+  nicht warten. `open_gaps` und `missing_trades` zählen alle offenen Lücken (bis 1.000).
+- Antwortet Binance mit HTTP 429 oder 418, fragt der Nachholer bis zum Ablauf von `Retry-After` (höchstens 300 s) für
+  keine Lücke mehr an. Der Neubau der Kerzen läuft weiter.
 - Neu gebaut werden nur die 1m-Kerzen. 5m/15m/1h-Kerzen der nachgeholten Zeit baut die Runtime nicht rückwirkend.
 - Kein Handel, keine Schlüssel: Modus OBSERVE, `trading_actions` 0.
 

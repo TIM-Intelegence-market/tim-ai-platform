@@ -51,6 +51,8 @@ class CatchUpResult:
     # IDs inside the range that were already persisted (e.g. by an earlier,
     # interrupted run) and therefore skipped without a REST request.
     already_present: int = 0
+    # Set when the public source answered 429/418: no further request before this pause is over.
+    retry_after_seconds: float | None = None
 
 
 Transport = Callable[[str, Mapping[str, str], float], Awaitable[HttpResponse]]
@@ -257,6 +259,7 @@ class CatchUpCoordinator:
             pass
         await self.store.record_metric("catchup_total")
         reason: str | None = None
+        retry_after: float | None = None
         try:
             skip_check = probe_jumped = True
             while expected <= end_id and pages < self.max_pages:
@@ -303,6 +306,8 @@ class CatchUpCoordinator:
                 reason = f"bounded catch-up page limit {self.max_pages} reached"
         except (PublicDataError, QueueCapacityError, OSError, TimeoutError) as error:
             reason = str(error) or type(error).__name__
+            if isinstance(error, PublicRateLimitError):
+                retry_after = error.retry_after_seconds
         except asyncio.CancelledError:
             # Stream timeout or shutdown: leave the gap OPEN (not CATCHING_UP)
             # so the next connection or tim_catchup resumes it from the cursor.
@@ -345,7 +350,7 @@ class CatchUpCoordinator:
         await self._mark_open(symbol, gap_id, reason)
         return CatchUpResult(
             "OPEN", symbol, start_id, end_id, persisted, duplicates, pages, reason,
-            already_present=already_present,
+            already_present=already_present, retry_after_seconds=retry_after,
         )
 
     async def _persist_page(self, page: list[Trade]) -> tuple[int, int]:
