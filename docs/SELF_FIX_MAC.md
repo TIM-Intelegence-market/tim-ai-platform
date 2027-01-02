@@ -35,7 +35,7 @@ Die Regeln gelten nur für die vier Nummern. Ist pf aus, schaltet `launch.py` es
 `install.py install --operator NAME` richtet ein und führt danach alle Versuche aus. Scheitert ein Schritt oder gelingt ein Ausbruch, wird alles wieder entfernt.
 `install.py check` wiederholt die Versuche; nach jedem macOS-Update ist das nötig, vorher startet nichts.
 `install.py remove` entfernt alles und hebt nur das Protokoll der Vorgänge auf. Ohne den eigenen Einrichtungsnachweis (`installation.json`) rührt es nichts
-an, und es löscht nur Benutzer und Gruppen, deren Vermerk „TIM Selbst-Beheben“ und Nummer stimmen. Gelöscht wird erst, wenn jedes dieser Konten sicher zugeordnet ist, alle
+an; Ordner und Nachweis müssen echt sein (keine Verknüpfung), root gehören und dürfen für niemand sonst schreibbar sein. Es löscht nur Benutzer und Gruppen, deren Vermerk „TIM Selbst-Beheben“ und Nummer stimmen. Gelöscht wird erst, wenn jedes dieser Konten sicher zugeordnet ist, alle
 Prozesse beendet sind und die Kopie des Protokolls geprüft ist; sonst bleibt alles für einen zweiten Aufruf liegen. Nachweis und Rückbauprogramm gehen zuletzt.
 Netzregeln nimmt es nur zurück, wenn sie von hier geladen wurden und noch unverändert sind; `install` beginnt nicht, wenn an dieser Stelle schon fremde
 stehen. Die Einschaltung von pf ordnet es über Neustart-Kennung, Prozessnummer und Token zu; fehlt das Token noch,

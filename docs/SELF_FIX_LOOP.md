@@ -50,8 +50,10 @@ gepusht) oder `finishing → ended-unmerged`.
 6. **Nach dem Merge:** Erst wenn die Nachmessung „behoben“ meldet, ist der Vorgang zu Ende und der nächste Fehler darf beginnen.
 7. **Später Merge:** Vor jedem neuen Bau werden alle Merges seit dem letzten Abgleich mit dem ganzen Archiv verglichen, nach Branch und Commit. Passt nur eines
    von beiden oder ist es ein zweiter Merge nach der Nachmessung, sperrt das: Der Betreiber muss klären, was eingespielt wurde.
+   Jeder Merge nach `platform-main`, den irgendeine Antwort von GitHub zeigt, steht sofort und dauerhaft in `merges.json`, auch wenn der Aufruf danach
+   abbricht oder nur `show` lief. Gehört einer zu einem Versuch im Archiv und ist weder nachgemessen noch angenommen, sperrt er den nächsten Fehler.
 
-Nicht Lesbares ändert keinen Zustand und sperrt neue Arbeit. Ein Zeitablauf allein gibt nie etwas frei.
+Nicht Lesbares ändert keinen Zustand und sperrt neue Arbeit; ein beschädigtes `merges.json` hält auch das Abschließen an, bis der Betreiber es ersetzt. Ein Zeitablauf allein gibt nie etwas frei.
 
 ## Was das nicht beweist
 
