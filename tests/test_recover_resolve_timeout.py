@@ -218,3 +218,38 @@ async def test_bounded_prefix_progresses_without_skips_or_reorder():
     # Third call drains the final 50 and reports the remainder honestly.
     assert await store.resolve_gaps_through("BTCUSDT", 9_999_999_999) == 50
     assert db.conn.verified_order == list(range(250))
+
+
+class LateGapConn(FakeConn):
+    """Live ingestion commits a new gap just before the repair obtains the cursor lock."""
+
+    def __init__(self, *, late_gap: bool) -> None:
+        super().__init__()
+        self.late_gap = late_gap
+        self.open_gaps = 0
+        self.cursor_writes: list[tuple] = []
+
+    async def fetch(self, _sql, *_args):
+        return [{"gap_id": "a" * 64}]
+
+    async def fetchrow(self, sql, *_args):
+        if "FOR UPDATE" not in sql:
+            return {"symbol": "BTCUSDT"}
+        self.open_gaps = int(self.late_gap)
+        return {"last_aggregate_trade_id": 110, "last_event_time": None, "last_persisted_at": None}
+
+    async def fetchval(self, _sql, *_args):
+        return self.open_gaps
+
+    async def execute(self, _sql, *args):
+        self.cursor_writes.append(args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_gap", [True, False])
+@pytest.mark.parametrize(("method", "arguments"), [("resolve_gap", ("a" * 64,)), ("resolve_gaps_through", ("BTCUSDT", 105))])
+async def test_cursor_is_not_normal_when_a_gap_appears_before_the_cursor_lock(method, arguments, late_gap):
+    db = FakeDB()
+    db.conn = LateGapConn(late_gap=late_gap)
+    assert await getattr(DurableIngestionStore(db), method)(*arguments)
+    assert [args[-1] for args in db.conn.cursor_writes] == ([] if late_gap else ["NORMAL"])

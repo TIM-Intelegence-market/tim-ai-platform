@@ -552,6 +552,77 @@ async def test_runtime_guard_failure_after_commit_stops_without_requarantine_or_
     assert all(store.states[record.outbox_id] == "QUARANTINED" for record in records[1:])
 
 
+class GuardedStore(BatchStore):
+    """BatchStore with the two control queries; either one can time out on a chosen call."""
+
+    def __init__(self, records: list[OutboxItem], *, fail_record_guard_at: int = 0, fail_guard_at: int = 0) -> None:
+        super().__init__(records)
+        self.fail_record_guard_at = fail_record_guard_at
+        self.fail_guard_at = fail_guard_at
+        self.record_guard_calls = 0
+        self.guard_calls = 0
+
+    def _snapshot(self, target_ids: list[str]) -> dict:
+        states = list(self.states.values())
+        counts = {status: states.count(status) for status in ("PENDING", "PROCESSING", "RETRY", "COMPLETED", "QUARANTINED")}
+        return {
+            "processing": counts["PROCESSING"],
+            "queue_depth": len(states) - counts["COMPLETED"],
+            "cursor_hash": "a" * 64,
+            "recovery_state": "NORMAL",
+            "open_gaps": 0,
+            "status_counts": counts,
+            "foreign_status_updated_at": {},
+            "targets": {
+                target: {"status": self.states[target], "attempts": self.records[target].attempts} for target in target_ids
+            },
+        }
+
+    async def recovery_guard_snapshot(self, _worker: str, _symbol: str, target_ids: list[str]) -> dict:
+        self.guard_calls += 1
+        if self.guard_calls == self.fail_guard_at:
+            raise TimeoutError()
+        return self._snapshot(target_ids)
+
+    async def recovery_record_guard_snapshot(self, _worker: str, _symbol: str, target_ids: list[str]) -> dict:
+        self.record_guard_calls += 1
+        if self.record_guard_calls == self.fail_record_guard_at:
+            raise TimeoutError()
+        return self._snapshot(target_ids)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failing_record", [1, 3])
+async def test_control_query_failure_after_commit_never_reports_completed_record_as_quarantined(failing_record: int) -> None:
+    records = [item(index) for index in range(3)]
+    store = GuardedStore(records, fail_record_guard_at=failing_record)
+    result = await context(store, BatchReplay()).recover_batch(3)
+
+    done = [record.outbox_id for record in records[:failing_record]]
+    assert [(entry["outbox_id"], entry["status"]) for entry in result["records"]] == [(value, "COMPLETED") for value in done]
+    assert store.acks == store.claims == done
+    assert store.requarantines == []
+    assert result["completed"] == failing_record
+    assert result["status"] == "PARTIAL"
+    assert "TimeoutError" in result["safety_stop"]
+    assert result["records"][-1]["safety_stop"] == result["safety_stop"]
+
+
+@pytest.mark.asyncio
+async def test_final_control_query_failure_keeps_the_batch_report() -> None:
+    records = [item(index) for index in range(3)]
+    # Calls one and two run before the first claim; the third one checks the finished batch.
+    store = GuardedStore(records, fail_guard_at=3)
+    result = await context(store, BatchReplay()).recover_batch(3)
+
+    assert [entry["status"] for entry in result["records"]] == ["COMPLETED"] * 3
+    assert result["completed"] == 3
+    assert result["status"] == "PARTIAL"
+    assert "TimeoutError" in result["safety_stop"]
+    assert result["records"][-1]["safety_stop"] == result["safety_stop"]
+    assert store.requarantines == []
+
+
 def launchd_state(*, active: int = 1, state: str = "running", live_disabled: bool = True) -> str:
     endpoint = "TIM_BINANCE_WS_URL => ws://127.0.0.1:1\n" if live_disabled else ""
     return f"active count = {active}\nstate = {state}\n{endpoint}"
